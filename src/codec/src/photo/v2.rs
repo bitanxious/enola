@@ -1,0 +1,358 @@
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::thread::available_parallelism;
+
+use kernel::{Codec, CodecError, CodecId};
+
+use crate::PHOTO_2;
+use crate::photo::coder::{Decoder, Encoder};
+use crate::photo::container::{STORED, Skeleton, read_number, write_number};
+use crate::photo::jpeg::Block;
+use crate::photo::model::{CompMeta, code_strip};
+use crate::photo::tables::{TableError, Tables};
+
+pub const DEFAULT_STRIP_MCU_ROWS: u8 = 16;
+
+const MAX_JPEG_BYTES: usize = 1 << 26;
+const CHECKSUM_BYTES: usize = 4;
+const LEAST_BITS_PER_BLOCK: usize = 1;
+const STRIPPED: u8 = 2;
+
+type FrameStrips<'a> = (Vec<CompMeta>, Vec<Vec<&'a mut [Block]>>);
+
+#[derive(Default)]
+pub struct Photo2 {
+    tables: OnceLock<Result<Arc<Tables>, TableError>>,
+    strip_mcu_rows: u8,
+}
+
+impl Photo2 {
+    pub const fn new() -> Self {
+        Self {
+            tables: OnceLock::new(),
+            strip_mcu_rows: DEFAULT_STRIP_MCU_ROWS,
+        }
+    }
+
+    #[must_use]
+    pub fn with_strip_mcu_rows(mut self, rows: u8) -> Self {
+        self.strip_mcu_rows = rows.max(1);
+        self
+    }
+
+    pub fn from_zstd_tables(bytes: &[u8]) -> Result<Self, TableError> {
+        let loaded = Arc::new(Tables::load_zstd(bytes)?);
+        let cell = OnceLock::new();
+        let _ = cell.set(Ok(loaded));
+        Ok(Self {
+            tables: cell,
+            strip_mcu_rows: DEFAULT_STRIP_MCU_ROWS,
+        })
+    }
+
+    pub fn open_or_cache_zstd(path: &Path) -> Result<Self, TableError> {
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(codec) = Self::from_zstd_tables(&bytes)
+        {
+            return Ok(codec);
+        }
+        let packed = Tables::pack_zstd_builtin(3)?;
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("zst.tmp");
+        if fs::write(&tmp, &packed).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+        Self::from_zstd_tables(&packed)
+    }
+
+    pub fn export_zstd_tables(level: i32) -> Result<Vec<u8>, TableError> {
+        Tables::pack_zstd_builtin(level)
+    }
+
+    pub fn is_stored(packed: &[u8]) -> bool {
+        packed.get(CHECKSUM_BYTES) == Some(&STORED)
+    }
+
+    const fn effective_strip_rows(&self) -> u8 {
+        if self.strip_mcu_rows == 0 {
+            DEFAULT_STRIP_MCU_ROWS
+        } else {
+            self.strip_mcu_rows
+        }
+    }
+
+    fn tables(&self) -> Result<&Tables, CodecError> {
+        let tables = self.tables.get_or_init(Tables::builtin);
+        tables
+            .as_deref()
+            .map_err(|_| CodecError::Damaged("built-in photo table"))
+    }
+
+    fn model(&self, jpeg: &[u8]) -> Result<Option<Vec<u8>>, CodecError> {
+        let tables = self.tables()?;
+        Ok(model_strips(tables, jpeg, self.effective_strip_rows()))
+    }
+
+    fn rebuild(&self, mut body: &[u8], raw_size: usize) -> Result<Vec<u8>, CodecError> {
+        let (&strip_mcu_rows, rest) = body
+            .split_first()
+            .ok_or(CodecError::Damaged("strip header"))?;
+        if strip_mcu_rows == 0 {
+            return Err(CodecError::Damaged("strip rows"));
+        }
+        body = rest;
+        let skeleton = Skeleton::read(&mut body).ok_or(CodecError::Damaged("header"))?;
+        let mut headers = skeleton.headers().ok_or(CodecError::Damaged("markers"))?;
+        if headers.frame.units.height == 0
+            || headers.frame.block_count() * LEAST_BITS_PER_BLOCK > raw_size * 8
+        {
+            return Err(CodecError::Damaged("size does not match"));
+        }
+        let strip_rows = usize::from(strip_mcu_rows);
+        let expected_strips = headers.frame.units.height.div_ceil(strip_rows);
+        let strip_count = read_number(&mut body).ok_or(CodecError::Damaged("strip count"))?;
+        if strip_count != expected_strips || strip_count == 0 {
+            return Err(CodecError::Damaged("strip count mismatch"));
+        }
+        let mut lengths = Vec::with_capacity(strip_count);
+        let mut total_bytes = 0usize;
+        for _ in 0..strip_count {
+            let len = read_number(&mut body).ok_or(CodecError::Damaged("strip length"))?;
+            total_bytes = total_bytes
+                .checked_add(len)
+                .ok_or(CodecError::Damaged("strip length overflow"))?;
+            lengths.push(len);
+        }
+        if body.len() != total_bytes {
+            return Err(CodecError::Damaged("strip body size"));
+        }
+        let mut strip_inputs = Vec::with_capacity(strip_count);
+        let mut cursor = body;
+        for len in lengths {
+            let (chunk, after) = cursor
+                .split_at_checked(len)
+                .ok_or(CodecError::Damaged("strip body"))?;
+            strip_inputs.push(chunk);
+            cursor = after;
+        }
+
+        headers.frame.allocate();
+        let tables = self.tables()?;
+        decode_strips_parallel(tables, &mut headers.frame, strip_rows, &strip_inputs)
+            .ok_or(CodecError::Damaged("coefficients"))?;
+
+        let jpeg = skeleton
+            .render(&headers, raw_size)
+            .ok_or(CodecError::Damaged("scan"))?;
+        if jpeg.len() != raw_size {
+            return Err(CodecError::Damaged("size does not match"));
+        }
+        Ok(jpeg)
+    }
+}
+
+impl Codec for Photo2 {
+    fn id(&self) -> CodecId {
+        PHOTO_2
+    }
+
+    fn name(&self) -> &'static str {
+        "photo-2"
+    }
+
+    fn encode(&self, jpeg: &[u8]) -> Result<Vec<u8>, CodecError> {
+        if jpeg.len() > MAX_JPEG_BYTES {
+            return Err(CodecError::TooLarge(jpeg.len()));
+        }
+        let modelled = self.model(jpeg)?.filter(|packed| {
+            let smaller = packed.len() <= jpeg.len() + CHECKSUM_BYTES;
+            smaller && self.decode(packed, jpeg.len()).as_deref() == Ok(jpeg)
+        });
+        Ok(modelled.unwrap_or_else(|| {
+            let mut packed = checksum(jpeg).to_vec();
+            packed.push(STORED);
+            packed.extend_from_slice(jpeg);
+            packed
+        }))
+    }
+
+    fn decode(&self, packed: &[u8], raw_size: usize) -> Result<Vec<u8>, CodecError> {
+        if raw_size > MAX_JPEG_BYTES {
+            return Err(CodecError::TooLarge(raw_size));
+        }
+        let short = CodecError::Damaged("file is too short");
+        let (expected, body) = packed
+            .split_first_chunk::<CHECKSUM_BYTES>()
+            .ok_or_else(|| short.clone())?;
+        let jpeg = match body.split_first().ok_or(short)? {
+            (&STORED, jpeg) if jpeg.len() == raw_size => jpeg.to_vec(),
+            (&STORED, _) => return Err(CodecError::Damaged("size does not match")),
+            (&STRIPPED, rest) => self.rebuild(rest, raw_size)?,
+            _ => return Err(CodecError::Damaged("unknown photo-2 mode")),
+        };
+        if checksum(&jpeg) != *expected {
+            return Err(CodecError::Damaged("checksum does not match"));
+        }
+        Ok(jpeg)
+    }
+}
+
+fn model_strips(tables: &Tables, jpeg: &[u8], strip_mcu_rows: u8) -> Option<Vec<u8>> {
+    let (skeleton, mut headers) = Skeleton::split(jpeg)?;
+    if headers.frame.units.height == 0 {
+        return None;
+    }
+    let strip_rows = usize::from(strip_mcu_rows.max(1));
+    let strip_bodies = encode_strips_parallel(tables, &mut headers.frame, strip_rows)?;
+    let skeleton_bytes = skeleton.write(&headers.frame);
+    let body_total: usize = strip_bodies.iter().map(Vec::len).sum();
+    let mut packed = Vec::with_capacity(
+        CHECKSUM_BYTES + 2 + skeleton_bytes.len() + strip_bodies.len() * 4 + body_total + 16,
+    );
+    packed.extend_from_slice(&checksum(jpeg));
+    packed.push(STRIPPED);
+    packed.push(strip_mcu_rows.max(1));
+    packed.extend_from_slice(&skeleton_bytes);
+    write_number(&mut packed, strip_bodies.len());
+    for strip in &strip_bodies {
+        write_number(&mut packed, strip.len());
+    }
+    for strip in strip_bodies {
+        packed.extend_from_slice(&strip);
+    }
+    Some(packed)
+}
+
+fn split_frame_strips<'a>(
+    frame: &'a mut crate::photo::jpeg::Frame,
+    strip_rows: usize,
+) -> Option<FrameStrips<'a>> {
+    let strip_count = frame.units.height.div_ceil(strip_rows);
+    if strip_count == 0 {
+        return None;
+    }
+    let comp_count = frame.components.len();
+    let mut meta = Vec::with_capacity(comp_count);
+    let mut strips: Vec<Vec<&'a mut [Block]>> = (0..strip_count)
+        .map(|_| Vec::with_capacity(comp_count))
+        .collect();
+    for comp in &mut frame.components {
+        meta.push(CompMeta {
+            across: comp.across,
+            down: comp.down,
+            width: comp.stored.width,
+            quant: comp.quant,
+        });
+        let chunk_blocks = strip_rows
+            .checked_mul(comp.down)?
+            .checked_mul(comp.stored.width)?;
+        if chunk_blocks == 0 {
+            return None;
+        }
+        let mut count = 0usize;
+        for (idx, chunk) in comp.blocks.chunks_mut(chunk_blocks).enumerate() {
+            strips.get_mut(idx)?.push(chunk);
+            count += 1;
+        }
+        if count != strip_count {
+            return None;
+        }
+    }
+    Some((meta, strips))
+}
+
+fn encode_strips_parallel(
+    tables: &Tables,
+    frame: &mut crate::photo::jpeg::Frame,
+    strip_rows: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let (meta, mut strips) = split_frame_strips(frame, strip_rows)?;
+    let strip_count = strips.len();
+    let workers = worker_count(strip_count);
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(strip_count);
+        for strip in &mut strips {
+            let mut encoder = Encoder::new();
+            code_strip(tables, &mut encoder, &meta, strip)?;
+            out.push(encoder.finish());
+        }
+        return Some(out);
+    }
+    let chunk_size = strip_count.div_ceil(workers);
+    let mut results: Vec<Option<Vec<u8>>> = vec![None; strip_count];
+    std::thread::scope(|scope| {
+        for (strip_chunk, result_chunk) in strips
+            .chunks_mut(chunk_size)
+            .zip(results.chunks_mut(chunk_size))
+        {
+            let meta = &meta;
+            scope.spawn(move || {
+                for (strip, slot) in strip_chunk.iter_mut().zip(result_chunk.iter_mut()) {
+                    let mut encoder = Encoder::new();
+                    if code_strip(tables, &mut encoder, meta, strip).is_some() {
+                        *slot = Some(encoder.finish());
+                    }
+                }
+            });
+        }
+    });
+    results.into_iter().collect()
+}
+
+fn decode_strips_parallel(
+    tables: &Tables,
+    frame: &mut crate::photo::jpeg::Frame,
+    strip_rows: usize,
+    inputs: &[&[u8]],
+) -> Option<()> {
+    let (meta, mut strips) = split_frame_strips(frame, strip_rows)?;
+    let strip_count = strips.len();
+    if strip_count != inputs.len() {
+        return None;
+    }
+    let workers = worker_count(strip_count);
+    if workers <= 1 {
+        for (strip, &bytes) in strips.iter_mut().zip(inputs) {
+            let mut decoder = Decoder::new(bytes);
+            code_strip(tables, &mut decoder, &meta, strip)?;
+        }
+        return Some(());
+    }
+    let chunk_size = strip_count.div_ceil(workers);
+    let mut ok = vec![false; strip_count];
+    std::thread::scope(|scope| {
+        for ((strip_chunk, input_chunk), ok_chunk) in strips
+            .chunks_mut(chunk_size)
+            .zip(inputs.chunks(chunk_size))
+            .zip(ok.chunks_mut(chunk_size))
+        {
+            let meta = &meta;
+            scope.spawn(move || {
+                for ((strip, &bytes), flag) in strip_chunk
+                    .iter_mut()
+                    .zip(input_chunk.iter())
+                    .zip(ok_chunk.iter_mut())
+                {
+                    let mut decoder = Decoder::new(bytes);
+                    *flag = code_strip(tables, &mut decoder, meta, strip).is_some();
+                }
+            });
+        }
+    });
+    ok.into_iter().all(|flag| flag).then_some(())
+}
+
+fn worker_count(strip_count: usize) -> usize {
+    if strip_count <= 1 {
+        return 1;
+    }
+    let cores = available_parallelism().map_or(1, usize::from);
+    strip_count.min(cores)
+}
+
+fn checksum(jpeg: &[u8]) -> [u8; CHECKSUM_BYTES] {
+    crc32c::crc32c(jpeg).to_le_bytes()
+}

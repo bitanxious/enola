@@ -54,6 +54,14 @@ pub(super) struct Around<'a> {
     pub(super) across: Option<Across>,
 }
 
+pub(super) struct StripPlane<'a> {
+    pub(super) across: usize,
+    pub(super) down: usize,
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) blocks: &'a [Block],
+}
+
 pub(super) struct Across {
     pub(super) sibling: Block,
     pub(super) sizes: Block,
@@ -88,19 +96,51 @@ impl Reach {
 impl Across {
     pub(super) fn new(done: &[Component], current: &Component, x: usize, y: usize) -> Option<Self> {
         let luma = done.first()?;
+        let luma_plane = StripPlane {
+            across: luma.across,
+            down: luma.down,
+            width: luma.stored.width,
+            height: luma.stored.height,
+            blocks: &luma.blocks,
+        };
+        let sibling_plane = done.get(1).map(|sibling| StripPlane {
+            across: sibling.across,
+            down: sibling.down,
+            width: sibling.stored.width,
+            height: sibling.stored.height,
+            blocks: &sibling.blocks,
+        });
+        Some(Self::from_planes(
+            &luma_plane,
+            sibling_plane.as_ref(),
+            current.across,
+            current.down,
+            x,
+            y,
+        ))
+    }
+
+    pub(super) fn from_planes(
+        luma: &StripPlane<'_>,
+        sibling: Option<&StripPlane<'_>>,
+        cur_across: usize,
+        cur_down: usize,
+        x: usize,
+        y: usize,
+    ) -> Self {
         let mut across = Self {
             sibling: [0; 64],
             sizes: [0; 64],
             signed: [0; 64],
             last: false,
         };
-        let wide = (luma.across / current.across).max(1);
-        let tall = (luma.down / current.down).max(1);
+        let wide = (luma.across / cur_across).max(1);
+        let tall = (luma.down / cur_down).max(1);
         let (mut sizes, mut signed) = ([0i32; 64], [0i32; 64]);
         let mut found = 0;
-        for row in y * tall..((y + 1) * tall).min(luma.stored.height) {
-            for column in x * wide..((x + 1) * wide).min(luma.stored.width) {
-                let block = &luma.blocks[row * luma.stored.width + column];
+        for row in y * tall..((y + 1) * tall).min(luma.height) {
+            for column in x * wide..((x + 1) * wide).min(luma.width) {
+                let block = &luma.blocks[row * luma.width + column];
                 for at in 0..64 {
                     let value = i32::from(block[at]);
                     sizes[at] += value.abs();
@@ -119,13 +159,13 @@ impl Across {
             across.sizes[at] = (sizes[at] << shift).min(LARGEST_SUM) as i16;
             across.signed[at] = (signed[at] * 4 / parts) as i16;
         }
-        if let Some(sibling) = done.get(1) {
+        if let Some(sibling) = sibling {
             across.last = true;
-            if x < sibling.stored.width && y < sibling.stored.height {
-                across.sibling = sibling.blocks[y * sibling.stored.width + x];
+            if x < sibling.width && y < sibling.height {
+                across.sibling = sibling.blocks[y * sibling.width + x];
             }
         }
-        Some(across)
+        across
     }
 }
 
@@ -184,17 +224,7 @@ impl Facts {
 
     #[inline(always)]
     fn apply(&self, sums: &mut Sums, rows: &[Row]) {
-        for (part, out) in sums.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let mut held = *out;
-            for &(row, value) in &self.entries[..self.count] {
-                let row = &rows[usize::from(row)].as_chunks::<16>().0[part];
-                for at in 0..16 {
-                    let step = i32::from(row[at]) * i32::from(value);
-                    held[at] = held[at].wrapping_add(step);
-                }
-            }
-            *out = held;
-        }
+        codec_simd::apply_facts_64(sums, &self.entries[..self.count], rows);
     }
 }
 
@@ -213,9 +243,7 @@ pub(super) fn mask(block: &Block) -> u64 {
 
 #[inline(always)]
 pub(super) fn spread_out(sums: &mut Sums, row: &Row, value: i32) {
-    for (sum, &weight) in sums.iter_mut().zip(row) {
-        *sum = sum.wrapping_add(i32::from(weight) * value);
-    }
+    codec_simd::spread_out_64(sums, row, value);
 }
 
 #[inline(always)]

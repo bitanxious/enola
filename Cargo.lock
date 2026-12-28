@@ -291,11 +291,19 @@ dependencies = [
 name = "codec"
 version = "0.1.0"
 dependencies = [
+ "codec-simd",
  "crc32c",
  "kernel",
+ "parking_lot",
+ "sha2",
+ "tempfile",
  "thiserror",
  "zstd",
 ]
+
+[[package]]
+name = "codec-simd"
+version = "0.1.0"
 
 [[package]]
 name = "colorchoice"
@@ -1194,6 +1202,7 @@ dependencies = [
  "codec",
  "crc32c",
  "kernel",
+ "media",
  "parking_lot",
  "ring",
  "rusqlite",

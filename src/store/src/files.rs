@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kernel::{
     Codec, CodecId, Codecs, FileHash, FileMeta, FileReader, Files, MediaHint, Raw, SavedFile,
@@ -19,7 +20,8 @@ use crate::object::ObjectKey;
 use crate::pack::{
     ActivePackWriter, BlobLocation, ChunkManifest, ChunkRef, DEFAULT_CHUNK_SIZE,
     DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, FLAG_CHUNKED, FLAG_CLOSE_COPY,
-    PackError, PackId, SealedPackSummary, ShardTableReader, read_exact_at, write_shard_table,
+    PackError, PackId, SealedPackSummary, ShardTableReader, read_exact_at, read_sealed_pack_footer,
+    read_sealed_pack_footer_bytes, write_shard_table,
 };
 use crate::placement::{DistributedStorage, REPLICA_BIT_LOCAL};
 use crate::postings::zstd_compress_tl;
@@ -287,6 +289,27 @@ impl FileStore {
         })
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.inner.config.data_dir
+    }
+
+    pub fn codecs(&self) -> &Arc<Codecs> {
+        &self.inner.codecs
+    }
+
+    pub fn manifest(&self) -> Option<&Arc<ManifestDb>> {
+        self.inner.manifest.as_ref()
+    }
+
+    pub fn distributed_storage(
+        &self,
+    ) -> Option<(&Arc<DistributedStorage>, &tokio::runtime::Handle)> {
+        self.inner
+            .distributed
+            .as_ref()
+            .map(|bridge| (&bridge.storage, &bridge.runtime))
+    }
+
     pub fn acquire_pack_lease(&self, pack_id: PackId) -> PackLease {
         self.inner.pack_leases.acquire(pack_id)
     }
@@ -301,6 +324,37 @@ impl FileStore {
 
     pub fn evict_local_pack(&self, pack_id: PackId) -> bool {
         self.inner.evict_local_pack(pack_id)
+    }
+
+    pub fn read_pack_entries(
+        &self,
+        pack_id: PackId,
+        expected_sha256: Option<[u8; 32]>,
+    ) -> Result<Vec<BlobLocation>, PackError> {
+        self.inner.read_pack_entries(pack_id, expected_sha256)
+    }
+
+    pub fn read_decoded_entry(&self, loc: &BlobLocation) -> Result<Vec<u8>, PackError> {
+        self.inner.read_and_decode_blob(loc)
+    }
+
+    pub fn read_raw_entry(&self, loc: &BlobLocation) -> Result<Vec<u8>, PackError> {
+        self.inner.read_packed_bytes(loc)
+    }
+
+    pub fn write_replacement_pack(
+        &self,
+        records: &[(FileHash, u64, CodecId, u16, Vec<u8>)],
+    ) -> Result<Option<SealedPackSummary>, PackError> {
+        self.inner.write_replacement_pack(records)
+    }
+
+    pub fn retire_pack(&self, pack_id: PackId) -> Result<bool, PackError> {
+        if let Some(manifest) = &self.inner.manifest {
+            let epoch = manifest.epoch().unwrap_or(1);
+            let _ = manifest.retire_pack(epoch, pack_id);
+        }
+        Ok(self.inner.evict_local_pack(pack_id))
     }
 
     fn read_and_decode_blob(&self, loc: &BlobLocation) -> Result<Vec<u8>, PackError> {
@@ -392,6 +446,105 @@ impl FileStoreInner {
                 sha256: summary.sha256,
                 entry_count: summary.entry_count,
                 replicas,
+                created_at_ms: now_epoch_ms(),
+            };
+            let _ = manifest.commit_sealed_pack(epoch, &meta);
+        }
+
+        Ok(Some(summary))
+    }
+
+    fn read_pack_entries(
+        &self,
+        pack_id: PackId,
+        expected_sha256: Option<[u8; 32]>,
+    ) -> Result<Vec<BlobLocation>, PackError> {
+        let _lease = self.pack_leases.acquire(pack_id);
+        let rel = sealed_pack_rel_path(pack_id);
+        let abs = self.config.data_dir.join(&rel);
+        if abs.exists() {
+            let (_, entries) = read_sealed_pack_footer(&abs)?;
+            return Ok(entries);
+        }
+        if let Some(bridge) = &self.distributed
+            && let Some(sha) = expected_sha256
+        {
+            let key = ObjectKey::try_from(rel.as_str()).map_err(|_| PackError::Corrupt {
+                path: abs.clone(),
+                reason: "invalid pack object key",
+            })?;
+            let storage = Arc::clone(&bridge.storage);
+            let bytes = run_async(&bridge.runtime, async move {
+                storage.get_all_verified(&key, sha).await
+            })
+            .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
+            let (_, entries) = read_sealed_pack_footer_bytes(&bytes, &abs)?;
+            return Ok(entries);
+        }
+        Err(PackError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("pack {} not found", pack_id.0),
+        )))
+    }
+
+    fn write_replacement_pack(
+        &self,
+        records: &[(FileHash, u64, CodecId, u16, Vec<u8>)],
+    ) -> Result<Option<SealedPackSummary>, PackError> {
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let pack_id = {
+            let mut active = self.active.lock();
+            self.alloc_next_pack_id(&mut active)
+        };
+        let active_path = self
+            .config
+            .data_dir
+            .join("files/packs")
+            .join(active_pack_filename(pack_id));
+        let mut writer = ActivePackWriter::create(&active_path, pack_id, false)?;
+        for (hash, raw_size, codec, flags, packed) in records {
+            writer.append(*hash, *raw_size, *codec, *flags, packed)?;
+        }
+        let (summary, sorted_entries) = writer.seal()?;
+        let sealed_rel = sealed_pack_rel_path(pack_id);
+        let sealed_abs = self.config.data_dir.join(&sealed_rel);
+        fs::rename(&active_path, &sealed_abs)?;
+        self.open_packs.remove(pack_id.0, splitmix64(pack_id.0));
+
+        self.flush_entries_to_shards(&sorted_entries)?;
+        for &entry in &sorted_entries {
+            self.hot_cache
+                .insert(entry.hash, hash_file_hash(&entry.hash), Arc::new(entry));
+        }
+
+        let mut replicas = REPLICA_BIT_LOCAL;
+        if let Some(bridge) = &self.distributed
+            && let Ok(key) = ObjectKey::try_from(sealed_rel.as_str())
+        {
+            let pack_bytes = fs::read(&sealed_abs)?;
+            let storage = Arc::clone(&bridge.storage);
+            let sha = summary.sha256;
+            let report = run_async(&bridge.runtime, async move {
+                storage.put_immutable(&key, &pack_bytes, sha).await
+            });
+            if let Ok(rep) = report {
+                replicas |= rep.replica_mask;
+            }
+        }
+
+        if let Some(manifest) = &self.manifest {
+            let epoch = manifest.epoch().unwrap_or(1);
+            let meta = PackMeta {
+                pack_id,
+                rel_path: sealed_rel,
+                epoch,
+                size_bytes: summary.size_bytes,
+                sha256: summary.sha256,
+                entry_count: summary.entry_count,
+                replicas,
+                created_at_ms: now_epoch_ms(),
             };
             let _ = manifest.commit_sealed_pack(epoch, &meta);
         }
@@ -668,7 +821,10 @@ impl FileStoreInner {
     fn pack_blob_bytes(&self, raw: &[u8], hint: MediaHint) -> (CodecId, Vec<u8>) {
         let is_jpeg = raw.len() >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff;
         if (hint == MediaHint::Photo || (hint == MediaHint::Auto && is_jpeg))
-            && let Some(photo) = self.codecs.named("photo-1")
+            && let Some(photo) = self
+                .codecs
+                .named("photo-2")
+                .or_else(|| self.codecs.named("photo-1"))
             && let Ok(packed) = photo.encode(raw)
             && packed.len() < raw.len()
         {
@@ -1006,6 +1162,13 @@ where
     } else {
         handle.block_on(fut)
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
 fn to_storage_err(

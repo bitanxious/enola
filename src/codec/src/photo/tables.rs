@@ -1,9 +1,12 @@
+use std::sync::{Arc, OnceLock};
+
 use crate::photo::coder::{Coder, Decoder};
 use crate::photo::curves::SQUASH;
 use crate::photo::mixer::{GROUPS, INPUTS, Mixer, SLOTS, START_WEIGHTS};
 use crate::photo::network::Network;
 use crate::photo::predictor::{ROWS, Weights};
 
+pub(super) const ZSTD_TABLES_MAGIC: [u8; 8] = *b"ENOPHT\0\x02";
 const PRIORS: &[u8] = include_bytes!("../../tables/photo-priors-1.bin");
 const NETWORKS: &[u8] = include_bytes!("../../tables/photo-network-1.bin");
 const CONFIDENCE: [u32; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 250];
@@ -11,6 +14,8 @@ const EVEN: u32 = 1 << 15;
 const FASTEST: i32 = 400;
 const CELLS: usize = 4096;
 const MAX_TABLE_BYTES: usize = 1 << 24;
+
+static BUILTIN_TABLES: OnceLock<Result<Arc<Tables>, TableError>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -38,14 +43,63 @@ struct Unpacker<'a> {
 }
 
 impl Tables {
+    pub(super) fn builtin() -> Result<Arc<Self>, TableError> {
+        let loaded = BUILTIN_TABLES.get_or_init(|| Self::load().map(Arc::new));
+        loaded.clone()
+    }
+
     pub(super) fn load() -> Result<Self, TableError> {
         let priors = unpack(PRIORS)?;
         let networks = unpack(NETWORKS)?;
-        let mut cursor = Cursor { bytes: &priors };
+        Self::from_raw_parts(&priors, &networks)
+    }
+
+    pub(super) fn pack_zstd_builtin(level: i32) -> Result<Vec<u8>, TableError> {
+        let priors = unpack(PRIORS)?;
+        let networks = unpack(NETWORKS)?;
+        let mut raw = Vec::with_capacity(8 + priors.len() + networks.len());
+        raw.extend_from_slice(&(priors.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&priors);
+        raw.extend_from_slice(&(networks.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&networks);
+        let compressed =
+            zstd::bulk::compress(&raw, level).map_err(|_| TableError::Invalid("zstd compress"))?;
+        let mut out = Vec::with_capacity(ZSTD_TABLES_MAGIC.len() + 4 + compressed.len());
+        out.extend_from_slice(&ZSTD_TABLES_MAGIC);
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        Ok(out)
+    }
+
+    pub(super) fn load_zstd(bytes: &[u8]) -> Result<Self, TableError> {
+        let rest = bytes
+            .strip_prefix(&ZSTD_TABLES_MAGIC)
+            .ok_or(TableError::Invalid("zstd table magic"))?;
+        let (len_bytes, body) = rest.split_first_chunk::<4>().ok_or(TableError::Truncated)?;
+        let raw_len = u32::from_le_bytes(*len_bytes) as usize;
+        if raw_len > MAX_TABLE_BYTES * 2 {
+            return Err(TableError::Invalid("zstd table too large"));
+        }
+        let raw = zstd::bulk::decompress(body, raw_len)
+            .map_err(|_| TableError::Invalid("zstd table body"))?;
+        if raw.len() != raw_len {
+            return Err(TableError::Invalid("zstd table size"));
+        }
+        let mut cursor = Cursor { bytes: &raw };
+        let priors_len = cursor.size()?;
+        let priors = cursor.take(priors_len)?;
+        let networks_len = cursor.size()?;
+        let networks = cursor.take(networks_len)?;
+        cursor.end()?;
+        Self::from_raw_parts(priors, networks)
+    }
+
+    fn from_raw_parts(priors: &[u8], networks: &[u8]) -> Result<Self, TableError> {
+        let mut cursor = Cursor { bytes: priors };
         let mixer = read_mixer(&mut cursor)?;
         let weights = Weights::read(&mut cursor)?;
         cursor.end()?;
-        let mut cursor = Cursor { bytes: &networks };
+        let mut cursor = Cursor { bytes: networks };
         let luma = Network::read(&mut cursor)?;
         let chroma = Network::read(&mut cursor)?;
         cursor.end()?;

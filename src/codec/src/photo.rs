@@ -9,8 +9,9 @@ mod network;
 mod predictor;
 mod scan;
 mod tables;
+pub(crate) mod v2;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use kernel::{Codec, CodecError, CodecId};
 
@@ -26,7 +27,7 @@ const LEAST_BITS_PER_BLOCK: usize = 1;
 
 #[derive(Default)]
 pub struct Photo {
-    tables: OnceLock<Result<Tables, TableError>>,
+    tables: OnceLock<Result<Arc<Tables>, TableError>>,
 }
 
 impl Photo {
@@ -35,9 +36,9 @@ impl Photo {
     }
 
     fn tables(&self) -> Result<&Tables, CodecError> {
-        let tables = self.tables.get_or_init(Tables::load);
+        let tables = self.tables.get_or_init(Tables::builtin);
         tables
-            .as_ref()
+            .as_deref()
             .map_err(|_| CodecError::Damaged("built-in photo table"))
     }
 

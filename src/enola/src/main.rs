@@ -10,18 +10,23 @@ use bus::{
     RelayReceiverConfig, TrustedPeers,
 };
 use clap::{Args, Parser, Subcommand};
+use codec::{DictId, DictStore, Photo2, TrainConfig, train_chat_dict};
 use kernel::{
     Codecs, Config, Files, JournalReader, JournalWriter, Kernel, MemoryFiles, MemoryJournal,
     MemoryState, NodeId, Payload, Registry, State,
 };
 use media::Quality;
 use parking_lot::RwLock;
-use store::{FileStore, FileStoreConfig, LocalFsBackend, LocalObjectHandler, Store, StoreConfig};
+use store::{
+    ColdOffloadPolicy, FileStore, FileStoreConfig, LocalFsBackend, LocalObjectHandler,
+    MediaReencodePolicy, Store, StoreConfig, TierEngine, TieringPolicy,
+};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_STILL_QUALITY: u8 = 55;
 const DEFAULT_SOCKET: &str = "enola.sock";
 const DEFAULT_KEY_PATH: &str = "node.key";
+const DEFAULT_DICT_CACHE: usize = 32;
 
 #[derive(Debug, Parser)]
 #[command(name = "enola", version)]
@@ -51,6 +56,24 @@ struct ConnectArgs {
     server_key: Option<NodePublicKey>,
 }
 
+#[derive(Debug, Args)]
+struct TierArgs {
+    #[arg(short, long)]
+    data: PathBuf,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    reencode_after_days: Option<u64>,
+    #[arg(long, default_value = "still-1")]
+    target_codec: String,
+    #[arg(long)]
+    confirm_irreversible: bool,
+    #[arg(long)]
+    offload_after_days: Option<u64>,
+    #[arg(long)]
+    local_budget_mib: Option<u64>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Action {
     Run {
@@ -69,6 +92,15 @@ enum Action {
         #[arg(short, long)]
         data: PathBuf,
     },
+    TrainDict {
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 4_096)]
+        max_phrases: usize,
+    },
+    Tier(TierArgs),
     NodeKey {
         #[arg(long, default_value = DEFAULT_KEY_PATH)]
         path: PathBuf,
@@ -110,6 +142,12 @@ async fn main() -> Result<()> {
             .await
         }
         Action::Compact { data } => compact_store(&data),
+        Action::TrainDict {
+            input,
+            output,
+            max_phrases,
+        } => train_dict(&input, &output, max_phrases),
+        Action::Tier(args) => run_tier(&args),
         Action::NodeKey { path } => show_node_key(&path),
         Action::Status { target } => show_status(&target).await,
         Action::Command {
@@ -127,9 +165,21 @@ fn init_logging() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-fn build_codecs() -> Result<Codecs> {
+fn build_codecs(data_dir: Option<&Path>) -> Result<Codecs> {
     let mut codecs = Codecs::default();
-    codec::register(&mut codecs).context("failed to register exact codecs")?;
+    if let Some(dir) = data_dir {
+        let dicts_dir = dir.join("dicts");
+        let dicts = Arc::new(
+            DictStore::open(&dicts_dir, DEFAULT_DICT_CACHE)
+                .with_context(|| format!("failed to open {}", dicts_dir.display()))?,
+        );
+        let photo2 = Photo2::open_or_cache_zstd(&dicts_dir.join("photo-2.zst"))
+            .unwrap_or_else(|_| Photo2::new());
+        codec::register_with_dicts(&mut codecs, dicts, None, photo2)
+            .context("failed to register exact codecs")?;
+    } else {
+        codec::register(&mut codecs).context("failed to register exact codecs")?;
+    }
     let quality =
         Quality::new(DEFAULT_STILL_QUALITY).ok_or_else(|| anyhow!("invalid default quality"))?;
     media::register(&mut codecs, quality).context("failed to register close codecs")?;
@@ -137,8 +187,8 @@ fn build_codecs() -> Result<Codecs> {
 }
 
 fn list_codecs() -> Result<()> {
-    let codecs = build_codecs()?;
-    for name in ["raw", "zstd", "chat-1", "photo-1"] {
+    let codecs = build_codecs(None)?;
+    for name in ["raw", "zstd", "chat-1", "photo-1", "chat-2", "photo-2"] {
         if let Some(exact) = codecs.named(name) {
             println!("exact  {:>2}  {}", exact.id(), exact.name());
         }
@@ -146,6 +196,117 @@ fn list_codecs() -> Result<()> {
     if let Some(close) = codecs.close_named("still-1") {
         println!("close  {:>2}  {}", close.id(), close.name());
     }
+    Ok(())
+}
+
+fn train_dict(input: &Path, output: &Path, max_phrases: usize) -> Result<()> {
+    let mut buffers = Vec::new();
+    collect_samples(input, &mut buffers)?;
+    if buffers.is_empty() {
+        return Err(anyhow!("no sample bytes found under {}", input.display()));
+    }
+    let slices: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+    let config = TrainConfig {
+        max_phrases,
+        ..TrainConfig::default()
+    };
+    let bytes = train_chat_dict(&slices, &config).context("failed to train chat-2 dictionary")?;
+    let id = DictId::of(&bytes);
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let tmp = output.with_extension("dict.tmp");
+    fs::write(&tmp, &bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
+    fs::rename(&tmp, output).with_context(|| format!("failed to rename {}", output.display()))?;
+    println!(
+        "dict_id={} bytes={} samples={} output={}",
+        id,
+        bytes.len(),
+        buffers.len(),
+        output.display()
+    );
+    Ok(())
+}
+
+fn collect_samples(path: &Path, out: &mut Vec<Vec<u8>>) -> Result<()> {
+    let meta =
+        fs::metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
+    if meta.is_file() {
+        let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        if !bytes.is_empty() {
+            out.push(bytes);
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in
+            fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?
+        {
+            entries.push(entry?.path());
+        }
+        entries.sort();
+        for entry in entries {
+            collect_samples(&entry, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_tier(args: &TierArgs) -> Result<()> {
+    let codecs = Arc::new(build_codecs(Some(&args.data))?);
+    let store = Arc::new(
+        Store::open(
+            StoreConfig::new(&args.data),
+            Arc::clone(&codecs),
+            Vec::new(),
+        )
+        .with_context(|| format!("failed to open store at {}", args.data.display()))?,
+    );
+    let files = FileStore::open_with_manifest(
+        FileStoreConfig::new(&args.data),
+        codecs,
+        store.manifest_arc(),
+    )
+    .with_context(|| format!("failed to open file store at {}", args.data.display()))?;
+
+    let policy = TieringPolicy {
+        enabled: true,
+        media_reencode: args
+            .reencode_after_days
+            .map(|after_days| MediaReencodePolicy {
+                after_days,
+                target_codec: args.target_codec.clone(),
+                confirm_irreversible: args.confirm_irreversible,
+                ..MediaReencodePolicy::default()
+            }),
+        cold_offload: args.offload_after_days.map(|after_days| ColdOffloadPolicy {
+            after_days,
+            local_budget_bytes: args.local_budget_mib.map(|mib| mib.saturating_mul(1 << 20)),
+            ..ColdOffloadPolicy::default()
+        }),
+    };
+    let engine = TierEngine::new(Some(Arc::clone(&store)), Some(files), store.manifest_arc());
+    let report = engine
+        .run_now(&policy, args.dry_run)
+        .context("tiering run failed")?;
+    println!(
+        "dry_run={} packs_scanned={} packs_replaced={} blobs_reencoded={} blobs_kept={} saved_bytes={} packs_offloaded={} segments_offloaded={} freed_local={}",
+        report.dry_run,
+        report.packs_scanned,
+        report.packs_replaced,
+        report.blobs_reencoded,
+        report.blobs_kept_original,
+        report
+            .bytes_before_reencode
+            .saturating_sub(report.bytes_after_reencode),
+        report.packs_offloaded,
+        report.segments_offloaded,
+        report.bytes_freed_local
+    );
     Ok(())
 }
 
@@ -225,7 +386,7 @@ async fn send_command(args: &ConnectArgs, module: &str, name: &str, payload: &st
 }
 
 fn compact_store(data_dir: &Path) -> Result<()> {
-    let codecs = Arc::new(build_codecs()?);
+    let codecs = Arc::new(build_codecs(Some(data_dir))?);
     let store = Store::open(StoreConfig::new(data_dir), codecs, Vec::new())
         .with_context(|| format!("failed to open store at {}", data_dir.display()))?;
     store.compact_all().context("failed to compact store")?;
@@ -255,7 +416,7 @@ async fn run(
         }
         None => Config::default(),
     };
-    let codecs = Arc::new(build_codecs()?);
+    let codecs = Arc::new(build_codecs(data_dir)?);
     let secret = match key_path {
         Some(path) => NodeSecret::load_or_create(path)
             .with_context(|| format!("failed to load {}", path.display()))?,

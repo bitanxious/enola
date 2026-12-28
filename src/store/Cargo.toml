@@ -30,5 +30,6 @@ zstd = "0.13"
 
 [dev-dependencies]
 codec = { path = "../codec" }
+media = { path = "../media" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

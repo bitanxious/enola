@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "src/bus",
     "src/codec",
+    "src/codec/simd",
     "src/enola",
     "src/kernel",
     "src/media",
@@ -28,6 +29,9 @@ missing_errors_doc = "allow"
 must_use_candidate = "allow"
 
 [profile.dev.package.codec]
+opt-level = 3
+
+[profile.dev.package.codec-simd]
 opt-level = 3
 
 [profile.dev.package.media]

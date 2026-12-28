@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pack::PackId;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -59,11 +59,21 @@ const SCHEMA: &str = "
         sha256 BLOB NOT NULL,
         entry_count INTEGER NOT NULL,
         replicas INTEGER NOT NULL DEFAULT 1,
+        created_at_ms INTEGER NOT NULL DEFAULT 0,
         live INTEGER NOT NULL DEFAULT 1
     );
 
     CREATE INDEX IF NOT EXISTS idx_packs_live
         ON packs(live, pack_id);
+
+    CREATE TABLE IF NOT EXISTS dicts (
+        dict_id BLOB PRIMARY KEY,
+        path TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 BLOB NOT NULL,
+        replicas INTEGER NOT NULL DEFAULT 1,
+        created_at_ms INTEGER NOT NULL DEFAULT 0
+    );
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -131,6 +141,20 @@ pub struct PackMeta {
     pub sha256: [u8; 32],
     pub entry_count: u32,
     pub replicas: u64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictMeta {
+    pub dict_id: [u8; 8],
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: [u8; 32],
+    pub replicas: u64,
+    #[serde(default)]
+    pub created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +166,8 @@ pub struct ManifestSnapshot {
     pub segments: Vec<SegmentMeta>,
     #[serde(default)]
     pub packs: Vec<PackMeta>,
+    #[serde(default)]
+    pub dicts: Vec<DictMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +383,12 @@ impl ManifestDb {
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(SCHEMA)?;
+            if version == 3 {
+                let _ = tx.execute(
+                    "ALTER TABLE packs ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0",
+                    [],
+                );
+            }
             init_meta(&tx, partition, initial_epoch.max(1))?;
             tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             tx.commit()?;
@@ -430,8 +462,8 @@ impl ManifestDb {
         check_epoch(&tx, writer_epoch)?;
         tx.execute(
             "INSERT INTO packs (
-                pack_id, path, epoch, size_bytes, sha256, entry_count, replicas, live
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+                pack_id, path, epoch, size_bytes, sha256, entry_count, replicas, created_at_ms, live
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
             params![
                 pack.pack_id.0.cast_signed(),
                 pack.rel_path,
@@ -440,6 +472,7 @@ impl ManifestDb {
                 pack.sha256.as_slice(),
                 i64::from(pack.entry_count),
                 pack.replicas.cast_signed(),
+                pack.created_at_ms,
             ],
         )?;
         let next_id = self
@@ -450,6 +483,69 @@ impl ManifestDb {
         let generation = bump_generation(&tx)?;
         tx.commit()?;
         Ok(generation)
+    }
+
+    pub fn set_pack_created_at_ms(
+        &self,
+        pack_id: PackId,
+        created_at_ms: i64,
+    ) -> Result<(), ManifestError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE packs SET created_at_ms = ?1 WHERE pack_id = ?2",
+            params![created_at_ms, pack_id.0.cast_signed()],
+        )?;
+        Ok(())
+    }
+
+    pub fn commit_dict(&self, writer_epoch: u64, dict: &DictMeta) -> Result<u64, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_epoch(&tx, writer_epoch)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO dicts (
+                dict_id, path, size_bytes, sha256, replicas, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                dict.dict_id.as_slice(),
+                dict.rel_path,
+                dict.size_bytes.cast_signed(),
+                dict.sha256.as_slice(),
+                dict.replicas.cast_signed(),
+                dict.created_at_ms,
+            ],
+        )?;
+        let generation = bump_generation(&tx)?;
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    pub fn update_dict_replicas(
+        &self,
+        dict_id: [u8; 8],
+        replicas: u64,
+    ) -> Result<(), ManifestError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE dicts SET replicas = ?1 WHERE dict_id = ?2",
+            params![replicas.cast_signed(), dict_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn live_dicts(&self) -> Result<Vec<DictMeta>, ManifestError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT dict_id, path, size_bytes, sha256, replicas, created_at_ms
+             FROM dicts
+             ORDER BY created_at_ms ASC, dict_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_dict)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn update_pack_replicas(
@@ -494,7 +590,7 @@ impl ManifestDb {
     pub fn live_packs(&self) -> Result<Vec<PackMeta>, ManifestError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT pack_id, path, epoch, size_bytes, sha256, entry_count, replicas
+            "SELECT pack_id, path, epoch, size_bytes, sha256, entry_count, replicas, created_at_ms
              FROM packs
              WHERE live = 1
              ORDER BY pack_id ASC",
@@ -661,12 +757,14 @@ impl ManifestDb {
         drop(conn);
         let segments = self.live_segments()?;
         let packs = self.live_packs()?;
+        let dicts = self.live_dicts()?;
         Ok(ManifestSnapshot {
             partition: self.partition,
             epoch,
             generation,
             segments,
             packs,
+            dicts,
         })
     }
 }
@@ -777,6 +875,7 @@ fn row_to_pack(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackMeta> {
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     let entry_count = u32::try_from(row.get::<_, i64>(5)?).unwrap_or(u32::MAX);
     let replicas = row.get::<_, i64>(6)?.cast_unsigned();
+    let created_at_ms: i64 = row.get(7)?;
     Ok(PackMeta {
         pack_id,
         rel_path,
@@ -785,6 +884,30 @@ fn row_to_pack(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackMeta> {
         sha256,
         entry_count,
         replicas,
+        created_at_ms,
+    })
+}
+
+fn row_to_dict(row: &rusqlite::Row<'_>) -> rusqlite::Result<DictMeta> {
+    let id_vec: Vec<u8> = row.get(0)?;
+    let dict_id: [u8; 8] = id_vec
+        .try_into()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let rel_path: String = row.get(1)?;
+    let size_bytes = row.get::<_, i64>(2)?.cast_unsigned();
+    let sha_vec: Vec<u8> = row.get(3)?;
+    let sha256: [u8; 32] = sha_vec
+        .try_into()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let replicas = row.get::<_, i64>(4)?.cast_unsigned();
+    let created_at_ms: i64 = row.get(5)?;
+    Ok(DictMeta {
+        dict_id,
+        rel_path,
+        size_bytes,
+        sha256,
+        replicas,
+        created_at_ms,
     })
 }
 

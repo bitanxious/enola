@@ -208,7 +208,7 @@ impl Decoder {
 }
 
 #[inline(always)]
-fn copy_back(out: &mut [u8], at: usize, length: usize, distance: usize) -> Option<()> {
+pub(crate) fn copy_back(out: &mut [u8], at: usize, length: usize, distance: usize) -> Option<()> {
     let source = at.checked_sub(distance)?;
     if distance >= length {
         out.copy_within(source..source + length, at);

@@ -478,6 +478,75 @@ pub fn read_sealed_pack_footer(path: &Path) -> Result<(PackId, Vec<BlobLocation>
     Ok((pack_id, out))
 }
 
+pub fn read_sealed_pack_footer_bytes(
+    bytes: &[u8],
+    path: &Path,
+) -> Result<(PackId, Vec<BlobLocation>), PackError> {
+    if bytes.len() < PACK_HEADER_BYTES + PACK_TRAILER_BYTES {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "sealed pack too short",
+        });
+    }
+    if &bytes[0..8] != PACK_MAGIC {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "bad pack header magic",
+        });
+    }
+    let pack_id = PackId(u64::from_be_bytes(
+        bytes[8..16].try_into().unwrap_or([0; 8]),
+    ));
+    let trailer = &bytes[bytes.len() - PACK_TRAILER_BYTES..];
+    if &trailer[24..32] != PACK_MAGIC {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "bad pack trailer magic",
+        });
+    }
+    let footer_offset = u64::from_be_bytes(trailer[0..8].try_into().unwrap_or([0; 8]));
+    let entry_count =
+        u32::from_be_bytes([trailer[8], trailer[9], trailer[10], trailer[11]]) as usize;
+    let footer_crc = u32::from_be_bytes([trailer[12], trailer[13], trailer[14], trailer[15]]);
+    let footer_len = entry_count.saturating_mul(PACK_FOOTER_ENTRY_BYTES);
+    let expected_end = (bytes.len() - PACK_TRAILER_BYTES) as u64;
+    if footer_offset.saturating_add(footer_len as u64) != expected_end {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "pack footer bounds mismatch",
+        });
+    }
+    let start = usize::try_from(footer_offset).map_err(|_| PackError::TooLarge(usize::MAX))?;
+    let footer = &bytes[start..start + footer_len];
+    if crc32c::crc32c(footer) != footer_crc {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "pack footer checksum mismatch",
+        });
+    }
+    let mut out = Vec::with_capacity(entry_count);
+    for chunk in footer.chunks_exact(PACK_FOOTER_ENTRY_BYTES) {
+        let raw_hash: [u8; 32] = chunk[0..32].try_into().unwrap_or([0; 32]);
+        let data_offset = u64::from_be_bytes(chunk[32..40].try_into().unwrap_or([0; 8]));
+        let raw_size = u64::from_be_bytes(chunk[40..48].try_into().unwrap_or([0; 8]));
+        let packed_size = u32::from_be_bytes([chunk[48], chunk[49], chunk[50], chunk[51]]);
+        let codec = CodecId(u16::from_be_bytes([chunk[52], chunk[53]]));
+        let flags = u16::from_be_bytes([chunk[54], chunk[55]]);
+        let crc32c = u32::from_be_bytes([chunk[56], chunk[57], chunk[58], chunk[59]]);
+        out.push(BlobLocation {
+            hash: FileHash::from(raw_hash),
+            pack_id,
+            data_offset,
+            raw_size,
+            packed_size,
+            codec,
+            flags,
+            crc32c,
+        });
+    }
+    Ok((pack_id, out))
+}
+
 impl ShardBloom {
     pub fn build(hashes: impl ExactSizeIterator<Item = FileHash>) -> Self {
         let count = hashes.len();

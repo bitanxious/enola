@@ -255,9 +255,7 @@ impl Network {
             for &row in &facts.common {
                 let from = row * self.hidden + part * CHUNK;
                 let row = &self.common_inputs[from..from + CHUNK];
-                for (sum, &step) in common.iter_mut().zip(row) {
-                    *sum = sum.saturating_add(step);
-                }
+                codec_simd::sat_add_i16_slices(&mut common, row);
             }
             for at in 0..CHUNK {
                 let common = i32::from(common[at]) << COMMON_SHIFT;
@@ -686,9 +684,7 @@ fn live_places<const WIDTH: usize>(active: &[i16; WIDTH]) -> ([u8; WIDTH], usize
 
 #[inline(always)]
 fn add(sums: &mut [i32], steps: &[i32]) {
-    for (sum, &step) in sums.iter_mut().zip(steps) {
-        *sum = sum.wrapping_add(step);
-    }
+    codec_simd::add_i32_slices(sums, steps);
 }
 
 #[inline(always)]
@@ -697,42 +693,35 @@ fn add_rows<const PARTS: usize>(
     mut rows: impl Iterator<Item = (usize, i16)>,
     weights: &[i16],
 ) {
-    let mut sums = [[0i32; 8]; PARTS];
+    let width = PARTS * 8;
+    let mut sums = [0i32; 64];
+    let sums = &mut sums[..width];
     while let Some((from, one)) = rows.next() {
         let (after, other) = rows.next().unwrap_or((from, 0));
-        let first = weights[from..from + PARTS * 8].as_chunks::<8>().0;
-        let second = weights[after..after + PARTS * 8].as_chunks::<8>().0;
-        for ((sum, first), second) in sums.iter_mut().zip(first).zip(second) {
-            for at in 0..8 {
-                let step = i32::from(first[at]) * i32::from(one);
-                let step = step.wrapping_add(i32::from(second[at]) * i32::from(other));
-                sum[at] = sum[at].wrapping_add(step);
-            }
-        }
+        let first = &weights[from..from + width];
+        let second = &weights[after..after + width];
+        codec_simd::add_row_pair_i16(sums, first, one, second, other);
     }
-    out.copy_from_slice(sums.as_flattened());
+    out.copy_from_slice(sums);
 }
 
 fn add_live<const PARTS: usize>(out: &mut [i32], active: &[u8], live: &[u16], weights: &[i16]) {
-    let mut sums = [[0i32; 8]; PARTS];
+    let width = PARTS * 8;
+    let mut sums = [0i32; 64];
+    let sums = &mut sums[..width];
     for group in live.chunks(4) {
         let input = |at: usize| {
             let place = group.get(at).copied().map(usize::from);
-            let from = place.unwrap_or(0) * PARTS * 8;
+            let from = place.unwrap_or(0) * width;
             let value = place.map_or(0, |place| i16::from(active[place]));
-            (weights[from..from + PARTS * 8].as_chunks::<8>().0, value)
+            (&weights[from..from + width], value)
         };
         let [first, second, third, fourth] = [input(0), input(1), input(2), input(3)];
-        let rows = first.0.iter().zip(second.0).zip(third.0).zip(fourth.0);
-        for (sum, (((one, two), three), four)) in sums.iter_mut().zip(rows) {
-            for at in 0..8 {
-                let step = one[at].wrapping_mul(first.1);
-                let step = step.wrapping_add(two[at].wrapping_mul(second.1));
-                let step = step.wrapping_add(three[at].wrapping_mul(third.1));
-                let step = step.wrapping_add(four[at].wrapping_mul(fourth.1));
-                sum[at] += i32::from(step);
-            }
-        }
+        codec_simd::add_live_quad_i16(
+            sums,
+            [first.0, second.0, third.0, fourth.0],
+            [first.1, second.1, third.1, fourth.1],
+        );
     }
-    out.copy_from_slice(sums.as_flattened());
+    out.copy_from_slice(sums);
 }

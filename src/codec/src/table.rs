@@ -10,8 +10,12 @@ pub(crate) const PHRASE_BYTES: usize = 32;
 pub(crate) const BITS: u32 = 12;
 pub(crate) const SLOTS: usize = 1 << BITS;
 
+pub(crate) const DICT_V2_MAGIC: [u8; 8] = *b"ENODCT\0\x02";
 const MAX_PHRASES: usize = 1 << 17;
 const MAX_BUCKET_BITS: u8 = 15;
+const MAX_DICT_RAW_BYTES: usize = 32 << 20;
+const DICT_COMP_RAW: u8 = 0;
+const DICT_COMP_ZSTD: u8 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -47,11 +51,98 @@ struct Cursor<'a> {
 }
 
 impl Table {
+    pub(crate) fn parse_any(bytes: &[u8]) -> Result<Self, TableError> {
+        if let Some(rest) = bytes.strip_prefix(&DICT_V2_MAGIC) {
+            return Self::parse_v2_body(rest);
+        }
+        Self::parse(bytes)
+    }
+
+    pub(crate) fn encode_v2(&self, zstd_level: Option<i32>) -> Result<Vec<u8>, TableError> {
+        let mut raw = Vec::with_capacity(self.phrases.len() * 16 + 4096);
+        raw.push(BITS as u8);
+        raw.push(GROUPS as u8);
+        write_varint(&mut raw, self.phrases.len());
+        for phrase in &self.phrases {
+            let len =
+                u8::try_from(phrase.len()).map_err(|_| TableError::Invalid("phrase length"))?;
+            raw.push(len);
+        }
+        if self.groups.len() != self.phrases.len() {
+            return Err(TableError::Invalid("phrase group"));
+        }
+        raw.extend_from_slice(&self.groups);
+        for phrase in &self.phrases {
+            raw.extend_from_slice(phrase);
+        }
+        write_varint(&mut raw, self.buckets.len());
+        for bucket in &self.buckets {
+            raw.push(bucket.bits as u8);
+        }
+        if self.classes.len() != CLASSES {
+            return Err(TableError::Invalid("class count"));
+        }
+        for class in &self.classes {
+            write_varint(&mut raw, class.len());
+            for weight in class {
+                write_varint(&mut raw, weight.symbol as usize);
+                write_varint(&mut raw, weight.frequency as usize);
+            }
+        }
+        let mut out = Vec::with_capacity(DICT_V2_MAGIC.len() + 1 + raw.len());
+        out.extend_from_slice(&DICT_V2_MAGIC);
+        if let Some(level) = zstd_level
+            && let Ok(compressed) = zstd::bulk::compress(&raw, level)
+            && compressed.len() < raw.len()
+        {
+            out.push(DICT_COMP_ZSTD);
+            write_varint(&mut out, raw.len());
+            out.extend_from_slice(&compressed);
+        } else {
+            out.push(DICT_COMP_RAW);
+            out.extend_from_slice(&raw);
+        }
+        Ok(out)
+    }
+
+    fn parse_v2_body(body: &[u8]) -> Result<Self, TableError> {
+        let (&comp, rest) = body.split_first().ok_or(TableError::Truncated)?;
+        let owned;
+        let payload = match comp {
+            DICT_COMP_RAW => rest,
+            DICT_COMP_ZSTD => {
+                let (raw_len, used) = read_varint(rest).ok_or(TableError::Truncated)?;
+                if raw_len > MAX_DICT_RAW_BYTES {
+                    return Err(TableError::Invalid("dictionary too large"));
+                }
+                owned = zstd::bulk::decompress(&rest[used..], raw_len)
+                    .map_err(|_| TableError::Invalid("zstd dictionary body"))?;
+                if owned.len() != raw_len {
+                    return Err(TableError::Invalid("dictionary size mismatch"));
+                }
+                &owned
+            }
+            _ => return Err(TableError::Invalid("dictionary compression")),
+        };
+        let mut cursor = Cursor { bytes: payload };
+        if u32::from(cursor.byte()?) != BITS {
+            return Err(TableError::Invalid("probability precision"));
+        }
+        if usize::from(cursor.byte()?) != GROUPS {
+            return Err(TableError::Invalid("group count"));
+        }
+        Self::parse_after_header(&mut cursor)
+    }
+
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, TableError> {
         let mut cursor = Cursor { bytes };
         if u32::from(cursor.byte()?) != BITS {
             return Err(TableError::Invalid("probability precision"));
         }
+        Self::parse_after_header(&mut cursor)
+    }
+
+    fn parse_after_header(cursor: &mut Cursor<'_>) -> Result<Self, TableError> {
         let count = cursor.number()?;
         if !(2..=MAX_PHRASES).contains(&count) {
             return Err(TableError::Invalid("phrase count"));
@@ -63,10 +154,10 @@ impl Table {
             .iter()
             .map(|&length| cursor.take(usize::from(length)).map(<[u8]>::to_vec))
             .collect::<Result<_, _>>()?;
-        let buckets = read_buckets(&mut cursor, count)?;
+        let buckets = read_buckets(cursor, count)?;
         let symbols = count + 1 + buckets.len() + 2 * NUMBER_CODES;
         let classes = (0..CLASSES)
-            .map(|_| read_class(&mut cursor, symbols, SLOTS))
+            .map(|_| read_class(cursor, symbols, SLOTS))
             .collect::<Result<_, _>>()?;
         if !cursor.bytes.is_empty() {
             return Err(TableError::Invalid("trailing bytes"));

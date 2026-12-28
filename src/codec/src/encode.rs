@@ -6,6 +6,8 @@ use crate::table::{AFTER_COPY, BITS, DISTANCE, LENGTH, RARE, write_varint};
 pub(crate) const LANES: usize = 8;
 pub(crate) const CLASS_BITS: usize = 5;
 pub(crate) const CLASS_BYTES: usize = (CLASS_BITS * (LANES - 1)).div_ceil(8);
+pub(crate) const TILE_DEPTH: usize = 128;
+pub(crate) const TILE_SYMS: usize = LANES * TILE_DEPTH;
 const HASH_BITS: u32 = 15;
 const HASH_SIZE: usize = 1 << HASH_BITS;
 const SEARCH_STEPS: usize = 512;
@@ -152,6 +154,19 @@ impl Encoder {
         })
     }
 
+    pub(crate) fn encode_tiled(&self, block: &[u8]) -> Option<Vec<u8>> {
+        ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let result = (|| {
+                self.split_into(block, &mut scratch)?;
+                self.plan_into(&mut scratch)?;
+                self.write_tiled_from(&mut scratch, hidden_values(block))
+            })();
+            scratch.trim_if_huge();
+            result
+        })
+    }
+
     fn plan_into(&self, scratch: &mut EncodeScratch) -> Option<()> {
         scratch.plan.symbols.clear();
         scratch.plan.extra.clear();
@@ -226,6 +241,64 @@ impl Encoder {
         write_varint(&mut out, symbols.len());
         write_varint(&mut out, scratch.words.len());
         out.extend(&classes.to_le_bytes()[..CLASS_BYTES]);
+        out.extend(
+            scratch
+                .words
+                .iter()
+                .rev()
+                .flat_map(|word| word.to_le_bytes()),
+        );
+        out.extend(&scratch.plan.extra.bytes);
+        out.extend(states.iter().flat_map(|state| state.to_le_bytes()));
+        Some(out)
+    }
+
+    fn write_tiled_from(
+        &self,
+        scratch: &mut EncodeScratch,
+        hidden: [u16; LANES],
+    ) -> Option<Vec<u8>> {
+        let symbols = &scratch.plan.symbols;
+        let num_tiles = symbols.len().div_ceil(TILE_SYMS).max(1);
+        let mut states = hidden.map(|value| 1 << 16 | u32::from(value));
+        scratch.words.clear();
+        for tile_idx in (0..num_tiles).rev() {
+            let start = tile_idx * TILE_SYMS;
+            let end = (start + TILE_SYMS).min(symbols.len());
+            let tile = &symbols[start..end];
+            let depth = tile.len().div_ceil(LANES);
+            for index in (0..depth).rev() {
+                for lane in (0..LANES).rev() {
+                    let Some(&(class, symbol)) = tile.get(lane * depth + index) else {
+                        continue;
+                    };
+                    let code = self.code(class, symbol)?;
+                    let state = &mut states[lane];
+                    if u64::from(*state) >= u64::from(code.frequency) << (32 - BITS) {
+                        scratch.words.push((*state & 0xffff) as u16);
+                        *state >>= 16;
+                    }
+                    *state =
+                        ((*state / code.frequency) << BITS) + *state % code.frequency + code.start;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(
+            scratch.words.len() * 2 + scratch.plan.extra.bytes.len() + num_tiles * CLASS_BYTES + 48,
+        );
+        write_varint(&mut out, symbols.len());
+        write_varint(&mut out, scratch.words.len());
+        for tile_idx in 0..num_tiles {
+            let start = tile_idx * TILE_SYMS;
+            let end = (start + TILE_SYMS).min(symbols.len());
+            let tile = &symbols[start..end];
+            let depth = tile.len().div_ceil(LANES);
+            let classes = (1..LANES).fold(0u64, |classes, lane| {
+                let class = tile.get(lane * depth).map_or(0, |symbol| symbol.0);
+                classes | (class as u64) << (CLASS_BITS * (lane - 1))
+            });
+            out.extend(&classes.to_le_bytes()[..CLASS_BYTES]);
+        }
         out.extend(
             scratch
                 .words

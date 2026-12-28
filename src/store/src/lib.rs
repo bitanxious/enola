@@ -9,6 +9,7 @@ mod placement;
 mod postings;
 mod segment;
 mod state;
+mod tiering;
 mod wal;
 
 pub use engine::{Store, StoreConfig, StoreError};
@@ -17,8 +18,9 @@ pub use index::{
     Bloom128, Bloom256, Bloom2048, Bloom4096, query_trigrams, stream_bucket, stream_bucket_parts,
 };
 pub use manifest::{
-    LeaseStore, LeaseTable, ManifestDb, ManifestError, ManifestSnapshot, MemoryLeaseStore,
-    PackMeta, PartitionLease, PartitionSpec, SegmentId, SegmentLease, SegmentLevel, SegmentMeta,
+    DictMeta, LeaseStore, LeaseTable, ManifestDb, ManifestError, ManifestSnapshot,
+    MemoryLeaseStore, PackMeta, PartitionLease, PartitionSpec, SegmentId, SegmentLease,
+    SegmentLevel, SegmentMeta,
 };
 pub use object::{
     CloudflareR2Backend, LocalFsBackend, LocalObjectHandler, ObjectBackend, ObjectBackendError,
@@ -28,7 +30,7 @@ pub use pack::{
     ActivePackWriter, BlobLocation, CHUNK_MAGIC, ChunkManifest, ChunkRef, DEFAULT_CHUNK_SIZE,
     DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, FLAG_CHUNKED, FLAG_CLOSE_COPY,
     IDX_MAGIC, PACK_MAGIC, PackError, PackId, SealedPackSummary, ShardBloom, ShardTableReader,
-    read_sealed_pack_footer, write_shard_table,
+    read_sealed_pack_footer, read_sealed_pack_footer_bytes, write_shard_table,
 };
 pub use placement::{
     DiskReadCache, DistributedStorage, DurabilityMode, PeerTarget, PlacementPolicy,
@@ -39,4 +41,7 @@ pub use segment::{
     SegmentReader, SegmentSummary, SegmentWriteOptions, write_segment,
 };
 pub use state::StateDb;
+pub use tiering::{
+    ColdOffloadPolicy, MediaReencodePolicy, TierEngine, TierReport, TieringError, TieringPolicy,
+};
 pub use wal::{ActiveWal, WAL_MAGIC, WalEntry, WalError};

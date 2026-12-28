@@ -8,7 +8,8 @@ use crate::photo::jpeg::{Block, Component, Frame, MAX_COEFFICIENT};
 use crate::photo::mixer::{Mixer, NODE_SLOTS, Place, STAGE_SLOTS, TREE_FROM, TREE_SLOTS};
 use crate::photo::network::{Cue, Network, Setting, State, edge_cues};
 use crate::photo::predictor::{
-    AVERAGE, Across, Around, COLUMN, INNER, ORDER, Predictor, Reach, Sums, mask, spread_out,
+    AVERAGE, Across, Around, COLUMN, INNER, ORDER, Predictor, Reach, StripPlane, Sums, mask,
+    spread_out,
 };
 use crate::photo::tables::Tables;
 
@@ -57,6 +58,85 @@ thread_local! {
     static SCRATCH_MIXER: RefCell<Option<Mixer>> = const { RefCell::new(None) };
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CompMeta {
+    pub(super) across: usize,
+    pub(super) down: usize,
+    pub(super) width: usize,
+    pub(super) quant: [u16; 64],
+}
+
+pub(super) fn code_strip<K: Coder>(
+    tables: &Tables,
+    coder: &mut K,
+    meta: &[CompMeta],
+    strips: &mut [&mut [Block]],
+) -> Option<()> {
+    SCRATCH_MIXER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let mixer = match slot.as_mut() {
+            Some(mixer) => {
+                mixer.reset_from(&tables.mixer);
+                mixer
+            }
+            None => slot.insert(tables.mixer.clone()),
+        };
+        for index in 0..meta.len() {
+            let (done_slices, rest_slices) = strips.split_at_mut(index);
+            let blocks = rest_slices.first_mut()?;
+            let comp = meta[index];
+            if comp.width == 0 || !blocks.len().is_multiple_of(comp.width) {
+                return None;
+            }
+            let height = blocks.len() / comp.width;
+            let luma_quant = meta.first().map_or(comp.quant, |m| m.quant);
+            let sibling_quant = meta.get(1).map_or(comp.quant, |m| m.quant);
+            let quants = [&comp.quant, &sibling_quant, &luma_quant];
+            let network = if index == 0 {
+                &tables.luma
+            } else {
+                &tables.chroma
+            };
+            let mut plane = Plane {
+                coder: &mut *coder,
+                mixer,
+                network,
+                predictor: tables.weights.scale(index, quants),
+                state: network.state(),
+                setting: Setting {
+                    averages: [0; 64],
+                    seen: 0,
+                    step: comp.quant[0],
+                },
+                quant: comp.quant,
+                class: usize::from(index != 0),
+            };
+            let luma_plane = done_slices.first().map(|slice| StripPlane {
+                across: meta[0].across,
+                down: meta[0].down,
+                width: meta[0].width,
+                height: slice.len() / meta[0].width.max(1),
+                blocks: slice,
+            });
+            let sibling_plane = done_slices.get(1).map(|slice| StripPlane {
+                across: meta[1].across,
+                down: meta[1].down,
+                width: meta[1].width,
+                height: slice.len() / meta[1].width.max(1),
+                blocks: slice,
+            });
+            plane.run_strip(
+                blocks,
+                comp,
+                height,
+                luma_plane.as_ref(),
+                sibling_plane.as_ref(),
+            )?;
+        }
+        Some(())
+    })
+}
+
 pub(super) fn code_frame<K: Coder>(
     tables: &Tables,
     coder: &mut K,
@@ -103,6 +183,35 @@ pub(super) fn code_frame<K: Coder>(
 }
 
 impl<K: Coder> Plane<'_, K> {
+    fn run_strip(
+        &mut self,
+        blocks: &mut [Block],
+        comp: CompMeta,
+        height: usize,
+        luma: Option<&StripPlane<'_>>,
+        sibling: Option<&StripPlane<'_>>,
+    ) -> Option<()> {
+        let width = comp.width;
+        let mut edges = vec![Edge::default(); width];
+        let mut masks = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let mut left = Edge::default();
+            for x in 0..width {
+                let across = luma
+                    .map(|luma| Across::from_planes(luma, sibling, comp.across, comp.down, x, y));
+                let (before, rest) = blocks.split_at_mut(y * width + x);
+                let current = rest.first_mut()?;
+                let around = look_around((before, &masks), width, (x, y), across);
+                self.network.begin(&mut self.state, &around, &self.setting);
+                left = self.block(current, &around, [&edges[x], &left])?;
+                edges[x] = left;
+                self.learn(current);
+                masks.push(mask(current));
+            }
+        }
+        Some(())
+    }
+
     fn run(&mut self, component: &mut Component, done: &[Component]) -> Option<()> {
         let width = component.stored.width;
         let mut edges = vec![Edge::default(); width];

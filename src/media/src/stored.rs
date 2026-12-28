@@ -9,6 +9,7 @@ use png::{BitDepth, ColorType, Encoder, SrgbRenderingIntent};
 use crate::{Image, MediaError, Quality, Still};
 
 pub const STILL_1: CodecId = CodecId(4);
+pub const STILL_2: CodecId = CodecId(7);
 
 const MOST_READERS: usize = 2;
 

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -25,6 +25,8 @@ use crate::manifest::{
     LeaseTable, ManifestDb, ManifestError, ManifestSnapshot, PartitionSpec, SegmentId,
     SegmentLease, SegmentLevel, SegmentMeta,
 };
+use crate::object::ObjectKey;
+use crate::placement::DistributedStorage;
 use crate::postings::{
     DecodedIngestedPage, DecodedPostingPage, DeltaIds, PostingLookup, intersect_sorted_into,
 };
@@ -188,6 +190,11 @@ struct ReadHot {
     key_filters: ShardedArcCache<(SegmentId, u32), Box<[Bloom4096]>, 32>,
 }
 
+struct DistributedStoreBridge {
+    storage: Arc<DistributedStorage>,
+    runtime: tokio::runtime::Handle,
+}
+
 pub struct Store {
     config: StoreConfig,
     codecs: Arc<Codecs>,
@@ -195,6 +202,7 @@ pub struct Store {
     manifest: Arc<ManifestDb>,
     state: Arc<StateDb>,
     leases: Arc<LeaseTable>,
+    distributed: RwLock<Option<DistributedStoreBridge>>,
     write: WriteHot,
     read: ReadHot,
     health_errors: Mutex<HealthErrors>,
@@ -806,6 +814,7 @@ impl Store {
             manifest,
             state,
             leases,
+            distributed: RwLock::new(None),
             write: WriteHot {
                 writer_epoch: AtomicU64::new(epoch),
                 last_seq: AtomicU64::new(last_seq.map_or(0, Sequence::get)),
@@ -829,6 +838,34 @@ impl Store {
                 last_merge: None,
             }),
         })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.config.data_dir
+    }
+
+    pub fn attach_distributed(
+        &self,
+        storage: Arc<DistributedStorage>,
+        runtime: tokio::runtime::Handle,
+    ) {
+        *self.distributed.write() = Some(DistributedStoreBridge { storage, runtime });
+    }
+
+    pub fn distributed_storage(&self) -> Option<(Arc<DistributedStorage>, tokio::runtime::Handle)> {
+        let guard = self.distributed.read();
+        guard
+            .as_ref()
+            .map(|bridge| (Arc::clone(&bridge.storage), bridge.runtime.clone()))
+    }
+
+    pub fn evict_local_segment(&self, seg_id: SegmentId, rel_path: &str) -> bool {
+        self.evict_segment_id_caches(seg_id);
+        let abs_path = self.config.data_dir.join(rel_path);
+        if !abs_path.exists() {
+            return false;
+        }
+        self.leases.retire(seg_id, abs_path)
     }
 
     pub fn state(&self) -> Arc<StateDb> {
@@ -1256,6 +1293,18 @@ impl Store {
         Ok(())
     }
 
+    fn evict_segment_id_caches(&self, seg_id: SegmentId) {
+        self.read.readers.remove(seg_id, hash_seg_id(seg_id));
+        self.read.blocks.remove_where(|(id, _)| id == seg_id);
+        self.read
+            .posting_pages
+            .remove_where(|(id, _, _)| id == seg_id);
+        self.read
+            .ingested_pages
+            .remove_where(|(id, _)| id == seg_id);
+        self.read.key_filters.remove_where(|(id, _)| id == seg_id);
+    }
+
     fn evict_segment_caches(&self, retired: &[SegmentMeta]) {
         let mut set: HashSet<SegmentId, FastBuildHasher> =
             HashSet::with_capacity_and_hasher(retired.len(), FastBuildHasher);
@@ -1283,8 +1332,31 @@ impl Store {
             return Ok(cached);
         }
         let abs_path = self.config.data_dir.join(&meta.rel_path);
+        let open_path = if abs_path.exists() {
+            abs_path
+        } else if let Some((storage, runtime)) = self.distributed_storage() {
+            let hydrated_dir = self.config.data_dir.join("cache/segments");
+            fs::create_dir_all(&hydrated_dir)?;
+            let hydrated = hydrated_dir.join(format!("s{:016x}.eblk", meta.seg_id.0));
+            if !hydrated.exists() {
+                let key = ObjectKey::try_from(meta.rel_path.as_str()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid segment object key")
+                })?;
+                let sha = meta.sha256;
+                let bytes = run_store_async(&runtime, async move {
+                    storage.get_all_verified(&key, sha).await
+                })
+                .map_err(|err| io::Error::other(err.to_string()))?;
+                let tmp = hydrated.with_extension("eblk.tmp");
+                fs::write(&tmp, &bytes)?;
+                fs::rename(&tmp, &hydrated)?;
+            }
+            hydrated
+        } else {
+            abs_path
+        };
         let reader = Arc::new(SegmentReader::open_with_size(
-            &abs_path,
+            &open_path,
             meta.size_bytes,
             Arc::clone(&self.codecs),
         )?);
@@ -3248,6 +3320,17 @@ fn segment_rel_path(level: SegmentLevel, bucket: Option<u8>, seg_id: SegmentId) 
         (SegmentLevel::L3, Some(b)) => format!("blocks/L3/b{b:02x}/{:08}.eblk", seg_id.0),
         (SegmentLevel::L2, None) => format!("blocks/L2/{:08}.eblk", seg_id.0),
         (SegmentLevel::L3, None) => format!("blocks/L3/{:08}.eblk", seg_id.0),
+    }
+}
+
+fn run_store_async<F, T>(handle: &tokio::runtime::Handle, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        handle.block_on(fut)
     }
 }
 

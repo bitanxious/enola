@@ -21,7 +21,7 @@ thread_local! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(crate) enum Mode {
     Raw = 0,
     Zstd = 1,
     Phrases = 2,
@@ -125,7 +125,7 @@ impl Codec for Chat {
     }
 }
 
-fn encode_plain(mode: Mode, block: &[u8], body: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_plain(mode: Mode, block: &[u8], body: &[u8]) -> Vec<u8> {
     let mut packed = Vec::with_capacity(body.len() + 9);
     packed.push(mode as u8);
     write_varint(&mut packed, block.len());
@@ -134,7 +134,7 @@ fn encode_plain(mode: Mode, block: &[u8], body: &[u8]) -> Vec<u8> {
     packed
 }
 
-fn decode_plain(mode: Mode, rest: &[u8]) -> Result<Vec<u8>, CodecError> {
+pub(crate) fn decode_plain(mode: Mode, rest: &[u8]) -> Result<Vec<u8>, CodecError> {
     let short = CodecError::Damaged("block is too short");
     let (size, used) = read_varint(rest).ok_or_else(|| short.clone())?;
     let (checksum, body) = rest[used..]
@@ -154,7 +154,7 @@ fn decode_plain(mode: Mode, rest: &[u8]) -> Result<Vec<u8>, CodecError> {
     Err(CodecError::Damaged("checksum does not match"))
 }
 
-fn compress_fallback(block: &[u8]) -> Result<Vec<u8>, CodecError> {
+pub(crate) fn compress_fallback(block: &[u8]) -> Result<Vec<u8>, CodecError> {
     let refused = |_| CodecError::Damaged("zstd refused the block");
     FALLBACK_COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
