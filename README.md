@@ -11,12 +11,12 @@
     <img src="https://img.shields.io/badge/core%20unsafe-forbidden-111111?style=flat-square" alt="core unsafe forbidden" />
     <img src="https://img.shields.io/badge/transport-mtls%201.3-111111?style=flat-square" alt="transport mtls 1.3" />
     <img src="https://img.shields.io/badge/storage-enoblk%20v2%20%2B%20enofil%20v2-111111?style=flat-square" alt="storage enoblk v2 and enofil v2" />
-    <img src="https://img.shields.io/badge/tests-130%20passing-111111?style=flat-square" alt="tests 130 passing" />
+    <img src="https://img.shields.io/badge/tests-132%20passing-111111?style=flat-square" alt="tests 132 passing" />
   </p>
   <p align="center">
     <a href="#how-it-works">How It Works</a> |
     <a href="#benchmarks">Benchmarks</a> |
-    <a href="#operations">Operations</a> |
+    <a href="docs/operations.md">Operations</a> |
     <a href="#build-and-test">Build and Test</a>
   </p>
 </div>
@@ -124,84 +124,6 @@ Lossless JPEG recompression restores bit-exact original files. `photo-2` pairs a
 | `standard.jpg` | 8,958 | 6,284 | 6,289 | 18.53 | 18.41 |
 | `wide.jpg` | 2,625 | 1,748 | 1,753 | 5.81 | 5.79 |
 
-## Codecs and Tiering
-
-Permanent codec identifiers guarantee that historical archives remain readable across upgrades.
-
-| ID | Name | Mode | Purpose |
-| ---: | --- | --- | --- |
-| 0 | `raw` | Exact | Uncompressed passthrough |
-| 1 | `zstd` | Exact | General-purpose block compression |
-| 2 | `chat-1` | Exact | Embedded static phrase-table chat codec |
-| 3 | `photo-1` | Exact | Lossless JPEG entropy recompression |
-| 4 | `still-1` | Close | Near-lossless AV1 intra still image codec |
-| 5 | `chat-2` | Exact | External dictionary-trained multi-tile text codec |
-| 6 | `photo-2` | Exact | SIMD and parallel-strip lossless JPEG codec |
-
-`TierEngine` runs policy-driven lifecycle transitions on sealed data:
-
-- **Media Re-Encoding:** Converts aged lossless photos to `still-1` (achieving a 57.7% further size reduction on sample JPEG packs) while preserving the original SHA-256 identity and active read leases. Irreversible transitions require explicit `confirm_irreversible = true` opt-in.
-- **Cold Offload:** Replicates aged packs and segments to remote storage, verifies a genuine non-local replica, updates fenced manifests, and frees local NVMe capacity to respect configured disk budgets.
-
-## Security
-
-- **Pinned Identity and Transport:** WAN traffic uses Ed25519 self-signed certificates with pinned public-key verification over TLS 1.3 (`rustls`). Local IPC uses `0600` Unix domain sockets with peer UID verification.
-- **Least-Privilege Roles and Revocation:** Remote peers bind strictly to configured roles (`admin`, `module`, `relayEdge`, `relayHub`, `storagePeer`) and capability bitmasks. `RelayEdge` peers can only emit origins matching their authenticated key, and live revocation cancels active sessions immediately.
-- **Resource and Protocol Hardening:** Private key files reject group/world permissions (`0600` required), R2 credentials load exclusively from environment variables, storage object handlers enforce immutable prefix allowlists, and mTLS handshakes, connections, streams, uploads, and zstd frames all run under strict concurrency and byte ceilings.
-- **Memory Safety:** `#![forbid(unsafe_code)]` is enforced across `kernel`, `bus`, `store`, `enola`, `codec`, and `media`. Audited SIMD intrinsics are isolated inside the `src/codec/simd` leaf crate and differential-tested bit-for-bit against scalar implementations.
-
-## Operations
-
-The `enola` binary ships with a typed `enola.toml` configuration loader, exclusive data-directory locking, background maintenance scheduling (WAL sealing, compaction, pack sealing, scrubbing, and tiering), structured pretty or JSON logging, and an OpenMetrics HTTP server exposing `/metrics`, `/healthz`, and `/readyz`.
-
-```bash
-# Generate or inspect a node Ed25519 identity
-enola node-key --path ./data/node.key
-
-# Start a node with configuration and metrics enabled
-enola run --config enola.toml --metrics-listen 127.0.0.1:9100
-
-# Inspect live kernel and writer status over Unix socket or mTLS
-enola status --socket ./data/enola.sock
-
-# Verify all segments, packs, shard indexes, and dictionaries on disk
-enola verify --data ./data
-
-# Export a point-in-time manifest snapshot and restore into a fresh directory
-enola snapshot --data ./data --output snapshot.json
-enola restore --snapshot snapshot.json --data ./restored --source-dir ./backup
-
-# Train a chat-2 dictionary or run a dry-run tiering pass
-enola train-dict --input ./corpus --output ./data/dicts/chat2.dict
-enola tier --data ./data --config enola.toml --dry-run
-```
-
-### Ingest and Query API
-
-Enable the optional `[api]` gateway in [examples/enola.toml](examples/enola.toml) to ingest events and media over HTTP/1.1 (with optional TLS and scoped Bearer tokens) or directly from the CLI over `ENOBUS`:
-
-```bash
-# Start a node with the authenticated HTTP API enabled
-export ENOLA_API_TOKEN="replace-with-a-long-random-secret-token"
-enola run --config examples/enola.toml
-
-# Ingest NDJSON events over HTTP or via the CLI
-curl -sS -X POST "http://127.0.0.1:8080/v1/events?source=friend" \
-  -H "Authorization: Bearer $ENOLA_API_TOKEN" \
-  -H "Content-Type: application/x-ndjson" \
-  --data-binary $'{"stream":"chat-1","kind":"message","key":"m-1","payload":{"body":"hello","sender_id":42}}\n'
-
-enola ingest --socket ./data/enola.sock --source friend --file events.jsonl
-
-# Query events, list streams, and upload or fetch media
-curl -sS "http://127.0.0.1:8080/v1/events?source=friend&text=hello&format=ndjson" \
-  -H "Authorization: Bearer $ENOLA_API_TOKEN"
-
-enola query --socket ./data/enola.sock --source friend --text hello
-enola put-file --socket ./data/enola.sock ./photo.jpg --hint photo
-enola get-file --socket ./data/enola.sock <sha256> --output ./restored.jpg
-```
-
 ## Workspace Layout
 
 | Crate | Path | Responsibility |
@@ -231,3 +153,9 @@ cargo test -p codec --no-default-features
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+## Documentation
+
+- [Operations and API](docs/operations.md)
+- [Codecs and Tiering](docs/codecs.md)
+- [Security Policy](SECURITY.md)

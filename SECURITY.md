@@ -4,10 +4,10 @@
 
 Enola H. is designed for deployment across untrusted WAN links and multi-node storage topologies:
 
-- **Transport Authentication:** WAN `ENOBUS` connections use pinned Ed25519 certificates over TLS 1.3 (`rustls`). Local IPC uses `0600` Unix domain sockets with peer UID verification.
-- **Role Isolation:** Remote peers are restricted by role and capability masks. `RelayEdge` peers are bound to origins matching their authenticated key.
-- **Key and Credential Handling:** Node private keys enforce `0600` permissions on disk. Remote object-store credentials load from environment variables rather than configuration files.
-- **Memory Safety:** Unsafe code is forbidden across all core crates (`kernel`, `bus`, `store`, `enola`, `codec`, `media`). Audited SIMD intrinsics are isolated inside `src/codec/simd` and differential-tested against scalar code.
+- **Pinned Identity and Transport:** WAN `ENOBUS` connections use Ed25519 self-signed certificates with pinned public-key verification over TLS 1.3 (`rustls`). Local IPC uses `0600` Unix domain sockets with peer UID verification.
+- **Least-Privilege Roles and Revocation:** Remote peers bind strictly to configured roles (`admin`, `module`, `relayEdge`, `relayHub`, `storagePeer`) and capability bitmasks. `RelayEdge` peers can only emit origins matching their authenticated key, and live revocation cancels active sessions immediately.
+- **Resource and Protocol Hardening:** Node private keys reject group or world permissions (`0600` required), remote object-store credentials and API tokens load from environment variables rather than configuration files, storage object handlers enforce immutable prefix allowlists, and mTLS handshakes, connections, streams, uploads, and zstd frames all run under strict concurrency and byte ceilings.
+- **Memory Safety:** `#![forbid(unsafe_code)]` is enforced across `kernel`, `bus`, `store`, `enola`, `codec`, and `media`. Audited SIMD intrinsics are isolated inside the `src/codec/simd` leaf crate and differential-tested bit-for-bit against scalar implementations.
 
 ## Reporting a Vulnerability
 
