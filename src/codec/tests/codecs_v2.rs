@@ -236,3 +236,58 @@ fn registered_v2_codecs_decode_by_id() {
         jpeg
     );
 }
+
+#[test]
+fn rejects_large_distance_bombs_and_heals_corrupt_dicts() {
+    let mut rng = Rng(0x55aa_1234);
+    let mut big = Vec::with_capacity(320_000);
+    big.extend_from_slice(b"UNIQUE_PREFIX_320KB_TEST_LINE\n");
+    for _ in 0..319_000 {
+        big.push(b'a' + u8::try_from(rng.below(26)).unwrap());
+    }
+    big.extend_from_slice(b"UNIQUE_PREFIX_320KB_TEST_LINE\n");
+
+    let mut codecs = Codecs::default();
+    codec::register(&mut codecs).unwrap();
+    if let Some(chat1) = codecs.named("chat-1") {
+        let packed = chat1.encode(&big).unwrap();
+        assert_eq!(chat1.decode(&packed, big.len()).unwrap(), big);
+    }
+    let chat2 = codecs.named("chat-2").unwrap();
+    let packed2 = chat2.encode(&big).unwrap();
+    assert_eq!(chat2.decode(&packed2, big.len()).unwrap(), big);
+
+    let zstd = codecs.named("zstd").unwrap();
+    let z_small = zstd.encode(b"short").unwrap();
+    assert!(zstd.decode(&z_small, 100).is_err());
+    assert!(zstd.decode(b"x", 1 << 27).is_err());
+
+    let mut bomb_plain = vec![1u8, 0x80, 0x80, 0x80, 0x08, 0, 0, 0, 0, 0];
+    assert!(chat2.decode(&bomb_plain, 1).is_err());
+    bomb_plain[0] = 2;
+    assert!(chat2.decode(&bomb_plain, 1).is_err());
+
+    let photo1 = codecs.named("photo-1").unwrap();
+    let photo2 = codecs.named("photo-2").unwrap();
+    let empty_photo_bomb = [0, 0, 0, 0, 0, 100, 100];
+    assert!(photo1.decode(&empty_photo_bomb, 65_536).is_err());
+    let empty_strip_bomb = [0, 0, 0, 0, 2, 255, 0, 100, 100, 1, 0];
+    assert!(photo2.decode(&empty_strip_bomb, 65_536).is_err());
+
+    let corpus = synthetic_chat_corpus(&mut rng, 100);
+    let dict_bytes = train_chat_dict(&[&corpus], &TrainConfig::default()).unwrap();
+    let dict_id = DictId::of(&dict_bytes);
+    let dir = tempfile::tempdir().unwrap();
+    let corrupt_path = dir.path().join(dict_id.filename());
+    std::fs::write(&corrupt_path, b"corrupted").unwrap();
+
+    let store = DictStore::open(dir.path(), 4).unwrap();
+    assert!(!store.contains(dict_id));
+    let mut map = HashMap::new();
+    map.insert(dict_id, dict_bytes.clone());
+    store.set_fetcher(Arc::new(MemoryFetcher { map }));
+    let chat2_heal = Chat2::new(Arc::new(store), Some(dict_id));
+    let packed = chat2_heal.encode(&corpus).unwrap();
+    assert_eq!(chat2_heal.decode(&packed, corpus.len()).unwrap(), corpus);
+    assert_eq!(std::fs::read(&corrupt_path).unwrap(), dict_bytes);
+}

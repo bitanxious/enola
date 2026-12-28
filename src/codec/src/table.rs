@@ -1,3 +1,5 @@
+use crate::general::decompress_zstd_bounded;
+
 pub(crate) const GROUPS: usize = 16;
 pub(crate) const AFTER_COPY: usize = GROUPS - 1;
 pub(crate) const RARE: usize = GROUPS;
@@ -115,8 +117,8 @@ impl Table {
                 if raw_len > MAX_DICT_RAW_BYTES {
                     return Err(TableError::Invalid("dictionary too large"));
                 }
-                owned = zstd::bulk::decompress(&rest[used..], raw_len)
-                    .map_err(|_| TableError::Invalid("zstd dictionary body"))?;
+                owned = decompress_zstd_bounded(&rest[used..], raw_len)
+                    .ok_or(TableError::Invalid("zstd dictionary body"))?;
                 if owned.len() != raw_len {
                     return Err(TableError::Invalid("dictionary size mismatch"));
                 }
@@ -212,7 +214,12 @@ pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: usize) {
 }
 
 fn check_phrases(lengths: &[u8], groups: &[u8]) -> Result<(), TableError> {
-    let ordinary = lengths.split_last().map_or(&[][..], |(_, rest)| rest);
+    let Some((&copy_len, ordinary)) = lengths.split_last() else {
+        return Err(TableError::Invalid("phrase count"));
+    };
+    if copy_len != 0 {
+        return Err(TableError::Invalid("copy phrase length"));
+    }
     let fits = |&length: &u8| (1..=PHRASE_BYTES).contains(&usize::from(length));
     if !ordinary.iter().all(fits) {
         return Err(TableError::Invalid("phrase length"));
@@ -250,7 +257,7 @@ fn read_class(
     let count = cursor.number()?;
     let mut weights = Vec::new();
     let mut seen = vec![false; symbols];
-    let mut sum = 0;
+    let mut sum = 0usize;
     for _ in 0..count {
         let (symbol, frequency) = (cursor.number()?, cursor.number()?);
         let known = seen
@@ -259,7 +266,10 @@ fn read_class(
         if std::mem::replace(known, true) || frequency == 0 {
             return Err(TableError::Invalid("symbol weight"));
         }
-        sum += frequency;
+        sum = sum
+            .checked_add(frequency)
+            .filter(|&s| s <= total)
+            .ok_or(TableError::Invalid("class total"))?;
         weights.push(Weight {
             symbol: symbol as u32,
             frequency: frequency as u32,

@@ -745,9 +745,7 @@ impl Drop for DynamicSession {
     fn drop(&mut self) {
         self.shared.instances.write().remove(&self.instance);
         self.shared.desks.write().remove(&self.instance);
-        self.shared.board.module(&self.instance, |status| {
-            status.activity = Activity::Disconnected;
-        });
+        self.shared.board.disconnect_dynamic(&self.instance);
     }
 }
 
@@ -776,17 +774,21 @@ impl KernelHandle {
     pub async fn stop(mut self) -> Result<(), StopError> {
         self.stop_actors.cancel();
         while self.actors.join_next().await.is_some() {}
+        self.drain_subscribers().await;
+        self.stop_subscribers.cancel();
+        while self.subscribers.join_next().await.is_some() {}
         self.stop_writer.cancel();
         let shared = &self.client.shared;
         let limit = shared.config.grace().saturating_mul(2) + shared.config.flush();
         let written = timeout(limit, &mut self.writer).await;
-        self.drain_subscribers().await;
-        self.stop_subscribers.cancel();
-        while self.subscribers.join_next().await.is_some() {}
         match written {
             Ok(Ok(0)) => Ok(()),
             Ok(Ok(lost)) => Err(StopError::Lost(lost)),
-            Ok(Err(_)) | Err(_) => Err(StopError::WriterStuck),
+            Ok(Err(_)) => Err(StopError::WriterStuck),
+            Err(_) => {
+                self.writer.abort();
+                Err(StopError::WriterStuck)
+            }
         }
     }
 
@@ -1013,19 +1015,25 @@ impl Runner {
                 }
                 position = Some(last);
             } else {
-                let Some((next_pos, committed)) = self
+                let delivered = self
                     .deliver(
                         &mut *subscriber,
                         wanted,
                         mode,
                         current_head,
-                        position,
                         last,
                         coalesce_cursor,
                     )
-                    .await?
-                else {
-                    break;
+                    .await;
+                let (next_pos, committed) = match delivered {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => break,
+                    Err(failure) => {
+                        if let Some(pending) = position.filter(|_| position != flushed) {
+                            let _ = self.commit(pending, Vec::new(), None).await;
+                        }
+                        return Err(failure);
+                    }
                 };
                 if committed {
                     flushed = Some(next_pos);
@@ -1069,7 +1077,6 @@ impl Runner {
         wanted: &[StoredEvent],
         mode: DeliveryMode,
         head: Sequence,
-        position: Option<Sequence>,
         last: Sequence,
         coalesce_cursor: bool,
     ) -> Result<Option<(Sequence, bool)>, ModuleFailure> {
@@ -1079,14 +1086,10 @@ impl Runner {
             head,
         };
         let outcome = subscriber.handle(view, &self.context).await?;
-        if self.context.cancel.is_cancelled() {
-            self.context.clear_staged();
-            return Ok(None);
-        }
         match outcome {
             HandleOutcome::Ack => {
                 let staged = self.context.take_staged();
-                if staged.is_empty() && coalesce_cursor {
+                if staged.is_empty() && coalesce_cursor && !self.context.cancel.is_cancelled() {
                     return Ok(Some((last, false)));
                 }
                 self.commit(last, staged, None).await?;
@@ -1094,10 +1097,13 @@ impl Runner {
             }
             HandleOutcome::Retry(reason) => {
                 self.context.clear_staged();
+                if self.context.cancel.is_cancelled() {
+                    return Ok(None);
+                }
                 Err(ModuleFailure::transient(reason))
             }
             HandleOutcome::DeadLetter { sequence, reason } => {
-                if sequence > last || position.is_some_and(|pos| sequence <= pos) {
+                if !wanted.iter().any(|ev| ev.sequence == sequence) {
                     self.context.clear_staged();
                     return Err(ModuleFailure::fatal(
                         "dead letter sequence is outside the current batch",
@@ -1214,6 +1220,28 @@ impl StatusBoard {
 
     pub(crate) fn module(&self, instance: &InstanceName, change: impl FnOnce(&mut ModuleStatus)) {
         change(self.0.lock().modules.entry(instance.clone()).or_default());
+    }
+
+    pub(crate) fn disconnect_dynamic(&self, instance: &InstanceName) {
+        const MAX_STATUS_MODULES: usize = 512;
+        let mut board = self.0.lock();
+        if let Some(status) = board.modules.get_mut(instance) {
+            status.activity = Activity::Disconnected;
+        }
+        if board.modules.len() > MAX_STATUS_MODULES {
+            let stale: Vec<InstanceName> = board
+                .modules
+                .iter()
+                .filter(|(name, st)| *name != instance && st.activity == Activity::Disconnected)
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in stale {
+                board.modules.remove(&name);
+                if board.modules.len() <= MAX_STATUS_MODULES {
+                    break;
+                }
+            }
+        }
     }
 
     pub(crate) fn writer(&self, change: impl FnOnce(&mut WriterStatus)) {
@@ -1402,6 +1430,14 @@ impl Writer {
                     sequence: next_guess.plus(offset as u64),
                 });
             }
+            if event.origin == event.parent {
+                tracing::warn!(
+                    source = %event.source,
+                    stream = %event.stream,
+                    "cleared self-referential parent matching stamped origin"
+                );
+                event.parent = None;
+            }
         }
         let events: Arc<Vec<Event>> = Arc::new(events);
         let mut failures = 0u32;
@@ -1414,10 +1450,15 @@ impl Writer {
                 }
                 Err(error) => {
                     tracing::warn!(%error, events = events.len(), "journal refused a batch");
+                    let permanent = is_permanent_storage_error(&error);
                     self.shared.board.writer(|writer| {
                         writer.failed_writes += 1;
                         writer.last_error = Some(error.to_string());
                     });
+                    if permanent {
+                        release(barriers);
+                        return true;
+                    }
                 }
             }
             if self.close.is_cancelled() {
@@ -1578,6 +1619,14 @@ fn decode_dlq(bytes: &[u8]) -> Option<DeadLetter> {
         reason,
         at_ms,
     })
+}
+
+fn is_permanent_storage_error(error: &StorageError) -> bool {
+    match error {
+        StorageError::DamagedPosition { .. } | StorageError::PositionAhead { .. } => true,
+        StorageError::Failed { action, .. } => *action == "check event partition",
+        _ => false,
+    }
 }
 
 fn release(barriers: Vec<oneshot::Sender<()>>) {

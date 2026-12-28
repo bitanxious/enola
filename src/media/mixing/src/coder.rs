@@ -80,6 +80,10 @@ impl Coder {
         matches!(self.range, Range::Encode(_))
     }
 
+    pub fn is_exhausted(&self) -> bool {
+        matches!(&self.range, Range::Decode(decoder) if decoder.is_exhausted())
+    }
+
     pub fn finish(self) -> Result<Vec<u8>, HeaderError> {
         match (self.range, self.headers) {
             (Range::Encode(encoder), None) => Ok(encoder.finish()),

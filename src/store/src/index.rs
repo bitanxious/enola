@@ -346,7 +346,12 @@ impl QueryTerms {
             }
         } else {
             let (mut c0, mut c1) = ('\0', '\0');
-            for (count, ch) in needle.chars().flat_map(char::to_lowercase).enumerate() {
+            for (count, ch) in needle
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(fold_lower_char)
+                .enumerate()
+            {
                 match count {
                     0 => c0 = ch,
                     1 => c1 = ch,
@@ -399,9 +404,11 @@ impl TextMatcher {
             let shift = build_dual_shift(&lo, &hi);
             return Self::Ascii { lo, hi, shift };
         }
-        let lower = needle.to_lowercase();
+        let mut lower = String::with_capacity(needle.len());
+        fold_str_into(needle, &mut lower);
         let all_uncased = lower.chars().all(|ch| {
             !ch.is_ascii()
+                && ch != 'σ'
                 && ch.to_uppercase().count() == 1
                 && ch.to_uppercase().next() == Some(ch)
                 && ch.to_lowercase().count() == 1
@@ -473,12 +480,9 @@ pub fn quick_text_contains_ci(haystack: &[u8], needle: &str, scratch: &mut Strin
         return true;
     }
     scratch.clear();
-    for ch in text.chars() {
-        for lc in ch.to_lowercase() {
-            scratch.push(lc);
-        }
-    }
-    let lower_needle = needle.to_lowercase();
+    fold_str_into(text, scratch);
+    let mut lower_needle = String::with_capacity(needle.len());
+    fold_str_into(needle, &mut lower_needle);
     scratch.contains(lower_needle.as_str())
 }
 
@@ -579,7 +583,12 @@ pub(crate) fn index_trigrams_into(text: &str, out: &mut Vec<u64>) {
         return;
     }
     let (mut c0, mut c1) = ('\0', '\0');
-    for (count, ch) in text.chars().flat_map(char::to_lowercase).enumerate() {
+    for (count, ch) in text
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(fold_lower_char)
+        .enumerate()
+    {
         match count {
             0 => c0 = ch,
             1 => c1 = ch,
@@ -702,15 +711,39 @@ fn build_dual_shift(lo: &[u8], hi: &[u8]) -> [u8; 256] {
     shift
 }
 
+#[inline]
+const fn fold_lower_char(ch: char) -> char {
+    match ch {
+        'ς' => 'σ',
+        other => other,
+    }
+}
+
+#[inline]
+fn fold_str_into(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        for lc in ch.to_lowercase() {
+            out.push(fold_lower_char(lc));
+        }
+    }
+}
+
 fn build_unicode_dual(lower: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut lo = Vec::with_capacity(lower.len());
     let mut hi = Vec::with_capacity(lower.len());
     let mut lo_buf = [0u8; 4];
     let mut hi_buf = [0u8; 4];
     for ch in lower.chars() {
+        if matches!(ch, 'i' | 'ı' | '\u{0307}' | 'σ' | 'ς' | 'ß' | 'k' | 's') {
+            return None;
+        }
         let mut upper_iter = ch.to_uppercase();
         let upper = upper_iter.next()?;
         if upper_iter.next().is_some() {
+            return None;
+        }
+        let mut back = upper.to_lowercase();
+        if back.next() != Some(ch) || back.next().is_some() {
             return None;
         }
         let lo_s = ch.encode_utf8(&mut lo_buf).as_bytes();
@@ -801,11 +834,7 @@ fn bmh_unicode_dual(
             && let Ok(candidate) = std::str::from_utf8(&haystack[i..i + nlen])
         {
             scratch.clear();
-            for ch in candidate.chars() {
-                for lc in ch.to_lowercase() {
-                    scratch.push(lc);
-                }
-            }
+            fold_str_into(candidate, scratch);
             if scratch == lower {
                 return true;
             }
@@ -820,11 +849,7 @@ fn contains_unicode_ci(haystack: &[u8], lower: &str, scratch: &mut String) -> bo
         return false;
     };
     scratch.clear();
-    for ch in text.chars() {
-        for lc in ch.to_lowercase() {
-            scratch.push(lc);
-        }
-    }
+    fold_str_into(text, scratch);
     scratch.contains(lower)
 }
 

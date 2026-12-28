@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -9,6 +9,7 @@ use std::time::Duration;
 use kernel::NodeId;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
@@ -19,6 +20,8 @@ const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(50);
 const DEFAULT_CACHE_MAX_BYTES: u64 = 512 << 20;
 const ASYNC_REPL_RETRIES: u32 = 4;
 const ASYNC_REPL_BASE_DELAY: Duration = Duration::from_millis(50);
+const ASYNC_REPL_MAX_INFLIGHT: usize = 16;
+const CACHE_HEADER_MAGIC: &[u8; 4] = b"ECAC";
 pub const REPLICA_BIT_LOCAL: u64 = 1 << 0;
 pub const REPLICA_BIT_R2: u64 = 1 << 63;
 
@@ -64,9 +67,10 @@ pub struct ScrubReport {
 
 #[derive(Default)]
 struct CacheIndex {
-    entries: HashMap<u64, (u64, PathBuf)>,
-    order: VecDeque<u64>,
+    entries: HashMap<u64, (u64, u64, PathBuf)>,
+    order: VecDeque<(u64, u64)>,
     total_bytes: u64,
+    clock: u64,
 }
 
 pub struct DiskReadCache {
@@ -82,6 +86,8 @@ pub struct DistributedStorage {
     r2: Option<Arc<dyn ObjectBackend>>,
     cache: Option<Arc<DiskReadCache>>,
     policy: PlacementPolicy,
+    repl_tasks: Arc<AsyncMutex<JoinSet<()>>>,
+    repl_sem: Arc<Semaphore>,
 }
 
 impl Default for PlacementPolicy {
@@ -100,12 +106,67 @@ impl DiskReadCache {
     pub fn open(dir: impl Into<PathBuf>, max_bytes: u64) -> Result<Self, ObjectBackendError> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self {
+        let mut idx = CacheIndex::default();
+        if let Ok(subs) = fs::read_dir(&dir) {
+            for sub_entry in subs.flatten() {
+                let sub_path = sub_entry.path();
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                let Ok(files) = fs::read_dir(&sub_path) else {
+                    continue;
+                };
+                for file_entry in files.flatten() {
+                    let path = file_entry.path();
+                    if path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+                    {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if let Some((cache_id, gen_id)) = parse_cache_filename(name)
+                        && let Ok(meta) = file_entry.metadata()
+                    {
+                        let size = meta.len();
+                        idx.clock = idx.clock.max(gen_id);
+                        if let Some((old_gen, old_size, old_path)) =
+                            idx.entries.get(&cache_id).cloned()
+                        {
+                            if gen_id > old_gen {
+                                idx.total_bytes = idx.total_bytes.saturating_sub(old_size);
+                                let _ = fs::remove_file(old_path);
+                                idx.entries.insert(cache_id, (gen_id, size, path));
+                                idx.total_bytes = idx.total_bytes.saturating_add(size);
+                                idx.order.push_back((cache_id, gen_id));
+                            } else {
+                                let _ = fs::remove_file(&path);
+                            }
+                        } else {
+                            idx.entries.insert(cache_id, (gen_id, size, path));
+                            idx.total_bytes = idx.total_bytes.saturating_add(size);
+                            idx.order.push_back((cache_id, gen_id));
+                        }
+                    } else if path.is_file() {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        let mut ordered: Vec<(u64, u64)> = idx.order.into_iter().collect();
+        ordered.sort_unstable_by_key(|&(_, gen_id)| gen_id);
+        idx.order = ordered.into();
+        let cache = Self {
             dir,
             max_bytes,
-            index: Mutex::default(),
+            index: Mutex::new(idx),
             next_tmp: AtomicU64::new(1),
-        })
+        };
+        cache.evict_over_budget(None);
+        Ok(cache)
     }
 
     pub fn get(&self, key: &ObjectKey, offset: u64, len: u32) -> Option<Vec<u8>> {
@@ -113,15 +174,16 @@ impl DiskReadCache {
             return None;
         }
         let cache_id = range_cache_id(key, offset, len);
-        let path = self.index.lock().entries.get(&cache_id)?.1.clone();
-        fs::read(path).ok()
+        let path = self.index.lock().entries.get(&cache_id)?.2.clone();
+        let raw = fs::read(&path).ok()?;
+        decode_cache_record(&raw, key.as_str(), offset, len)
     }
 
     pub fn evict(&self, key: &ObjectKey, offset: u64, len: u32) {
         let cache_id = range_cache_id(key, offset, len);
         let removed = {
             let mut idx = self.index.lock();
-            idx.entries.remove(&cache_id).map(|(size, path)| {
+            idx.entries.remove(&cache_id).map(|(_, size, path)| {
                 idx.total_bytes = idx.total_bytes.saturating_sub(size);
                 path
             })
@@ -132,8 +194,15 @@ impl DiskReadCache {
     }
 
     pub fn put(&self, key: &ObjectKey, offset: u64, len: u32, bytes: &[u8]) {
-        let size = bytes.len() as u64;
-        if self.max_bytes == 0 || size == 0 || size > self.max_bytes {
+        let payload_size = bytes.len() as u64;
+        if self.max_bytes == 0 || payload_size == 0 || payload_size > self.max_bytes {
+            return;
+        }
+        let Some(encoded) = encode_cache_record(key.as_str(), offset, len, bytes) else {
+            return;
+        };
+        let disk_size = encoded.len() as u64;
+        if disk_size > self.max_bytes {
             return;
         }
         let cache_id = range_cache_id(key, offset, len);
@@ -142,36 +211,67 @@ impl DiskReadCache {
         if fs::create_dir_all(&sub).is_err() {
             return;
         }
-        let target = sub.join(format!("{cache_id:016x}.bin"));
+        let entry_gen = {
+            let mut idx = self.index.lock();
+            idx.clock = idx.clock.saturating_add(1);
+            idx.clock
+        };
+        let target = sub.join(format!("{cache_id:016x}.{entry_gen:016x}.bin"));
+        let pid = std::process::id();
         let seq = self.next_tmp.fetch_add(1, Ordering::Relaxed);
-        let tmp = sub.join(format!(".{cache_id:016x}.tmp.{seq}"));
+        let tmp = sub.join(format!(".{cache_id:016x}.{pid}.{seq}.tmp"));
         let written = OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .open(&tmp)
-            .and_then(|mut file| file.write_all(bytes))
+            .and_then(|mut file| file.write_all(&encoded))
             .and_then(|()| fs::rename(&tmp, &target));
         if written.is_err() {
             let _ = fs::remove_file(&tmp);
             return;
         }
+        let replaced_old = {
+            let mut idx = self.index.lock();
+            let old = idx.entries.insert(cache_id, (entry_gen, disk_size, target));
+            if let Some((_, old_size, old_path)) = old {
+                idx.total_bytes = idx.total_bytes.saturating_sub(old_size);
+                idx.total_bytes = idx.total_bytes.saturating_add(disk_size);
+                idx.order.push_back((cache_id, entry_gen));
+                Some(old_path)
+            } else {
+                idx.total_bytes = idx.total_bytes.saturating_add(disk_size);
+                idx.order.push_back((cache_id, entry_gen));
+                None
+            }
+        };
+        if let Some(old_path) = replaced_old {
+            let _ = fs::remove_file(old_path);
+        }
+        self.evict_over_budget(Some((cache_id, entry_gen)));
+    }
+
+    fn evict_over_budget(&self, keep: Option<(u64, u64)>) {
         let mut to_unlink = Vec::new();
         {
             let mut idx = self.index.lock();
-            if let Some((old_size, _)) = idx.entries.insert(cache_id, (size, target)) {
-                idx.total_bytes = idx.total_bytes.saturating_sub(old_size);
-            }
-            idx.total_bytes = idx.total_bytes.saturating_add(size);
-            idx.order.push_back(cache_id);
             while idx.total_bytes > self.max_bytes {
-                let Some(oldest) = idx.order.pop_front() else {
+                let Some((oldest_id, oldest_gen)) = idx.order.pop_front() else {
                     break;
                 };
-                if oldest == cache_id {
+                if keep == Some((oldest_id, oldest_gen)) {
+                    idx.order.push_back((oldest_id, oldest_gen));
+                    if idx.entries.len() <= 1 {
+                        break;
+                    }
                     continue;
                 }
-                if let Some((ev_size, ev_path)) = idx.entries.remove(&oldest) {
+                let matches_current = idx
+                    .entries
+                    .get(&oldest_id)
+                    .is_some_and(|(cur_gen, _, _)| *cur_gen == oldest_gen);
+                if matches_current
+                    && let Some((_, ev_size, ev_path)) = idx.entries.remove(&oldest_id)
+                {
                     idx.total_bytes = idx.total_bytes.saturating_sub(ev_size);
                     to_unlink.push(ev_path);
                 }
@@ -201,6 +301,8 @@ impl DistributedStorage {
             r2,
             cache,
             policy,
+            repl_tasks: Arc::new(AsyncMutex::new(JoinSet::new())),
+            repl_sem: Arc::new(Semaphore::new(ASYNC_REPL_MAX_INFLIGHT)),
         }
     }
 
@@ -218,6 +320,48 @@ impl DistributedStorage {
 
     pub fn cache(&self) -> Option<&Arc<DiskReadCache>> {
         self.cache.as_ref()
+    }
+
+    pub async fn drain_replication(&self) {
+        let mut set = self.repl_tasks.lock().await;
+        while set.join_next().await.is_some() {}
+    }
+
+    async fn spawn_async_replication_bytes(
+        &self,
+        key: ObjectKey,
+        bytes: Arc<[u8]>,
+        sha256: [u8; 32],
+        targets: Vec<(u64, Arc<dyn ObjectBackend>)>,
+    ) {
+        let mut set = self.repl_tasks.lock().await;
+        while set.try_join_next().is_some() {}
+        let sem = Arc::clone(&self.repl_sem);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            replicate_bytes_with_backoff(key, bytes, sha256, targets).await;
+        });
+    }
+
+    async fn spawn_async_replication_file(
+        &self,
+        key: ObjectKey,
+        path: PathBuf,
+        size: u64,
+        sha256: [u8; 32],
+        targets: Vec<(u64, Arc<dyn ObjectBackend>)>,
+    ) {
+        let mut set = self.repl_tasks.lock().await;
+        while set.try_join_next().is_some() {}
+        let sem = Arc::clone(&self.repl_sem);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            replicate_file_with_backoff(key, path, size, sha256, targets).await;
+        });
     }
 
     pub async fn put_immutable(
@@ -256,11 +400,65 @@ impl DistributedStorage {
                 }
                 let targets = self.collect_remote_targets(key);
                 if !targets.is_empty() {
-                    let owned_key = key.clone();
-                    let owned_bytes: Arc<[u8]> = Arc::from(bytes);
-                    tokio::spawn(async move {
-                        replicate_with_backoff(owned_key, owned_bytes, sha256, targets).await;
-                    });
+                    self.spawn_async_replication_bytes(
+                        key.clone(),
+                        Arc::from(bytes),
+                        sha256,
+                        targets,
+                    )
+                    .await;
+                }
+                Ok(report)
+            }
+        }
+    }
+
+    pub async fn put_file_immutable(
+        &self,
+        key: &ObjectKey,
+        path: &Path,
+        size: u64,
+        sha256: [u8; 32],
+    ) -> Result<ReplicationReport, ObjectBackendError> {
+        let mut report = ReplicationReport::default();
+        if let Some(local) = &self.local {
+            let local_target = local.root().join(key.as_str());
+            if local_target != path {
+                local.put_file(key, path, size, sha256).await?;
+            }
+            report.local_stored = true;
+            report.replica_mask |= REPLICA_BIT_LOCAL;
+        }
+        match self.policy.durability {
+            DurabilityMode::SyncRemote { min_replicas } => {
+                let remote = self
+                    .replicate_remote_file_targets(key, path, size, sha256)
+                    .await;
+                report.replica_mask |= remote.replica_mask;
+                report.remote_peers_stored = remote.remote_peers_stored;
+                report.r2_stored = remote.r2_stored;
+                let remote_total = remote.remote_peers_stored + usize::from(remote.r2_stored);
+                if remote_total < min_replicas {
+                    return Err(ObjectBackendError::Unavailable(format!(
+                        "sync replication reached {remote_total} of {min_replicas} required replicas"
+                    )));
+                }
+                Ok(report)
+            }
+            DurabilityMode::LocalThenAsync => {
+                if !report.local_stored {
+                    return self.replicate_file_now(key, path, size, sha256).await;
+                }
+                let targets = self.collect_remote_targets(key);
+                if !targets.is_empty() {
+                    self.spawn_async_replication_file(
+                        key.clone(),
+                        path.to_path_buf(),
+                        size,
+                        sha256,
+                        targets,
+                    )
+                    .await;
                 }
                 Ok(report)
             }
@@ -288,6 +486,96 @@ impl DistributedStorage {
         report.remote_peers_stored = remote.remote_peers_stored;
         report.r2_stored = remote.r2_stored;
         Ok(report)
+    }
+
+    pub async fn replicate_file_now(
+        &self,
+        key: &ObjectKey,
+        path: &Path,
+        size: u64,
+        sha256: [u8; 32],
+    ) -> Result<ReplicationReport, ObjectBackendError> {
+        let mut report = ReplicationReport::default();
+        if let Some(local) = &self.local {
+            let local_target = local.root().join(key.as_str());
+            if local_target != path {
+                local.put_file(key, path, size, sha256).await?;
+            }
+            report.local_stored = true;
+            report.replica_mask |= REPLICA_BIT_LOCAL;
+        }
+        let remote = self
+            .replicate_remote_file_targets(key, path, size, sha256)
+            .await;
+        report.replica_mask |= remote.replica_mask;
+        report.remote_peers_stored = remote.remote_peers_stored;
+        report.r2_stored = remote.r2_stored;
+        Ok(report)
+    }
+
+    pub async fn verify_remote_replica(
+        &self,
+        key: &ObjectKey,
+        expected_sha256: [u8; 32],
+    ) -> Result<u64, ObjectBackendError> {
+        let mut last_err = ObjectBackendError::NotFound(key.to_string());
+        let mut checked_peers = HashSet::new();
+        let mut checked_r2 = false;
+
+        for idx in self.select_peers(key) {
+            checked_peers.insert(idx);
+            match self.peers[idx]
+                .backend
+                .verify_sha256(key, expected_sha256)
+                .await
+            {
+                Ok(_) => return Ok(peer_replica_bit(idx)),
+                Err(err) => {
+                    last_err = prefer_non_not_found(last_err, err);
+                }
+            }
+        }
+        if self.policy.use_r2
+            && let Some(r2) = &self.r2
+        {
+            checked_r2 = true;
+            match r2.verify_sha256(key, expected_sha256).await {
+                Ok(_) => return Ok(REPLICA_BIT_R2),
+                Err(err) => {
+                    last_err = prefer_non_not_found(last_err, err);
+                }
+            }
+        }
+        for (idx, peer) in self.peers.iter().enumerate() {
+            if !checked_peers.insert(idx) {
+                continue;
+            }
+            match peer.backend.verify_sha256(key, expected_sha256).await {
+                Ok(_) => return Ok(peer_replica_bit(idx)),
+                Err(err) => {
+                    last_err = prefer_non_not_found(last_err, err);
+                }
+            }
+        }
+        if !checked_r2 && let Some(r2) = &self.r2 {
+            match r2.verify_sha256(key, expected_sha256).await {
+                Ok(_) => return Ok(REPLICA_BIT_R2),
+                Err(err) => {
+                    last_err = prefer_non_not_found(last_err, err);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    pub async fn delete_remote(&self, key: &ObjectKey) -> usize {
+        let mut deleted = 0usize;
+        for backend in self.ordered_remote_candidates(key) {
+            if matches!(backend.delete(key).await, Ok(true)) {
+                deleted += 1;
+            }
+        }
+        deleted
     }
 
     pub async fn get_range_verified(
@@ -363,13 +651,14 @@ impl DistributedStorage {
                     last_err = ObjectBackendError::ChecksumMismatch;
                 }
                 Err(error) => {
-                    last_err = error;
+                    last_err = prefer_non_not_found(last_err, error);
                 }
             }
         }
         Err(last_err)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn scrub_and_repair(&self, objects: &[(ObjectKey, [u8; 32])]) -> ScrubReport {
         let mut report = ScrubReport::default();
         for (key, expected_sha256) in objects {
@@ -378,15 +667,31 @@ impl DistributedStorage {
             let mut missing_or_corrupt: Vec<Arc<dyn ObjectBackend>> = Vec::new();
             let mut healthy_bytes: Option<Vec<u8>> = None;
 
-            if let Some(local) = &self.local
-                && let Ok((bytes, _)) = local.get_all(key).await
-            {
-                let actual: [u8; 32] = Sha256::digest(&bytes).into();
-                if actual == *expected_sha256 {
-                    healthy_bytes = Some(bytes);
+            if let Some(local) = &self.local {
+                match local.get_all(key).await {
+                    Ok((bytes, _)) => {
+                        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                        if actual == *expected_sha256 {
+                            healthy_bytes = Some(bytes);
+                        } else {
+                            tracing::warn!(
+                                %key,
+                                backend = local.name(),
+                                "scrubber detected local bit-rot; scheduling repair"
+                            );
+                            missing_or_corrupt.push(Arc::clone(local) as Arc<dyn ObjectBackend>);
+                        }
+                    }
+                    Err(ObjectBackendError::NotFound(_)) => {}
+                    Err(_) => {
+                        missing_or_corrupt.push(Arc::clone(local) as Arc<dyn ObjectBackend>);
+                    }
                 }
             }
 
+            let selected = self.select_peers(key);
+            let checked_peers: HashSet<usize> = selected.iter().copied().collect();
+            let checked_r2 = self.policy.use_r2 && self.r2.is_some();
             for (_, backend) in &targets {
                 match backend.get_all(key).await {
                     Ok((bytes, _)) => {
@@ -410,8 +715,37 @@ impl DistributedStorage {
                 }
             }
 
+            if healthy_bytes.is_none() {
+                for (idx, peer) in self.peers.iter().enumerate() {
+                    if checked_peers.contains(&idx) {
+                        continue;
+                    }
+                    if let Ok((bytes, _)) = peer.backend.get_all(key).await {
+                        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                        if actual == *expected_sha256 {
+                            healthy_bytes = Some(bytes);
+                            break;
+                        }
+                    }
+                }
+            }
+            if healthy_bytes.is_none()
+                && !checked_r2
+                && let Some(r2) = &self.r2
+                && let Ok((bytes, _)) = r2.get_all(key).await
+            {
+                let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                if actual == *expected_sha256 {
+                    healthy_bytes = Some(bytes);
+                }
+            }
+
             if missing_or_corrupt.is_empty() {
-                report.healthy += 1;
+                if healthy_bytes.is_some() {
+                    report.healthy += 1;
+                } else {
+                    report.unrecoverable += 1;
+                }
                 continue;
             }
 
@@ -501,6 +835,38 @@ impl DistributedStorage {
         report
     }
 
+    async fn replicate_remote_file_targets(
+        &self,
+        key: &ObjectKey,
+        path: &Path,
+        size: u64,
+        sha256: [u8; 32],
+    ) -> ReplicationReport {
+        let targets = self.collect_remote_targets(key);
+        let mut report = ReplicationReport::default();
+        if targets.is_empty() {
+            return report;
+        }
+        let shared_path: Arc<Path> = Arc::from(path);
+        let mut set = JoinSet::new();
+        for (bit, backend) in targets {
+            let k = key.clone();
+            let p = Arc::clone(&shared_path);
+            set.spawn(async move { (bit, backend.put_file(&k, &p, size, sha256).await) });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((bit, Ok(_))) = joined {
+                report.replica_mask |= bit;
+                if bit == REPLICA_BIT_R2 {
+                    report.r2_stored = true;
+                } else {
+                    report.remote_peers_stored += 1;
+                }
+            }
+        }
+        report
+    }
+
     async fn fetch_range_hedged(
         &self,
         candidates: &[Arc<dyn ObjectBackend>],
@@ -509,58 +875,80 @@ impl DistributedStorage {
         len: u32,
         expected_crc32c: Option<u32>,
     ) -> Result<Option<Vec<u8>>, ObjectBackendError> {
+        let mut in_flight: JoinSet<Result<Vec<u8>, ObjectBackendError>> = JoinSet::new();
         let mut next_idx = 0usize;
         let mut last_err: Option<ObjectBackendError> = None;
 
-        if candidates.len() >= 2 && !self.policy.hedge_delay.is_zero() {
-            let first_backend = Arc::clone(&candidates[0]);
-            let second_backend = Arc::clone(&candidates[1]);
-            next_idx = 2;
+        let launch_next =
+            |set: &mut JoinSet<Result<Vec<u8>, ObjectBackendError>>, idx: &mut usize| -> bool {
+                if *idx >= candidates.len() {
+                    return false;
+                }
+                let backend = Arc::clone(&candidates[*idx]);
+                *idx += 1;
+                let k = key.clone();
+                set.spawn(async move {
+                    check_range_result(backend.get_range(&k, offset, len).await, expected_crc32c)
+                });
+                true
+            };
 
-            let mut first_fut =
-                Box::pin(async move { first_backend.get_range(key, offset, len).await });
-            tokio::select! {
-                res = &mut first_fut => {
-                    if let Ok(bytes) = check_range_result(res, expected_crc32c) {
-                        return Ok(Some(bytes));
-                    }
-                    let res2 = second_backend.get_range(key, offset, len).await;
-                    match check_range_result(res2, expected_crc32c) {
-                        Ok(bytes) => return Ok(Some(bytes)),
-                        Err(err2) => last_err = Some(err2),
-                    }
-                }
-                () = sleep(self.policy.hedge_delay) => {
-                    let mut second_fut =
-                        Box::pin(async move { second_backend.get_range(key, offset, len).await });
-                    tokio::select! {
-                        res1 = &mut first_fut => {
-                            if let Ok(bytes) = check_range_result(res1, expected_crc32c) {
-                                return Ok(Some(bytes));
-                            }
-                            match check_range_result(second_fut.await, expected_crc32c) {
-                                Ok(bytes) => return Ok(Some(bytes)),
-                                Err(err2) => last_err = Some(err2),
-                            }
-                        }
-                        res2 = &mut second_fut => {
-                            if let Ok(bytes) = check_range_result(res2, expected_crc32c) {
-                                return Ok(Some(bytes));
-                            }
-                            match check_range_result(first_fut.await, expected_crc32c) {
-                                Ok(bytes) => return Ok(Some(bytes)),
-                                Err(err1) => last_err = Some(err1),
-                            }
-                        }
-                    }
-                }
-            }
+        if !launch_next(&mut in_flight, &mut next_idx) {
+            return Ok(None);
         }
 
-        for backend in &candidates[next_idx..] {
-            match check_range_result(backend.get_range(key, offset, len).await, expected_crc32c) {
-                Ok(bytes) => return Ok(Some(bytes)),
-                Err(err) => last_err = Some(err),
+        loop {
+            if next_idx < candidates.len() && !self.policy.hedge_delay.is_zero() {
+                tokio::select! {
+                    joined = in_flight.join_next() => {
+                        match joined {
+                            Some(Ok(Ok(bytes))) => {
+                                in_flight.abort_all();
+                                return Ok(Some(bytes));
+                            }
+                            Some(Ok(Err(err))) => {
+                                last_err = Some(match last_err {
+                                    Some(prev) => prefer_non_not_found(prev, err),
+                                    None => err,
+                                });
+                                let _ = launch_next(&mut in_flight, &mut next_idx);
+                            }
+                            Some(Err(_)) => {
+                                let _ = launch_next(&mut in_flight, &mut next_idx);
+                            }
+                            None => {
+                                if !launch_next(&mut in_flight, &mut next_idx) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    () = sleep(self.policy.hedge_delay) => {
+                        let _ = launch_next(&mut in_flight, &mut next_idx);
+                    }
+                }
+            } else {
+                match in_flight.join_next().await {
+                    Some(Ok(Ok(bytes))) => {
+                        in_flight.abort_all();
+                        return Ok(Some(bytes));
+                    }
+                    Some(Ok(Err(err))) => {
+                        last_err = Some(match last_err {
+                            Some(prev) => prefer_non_not_found(prev, err),
+                            None => err,
+                        });
+                        let _ = launch_next(&mut in_flight, &mut next_idx);
+                    }
+                    Some(Err(_)) => {
+                        let _ = launch_next(&mut in_flight, &mut next_idx);
+                    }
+                    None => {
+                        if !launch_next(&mut in_flight, &mut next_idx) {
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -579,20 +967,24 @@ pub fn select_rendezvous_peers(key: &ObjectKey, peers: &[PeerTarget], count: usi
     let mut scored: Vec<(f64, NodeId, usize)> = peers
         .iter()
         .enumerate()
+        .filter(|(_, peer)| peer.weight > 0)
         .map(|(idx, peer)| {
             let score = hrw_score(key_hash, peer.node_id, peer.weight);
             (score, peer.node_id, idx)
         })
         .collect();
+    if scored.is_empty() {
+        return Vec::new();
+    }
     scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let target = count.min(peers.len());
+    let target = count.min(scored.len());
     let mut chosen = Vec::with_capacity(target);
     let mut used_zones: HashSet<&str> = HashSet::with_capacity(target);
     let mut overflow = Vec::new();
     for &(_, _, idx) in &scored {
         let zone = peers[idx].zone.as_str();
-        if !zone.is_empty() && used_zones.insert(zone) {
+        if zone.is_empty() || used_zones.insert(zone) {
             chosen.push(idx);
             if chosen.len() == target {
                 return chosen;
@@ -633,6 +1025,52 @@ fn range_cache_id(key: &ObjectKey, offset: u64, len: u32) -> u64 {
     splitmix64(kh ^ splitmix64(offset) ^ splitmix64(u64::from(len)))
 }
 
+fn parse_cache_filename(name: &str) -> Option<(u64, u64)> {
+    let stem = name.strip_suffix(".bin")?;
+    let (id_hex, gen_hex) = stem.split_once('.')?;
+    let cache_id = u64::from_str_radix(id_hex, 16).ok()?;
+    let gen_id = u64::from_str_radix(gen_hex, 16).ok()?;
+    Some((cache_id, gen_id))
+}
+
+fn encode_cache_record(key: &str, offset: u64, len: u32, payload: &[u8]) -> Option<Vec<u8>> {
+    let key_bytes = key.as_bytes();
+    let key_len = u16::try_from(key_bytes.len()).ok()?;
+    let mut out = Vec::with_capacity(4 + 2 + 8 + 4 + key_bytes.len() + payload.len());
+    out.extend_from_slice(CACHE_HEADER_MAGIC);
+    out.extend_from_slice(&key_len.to_be_bytes());
+    out.extend_from_slice(&offset.to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(key_bytes);
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+fn decode_cache_record(raw: &[u8], key: &str, offset: u64, len: u32) -> Option<Vec<u8>> {
+    if raw.len() < 18 || &raw[0..4] != CACHE_HEADER_MAGIC {
+        return None;
+    }
+    let key_len = usize::from(u16::from_be_bytes([raw[4], raw[5]]));
+    let stored_offset = u64::from_be_bytes(raw[6..14].try_into().ok()?);
+    let stored_len = u32::from_be_bytes([raw[14], raw[15], raw[16], raw[17]]);
+    if stored_offset != offset || stored_len != len {
+        return None;
+    }
+    let key_end = 18usize.checked_add(key_len)?;
+    if raw.len() < key_end || &raw[18..key_end] != key.as_bytes() {
+        return None;
+    }
+    Some(raw[key_end..].to_vec())
+}
+
+fn prefer_non_not_found(prev: ObjectBackendError, next: ObjectBackendError) -> ObjectBackendError {
+    match (&prev, &next) {
+        (ObjectBackendError::NotFound(_), _) => next,
+        (_, ObjectBackendError::NotFound(_)) => prev,
+        _ => next,
+    }
+}
+
 fn verify_optional_crc(bytes: &[u8], expected: Option<u32>) -> bool {
     expected.is_none_or(|crc| crc32c::crc32c(bytes) == crc)
 }
@@ -648,7 +1086,7 @@ fn check_range_result(
     Ok(bytes)
 }
 
-async fn replicate_with_backoff(
+async fn replicate_bytes_with_backoff(
     key: ObjectKey,
     bytes: Arc<[u8]>,
     sha256: [u8; 32],
@@ -666,6 +1104,36 @@ async fn replicate_with_backoff(
                             backend = backend.name(),
                             %error,
                             "async replication failed after retries"
+                        );
+                    } else {
+                        sleep(delay).await;
+                        delay = delay.saturating_mul(2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn replicate_file_with_backoff(
+    key: ObjectKey,
+    path: PathBuf,
+    size: u64,
+    sha256: [u8; 32],
+    targets: Vec<(u64, Arc<dyn ObjectBackend>)>,
+) {
+    for (_, backend) in targets {
+        let mut delay = ASYNC_REPL_BASE_DELAY;
+        for attempt in 0..ASYNC_REPL_RETRIES {
+            match backend.put_file(&key, &path, size, sha256).await {
+                Ok(_) => break,
+                Err(error) => {
+                    if attempt + 1 == ASYNC_REPL_RETRIES {
+                        tracing::warn!(
+                            %key,
+                            backend = backend.name(),
+                            %error,
+                            "async file replication failed after retries"
                         );
                     } else {
                         sleep(delay).await;
@@ -699,20 +1167,22 @@ mod tests {
             dummy_peer("vps-2", 100, "eu-central", dir.path()),
             dummy_peer("vps-3", 100, "us-east", dir.path()),
             dummy_peer("vps-4", 100, "ap-south", dir.path()),
+            dummy_peer("vps-draining", 0, "ap-east", dir.path()),
         ];
         for i in 0..100 {
             let key = ObjectKey::try_from(format!("packs/p{i:06}.pack")).unwrap();
             let chosen = select_rendezvous_peers(&key, &peers, 2);
             assert_eq!(chosen.len(), 2);
+            assert!(!chosen.contains(&4));
             assert_ne!(peers[chosen[0]].zone, peers[chosen[1]].zone);
         }
 
-        let mut peers_plus = peers.clone();
+        let mut peers_plus = peers[..4].to_vec();
         peers_plus.push(dummy_peer("vps-5", 100, "us-west", dir.path()));
         let mut moved = 0usize;
         for i in 0..500 {
             let key = ObjectKey::try_from(format!("blocks/L2/b00/{i:08x}.eblk")).unwrap();
-            let before = select_rendezvous_peers(&key, &peers, 1)[0];
+            let before = select_rendezvous_peers(&key, &peers[..4], 1)[0];
             let after = select_rendezvous_peers(&key, &peers_plus, 1)[0];
             if before != after {
                 moved += 1;
@@ -725,9 +1195,10 @@ mod tests {
     }
 
     #[test]
-    fn disk_read_cache_evicts_under_budget() {
+    fn disk_read_cache_evicts_under_budget_and_recovers_on_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = DiskReadCache::open(dir.path().join("cache"), 100).unwrap();
+        let cache_path = dir.path().join("cache");
+        let cache = DiskReadCache::open(&cache_path, 100).unwrap();
         for i in 0..5u64 {
             let key = ObjectKey::try_from(format!("obj/{i}")).unwrap();
             cache.put(&key, 0, 40, &[u8::try_from(i).unwrap(); 40]);
@@ -735,5 +1206,10 @@ mod tests {
         assert!(cache.cached_bytes() <= 100);
         let newest = ObjectKey::try_from("obj/4").unwrap();
         assert_eq!(cache.get(&newest, 0, 40).unwrap().len(), 40);
+        drop(cache);
+
+        let reopened = DiskReadCache::open(&cache_path, 100).unwrap();
+        assert!(reopened.cached_bytes() <= 100);
+        assert_eq!(reopened.get(&newest, 0, 40).unwrap().len(), 40);
     }
 }

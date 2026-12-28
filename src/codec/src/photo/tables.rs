@@ -1,5 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
+use crate::general::decompress_zstd_bounded;
 use crate::photo::coder::{Coder, Decoder};
 use crate::photo::curves::SQUASH;
 use crate::photo::mixer::{GROUPS, INPUTS, Mixer, SLOTS, START_WEIGHTS};
@@ -80,8 +81,8 @@ impl Tables {
         if raw_len > MAX_TABLE_BYTES * 2 {
             return Err(TableError::Invalid("zstd table too large"));
         }
-        let raw = zstd::bulk::decompress(body, raw_len)
-            .map_err(|_| TableError::Invalid("zstd table body"))?;
+        let raw =
+            decompress_zstd_bounded(body, raw_len).ok_or(TableError::Invalid("zstd table body"))?;
         if raw.len() != raw_len {
             return Err(TableError::Invalid("zstd table size"));
         }
@@ -100,8 +101,8 @@ impl Tables {
         let weights = Weights::read(&mut cursor)?;
         cursor.end()?;
         let mut cursor = Cursor { bytes: networks };
-        let luma = Network::read(&mut cursor)?;
-        let chroma = Network::read(&mut cursor)?;
+        let luma = Network::read(&mut cursor, false)?;
+        let chroma = Network::read(&mut cursor, true)?;
         cursor.end()?;
         Ok(Self {
             mixer,

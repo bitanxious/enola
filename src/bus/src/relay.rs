@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasher, Hasher};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
@@ -10,17 +10,22 @@ use async_trait::async_trait;
 use kernel::{
     BatchView, Change, DedupKey, DeliveryMode, EmitError, Event, Extracted, FileHash,
     HandleOutcome, IngressLane, KernelClient, MediaHint, ModuleContext, ModuleFailure, NodeId,
-    Sequence, Shape, StartPosition, StorageError, Subscriber,
+    Sequence, Shape, StartPosition, StorageError, StoredEvent, Subscriber,
 };
 use parking_lot::Mutex;
-use tokio::time::{Instant, sleep};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::client::{BusClient, ClientError, HelloOptions, RelayStream};
 use crate::identity::{NodePublicKey, NodeSecret, PeerRole};
+use crate::wire::{MAX_BATCH_WIRE_BUDGET, estimate_event_wire_bytes};
 
 const RELAY_HWM_AREA: &str = "relay_hwm";
 const DEFAULT_DEDUP_WINDOW: usize = 100_000;
 const RELAY_PREFERRED_BATCH: usize = 2_048;
+const RELAY_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const RELAY_BACKOFF_MIN: Duration = Duration::from_millis(250);
+const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -29,6 +34,8 @@ pub enum RelayError {
     LoopDetected(NodeId),
     #[error("relayed event is missing its origin stamp")]
     MissingOrigin,
+    #[error("relayed event origin {actual} is not authorized for peer {expected}")]
+    UnauthorizedOrigin { expected: NodeId, actual: NodeId },
     #[error("relayed event references missing file {0}")]
     MissingFile(FileHash),
     #[error("failed to emit relayed batch")]
@@ -50,16 +57,10 @@ pub struct RelayReceiverConfig {
     pub enforce_media_present: bool,
 }
 
-#[derive(Default, Clone, Copy)]
-pub(crate) struct IdentityBuildHasher;
-
-#[derive(Default)]
-pub(crate) struct IdentityHasher(u64);
-
 #[derive(Default)]
 pub(crate) struct DedupWindow {
     capacity: usize,
-    seen: HashSet<DedupKey, IdentityBuildHasher>,
+    seen: HashSet<DedupKey>,
     order: VecDeque<DedupKey>,
 }
 
@@ -79,7 +80,9 @@ enum OriginNodes {
 pub struct RelayDeduplicator {
     config: RelayReceiverConfig,
     hwm: Mutex<HashMap<NodeId, Option<Sequence>>>,
+    loaded_from_state: Mutex<HashSet<NodeId>>,
     dedup: Mutex<DedupWindow>,
+    commit_lock: AsyncMutex<()>,
 }
 
 #[derive(Debug)]
@@ -130,40 +133,11 @@ impl Default for RelayReceiverConfig {
     }
 }
 
-impl BuildHasher for IdentityBuildHasher {
-    type Hasher = IdentityHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        IdentityHasher(0)
-    }
-}
-
-impl Hasher for IdentityHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        if bytes.len() >= 8 {
-            let chunk: [u8; 8] = [
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ];
-            self.0 = u64::from_ne_bytes(chunk);
-        } else {
-            let mut acc = self.0;
-            for &b in bytes {
-                acc = acc.wrapping_mul(0x100_0000_01b3) ^ u64::from(b);
-            }
-            self.0 = acc;
-        }
-    }
-}
-
 impl DedupWindow {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            seen: HashSet::with_capacity_and_hasher(capacity.min(4_096), IdentityBuildHasher),
+            seen: HashSet::with_capacity(capacity.min(4_096)),
             order: VecDeque::with_capacity(capacity.min(4_096)),
         }
     }
@@ -191,7 +165,9 @@ impl RelayDeduplicator {
         Self {
             config,
             hwm: Mutex::default(),
+            loaded_from_state: Mutex::default(),
             dedup: Mutex::new(dedup),
+            commit_lock: AsyncMutex::new(()),
         }
     }
 
@@ -254,12 +230,30 @@ impl RelayDeduplicator {
                 pending_keys: Vec::new(),
             });
         }
-        let origins = collect_origin_nodes(&events)?;
+        let origins = collect_origin_nodes(&events, local)?;
         self.load_missing_hwms(client, &origins).await?;
-        if self.config.enforce_media_present {
-            verify_media_present(client, &events).await?;
+        let filtered = self.filter_batch(
+            events,
+            &origins,
+            stream_hwm.as_deref(),
+            stream_keys.as_deref(),
+        );
+        if self.config.enforce_media_present && !filtered.accepted_events.is_empty() {
+            verify_media_present(client, &filtered.accepted_events).await?;
         }
-        Ok(self.filter_batch(events, &origins, stream_hwm, stream_keys))
+        if let Some(shwm) = stream_hwm {
+            for &(node, seq) in &filtered.pending_hwm {
+                shwm.entry(node)
+                    .and_modify(|current| *current = (*current).max(seq))
+                    .or_insert(seq);
+            }
+        }
+        if let Some(skeys) = stream_keys {
+            for &key in &filtered.pending_keys {
+                skeys.insert(key);
+            }
+        }
+        Ok(filtered)
     }
 
     async fn load_missing_hwms(
@@ -268,10 +262,10 @@ impl RelayDeduplicator {
         origins: &OriginNodes,
     ) -> Result<(), RelayError> {
         let missing: Vec<NodeId> = {
-            let hwm = self.hwm.lock();
+            let loaded = self.loaded_from_state.lock();
             match origins {
                 OriginNodes::One(node) => {
-                    if hwm.contains_key(node) {
+                    if loaded.contains(node) {
                         return Ok(());
                     }
                     vec![*node]
@@ -280,7 +274,7 @@ impl RelayDeduplicator {
                     let list: Vec<NodeId> = nodes
                         .iter()
                         .copied()
-                        .filter(|node| !hwm.contains_key(node))
+                        .filter(|node| !loaded.contains(node))
                         .collect();
                     if list.is_empty() {
                         return Ok(());
@@ -290,7 +284,7 @@ impl RelayDeduplicator {
             }
         };
         let state = Arc::clone(client.state());
-        let loaded = tokio::task::spawn_blocking(
+        let loaded_rows = tokio::task::spawn_blocking(
             move || -> Result<Vec<(NodeId, Option<Sequence>)>, StorageError> {
                 let mut found = Vec::with_capacity(missing.len());
                 for node in missing {
@@ -312,7 +306,8 @@ impl RelayDeduplicator {
             source,
         })??;
         let mut hwm = self.hwm.lock();
-        for (node, seq) in loaded {
+        let mut loaded_set = self.loaded_from_state.lock();
+        for (node, seq) in loaded_rows {
             hwm.entry(node)
                 .and_modify(|current| {
                     if let Some(loaded_seq) = seq {
@@ -320,6 +315,7 @@ impl RelayDeduplicator {
                     }
                 })
                 .or_insert(seq);
+            loaded_set.insert(node);
         }
         Ok(())
     }
@@ -328,8 +324,8 @@ impl RelayDeduplicator {
         &self,
         events: Vec<Event>,
         origins: &OriginNodes,
-        stream_hwm: Option<&mut HashMap<NodeId, Sequence>>,
-        stream_keys: Option<&mut DedupWindow>,
+        stream_hwm: Option<&HashMap<NodeId, Sequence>>,
+        stream_keys: Option<&DedupWindow>,
     ) -> FilteredRelayBatch {
         let any_dedup =
             self.config.dedup_window_capacity > 0 && events.iter().any(|e| e.dedup_key.is_some());
@@ -345,22 +341,19 @@ impl RelayDeduplicator {
         let mut deduplicated = 0u64;
         let mut pending_hwm: HashMap<NodeId, Sequence> = HashMap::new();
         let mut pending_keys: Vec<DedupKey> = Vec::new();
-        let mut batch_keys: HashSet<DedupKey, IdentityBuildHasher> =
-            HashSet::with_hasher(IdentityBuildHasher);
+        let mut batch_keys: HashSet<DedupKey> = HashSet::new();
 
         for event in events {
             let Some(origin) = event.origin else {
                 continue;
             };
-            let current = pending_hwm
-                .get(&origin.node)
-                .copied()
-                .or_else(|| {
-                    stream_hwm
-                        .as_deref()
-                        .and_then(|m| m.get(&origin.node).copied())
-                })
-                .or_else(|| hwm.get(&origin.node).copied().flatten());
+            let current = max_opt_seq(
+                max_opt_seq(
+                    pending_hwm.get(&origin.node).copied(),
+                    stream_hwm.and_then(|m| m.get(&origin.node).copied()),
+                ),
+                hwm.get(&origin.node).copied().flatten(),
+            );
             if current.is_some_and(|mark| origin.sequence <= mark) {
                 deduplicated += 1;
                 continue;
@@ -371,7 +364,7 @@ impl RelayDeduplicator {
                 .or_insert(origin.sequence);
             if let Some(key) = event.dedup_key {
                 let seen_committed = dedup.as_ref().is_some_and(|d| d.contains(&key));
-                let seen_stream = stream_keys.as_deref().is_some_and(|s| s.contains(&key));
+                let seen_stream = stream_keys.is_some_and(|s| s.contains(&key));
                 if seen_committed || seen_stream || !batch_keys.insert(key) {
                     deduplicated += 1;
                     continue;
@@ -381,18 +374,6 @@ impl RelayDeduplicator {
             accepted.push(event);
         }
 
-        if let Some(shwm) = stream_hwm {
-            for (&node, &seq) in &pending_hwm {
-                shwm.entry(node)
-                    .and_modify(|current| *current = (*current).max(seq))
-                    .or_insert(seq);
-            }
-        }
-        if let Some(skeys) = stream_keys {
-            for &key in &pending_keys {
-                skeys.insert(key);
-            }
-        }
         let accepted_count = accepted.len() as u64;
         FilteredRelayBatch {
             accepted_events: accepted,
@@ -407,14 +388,11 @@ impl RelayDeduplicator {
         &self,
         events: Vec<Event>,
         node: NodeId,
-        stream_hwm: Option<&mut HashMap<NodeId, Sequence>>,
+        stream_hwm: Option<&HashMap<NodeId, Sequence>>,
     ) -> FilteredRelayBatch {
         let committed_mark = self.hwm.lock().get(&node).copied().flatten();
-        let stream_mark = stream_hwm.as_deref().and_then(|m| m.get(&node).copied());
-        let mut mark = match (committed_mark, stream_mark) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        let stream_mark = stream_hwm.and_then(|m| m.get(&node).copied());
+        let mut mark = max_opt_seq(committed_mark, stream_mark);
         let mut accepted = Vec::with_capacity(events.len());
         let mut deduplicated = 0u64;
         let mut highest_new: Option<Sequence> = None;
@@ -434,11 +412,6 @@ impl RelayDeduplicator {
 
         let mut pending_hwm = Vec::new();
         if let Some(seq) = highest_new {
-            if let Some(shwm) = stream_hwm {
-                shwm.entry(node)
-                    .and_modify(|current| *current = (*current).max(seq))
-                    .or_insert(seq);
-            }
             pending_hwm.push((node, seq));
         }
         let accepted_count = accepted.len() as u64;
@@ -457,6 +430,7 @@ impl RelayDeduplicator {
         pending_hwm: &[(NodeId, Sequence)],
         pending_keys: &[DedupKey],
     ) -> Result<Vec<(NodeId, Sequence)>, RelayError> {
+        let _commit_guard = self.commit_lock.lock().await;
         let mut merged: Vec<(NodeId, Sequence)> = Vec::with_capacity(pending_hwm.len());
         for &(node, seq) in pending_hwm {
             if let Some(slot) = merged.iter_mut().find(|(n, _)| *n == node) {
@@ -465,8 +439,20 @@ impl RelayDeduplicator {
                 merged.push((node, seq));
             }
         }
-        if !merged.is_empty() {
-            let changes: Vec<Change> = merged
+        let monotonic_to_write: Vec<(NodeId, Sequence)> = if merged.is_empty() {
+            Vec::new()
+        } else {
+            let hwm = self.hwm.lock();
+            merged
+                .iter()
+                .map(|&(node, seq)| {
+                    let prev = hwm.get(&node).copied().flatten();
+                    (node, prev.map_or(seq, |p| p.max(seq)))
+                })
+                .collect()
+        };
+        if !monotonic_to_write.is_empty() {
+            let changes: Vec<Change> = monotonic_to_write
                 .iter()
                 .map(|(node, seq)| Change {
                     key: node.to_string(),
@@ -481,10 +467,10 @@ impl RelayDeduplicator {
                     source,
                 })??;
         }
-        let mut high_water = Vec::with_capacity(merged.len());
-        if !merged.is_empty() {
+        let mut high_water = Vec::with_capacity(monotonic_to_write.len());
+        if !monotonic_to_write.is_empty() {
             let mut hwm = self.hwm.lock();
-            for (node, seq) in merged {
+            for (node, seq) in monotonic_to_write {
                 let updated = hwm
                     .entry(node)
                     .and_modify(|current| {
@@ -546,11 +532,18 @@ impl BandwidthPacer {
     }
 
     pub async fn acquire(&mut self, bytes: usize) {
+        let _ = self.acquire_until(bytes, std::future::pending()).await;
+    }
+
+    pub async fn acquire_until<F>(&mut self, bytes: usize, stopped: F) -> bool
+    where
+        F: Future<Output = ()>,
+    {
         let Some(rate) = self.max_bytes_per_sec else {
-            return;
+            return true;
         };
         if rate == 0 || bytes == 0 {
-            return;
+            return true;
         }
         let now = Instant::now();
         let elapsed_ns = now.duration_since(self.last_refill).as_nanos();
@@ -561,14 +554,18 @@ impl BandwidthPacer {
         let needed = bytes as u64;
         if self.tokens >= needed {
             self.tokens -= needed;
-            return;
+            return true;
         }
         let deficit = u128::from(needed - self.tokens);
         self.tokens = 0;
         let wait_ns = deficit.saturating_mul(1_000_000_000) / u128::from(rate);
         let wait = Duration::from_nanos(u64::try_from(wait_ns).unwrap_or(u64::MAX));
-        sleep(wait).await;
+        let completed = tokio::select! {
+            () = sleep(wait) => true,
+            () = stopped => false,
+        };
         self.last_refill = Instant::now();
+        completed
     }
 }
 
@@ -646,7 +643,9 @@ impl RelaySender {
         let hashes = collect_file_hashes(&self.config.shapes, batch.events);
         let client = self.connect(ctx.node_id()).await?;
         if !hashes.is_empty() {
-            let missing = client.file_check(&hashes).await?;
+            let missing = timeout(RELAY_RPC_TIMEOUT, client.file_check(&hashes))
+                .await
+                .map_err(|_| timeout_client_err())??;
             for hash in missing {
                 let reader = ctx
                     .open_file(hash)
@@ -660,34 +659,53 @@ impl RelaySender {
                         message: format!("local file {hash} missing before relay"),
                     })?;
                 let total_size = reader.meta().raw_size;
-                client
-                    .put_file_reader(
+                let upload_timeout = RELAY_RPC_TIMEOUT
+                    .saturating_add(Duration::from_secs((total_size / (1 << 20)).min(600)));
+                timeout(
+                    upload_timeout,
+                    client.put_file_reader(
                         hash,
                         MediaHint::Auto,
                         total_size,
                         reader,
                         Some(&mut self.pacer),
-                    )
-                    .await?;
+                    ),
+                )
+                .await
+                .map_err(|_| timeout_client_err())??;
             }
         }
         let lane = match batch.mode {
             DeliveryMode::Live => IngressLane::Live,
             DeliveryMode::Replay => IngressLane::Backfill,
         };
-        let approx_bytes: usize = batch
-            .events
-            .iter()
-            .map(|stored| stored.event.payload.as_ref().len() + 64)
-            .sum();
-        self.pacer.acquire(approx_bytes).await;
-        let stream = self
-            .stream
-            .get_or_insert_with(|| client.open_relay_stream());
-        stream
-            .send_stored(&[ctx.node_id()], lane, batch.events, false)
-            .await?;
-        let _ack = stream.recv_ack().await?;
+        let chunks = split_stored_by_wire_budget(batch.events);
+        for chunk in chunks {
+            let approx_bytes: usize = chunk
+                .iter()
+                .map(|stored| estimate_event_wire_bytes(&stored.event))
+                .sum();
+            if !self.pacer.acquire_until(approx_bytes, ctx.stopped()).await {
+                return Err(ClientError::Transport(
+                    crate::transport::TransportError::Closed,
+                ));
+            }
+            let stream = self
+                .stream
+                .get_or_insert_with(|| client.open_relay_stream());
+            timeout(
+                RELAY_RPC_TIMEOUT,
+                stream.send_stored(&[ctx.node_id()], lane, chunk, false),
+            )
+            .await
+            .map_err(|_| timeout_client_err())??;
+            let ack = timeout(RELAY_RPC_TIMEOUT, stream.recv_ack())
+                .await
+                .map_err(|_| timeout_client_err())??;
+            if ack.accepted.saturating_add(ack.deduplicated) != chunk.len() as u64 {
+                return Err(ClientError::UnexpectedReply);
+            }
+        }
         Ok(())
     }
 }
@@ -711,46 +729,113 @@ impl Subscriber for RelaySender {
         batch: BatchView<'_>,
         ctx: &ModuleContext,
     ) -> Result<HandleOutcome, ModuleFailure> {
-        let attempts = self.config.endpoints.len().max(1);
-        for attempt in 0..attempts {
-            match self.send_once(&batch, ctx).await {
-                Ok(()) => {
-                    if let (Some(spool), Some(last)) =
-                        (&self.config.spool, batch.events.last().map(|e| e.sequence))
-                    {
-                        spool.record_ack(&self.config.name, last);
-                    }
-                    return Ok(HandleOutcome::Ack);
+        if self.config.endpoints.is_empty() {
+            return Err(ModuleFailure::fatal("no relay endpoints configured"));
+        }
+        let attempts_per_round = self.config.endpoints.len().max(1);
+        let mut backoff = RELAY_BACKOFF_MIN;
+        loop {
+            for attempt in 0..attempts_per_round {
+                if ctx.stopped_now() {
+                    return Ok(HandleOutcome::Retry("relay stopped".to_owned()));
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        relay = %self.config.name,
-                        attempt,
-                        %error,
-                        "relay batch failed"
-                    );
-                    self.stream = None;
-                    if let Some(old) = self.client.take() {
-                        old.close();
+                match self.send_once(&batch, ctx).await {
+                    Ok(()) => {
+                        if let (Some(spool), Some(last)) =
+                            (&self.config.spool, batch.events.last().map(|e| e.sequence))
+                        {
+                            spool.record_ack(&self.config.name, last);
+                        }
+                        return Ok(HandleOutcome::Ack);
                     }
-                    if self.config.endpoints.len() > 1 {
-                        self.active_index = (self.active_index + 1) % self.config.endpoints.len();
-                    }
-                    if attempt + 1 == attempts {
-                        return Ok(HandleOutcome::Retry(error.to_string()));
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            ClientError::Remote {
+                                code: 403 | 422,
+                                ..
+                            }
+                        ) {
+                            return Ok(HandleOutcome::Retry(error.to_string()));
+                        }
+                        tracing::warn!(
+                            relay = %self.config.name,
+                            attempt,
+                            %error,
+                            "relay batch failed"
+                        );
+                        self.stream = None;
+                        if let Some(old) = self.client.take() {
+                            old.close();
+                        }
+                        if self.config.endpoints.len() > 1 {
+                            self.active_index =
+                                (self.active_index + 1) % self.config.endpoints.len();
+                        }
                     }
                 }
             }
+            tokio::select! {
+                () = sleep(backoff) => {}
+                () = ctx.stopped() => return Ok(HandleOutcome::Retry("relay stopped".to_owned())),
+            }
+            backoff = backoff.saturating_mul(2).min(RELAY_BACKOFF_MAX);
         }
-        Ok(HandleOutcome::Retry("relay failed".to_owned()))
     }
 }
 
-fn collect_origin_nodes(events: &[Event]) -> Result<OriginNodes, RelayError> {
+const fn max_opt_seq(a: Option<Sequence>, b: Option<Sequence>) -> Option<Sequence> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if x.get() >= y.get() {
+                Some(x)
+            } else {
+                Some(y)
+            }
+        }
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn timeout_client_err() -> ClientError {
+    ClientError::Transport(crate::transport::TransportError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "relay rpc timed out",
+    )))
+}
+
+fn split_stored_by_wire_budget(events: &[StoredEvent]) -> Vec<&[StoredEvent]> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 64usize;
+    for (idx, stored) in events.iter().enumerate() {
+        let est = estimate_event_wire_bytes(&stored.event);
+        if idx > start && acc.saturating_add(est) > MAX_BATCH_WIRE_BUDGET {
+            chunks.push(&events[start..idx]);
+            start = idx;
+            acc = 64;
+        }
+        acc = acc.saturating_add(est);
+    }
+    if start < events.len() {
+        chunks.push(&events[start..]);
+    }
+    chunks
+}
+
+fn collect_origin_nodes(events: &[Event], local: NodeId) -> Result<OriginNodes, RelayError> {
     let first = events[0].origin.ok_or(RelayError::MissingOrigin)?.node;
+    if first == local {
+        return Err(RelayError::LoopDetected(local));
+    }
     let mut multi: Option<(Vec<NodeId>, HashSet<NodeId>)> = None;
     for event in &events[1..] {
         let node = event.origin.ok_or(RelayError::MissingOrigin)?.node;
+        if node == local {
+            return Err(RelayError::LoopDetected(local));
+        }
         if node != first {
             let (nodes, seen) = multi.get_or_insert_with(|| {
                 let mut seen = HashSet::new();
@@ -768,7 +853,7 @@ fn collect_origin_nodes(events: &[Event]) -> Result<OriginNodes, RelayError> {
     })
 }
 
-fn collect_file_hashes(shapes: &[Arc<dyn Shape>], events: &[kernel::StoredEvent]) -> Vec<FileHash> {
+fn collect_file_hashes(shapes: &[Arc<dyn Shape>], events: &[StoredEvent]) -> Vec<FileHash> {
     if shapes.is_empty() {
         return Vec::new();
     }
@@ -829,7 +914,7 @@ async fn verify_media_present(client: &KernelClient, events: &[Event]) -> Result
     })
     .await
     .map_err(|source| StorageError::Interrupted {
-        action: "verify relayed files",
+        action: "verify relayed media files",
         source,
     })??;
     if let Some(hash) = missing {

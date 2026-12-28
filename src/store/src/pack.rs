@@ -1,12 +1,14 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kernel::{CodecId, FileHash, FileMeta};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::index::splitmix64;
+use crate::wal::sync_dir;
 
 pub const PACK_MAGIC: &[u8; 8] = b"ENOFIL\0\x02";
 pub const IDX_MAGIC: &[u8; 8] = b"ENOIDX\0\x02";
@@ -14,6 +16,9 @@ pub const CHUNK_MAGIC: &[u8; 8] = b"ENOCHK\0\x02";
 
 pub const FLAG_CHUNKED: u16 = 1 << 0;
 pub const FLAG_CLOSE_COPY: u16 = 1 << 1;
+pub const FLAG_CHUNK_MEMBER: u16 = 1 << 2;
+
+static NEXT_IDX_TMP: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_PACK_TARGET_BYTES: u64 = 1 << 30;
 pub const DEFAULT_LARGE_BLOB_THRESHOLD: usize = 16 << 20;
@@ -35,6 +40,8 @@ pub enum PackError {
     Io(#[from] io::Error),
     #[error("pack file {path} is corrupt: {reason}")]
     Corrupt { path: PathBuf, reason: &'static str },
+    #[error("pack file {path} is already sealed")]
+    AlreadySealed { path: PathBuf },
     #[error("blob size {0} exceeds pack record limit")]
     TooLarge(usize),
 }
@@ -96,6 +103,7 @@ pub struct ShardTableReader {
     file: File,
     entry_count: usize,
     entries_offset: u64,
+    entries_crc: u32,
     bloom: ShardBloom,
 }
 
@@ -189,6 +197,11 @@ impl ActivePackWriter {
         header[8..16].copy_from_slice(&pack_id.0.to_be_bytes());
         file.write_all(&header)?;
         file.sync_all()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            sync_dir(parent)?;
+        }
         Ok(Self {
             pack_id,
             path,
@@ -246,10 +259,12 @@ impl ActivePackWriter {
                 u32::from_be_bytes([rec_hdr[52], rec_hdr[53], rec_hdr[54], rec_hdr[55]]);
             if crc32c::crc32c(&rec_hdr[..52]) != expected_hdr_crc {
                 if is_sealed_footer_at(&file, file_len, pos)? {
-                    return Err(PackError::Corrupt {
-                        path,
-                        reason: "attempted to open sealed pack for append",
-                    });
+                    return Err(PackError::AlreadySealed { path });
+                }
+                if rec_hdr.iter().all(|&b| b == 0) {
+                    file.set_len(pos)?;
+                    file.sync_all()?;
+                    break;
                 }
                 return Err(PackError::Corrupt {
                     path,
@@ -345,12 +360,21 @@ impl ActivePackWriter {
         let hdr_crc = crc32c::crc32c(&rec_hdr[..52]);
         rec_hdr[52..56].copy_from_slice(&hdr_crc.to_be_bytes());
 
-        self.file.write_all(&rec_hdr)?;
-        if !packed_bytes.is_empty() {
-            self.file.write_all(packed_bytes)?;
-        }
-        if self.sync_per_blob {
-            self.file.sync_data()?;
+        let write_res = (|| -> io::Result<()> {
+            self.file.write_all(&rec_hdr)?;
+            if !packed_bytes.is_empty() {
+                self.file.write_all(packed_bytes)?;
+            }
+            if self.sync_per_blob {
+                self.file.sync_data()?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = self.file.set_len(self.cursor);
+            let _ = self.file.seek(SeekFrom::Start(self.cursor));
+            let _ = self.file.sync_all();
+            return Err(PackError::Io(err));
         }
         let data_offset = self.cursor + PACK_RECORD_HEADER_BYTES as u64;
         self.cursor = data_offset + u64::from(packed_size);
@@ -610,6 +634,7 @@ impl ShardTableReader {
             u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
         let bloom_words =
             u32::from_be_bytes([header[12], header[13], header[14], header[15]]) as usize;
+        let entries_crc = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
         let bloom_bytes_len = bloom_words.saturating_mul(8);
         let entries_offset = (IDX_HEADER_BYTES + bloom_bytes_len) as u64;
         let expected_len = entries_offset + (entry_count.saturating_mul(IDX_ENTRY_BYTES)) as u64;
@@ -637,6 +662,7 @@ impl ShardTableReader {
             file,
             entry_count,
             entries_offset,
+            entries_crc,
             bloom,
         })
     }
@@ -707,12 +733,39 @@ impl ShardTableReader {
         if !raw.is_empty() {
             read_exact_at(&self.file, self.entries_offset, &mut raw)?;
         }
+        if crc32c::crc32c(&raw) != self.entries_crc {
+            return Err(PackError::Corrupt {
+                path: self.path.clone(),
+                reason: "shard index entries checksum mismatch",
+            });
+        }
         let mut out = Vec::with_capacity(self.entry_count);
         for chunk in raw.chunks_exact(IDX_ENTRY_BYTES) {
             out.push(decode_idx_entry(chunk));
         }
         Ok(out)
     }
+
+    pub fn verify_crc(&self) -> Result<(), PackError> {
+        let mut raw = vec![0u8; self.entry_count * IDX_ENTRY_BYTES];
+        if !raw.is_empty() {
+            read_exact_at(&self.file, self.entries_offset, &mut raw)?;
+        }
+        if crc32c::crc32c(&raw) != self.entries_crc {
+            return Err(PackError::Corrupt {
+                path: self.path.clone(),
+                reason: "shard index entries checksum mismatch",
+            });
+        }
+        Ok(())
+    }
+}
+
+pub fn hash_file_path_streaming(path: &Path) -> Result<(u64, [u8; 32]), PackError> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let sha = hash_file_streaming(&mut file)?;
+    Ok((size, sha))
 }
 
 pub fn write_shard_table(path: &Path, entries: &mut Vec<BlobLocation>) -> Result<(), PackError> {
@@ -731,11 +784,13 @@ pub fn write_shard_table(path: &Path, entries: &mut Vec<BlobLocation>) -> Result
     }
     let entries_crc = crc32c::crc32c(&entries_raw);
 
-    let tmp_path = path.with_extension("idx.tmp");
-    {
+    let pid = std::process::id();
+    let seq = NEXT_IDX_TMP.fetch_add(1, Ordering::Relaxed);
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("shard");
+    let tmp_path = path.with_file_name(format!(".{stem}.{pid}.{seq}.tmp"));
+    let write_res = (|| -> io::Result<()> {
         let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .open(&tmp_path)?;
         let mut writer = BufWriter::new(file);
@@ -754,8 +809,21 @@ pub fn write_shard_table(path: &Path, entries: &mut Vec<BlobLocation>) -> Result
         writer.flush()?;
         let inner = writer.into_inner().map_err(io::Error::from)?;
         inner.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PackError::Io(err));
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PackError::Io(err));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        sync_dir(parent)?;
+    }
     Ok(())
 }
 

@@ -570,3 +570,98 @@ async fn r2_conditional_lease_fences_split_brain_failover() {
     assert_eq!(latest.epoch, 2);
     assert_eq!(latest.holder, standby);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn already_sealed_active_recovery_chunked_peer_range_and_prefix_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let packs_dir = dir.path().join("files/packs");
+    fs::create_dir_all(&packs_dir).unwrap();
+    let active_path = packs_dir.join("p0000000000000003.pack.active");
+    let mut writer = store::ActivePackWriter::create(&active_path, PackId(3), false).unwrap();
+    let payload = b"crashed right after seal before rename";
+    writer
+        .append(
+            FileHash::of(payload),
+            payload.len() as u64,
+            kernel::CodecId(0),
+            0,
+            payload,
+        )
+        .unwrap();
+    let _ = writer.seal().unwrap();
+
+    let manifest = Arc::new(
+        ManifestDb::open(&dir.path().join("manifest.db"), PartitionSpec::default(), 1).unwrap(),
+    );
+    let files = FileStore::open_with_manifest(
+        FileStoreConfig::new(dir.path()),
+        codecs_full(),
+        Arc::clone(&manifest),
+    )
+    .unwrap();
+    assert_eq!(
+        files
+            .get_bytes(&FileHash::of(payload))
+            .unwrap()
+            .unwrap()
+            .bytes,
+        payload
+    );
+    assert_eq!(manifest.live_packs().unwrap()[0].pack_id, PackId(3));
+    let next_saved = files.put_bytes(b"post-recovery", MediaHint::Raw).unwrap();
+    assert!(next_saved.is_new);
+    let next_sealed = files.seal_active_pack().unwrap().unwrap();
+    assert!(next_sealed.pack_id > PackId(3));
+
+    let peer_dir = tempfile::tempdir().unwrap();
+    let hub_secret = Arc::new(NodeSecret::generate().unwrap());
+    let hub_pub = hub_secret.public_key().unwrap();
+    let peer = start_storage_peer(peer_dir.path(), hub_pub).await;
+    let peer_backend = PeerNodeBackend::new(PeerNodeConfig {
+        name: "vps-chunk".to_owned(),
+        node_id: peer.pub_key.node_id(),
+        addr: peer.addr,
+        server_key: peer.pub_key,
+        secret: Arc::clone(&hub_secret),
+        timeout: Duration::from_secs(10),
+    });
+
+    let big = vec![0x5au8; 9 << 20];
+    let big_sha: [u8; 32] = Sha256::digest(&big).into();
+    let big_key = ObjectKey::try_from("files/packs/p0000000000000009.pack").unwrap();
+    store::ObjectBackend::put(&peer_backend, &big_key, &big, big_sha)
+        .await
+        .unwrap();
+    let ranged = store::ObjectBackend::get_range(&peer_backend, &big_key, 0, 9 << 20)
+        .await
+        .unwrap();
+    assert_eq!(ranged.len(), 9 << 20);
+    assert_eq!(ranged, big);
+
+    let scoped_root = tempfile::tempdir().unwrap();
+    fs::write(scoped_root.path().join("node.key"), b"top-secret").unwrap();
+    let scoped_fs = Arc::new(LocalFsBackend::new(scoped_root.path()).unwrap());
+    let handler = LocalObjectHandler::with_allowed_prefixes(
+        scoped_fs,
+        vec!["blocks/".to_owned(), "files/packs/".to_owned()],
+    );
+    assert!(
+        bus::ObjectHandler::head(&handler, "node.key")
+            .await
+            .is_err()
+    );
+    assert!(
+        bus::ObjectHandler::get_range(&handler, "node.key", 0, 10)
+            .await
+            .is_err()
+    );
+    assert!(
+        bus::ObjectHandler::head(&handler, "blocks/L0/00000001.eblk")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    peer.bus.stop().await;
+    peer.kernel.stop().await.unwrap();
+}

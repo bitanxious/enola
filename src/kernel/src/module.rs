@@ -477,18 +477,57 @@ impl ModuleContext {
         stored.await.map(Some).map_err(|_| EmitError::Closed)
     }
 
+    pub async fn emit_many_unacked(
+        &self,
+        drafts: Vec<Draft>,
+        lane: IngressLane,
+    ) -> Result<(), EmitError> {
+        if !self.capabilities.contains(Capabilities::EMIT) {
+            return Err(EmitError::Denied);
+        }
+        let queue = self.queue_for(lane)?;
+        let now = Timestamp::now();
+        let mut events = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            self.check_draft(&draft)?;
+            events.push(draft.into_event(self.instance.clone(), now));
+        }
+        for event in events {
+            queue
+                .send(Pending::Event {
+                    event,
+                    receipt: None,
+                })
+                .await
+                .map_err(|_| EmitError::Closed)?;
+            self.ingress_wake.notify_one();
+        }
+        Ok(())
+    }
+
     pub async fn settle(&self) -> Result<(), EmitError> {
         if !self.capabilities.contains(Capabilities::EMIT) {
             return Err(EmitError::Denied);
         }
-        let queue = self.queue_for(IngressLane::Live)?;
-        let (barrier, stored) = oneshot::channel();
-        queue
-            .send(Pending::Barrier(barrier))
+        let live_queue = self.queue_for(IngressLane::Live)?;
+        let (live_barrier, live_stored) = oneshot::channel();
+        live_queue
+            .send(Pending::Barrier(live_barrier))
             .await
             .map_err(|_| EmitError::Closed)?;
         self.ingress_wake.notify_one();
-        stored.await.map_err(|_| EmitError::Closed)
+        live_stored.await.map_err(|_| EmitError::Closed)?;
+
+        if let Some(backfill_queue) = &self.backfill_queue {
+            let (bf_barrier, bf_stored) = oneshot::channel();
+            backfill_queue
+                .send(Pending::Barrier(bf_barrier))
+                .await
+                .map_err(|_| EmitError::Closed)?;
+            self.ingress_wake.notify_one();
+            bf_stored.await.map_err(|_| EmitError::Closed)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn take_staged(&self) -> Vec<Change> {

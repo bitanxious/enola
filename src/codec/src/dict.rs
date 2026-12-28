@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kernel::CodecError;
 use parking_lot::{Mutex, RwLock};
@@ -16,6 +17,9 @@ use crate::model::{Decoder, Encoder, build};
 use crate::table::{Table, TableError};
 
 const DEFAULT_CACHE_CAPACITY: usize = 32;
+const MAX_DICT_FILE_BYTES: u64 = 32 << 20;
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -223,7 +227,7 @@ impl DictStore {
         }
         if let Some(dir) = &self.dir {
             let path = dir.join(id.filename());
-            if let Ok(bytes) = fs::read(path)
+            if let Ok(bytes) = read_bounded_regular_file(&path, MAX_DICT_FILE_BYTES)
                 && DictId::of(&bytes) == id
             {
                 return Some(bytes);
@@ -236,15 +240,16 @@ impl DictStore {
         if self.cache.lock().entries.contains_key(&id) {
             return true;
         }
-        self.dir
-            .as_ref()
-            .is_some_and(|dir| dir.join(id.filename()).exists())
+        self.dir.as_ref().is_some_and(|dir| {
+            read_bounded_regular_file(&dir.join(id.filename()), MAX_DICT_FILE_BYTES)
+                .is_ok_and(|bytes| DictId::of(&bytes) == id)
+        })
     }
 
     pub fn load_chat_1(&self) -> Result<Chat, TableError> {
         if let Some(dir) = &self.dir {
             let path = dir.join("chat-1.bin");
-            if let Ok(bytes) = fs::read(path) {
+            if let Ok(bytes) = read_bounded_regular_file(&path, MAX_DICT_FILE_BYTES) {
                 return Chat::with_table(CHAT_1, "chat-1", &bytes);
             }
         }
@@ -264,7 +269,7 @@ impl DictStore {
         }
         if let Some(dir) = &self.dir {
             let path = dir.join(id.filename());
-            if let Ok(bytes) = fs::read(path)
+            if let Ok(bytes) = read_bounded_regular_file(&path, MAX_DICT_FILE_BYTES)
                 && DictId::of(&bytes) == id
                 && let Ok((_, compiled)) = compile_dict(&bytes)
             {
@@ -310,14 +315,72 @@ fn compile_dict(bytes: &[u8]) -> Result<(DictId, CompiledDict), TableError> {
     ))
 }
 
+pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum size",
+        ));
+    }
+    let file = File::open(path)?;
+    let mut out = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(64 << 10));
+    file.take(max_bytes + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum size",
+        ));
+    }
+    Ok(out)
+}
+
+pub(crate) fn write_file_atomic(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(dir_file) = File::open(parent) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
+
 fn write_dict_atomic(dir: &Path, id: DictId, bytes: &[u8]) -> io::Result<PathBuf> {
-    fs::create_dir_all(dir)?;
     let final_path = dir.join(id.filename());
-    if final_path.exists() {
+    if let Ok(existing) = read_bounded_regular_file(&final_path, MAX_DICT_FILE_BYTES)
+        && DictId::of(&existing) == id
+    {
         return Ok(final_path);
     }
-    let tmp_path = dir.join(format!(".{id}.tmp"));
-    fs::write(&tmp_path, bytes)?;
-    fs::rename(&tmp_path, &final_path)?;
+    write_file_atomic(&final_path, bytes)?;
     Ok(final_path)
 }

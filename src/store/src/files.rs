@@ -1,9 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kernel::{
@@ -19,12 +18,14 @@ use crate::manifest::{ManifestDb, PackMeta};
 use crate::object::ObjectKey;
 use crate::pack::{
     ActivePackWriter, BlobLocation, ChunkManifest, ChunkRef, DEFAULT_CHUNK_SIZE,
-    DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, FLAG_CHUNKED, FLAG_CLOSE_COPY,
-    PackError, PackId, SealedPackSummary, ShardTableReader, read_exact_at, read_sealed_pack_footer,
+    DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, FLAG_CHUNK_MEMBER, FLAG_CHUNKED,
+    FLAG_CLOSE_COPY, PackError, PackId, SealedPackSummary, ShardTableReader,
+    hash_file_path_streaming, read_exact_at, read_sealed_pack_footer,
     read_sealed_pack_footer_bytes, write_shard_table,
 };
 use crate::placement::{DistributedStorage, REPLICA_BIT_LOCAL};
 use crate::postings::zstd_compress_tl;
+use crate::wal::sync_dir;
 
 const DEFAULT_SHARD_COMPACT_TRIGGER: usize = 4;
 const ZSTD_CODEC: CodecId = CodecId(1);
@@ -41,20 +42,17 @@ pub struct FileStoreConfig {
     pub sync_per_blob: bool,
 }
 
-#[derive(Default)]
 struct PackLeaseSlot {
-    count: AtomicUsize,
-    retired: AtomicBool,
-    path: Mutex<Option<PathBuf>>,
+    count: usize,
+    retired_path: Option<PathBuf>,
 }
 
 pub struct PackLeaseTable {
-    slots: Mutex<HashMap<PackId, Arc<PackLeaseSlot>>>,
+    slots: Mutex<HashMap<PackId, PackLeaseSlot>>,
 }
 
 pub struct PackLease {
     pack_id: PackId,
-    slot: Arc<PackLeaseSlot>,
     table: Arc<PackLeaseTable>,
 }
 
@@ -122,65 +120,68 @@ impl PackLeaseTable {
     }
 
     pub fn acquire(self: &Arc<Self>, pack_id: PackId) -> PackLease {
-        let slot = {
-            let mut slots = self.slots.lock();
-            let slot = Arc::clone(slots.entry(pack_id).or_default());
-            slot.count.fetch_add(1, Ordering::AcqRel);
-            slot
-        };
+        let mut slots = self.slots.lock();
+        let slot = slots.entry(pack_id).or_insert(PackLeaseSlot {
+            count: 0,
+            retired_path: None,
+        });
+        slot.count = slot.count.saturating_add(1);
         PackLease {
             pack_id,
-            slot,
             table: Arc::clone(self),
         }
     }
 
     pub fn retire(&self, pack_id: PackId, abs_path: PathBuf) -> bool {
-        let slot = {
-            let slots = self.slots.lock();
-            slots.get(&pack_id).cloned()
+        let unlink_now = {
+            let mut slots = self.slots.lock();
+            if let Some(slot) = slots.get_mut(&pack_id) {
+                if slot.count > 0 {
+                    slot.retired_path = Some(abs_path);
+                    None
+                } else {
+                    slots.remove(&pack_id);
+                    Some(abs_path)
+                }
+            } else {
+                Some(abs_path)
+            }
         };
-        let Some(slot) = slot else {
-            let _ = fs::remove_file(abs_path);
-            return true;
-        };
-        *slot.path.lock() = Some(abs_path);
-        slot.retired.store(true, Ordering::Release);
-        if slot.count.load(Ordering::Acquire) == 0 {
-            return self.try_unlink(pack_id, &slot);
+        if let Some(path) = unlink_now {
+            return match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) => err.kind() == io::ErrorKind::NotFound,
+            };
         }
         false
     }
 
-    fn try_unlink(&self, pack_id: PackId, slot: &PackLeaseSlot) -> bool {
-        let path = {
-            let mut guard = slot.path.lock();
-            if slot.count.load(Ordering::Acquire) > 0 {
-                return false;
-            }
-            guard.take()
-        };
-        if let Some(path) = path {
-            let _ = fs::remove_file(path);
+    fn release(&self, pack_id: PackId) {
+        let unlink_path = {
             let mut slots = self.slots.lock();
-            if slots
-                .get(&pack_id)
-                .is_some_and(|cur| cur.count.load(Ordering::Acquire) == 0)
-            {
+            let mut remove_key = false;
+            let mut path = None;
+            if let Some(slot) = slots.get_mut(&pack_id) {
+                slot.count = slot.count.saturating_sub(1);
+                if slot.count == 0 {
+                    path = slot.retired_path.take();
+                    remove_key = true;
+                }
+            }
+            if remove_key {
                 slots.remove(&pack_id);
             }
-            return true;
+            path
+        };
+        if let Some(path) = unlink_path {
+            let _ = fs::remove_file(path);
         }
-        false
     }
 }
 
 impl Drop for PackLease {
     fn drop(&mut self) {
-        let prev = self.slot.count.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 && self.slot.retired.load(Ordering::Acquire) {
-            self.table.try_unlink(self.pack_id, &self.slot);
-        }
+        self.table.release(self.pack_id);
     }
 }
 
@@ -218,6 +219,7 @@ impl FileStore {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn open_internal(
         config: FileStoreConfig,
         codecs: Arc<Codecs>,
@@ -228,37 +230,72 @@ impl FileStore {
         let index_dir = config.data_dir.join("files/index");
         fs::create_dir_all(&packs_dir)?;
         fs::create_dir_all(&index_dir)?;
+        sweep_index_temps(&index_dir);
 
         let mut max_pack_id = 0u64;
         let mut active_candidates: Vec<(u64, PathBuf)> = Vec::new();
+        let mut sealed_on_disk: Vec<(PackId, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&packs_dir)? {
             let entry = entry?;
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+            {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
             if let Some(id) = parse_active_pack_id(name) {
                 max_pack_id = max_pack_id.max(id);
                 active_candidates.push((id, path));
             } else if let Some(id) = parse_sealed_pack_id(name) {
                 max_pack_id = max_pack_id.max(id);
+                sealed_on_disk.push((PackId(id), path));
             }
         }
         active_candidates.sort_by_key(|(id, _)| *id);
 
+        if let Some(m) = &manifest {
+            m.advance_pack_id(max_pack_id.saturating_add(1));
+        }
+
         let mut active_entries = HashMap::new();
         let mut recovered_writer = None;
-        for (idx, (id, path)) in active_candidates.iter().enumerate() {
-            let writer = ActivePackWriter::open_recover(path, PackId(*id), config.sync_per_blob)?;
-            for &loc in writer.entries() {
-                active_entries.insert(loc.hash, loc);
-            }
-            if idx + 1 == active_candidates.len() {
-                recovered_writer = Some(writer);
-            } else {
-                let _ = writer.seal()?;
-                let sealed_path = packs_dir.join(sealed_pack_filename(PackId(*id)));
-                fs::rename(path, sealed_path)?;
+        let mut newly_sealed: Vec<(PackId, PathBuf, Vec<BlobLocation>)> = Vec::new();
+        let total_active = active_candidates.len();
+        for (idx, (id, path)) in active_candidates.into_iter().enumerate() {
+            let pack_id = PackId(id);
+            match ActivePackWriter::open_recover(&path, pack_id, config.sync_per_blob) {
+                Ok(writer) => {
+                    if idx + 1 == total_active {
+                        for &loc in writer.entries() {
+                            active_entries.insert(loc.hash, loc);
+                        }
+                        recovered_writer = Some(writer);
+                    } else if writer.entry_count() == 0 {
+                        drop(writer);
+                        let _ = fs::remove_file(&path);
+                    } else {
+                        let (_, entries) = writer.seal()?;
+                        let sealed_path = packs_dir.join(sealed_pack_filename(pack_id));
+                        fs::rename(&path, &sealed_path)?;
+                        sync_dir(&packs_dir)?;
+                        newly_sealed.push((pack_id, sealed_path.clone(), entries));
+                        sealed_on_disk.push((pack_id, sealed_path));
+                    }
+                }
+                Err(PackError::AlreadySealed { .. }) => {
+                    let sealed_path = packs_dir.join(sealed_pack_filename(pack_id));
+                    fs::rename(&path, &sealed_path)?;
+                    sync_dir(&packs_dir)?;
+                    let (_, entries) = read_sealed_pack_footer(&sealed_path)?;
+                    newly_sealed.push((pack_id, sealed_path.clone(), entries));
+                    sealed_on_disk.push((pack_id, sealed_path));
+                }
+                Err(err) => return Err(err),
             }
         }
 
@@ -270,7 +307,7 @@ impl FileStore {
             .try_into()
             .map_err(|_| io::Error::other("shard array initialization failed"))?;
 
-        Ok(Self {
+        let store = Self {
             inner: Arc::new(FileStoreInner {
                 config,
                 codecs,
@@ -286,7 +323,35 @@ impl FileStore {
                 open_packs: ShardedArcCache::new(true),
                 pack_leases: PackLeaseTable::new(),
             }),
-        })
+        };
+
+        let mut flushed_ids = HashSet::new();
+        for (pack_id, sealed_path, entries) in newly_sealed {
+            store.inner.flush_entries_to_shards(&entries)?;
+            store
+                .inner
+                .reconcile_manifest_pack(pack_id, &sealed_path, entries.len())?;
+            flushed_ids.insert(pack_id);
+        }
+
+        if let Some(m) = &store.inner.manifest {
+            let known = m
+                .known_pack_ids()
+                .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
+            sealed_on_disk.sort_by_key(|(id, _)| *id);
+            for (pack_id, sealed_path) in sealed_on_disk {
+                if flushed_ids.contains(&pack_id) || known.contains(&pack_id) {
+                    continue;
+                }
+                let (_, entries) = read_sealed_pack_footer(&sealed_path)?;
+                store.inner.flush_entries_to_shards(&entries)?;
+                store
+                    .inner
+                    .reconcile_manifest_pack(pack_id, &sealed_path, entries.len())?;
+            }
+        }
+
+        Ok(store)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -351,8 +416,12 @@ impl FileStore {
 
     pub fn retire_pack(&self, pack_id: PackId) -> Result<bool, PackError> {
         if let Some(manifest) = &self.inner.manifest {
-            let epoch = manifest.epoch().unwrap_or(1);
-            let _ = manifest.retire_pack(epoch, pack_id);
+            let epoch = manifest
+                .epoch()
+                .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
+            manifest
+                .retire_pack(epoch, pack_id)
+                .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
         }
         Ok(self.inner.evict_local_pack(pack_id))
     }
@@ -363,6 +432,35 @@ impl FileStore {
 }
 
 impl FileStoreInner {
+    fn reconcile_manifest_pack(
+        &self,
+        pack_id: PackId,
+        sealed_abs: &Path,
+        entry_count: usize,
+    ) -> Result<(), PackError> {
+        let Some(manifest) = &self.manifest else {
+            return Ok(());
+        };
+        let (size_bytes, sha256) = hash_file_path_streaming(sealed_abs)?;
+        let epoch = manifest
+            .epoch()
+            .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
+        let meta = PackMeta {
+            pack_id,
+            rel_path: sealed_pack_rel_path(pack_id),
+            epoch,
+            size_bytes,
+            sha256,
+            entry_count: u32::try_from(entry_count).unwrap_or(u32::MAX),
+            replicas: REPLICA_BIT_LOCAL,
+            created_at_ms: now_epoch_ms(),
+        };
+        manifest
+            .commit_sealed_pack(epoch, &meta)
+            .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
+        Ok(())
+    }
+
     fn lookup_location(&self, hash: &FileHash) -> Result<Option<BlobLocation>, PackError> {
         let cache_hash = hash_file_hash(hash);
         if let Some(hit) = self.hot_cache.get(*hash, cache_hash) {
@@ -375,13 +473,20 @@ impl FileStoreInner {
         let shard_idx = usize::from(hash.as_bytes()[0]);
         self.ensure_shard_loaded(shard_idx)?;
         let shard = self.shards[shard_idx].read();
+        let mut best: Option<BlobLocation> = None;
         for table in &shard.tables {
             if let Some(loc) = table.lookup(hash)? {
-                self.hot_cache.insert(*hash, cache_hash, Arc::new(loc));
-                return Ok(Some(loc));
+                match best {
+                    None => best = Some(loc),
+                    Some(cur) if loc.pack_id > cur.pack_id => best = Some(loc),
+                    Some(_) => {}
+                }
             }
         }
-        Ok(None)
+        if let Some(loc) = best {
+            self.hot_cache.insert(*hash, cache_hash, Arc::new(loc));
+        }
+        Ok(best)
     }
 
     pub fn seal_active_pack(&self) -> Result<Option<SealedPackSummary>, PackError> {
@@ -406,6 +511,9 @@ impl FileStoreInner {
         let sealed_rel = sealed_pack_rel_path(pack_id);
         let sealed_abs = self.config.data_dir.join(&sealed_rel);
         fs::rename(&active_path, &sealed_abs)?;
+        if let Some(parent) = sealed_abs.parent() {
+            sync_dir(parent)?;
+        }
         self.open_packs.remove(pack_id.0, splitmix64(pack_id.0));
 
         self.flush_entries_to_shards(&sorted_entries)?;
@@ -421,23 +529,47 @@ impl FileStoreInner {
             }
         }
 
+        let replicas = self.replicate_sealed_pack(&sealed_rel, &sealed_abs, &summary)?;
+        self.commit_manifest_pack(pack_id, sealed_rel, &summary, replicas)?;
+        Ok(Some(summary))
+    }
+
+    fn replicate_sealed_pack(
+        &self,
+        sealed_rel: &str,
+        sealed_abs: &Path,
+        summary: &SealedPackSummary,
+    ) -> Result<u64, PackError> {
         let mut replicas = REPLICA_BIT_LOCAL;
-        if let Some(bridge) = &self.distributed
-            && let Ok(key) = ObjectKey::try_from(sealed_rel.as_str())
-        {
-            let pack_bytes = fs::read(&sealed_abs)?;
+        if let Some(bridge) = &self.distributed {
+            let key = ObjectKey::try_from(sealed_rel).map_err(|_| PackError::Corrupt {
+                path: sealed_abs.to_path_buf(),
+                reason: "invalid pack object key",
+            })?;
             let storage = Arc::clone(&bridge.storage);
+            let path = sealed_abs.to_path_buf();
+            let size = summary.size_bytes;
             let sha = summary.sha256;
             let report = run_async(&bridge.runtime, async move {
-                storage.put_immutable(&key, &pack_bytes, sha).await
-            });
-            if let Ok(rep) = report {
-                replicas |= rep.replica_mask;
-            }
+                storage.put_file_immutable(&key, &path, size, sha).await
+            })?
+            .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
+            replicas |= report.replica_mask;
         }
+        Ok(replicas)
+    }
 
+    fn commit_manifest_pack(
+        &self,
+        pack_id: PackId,
+        sealed_rel: String,
+        summary: &SealedPackSummary,
+        replicas: u64,
+    ) -> Result<(), PackError> {
         if let Some(manifest) = &self.manifest {
-            let epoch = manifest.epoch().unwrap_or(1);
+            let epoch = manifest
+                .epoch()
+                .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
             let meta = PackMeta {
                 pack_id,
                 rel_path: sealed_rel,
@@ -448,10 +580,11 @@ impl FileStoreInner {
                 replicas,
                 created_at_ms: now_epoch_ms(),
             };
-            let _ = manifest.commit_sealed_pack(epoch, &meta);
+            manifest
+                .commit_sealed_pack(epoch, &meta)
+                .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
         }
-
-        Ok(Some(summary))
+        Ok(())
     }
 
     fn read_pack_entries(
@@ -462,9 +595,10 @@ impl FileStoreInner {
         let _lease = self.pack_leases.acquire(pack_id);
         let rel = sealed_pack_rel_path(pack_id);
         let abs = self.config.data_dir.join(&rel);
-        if abs.exists() {
-            let (_, entries) = read_sealed_pack_footer(&abs)?;
-            return Ok(entries);
+        match read_sealed_pack_footer(&abs) {
+            Ok((_, entries)) => return Ok(entries),
+            Err(PackError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         if let Some(bridge) = &self.distributed
             && let Some(sha) = expected_sha256
@@ -476,7 +610,7 @@ impl FileStoreInner {
             let storage = Arc::clone(&bridge.storage);
             let bytes = run_async(&bridge.runtime, async move {
                 storage.get_all_verified(&key, sha).await
-            })
+            })?
             .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
             let (_, entries) = read_sealed_pack_footer_bytes(&bytes, &abs)?;
             return Ok(entries);
@@ -498,19 +632,35 @@ impl FileStoreInner {
             let mut active = self.active.lock();
             self.alloc_next_pack_id(&mut active)
         };
-        let active_path = self
+        let repl_path = self
             .config
             .data_dir
             .join("files/packs")
-            .join(active_pack_filename(pack_id));
-        let mut writer = ActivePackWriter::create(&active_path, pack_id, false)?;
+            .join(replacement_pack_filename(pack_id));
+        let mut writer = ActivePackWriter::create(&repl_path, pack_id, false)?;
         for (hash, raw_size, codec, flags, packed) in records {
-            writer.append(*hash, *raw_size, *codec, *flags, packed)?;
+            if let Err(err) = writer.append(*hash, *raw_size, *codec, *flags, packed) {
+                drop(writer);
+                let _ = fs::remove_file(&repl_path);
+                return Err(err);
+            }
         }
-        let (summary, sorted_entries) = writer.seal()?;
+        let (summary, sorted_entries) = match writer.seal() {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = fs::remove_file(&repl_path);
+                return Err(err);
+            }
+        };
         let sealed_rel = sealed_pack_rel_path(pack_id);
         let sealed_abs = self.config.data_dir.join(&sealed_rel);
-        fs::rename(&active_path, &sealed_abs)?;
+        if let Err(err) = fs::rename(&repl_path, &sealed_abs) {
+            let _ = fs::remove_file(&repl_path);
+            return Err(PackError::Io(err));
+        }
+        if let Some(parent) = sealed_abs.parent() {
+            sync_dir(parent)?;
+        }
         self.open_packs.remove(pack_id.0, splitmix64(pack_id.0));
 
         self.flush_entries_to_shards(&sorted_entries)?;
@@ -519,36 +669,8 @@ impl FileStoreInner {
                 .insert(entry.hash, hash_file_hash(&entry.hash), Arc::new(entry));
         }
 
-        let mut replicas = REPLICA_BIT_LOCAL;
-        if let Some(bridge) = &self.distributed
-            && let Ok(key) = ObjectKey::try_from(sealed_rel.as_str())
-        {
-            let pack_bytes = fs::read(&sealed_abs)?;
-            let storage = Arc::clone(&bridge.storage);
-            let sha = summary.sha256;
-            let report = run_async(&bridge.runtime, async move {
-                storage.put_immutable(&key, &pack_bytes, sha).await
-            });
-            if let Ok(rep) = report {
-                replicas |= rep.replica_mask;
-            }
-        }
-
-        if let Some(manifest) = &self.manifest {
-            let epoch = manifest.epoch().unwrap_or(1);
-            let meta = PackMeta {
-                pack_id,
-                rel_path: sealed_rel,
-                epoch,
-                size_bytes: summary.size_bytes,
-                sha256: summary.sha256,
-                entry_count: summary.entry_count,
-                replicas,
-                created_at_ms: now_epoch_ms(),
-            };
-            let _ = manifest.commit_sealed_pack(epoch, &meta);
-        }
-
+        let replicas = self.replicate_sealed_pack(&sealed_rel, &sealed_abs, &summary)?;
+        self.commit_manifest_pack(pack_id, sealed_rel, &summary, replicas)?;
         Ok(Some(summary))
     }
 
@@ -629,9 +751,11 @@ impl FileStoreInner {
                     .collect();
                 shard.tables = vec![compact_reader];
                 drop(shard);
+                sync_dir(&dir)?;
                 for old in old_paths {
                     let _ = fs::remove_file(old);
                 }
+                let _ = sync_dir(&dir);
             }
         }
         Ok(())
@@ -672,11 +796,11 @@ impl FileStoreInner {
             };
             let loc = writer.append(hash, raw_size, codec, flags, packed)?;
             should_seal = writer.size_bytes() >= self.config.pack_target_bytes;
+            self.active_entries.write().insert(hash, loc);
+            self.hot_cache
+                .insert(hash, hash_file_hash(&hash), Arc::new(loc));
             loc
         };
-        self.active_entries.write().insert(hash, loc);
-        self.hot_cache
-            .insert(hash, hash_file_hash(&hash), Arc::new(loc));
         if should_seal {
             let _ = self.seal_active_pack()?;
         }
@@ -730,7 +854,7 @@ impl FileStoreInner {
                 storage
                     .get_range_verified(&key, offset, len, Some(crc))
                     .await
-            })
+            })?
             .map_err(|error| PackError::Io(io::Error::other(error.to_string())))?;
             return Ok(bytes);
         }
@@ -769,6 +893,15 @@ impl FileStoreInner {
         if let Ok(file) = File::open(&active_path) {
             let mut buf = vec![0u8; loc.packed_size as usize];
             read_exact_at(&file, loc.data_offset, &mut buf)?;
+            return Ok(Some(buf));
+        }
+
+        if let Ok(file) = File::open(&sealed_path) {
+            let arc = Arc::new(file);
+            self.open_packs
+                .insert(loc.pack_id.0, pack_hash, Arc::clone(&arc));
+            let mut buf = vec![0u8; loc.packed_size as usize];
+            read_exact_at(&arc, loc.data_offset, &mut buf)?;
             return Ok(Some(buf));
         }
         Ok(None)
@@ -843,7 +976,9 @@ impl FileStoreInner {
 
     fn put_small_blob(&self, raw: &[u8], hint: MediaHint) -> Result<SavedFile, PackError> {
         let hash = FileHash::of(raw);
-        if let Some(existing) = self.lookup_location(&hash)? {
+        if let Some(existing) = self.lookup_location(&hash)?
+            && existing.is_exact()
+        {
             return Ok(SavedFile {
                 hash,
                 packed_size: u64::from(existing.packed_size),
@@ -907,7 +1042,9 @@ impl FileStoreInner {
         }
 
         let whole_hash = FileHash::from(<[u8; 32]>::from(whole_hasher.finalize()));
-        if let Some(existing) = self.lookup_location(&whole_hash)? {
+        if let Some(existing) = self.lookup_location(&whole_hash)?
+            && existing.is_exact()
+        {
             return Ok(SavedFile {
                 hash: whole_hash,
                 packed_size: u64::from(existing.packed_size),
@@ -931,7 +1068,9 @@ impl FileStoreInner {
     fn store_chunk(&self, chunk: &[u8], hint: MediaHint) -> Result<(ChunkRef, u64), PackError> {
         let hash = FileHash::of(chunk);
         let raw_len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-        if let Some(existing) = self.lookup_location(&hash)? {
+        if let Some(existing) = self.lookup_location(&hash)?
+            && existing.is_exact()
+        {
             return Ok((ChunkRef { hash, raw_len }, u64::from(existing.packed_size)));
         }
         let chunk_hint = match hint {
@@ -939,7 +1078,8 @@ impl FileStoreInner {
             other => other,
         };
         let (codec, packed) = self.pack_blob_bytes(chunk, chunk_hint);
-        let loc = self.append_record(hash, chunk.len() as u64, codec, 0, &packed)?;
+        let loc =
+            self.append_record(hash, chunk.len() as u64, codec, FLAG_CHUNK_MEMBER, &packed)?;
         Ok((ChunkRef { hash, raw_len }, u64::from(loc.packed_size)))
     }
 }
@@ -1023,10 +1163,11 @@ impl Files for FileStore {
             .inner
             .read_and_decode_blob(&loc)
             .map_err(|err| to_storage_err("read blob", err))?;
-        Ok(Some(FileReader::new(
-            loc.to_file_meta(),
-            Box::new(Cursor::new(decoded)),
-        )))
+        let mut meta = loc.to_file_meta();
+        if !meta.is_exact {
+            meta.raw_size = decoded.len() as u64;
+        }
+        Ok(Some(FileReader::new(meta, Box::new(Cursor::new(decoded)))))
     }
 }
 
@@ -1095,6 +1236,30 @@ impl Seek for ChunkedFileReader {
     }
 }
 
+fn sweep_index_temps(index_dir: &Path) {
+    let Ok(subs) = fs::read_dir(index_dir) else {
+        return;
+    };
+    for sub in subs.flatten() {
+        let sub_path = sub.path();
+        if !sub_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&sub_path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
 fn read_full_chunk(reader: &mut dyn Read, buf: &mut [u8]) -> Result<usize, io::Error> {
     let mut total = 0usize;
     while total < buf.len() {
@@ -1122,6 +1287,10 @@ fn looks_precompressed(bytes: &[u8]) -> bool {
 
 fn active_pack_filename(pack_id: PackId) -> String {
     format!("p{:016x}.pack.active", pack_id.0)
+}
+
+fn replacement_pack_filename(pack_id: PackId) -> String {
+    format!("p{:016x}.pack.repl.tmp", pack_id.0)
 }
 
 fn sealed_pack_filename(pack_id: PackId) -> String {
@@ -1153,15 +1322,24 @@ fn hash_file_hash(hash: &FileHash) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
-fn run_async<F, T>(handle: &tokio::runtime::Handle, fut: F) -> T
+fn run_async<F, T>(handle: &tokio::runtime::Handle, fut: F) -> Result<T, PackError>
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
 {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::task::block_in_place(|| handle.block_on(fut))
-    } else {
-        handle.block_on(fut)
+    if let Ok(current) = tokio::runtime::Handle::try_current() {
+        if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
+        }
+        let h = handle.clone();
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(move || h.block_on(fut))
+                .join()
+                .map_err(|_| PackError::Io(io::Error::other("file store async bridge panicked")))
+        });
     }
+    Ok(handle.block_on(fut))
 }
 
 fn now_epoch_ms() -> i64 {

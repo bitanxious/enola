@@ -432,7 +432,7 @@ impl Coder {
         let chroma = usize::from(block.start.plane > 0);
         let diagonal = (column + row).min(7);
         let known = usize::from(block.columns.known) + 2 * usize::from(block.rows.known);
-        let small = (level.min(4) as usize).wrapping_sub(1);
+        let small = (level.min(4) as usize).saturating_sub(1);
         let slots = [
             SIGN_SLOTS
                 + certainty

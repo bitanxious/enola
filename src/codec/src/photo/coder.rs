@@ -1,11 +1,16 @@
 use std::hint::select_unpredictable;
 
 const TAIL_BYTES: u32 = 8;
+const MAX_OVERREAD_BYTES: usize = 32;
 
 pub(super) trait Coder {
     const DECODES: bool;
 
     fn code(&mut self, probability: u32, bit: bool) -> bool;
+
+    fn exhausted(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct Encoder {
@@ -18,6 +23,7 @@ pub(super) struct Decoder<'a> {
     packed: &'a [u8],
     code: u64,
     range: u64,
+    overread: usize,
 }
 
 impl Encoder {
@@ -65,6 +71,7 @@ impl<'a> Decoder<'a> {
             packed,
             code: 0,
             range: u64::MAX,
+            overread: 0,
         };
         let high = u64::from(decoder.word());
         decoder.code = high << 32 | u64::from(decoder.word());
@@ -77,6 +84,8 @@ impl<'a> Decoder<'a> {
             self.packed = rest;
             return u32::from_be_bytes(*word);
         }
+        let avail = self.packed.len();
+        self.overread = self.overread.saturating_add(4 - avail);
         let mut word = [0; 4];
         for (to, from) in word.iter_mut().zip(self.packed) {
             *to = *from;
@@ -126,5 +135,10 @@ impl Coder for Decoder<'_> {
             self.range <<= 32;
         }
         bit
+    }
+
+    #[inline(always)]
+    fn exhausted(&self) -> bool {
+        self.overread > MAX_OVERREAD_BYTES
     }
 }

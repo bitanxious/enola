@@ -312,3 +312,118 @@ fn manifest_pins_and_tracks_chat2_dictionaries() {
         REPLICA_BIT_LOCAL | REPLICA_BIT_R2
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_offload_requires_real_remote_and_close_copy_reupload_restores_exact() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let r2_dir = tempfile::tempdir().unwrap();
+    let codecs = full_codecs();
+    let manifest = Arc::new(
+        ManifestDb::open(
+            &local_dir.path().join("manifest.db"),
+            PartitionSpec::default(),
+            1,
+        )
+        .unwrap(),
+    );
+
+    let local_obj = Arc::new(LocalFsBackend::new(local_dir.path()).unwrap());
+    let r2_obj = Arc::new(LocalFsBackend::new(r2_dir.path()).unwrap()) as Arc<dyn ObjectBackend>;
+    let storage = Arc::new(DistributedStorage::new(
+        Some(local_obj),
+        Vec::new(),
+        Some(Arc::clone(&r2_obj)),
+        None,
+        PlacementPolicy {
+            vps_replicas: 0,
+            use_r2: true,
+            durability: DurabilityMode::LocalThenAsync,
+            hedge_delay: Duration::from_millis(50),
+            cache_max_bytes: 0,
+        },
+    ));
+    let rt = tokio::runtime::Handle::current();
+
+    let files = FileStore::open_distributed(
+        FileStoreConfig::new(local_dir.path()),
+        Arc::clone(&codecs),
+        Some(Arc::clone(&manifest)),
+        Arc::clone(&storage),
+        rt.clone(),
+    )
+    .unwrap();
+
+    let saved = files
+        .put_stream(&mut std::io::Cursor::new(SAMPLE_JPEG), MediaHint::Photo)
+        .unwrap();
+    let sealed = files.seal_active_pack().unwrap().unwrap();
+    storage.drain_replication().await;
+
+    let pack_rel = sealed_pack_rel_path(sealed.pack_id);
+    let pack_key = store::ObjectKey::try_from(pack_rel.as_str()).unwrap();
+    assert!(r2_obj.delete(&pack_key).await.unwrap());
+    manifest
+        .update_pack_replicas(sealed.pack_id, REPLICA_BIT_LOCAL | REPLICA_BIT_R2)
+        .unwrap();
+    manifest
+        .set_pack_created_at_ms(sealed.pack_id, ONE_DAY_MS)
+        .unwrap();
+
+    let engine = TierEngine::new(None, Some(files.clone()), Arc::clone(&manifest))
+        .with_distributed(Arc::clone(&storage), rt);
+    let offload_policy = TieringPolicy {
+        enabled: true,
+        media_reencode: None,
+        cold_offload: Some(ColdOffloadPolicy {
+            after_days: 30,
+            local_budget_bytes: None,
+            min_segment_level: SegmentLevel::L2,
+            require_remote_verified: true,
+        }),
+    };
+    let err = engine.run(&offload_policy, 100 * ONE_DAY_MS, false);
+    assert!(matches!(
+        err,
+        Err(TieringError::RemoteVerificationFailed { .. })
+    ));
+    assert!(local_dir.path().join(&pack_rel).exists());
+
+    manifest
+        .update_pack_replicas(sealed.pack_id, REPLICA_BIT_LOCAL)
+        .unwrap();
+    let report = engine
+        .run(&offload_policy, 100 * ONE_DAY_MS, false)
+        .unwrap();
+    assert_eq!(report.packs_offloaded, 1);
+    assert!(!local_dir.path().join(&pack_rel).exists());
+    assert!(r2_obj.head(&pack_key).await.unwrap().is_some());
+
+    let reencode_policy = TieringPolicy {
+        enabled: true,
+        media_reencode: Some(MediaReencodePolicy {
+            after_days: 30,
+            target_codec: "still-1".to_owned(),
+            confirm_irreversible: true,
+            min_savings_bytes: 128,
+        }),
+        cold_offload: None,
+    };
+    let re_report = engine
+        .run(&reencode_policy, 100 * ONE_DAY_MS, false)
+        .unwrap();
+    assert_eq!(re_report.blobs_reencoded, 1);
+    let mut reader = files.open(&saved.hash).unwrap().unwrap();
+    assert!(!reader.meta().is_exact);
+    let declared_len = reader.meta().raw_size;
+    let mut restored_png = Vec::new();
+    reader.read_to_end(&mut restored_png).unwrap();
+    assert_eq!(declared_len, restored_png.len() as u64);
+
+    let reuploaded = files
+        .put_stream(&mut std::io::Cursor::new(SAMPLE_JPEG), MediaHint::Photo)
+        .unwrap();
+    assert!(reuploaded.is_new);
+    let exact = files.get_bytes(&saved.hash).unwrap().unwrap();
+    assert!(exact.meta.is_exact);
+    assert_eq!(exact.bytes, SAMPLE_JPEG);
+}

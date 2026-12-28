@@ -131,7 +131,7 @@ impl Codec for Chat2 {
                 decode_tiled(&compiled.decoder, body, raw_size)
                     .ok_or(CodecError::Damaged("phrase body"))?
             }
-            mode => decode_plain(mode, rest)?,
+            mode => decode_plain(mode, rest, raw_size)?,
         };
         if block.len() == raw_size {
             return Ok(block);
@@ -141,11 +141,11 @@ impl Codec for Chat2 {
 }
 
 impl<'a> TiledLanes<'a> {
-    fn start(decoder: &'a Decoder, packed: &'a [u8]) -> Option<(Self, usize)> {
+    fn start(decoder: &'a Decoder, packed: &'a [u8], raw_size: usize) -> Option<(Self, usize)> {
         let (symbols, first) = read_varint(packed)?;
         let (words, second) = read_varint(packed.get(first..)?)?;
         let num_tiles = symbols.div_ceil(TILE_SYMS).max(1);
-        let tile_classes_at = first + second;
+        let tile_classes_at = first.checked_add(second)?;
         let classes_len = num_tiles.checked_mul(CLASS_BYTES)?;
         let at = tile_classes_at.checked_add(classes_len)?;
         let end = at.checked_add(words.checked_mul(2)?)?;
@@ -154,7 +154,14 @@ impl<'a> TiledLanes<'a> {
         for (state, bytes) in states.iter_mut().zip(packed[tail..].as_chunks::<4>().0) {
             *state = u32::from_le_bytes(*bytes);
         }
-        let plausible = end <= tail && symbols <= (packed.len() + 1) * MAX_SYMBOLS_PER_BYTE;
+        let max_from_raw = raw_size.saturating_mul(2).saturating_add(4);
+        let max_from_packed = packed
+            .len()
+            .saturating_add(1)
+            .saturating_mul(MAX_SYMBOLS_PER_BYTE);
+        let plausible = end <= tail
+            && symbols <= max_from_raw.min(max_from_packed)
+            && raw_size <= symbols.saturating_mul(MAX_BYTES_PER_SYMBOL);
         let lanes = Self {
             decoder,
             packed,
@@ -241,7 +248,7 @@ impl<'a> TiledLanes<'a> {
             .all(|&state| state == 1 << 16);
         let low = |lane: usize| self.states[lane] & 0xffff;
         let size = (low(2) | low(3) << 16) as usize;
-        let allowed = size <= MAX_BLOCK_BYTES && size <= count * MAX_BYTES_PER_SYMBOL;
+        let allowed = size <= MAX_BLOCK_BYTES && size <= count.saturating_mul(MAX_BYTES_PER_SYMBOL);
         (settled && unused && allowed).then(|| Hidden {
             checksum: low(0) | low(1) << 16,
             size,
@@ -262,7 +269,7 @@ impl BitStream<'_> {
 }
 
 fn decode_tiled(decoder: &Decoder, packed: &[u8], raw_size: usize) -> Option<Vec<u8>> {
-    let (mut lanes, count) = TiledLanes::start(decoder, packed)?;
+    let (mut lanes, count) = TiledLanes::start(decoder, packed, raw_size)?;
     let mut out = vec![0u8; raw_size + SLACK_BYTES];
     let mut to = 0usize;
     let mut bits = BitStream {

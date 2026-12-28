@@ -39,6 +39,8 @@ pub enum IdentityError {
     InvalidKey,
     #[error("failed to access key file")]
     Io(#[from] std::io::Error),
+    #[error("key file has overly permissive mode {0:04o}; expected 0600")]
+    InsecurePermissions(u32),
     #[error("failed to build self-signed node certificate: {0}")]
     Certificate(String),
     #[error("failed to configure tls: {0}")]
@@ -58,6 +60,7 @@ pub enum PeerRole {
     Module,
     RelayEdge,
     StoragePeer,
+    RelayHub,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,10 +101,15 @@ impl NodeSecret {
         Ok(Self(decode_hex_32(text.trim())?))
     }
 
+    pub fn load(path: &Path) -> Result<Self, IdentityError> {
+        check_secret_permissions(path)?;
+        let text = fs::read_to_string(path)?;
+        Self::from_hex(&text)
+    }
+
     pub fn load_or_create(path: &Path) -> Result<Self, IdentityError> {
         if path.exists() {
-            let text = fs::read_to_string(path)?;
-            return Self::from_hex(&text);
+            return Self::load(path);
         }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -203,7 +211,9 @@ impl PeerRole {
     pub const fn default_capabilities(self) -> Capabilities {
         match self {
             Self::Admin => Capabilities::ALL,
-            Self::RelayEdge => Capabilities::RELAY_EMIT.union(Capabilities::WRITE_FILES),
+            Self::RelayEdge | Self::RelayHub => {
+                Capabilities::RELAY_EMIT.union(Capabilities::WRITE_FILES)
+            }
             Self::Module | Self::StoragePeer => Capabilities::NONE,
         }
     }
@@ -214,6 +224,7 @@ impl PeerRole {
             Self::Module => 1,
             Self::RelayEdge => 2,
             Self::StoragePeer => 3,
+            Self::RelayHub => 4,
         }
     }
 
@@ -223,6 +234,7 @@ impl PeerRole {
             1 => Some(Self::Module),
             2 => Some(Self::RelayEdge),
             3 => Some(Self::StoragePeer),
+            4 => Some(Self::RelayHub),
             _ => None,
         }
     }
@@ -432,6 +444,22 @@ fn nibble(byte: u8) -> Result<u8, IdentityError> {
     }
 }
 
+fn check_secret_permissions(path: &Path) -> Result<(), IdentityError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(IdentityError::InsecurePermissions(mode));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
@@ -441,9 +469,9 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok(())
     }
     #[cfg(not(unix))]

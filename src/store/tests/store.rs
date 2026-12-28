@@ -531,3 +531,180 @@ fn leader_follower_concurrent_append_zero_copy_visitors_and_wal_hwms_work() {
         .unwrap();
     assert_eq!(visited_find.len(), 1);
 }
+
+struct BinaryFramedShape;
+
+impl Shape for BinaryFramedShape {
+    fn kind(&self) -> KindVersion {
+        KindVersion::static_new("binpost", 1)
+    }
+
+    fn extract(&self, payload: &[u8], out: &mut Extracted) {
+        if payload.len() > 2 && payload[0] == 0xff && payload[1] == 0xfe {
+            out.text_spans.push(2..payload.len());
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn seq_monotonicity_ingested_window_unicode_binary_shape_and_segment_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = compact_config(dir.path());
+    cfg.block_events = 2;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+
+    let shapes: Vec<Arc<dyn Shape>> =
+        vec![Arc::new(StructuredPostShape), Arc::new(BinaryFramedShape)];
+
+    {
+        let store = Store::open(cfg.clone(), codecs_with_chat(), shapes.clone()).unwrap();
+        let dup_key = DedupKey::of(b"same-tail-event");
+        let mut first = make_event(
+            "alpha",
+            Some("k1"),
+            1_700_000_000_000,
+            1_700_000_000_000,
+            "v1",
+        );
+        first.dedup_key = Some(dup_key);
+        let mut second = make_event(
+            "alpha",
+            Some("k1"),
+            1_700_000_000_000,
+            1_700_000_120_000,
+            "v2",
+        );
+        second.dedup_key = Some(dup_key);
+
+        let mut bin_payload = vec![0xffu8, 0xfe];
+        bin_payload.extend_from_slice("ΧΡΗΣΤΟΣ alpha".as_bytes());
+        let mut bin_event = make_event(
+            "beta",
+            Some("bk1"),
+            1_700_000_005_000,
+            1_700_000_060_000,
+            "",
+        );
+        bin_event.kind = Kind::try_from("binpost").unwrap();
+        bin_event.payload = Payload::from(bin_payload);
+
+        let edit1 = make_event(
+            "gamma",
+            Some("ed"),
+            1_700_000_001_000,
+            1_700_000_001_000,
+            "old",
+        );
+        let filler1 = make_event(
+            "gamma",
+            Some("f1"),
+            1_700_000_002_000,
+            1_700_000_002_000,
+            "pad1",
+        );
+        let filler2 = make_event(
+            "gamma",
+            Some("f2"),
+            1_700_000_003_000,
+            1_700_000_003_000,
+            "pad2",
+        );
+        let edit2 = make_event(
+            "gamma",
+            Some("ed"),
+            1_700_000_004_000,
+            1_700_000_180_000,
+            "new",
+        );
+
+        store.append(&[first, bin_event, edit1, filler1]).unwrap();
+        store.seal_wal().unwrap();
+        store.append(&[filler2, edit2, second]).unwrap();
+        store.compact_all().unwrap();
+    }
+
+    let reopened = Store::open(cfg, codecs_with_chat(), shapes).unwrap();
+    assert_eq!(JournalReader::last(&reopened).unwrap().unwrap().get(), 7);
+    let next_seq = reopened
+        .append(&[make_event(
+            "delta",
+            None,
+            1_700_000_009_000,
+            1_700_000_190_000,
+            "after-restart",
+        )])
+        .unwrap();
+    assert_eq!(next_seq.get(), 8);
+    reopened.seal_wal().unwrap();
+
+    let narrow_ingested = reopened
+        .query(&Query {
+            ingested_since: Some(Timestamp::from_millis(1_700_000_059_000)),
+            ingested_until: Some(Timestamp::from_millis(1_700_000_061_000)),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(narrow_ingested.len(), 1);
+    assert_eq!(
+        narrow_ingested[0].event.key.as_ref().unwrap().as_ref(),
+        "bk1"
+    );
+
+    let greek_binary = reopened
+        .query(&Query {
+            text: Some("χρηστος".to_owned()),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(greek_binary.len(), 1);
+    assert_eq!(greek_binary[0].event.key.as_ref().unwrap().as_ref(), "bk1");
+
+    let mut pos = None;
+    let mut seen_seqs = Vec::new();
+    loop {
+        let batch = reopened
+            .read_after(
+                pos,
+                NonZeroUsize::new(2).unwrap(),
+                ReplayOrder::SegmentOrder,
+            )
+            .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for ev in &batch {
+            seen_seqs.push(ev.sequence.get());
+        }
+        pos = Some(batch.last().unwrap().sequence);
+    }
+    assert_eq!(seen_seqs, vec![1, 2, 3, 4, 5, 6, 8]);
+
+    let live_segs = reopened.manifest().live_segments().unwrap();
+    let gamma_stream = StreamId {
+        source: InstanceName::try_from("collector").unwrap(),
+        stream: Stream::try_from("gamma").unwrap(),
+    };
+    let mut saw_overlay = false;
+    for seg in &live_segs {
+        let reader =
+            SegmentReader::open(&reopened.data_dir().join(&seg.rel_path), codecs_with_chat())
+                .unwrap();
+        if let Some(ov) = reader
+            .overlay_for(&gamma_stream, &Key::try_from("ed").unwrap())
+            .unwrap()
+        {
+            assert_eq!(ov.latest_seq.get(), 6);
+            saw_overlay = true;
+        }
+    }
+    assert!(saw_overlay);
+
+    let latest_gamma = reopened
+        .latest(&gamma_stream, None, NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    assert_eq!(latest_gamma.len(), 2);
+    assert_eq!(latest_gamma[0].sequence.get(), 6);
+    assert_eq!(latest_gamma[1].sequence.get(), 5);
+}

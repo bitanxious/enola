@@ -7,7 +7,7 @@
 #[inline(always)]
 pub fn add_row_pair_i16(sums: &mut [i32], first: &[i16], one: i16, second: &[i16], other: i16) {
     let len = sums.len().min(first.len()).min(second.len());
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         unsafe {
             neon::add_row_pair_i16(&mut sums[..len], &first[..len], one, &second[..len], other);
@@ -41,7 +41,7 @@ pub fn add_live_quad_i16(sums: &mut [i32], rows: [&[i16]; 4], values: [i16; 4]) 
         &rows[2][..len],
         &rows[3][..len],
     ];
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         unsafe { neon::add_live_quad_i16(&mut sums[..len], rows, values) };
         return;
@@ -60,7 +60,7 @@ pub fn add_live_quad_i16(sums: &mut [i32], rows: [&[i16]; 4], values: [i16; 4]) 
 #[inline(always)]
 pub fn add_i32_slices(sums: &mut [i32], steps: &[i32]) {
     let len = sums.len().min(steps.len());
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         unsafe { neon::add_i32_slices(&mut sums[..len], &steps[..len]) };
         return;
@@ -79,7 +79,7 @@ pub fn add_i32_slices(sums: &mut [i32], steps: &[i32]) {
 #[inline(always)]
 pub fn sat_add_i16_slices(sums: &mut [i16], steps: &[i16]) {
     let len = sums.len().min(steps.len());
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         unsafe { neon::sat_add_i16_slices(&mut sums[..len], &steps[..len]) };
         return;
@@ -97,7 +97,7 @@ pub fn sat_add_i16_slices(sums: &mut [i16], steps: &[i16]) {
 
 #[inline(always)]
 pub fn spread_out_64(sums: &mut [i32; 64], weights: &[i16; 64], scale: i32) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         unsafe { neon::spread_out_64(sums, weights, scale) };
         return;
@@ -115,7 +115,7 @@ pub fn spread_out_64(sums: &mut [i32; 64], weights: &[i16; 64], scale: i32) {
 
 #[inline(always)]
 pub fn apply_facts_64(sums: &mut [i32; 64], entries: &[(u16, i16)], rows: &[[i16; 64]]) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         unsafe { neon::apply_facts_64(sums, entries, rows) };
         return;
@@ -193,7 +193,7 @@ mod scalar {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     use core::arch::aarch64::{
         vaddq_s32, vaddw_high_s16, vaddw_s16, vdup_n_s16, vdupq_n_s16, vdupq_n_s32, vget_low_s16,

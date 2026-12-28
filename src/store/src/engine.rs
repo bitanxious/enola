@@ -1,10 +1,12 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use kernel::{
@@ -36,7 +38,7 @@ use crate::segment::{
     write_segment_from_unsorted_ref, write_segment_presorted,
 };
 use crate::state::StateDb;
-use crate::wal::{ActiveWal, WalError};
+use crate::wal::{ActiveWal, WalError, sync_dir};
 
 type SealableWal = (u64, PathBuf, Arc<[StoredEvent]>);
 type BucketWriteTask = (u8, SegmentId, String, PathBuf, Vec<StoredEvent>);
@@ -47,6 +49,11 @@ const DEFAULT_BLOCK_EVENTS: usize = 512;
 const DEFAULT_COMPACTION_TRIGGER: usize = 4;
 const DEFAULT_READER_CACHE: usize = 256;
 const DEFAULT_BLOCK_CACHE: usize = 512;
+const DEFAULT_HYDRATED_CACHE_MAX_BYTES: u64 = 512 << 20;
+const MAX_GROUP_COMMIT_BYTES: usize = 16 << 20;
+const MAX_LEADER_DRAIN_ROUNDS: usize = 32;
+const REMOTE_HYDRATE_TIMEOUT: Duration = Duration::from_secs(30);
+const REPLICA_BIT_LOCAL: u64 = 1;
 const STACK_KEY_SPECS: usize = 32;
 const ROW_VERIFY_BMH_THRESHOLD: usize = 4;
 const PARALLEL_COLD_SEG_THRESHOLD: usize = 16;
@@ -86,6 +93,7 @@ pub struct StoreConfig {
     pub index: IndexConfig,
     pub reader_cache_entries: usize,
     pub block_cache_entries: usize,
+    pub hydrated_cache_max_bytes: u64,
     pub initial_epoch: u64,
 }
 
@@ -111,10 +119,9 @@ struct LiveCatalog {
     parent_planes: Box<[u64]>,
     has_parents_mask: Box<[u64]>,
     ingested_planes: Box<[u64]>,
-    no_ingested_bloom_mask: Box<[u64]>,
-    retired_on_drop: Mutex<Vec<(SegmentId, PathBuf)>>,
-    leases: Arc<LeaseTable>,
-    manifest: Arc<ManifestDb>,
+    no_ingested_fine_mask: Box<[u64]>,
+    no_ingested_coarse_mask: Box<[u64]>,
+    _leases: Box<[SegmentLease]>,
 }
 
 struct CachedBlock {
@@ -129,7 +136,9 @@ struct HealthErrors {
 
 struct GroupCommitWaiter {
     events: Vec<Event>,
+    approx_bytes: usize,
     result: Option<Result<Sequence, StorageError>>,
+    handoff: bool,
     done: bool,
 }
 
@@ -137,6 +146,25 @@ struct GroupCommitWaiter {
 struct GroupCommitQueue {
     leader_active: bool,
     waiters: VecDeque<Arc<(Mutex<GroupCommitWaiter>, Condvar)>>,
+}
+
+struct LeaderGuard<'a> {
+    queue: &'a Mutex<GroupCommitQueue>,
+    active: bool,
+}
+
+struct HydratedCacheState {
+    entries: HashMap<SegmentId, (PathBuf, u64, u64)>,
+    total_bytes: u64,
+    clock: u64,
+    in_flight: HashMap<SegmentId, Arc<Mutex<()>>>,
+}
+
+struct HydratedSegmentCache {
+    dir: PathBuf,
+    max_bytes: u64,
+    state: Mutex<HydratedCacheState>,
+    tmp_seq: AtomicU64,
 }
 
 struct QueryPlan<'a> {
@@ -149,7 +177,16 @@ struct QueryPlan<'a> {
 
 enum IngestedWindowProbes {
     None,
-    Buckets { hashes: [u64; 8], len: usize },
+    FineOrCoarse {
+        fine: [u64; 8],
+        fine_len: usize,
+        coarse: [u64; 8],
+        coarse_len: usize,
+    },
+    CoarseOnly {
+        coarse: [u64; 8],
+        coarse_len: usize,
+    },
 }
 
 struct ScanScratch {
@@ -202,6 +239,10 @@ pub struct Store {
     manifest: Arc<ManifestDb>,
     state: Arc<StateDb>,
     leases: Arc<LeaseTable>,
+    hydrated_cache: HydratedSegmentCache,
+    seal_mu: Mutex<()>,
+    compact_mu: Mutex<()>,
+    catalog_mu: Mutex<()>,
     distributed: RwLock<Option<DistributedStoreBridge>>,
     write: WriteHot,
     read: ReadHot,
@@ -222,35 +263,226 @@ impl StoreConfig {
             index: IndexConfig::default(),
             reader_cache_entries: DEFAULT_READER_CACHE,
             block_cache_entries: DEFAULT_BLOCK_CACHE,
+            hydrated_cache_max_bytes: DEFAULT_HYDRATED_CACHE_MAX_BYTES,
             initial_epoch: 1,
         }
     }
 }
 
-impl Drop for LiveCatalog {
+impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
-        let retired = self.retired_on_drop.get_mut();
-        if retired.is_empty() {
+        if !self.active {
             return;
         }
-        let mut unlinked = Vec::with_capacity(retired.len());
-        for (seg_id, path) in retired.drain(..) {
-            if self.leases.retire(seg_id, path) {
-                unlinked.push(seg_id);
+        let drained: Vec<_> = {
+            let mut gc = self.queue.lock();
+            gc.leader_active = false;
+            gc.waiters.drain(..).collect()
+        };
+        for waiter in drained {
+            let mut guard = waiter.0.lock();
+            guard.handoff = true;
+            guard.done = true;
+            waiter.1.notify_one();
+        }
+    }
+}
+
+impl HydratedSegmentCache {
+    fn open(dir: PathBuf, max_bytes: u64) -> Self {
+        let mut entries = HashMap::new();
+        let mut total_bytes = 0u64;
+        let mut clock = 0u64;
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+                {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if let Some(hex) = name.strip_prefix('s').and_then(|s| s.strip_suffix(".eblk"))
+                    && let Ok(raw_id) = u64::from_str_radix(hex, 16)
+                    && let Ok(meta) = entry.metadata()
+                {
+                    let size = meta.len();
+                    clock = clock.saturating_add(1);
+                    entries.insert(SegmentId(raw_id), (path, size, clock));
+                    total_bytes = total_bytes.saturating_add(size);
+                }
             }
         }
-        if !unlinked.is_empty() {
-            let _ = self.manifest.purge_retired(&unlinked);
+        let cache = Self {
+            dir,
+            max_bytes,
+            state: Mutex::new(HydratedCacheState {
+                entries,
+                total_bytes,
+                clock,
+                in_flight: HashMap::new(),
+            }),
+            tmp_seq: AtomicU64::new(1),
+        };
+        cache.evict_over_budget(None);
+        cache
+    }
+
+    fn get_or_hydrate(
+        &self,
+        meta: &SegmentMeta,
+        storage: &Arc<DistributedStorage>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<PathBuf, StoreError> {
+        {
+            let mut state = self.state.lock();
+            if let Some((path, _, _)) = state.entries.get(&meta.seg_id) {
+                if path.exists() {
+                    let cloned = path.clone();
+                    state.clock = state.clock.saturating_add(1);
+                    let next_clock = state.clock;
+                    if let Some((_, _, slot_clock)) = state.entries.get_mut(&meta.seg_id) {
+                        *slot_clock = next_clock;
+                    }
+                    return Ok(cloned);
+                }
+                if let Some((_, size, _)) = state.entries.remove(&meta.seg_id) {
+                    state.total_bytes = state.total_bytes.saturating_sub(size);
+                }
+            }
+        }
+
+        let seg_lock = {
+            let mut state = self.state.lock();
+            Arc::clone(
+                state
+                    .in_flight
+                    .entry(meta.seg_id)
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let flight_guard = seg_lock.lock();
+
+        let result = (|| -> Result<PathBuf, StoreError> {
+            fs::create_dir_all(&self.dir)?;
+            let hydrated = self.dir.join(format!("s{:016x}.eblk", meta.seg_id.0));
+            if hydrated.exists() {
+                let size = fs::metadata(&hydrated).map(|m| m.len()).unwrap_or(0);
+                self.record_entry(meta.seg_id, hydrated.clone(), size);
+                return Ok(hydrated);
+            }
+            let key = ObjectKey::try_from(meta.rel_path.as_str()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid segment object key")
+            })?;
+            let sha = meta.sha256;
+            let storage = Arc::clone(storage);
+            let bytes = run_store_async(runtime, async move {
+                tokio::time::timeout(REMOTE_HYDRATE_TIMEOUT, storage.get_all_verified(&key, sha))
+                    .await
+            })?
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "segment hydration timed out"))?
+            .map_err(|err| io::Error::other(err.to_string()))?;
+
+            let pid = std::process::id();
+            let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+            let tmp = self
+                .dir
+                .join(format!("s{:016x}.{pid}.{seq}.eblk.tmp", meta.seg_id.0));
+            let write_res = (|| -> io::Result<()> {
+                let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp);
+                return Err(StoreError::Io(err));
+            }
+            if let Err(err) = fs::rename(&tmp, &hydrated) {
+                let _ = fs::remove_file(&tmp);
+                return Err(StoreError::Io(err));
+            }
+            sync_dir(&self.dir)?;
+            self.record_entry(meta.seg_id, hydrated.clone(), bytes.len() as u64);
+            Ok(hydrated)
+        })();
+
+        drop(flight_guard);
+        {
+            let mut state = self.state.lock();
+            if state
+                .in_flight
+                .get(&meta.seg_id)
+                .is_some_and(|lock| Arc::strong_count(lock) == 2)
+            {
+                state.in_flight.remove(&meta.seg_id);
+            }
+        }
+        drop(seg_lock);
+        result
+    }
+
+    fn record_entry(&self, seg_id: SegmentId, path: PathBuf, size: u64) {
+        {
+            let mut state = self.state.lock();
+            state.clock = state.clock.saturating_add(1);
+            let next_clock = state.clock;
+            if let Some((_, old_size, _)) = state.entries.insert(seg_id, (path, size, next_clock)) {
+                state.total_bytes = state.total_bytes.saturating_sub(old_size);
+            }
+            state.total_bytes = state.total_bytes.saturating_add(size);
+        }
+        self.evict_over_budget(Some(seg_id));
+    }
+
+    fn evict_over_budget(&self, keep: Option<SegmentId>) {
+        let mut to_remove = Vec::new();
+        {
+            let mut state = self.state.lock();
+            while state.total_bytes > self.max_bytes {
+                let oldest = state
+                    .entries
+                    .iter()
+                    .filter(|&(&id, _)| Some(id) != keep)
+                    .min_by_key(|&(_, (_, _, g))| *g)
+                    .map(|(&id, _)| id);
+                let Some(evict_id) = oldest else {
+                    break;
+                };
+                if let Some((path, size, _)) = state.entries.remove(&evict_id) {
+                    state.total_bytes = state.total_bytes.saturating_sub(size);
+                    to_remove.push(path);
+                }
+            }
+        }
+        for path in to_remove {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn remove(&self, seg_id: SegmentId) {
+        let path = {
+            let mut state = self.state.lock();
+            state.entries.remove(&seg_id).map(|(path, size, _)| {
+                state.total_bytes = state.total_bytes.saturating_sub(size);
+                path
+            })
+        };
+        if let Some(p) = path {
+            let _ = fs::remove_file(p);
+        } else {
+            let fallback = self.dir.join(format!("s{:016x}.eblk", seg_id.0));
+            let _ = fs::remove_file(fallback);
         }
     }
 }
 
 impl LiveCatalog {
-    fn build(
-        items: Vec<(SegmentMeta, Option<SegmentFilter>)>,
-        leases: Arc<LeaseTable>,
-        manifest: Arc<ManifestDb>,
-    ) -> Self {
+    fn build(items: Vec<(SegmentMeta, Option<SegmentFilter>)>, leases: &Arc<LeaseTable>) -> Self {
         let n = items.len();
         let words = n.div_ceil(64);
         let mut metas = Vec::with_capacity(n);
@@ -259,6 +491,7 @@ impl LiveCatalog {
         let mut earliest_ingested = Vec::with_capacity(n);
         let mut latest_ingested = Vec::with_capacity(n);
         let mut by_bucket_vecs: Vec<Vec<u32>> = vec![Vec::new(); 256];
+        let mut pinned_leases = Vec::with_capacity(n);
 
         let mut fts_planes = vec![0u64; 4096 * words];
         let mut no_fts_mask = vec![0u64; words];
@@ -267,12 +500,16 @@ impl LiveCatalog {
         let mut parent_planes = vec![0u64; 2048 * words];
         let mut has_parents_mask = vec![0u64; words];
         let mut ingested_planes = vec![0u64; 4096 * words];
-        let mut no_ingested_bloom_mask = vec![0u64; words];
+        let mut no_ingested_fine_mask = vec![0u64; words];
+        let mut no_ingested_coarse_mask = vec![0u64; words];
 
         for (idx, (meta, filter_opt)) in items.into_iter().enumerate() {
             let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
             let w = idx / 64;
             let bit_mask = 1u64 << (idx % 64);
+            if meta.replicas & REPLICA_BIT_LOCAL != 0 {
+                pinned_leases.push(leases.acquire(meta.seg_id));
+            }
             earliest_at.push(meta.earliest_at.as_millis());
             latest_at.push(meta.latest_at.as_millis());
             earliest_ingested.push(meta.earliest_ingested_at.as_millis());
@@ -297,7 +534,8 @@ impl LiveCatalog {
                     &mut parent_planes,
                     &mut has_parents_mask,
                     &mut ingested_planes,
-                    &mut no_ingested_bloom_mask,
+                    &mut no_ingested_fine_mask,
+                    &mut no_ingested_coarse_mask,
                 );
             } else {
                 no_fts_mask[w] |= bit_mask;
@@ -306,7 +544,8 @@ impl LiveCatalog {
                 for b in 0..2048 {
                     parent_planes[b * words + w] |= bit_mask;
                 }
-                no_ingested_bloom_mask[w] |= bit_mask;
+                no_ingested_fine_mask[w] |= bit_mask;
+                no_ingested_coarse_mask[w] |= bit_mask;
             }
             metas.push(meta);
         }
@@ -331,10 +570,50 @@ impl LiveCatalog {
             parent_planes: parent_planes.into_boxed_slice(),
             has_parents_mask: has_parents_mask.into_boxed_slice(),
             ingested_planes: ingested_planes.into_boxed_slice(),
-            no_ingested_bloom_mask: no_ingested_bloom_mask.into_boxed_slice(),
-            retired_on_drop: Mutex::new(Vec::new()),
-            leases,
-            manifest,
+            no_ingested_fine_mask: no_ingested_fine_mask.into_boxed_slice(),
+            no_ingested_coarse_mask: no_ingested_coarse_mask.into_boxed_slice(),
+            _leases: pinned_leases.into_boxed_slice(),
+        }
+    }
+
+    fn probe_ingested_word(&self, w: usize, probes: &IngestedWindowProbes) -> u64 {
+        let words = self.words;
+        match probes {
+            IngestedWindowProbes::None => u64::MAX,
+            IngestedWindowProbes::FineOrCoarse {
+                fine,
+                fine_len,
+                coarse,
+                coarse_len,
+            } => {
+                let mut fine_hit = 0u64;
+                for &h in &fine[..*fine_len] {
+                    let [b0, b1, b2] = bloom4096_bits_u64(h);
+                    fine_hit |= self.ingested_planes[b0 * words + w]
+                        & self.ingested_planes[b1 * words + w]
+                        & self.ingested_planes[b2 * words + w];
+                }
+                let mut coarse_hit = 0u64;
+                for &h in &coarse[..*coarse_len] {
+                    let [b0, b1, b2] = bloom4096_bits_u64(h);
+                    coarse_hit |= self.ingested_planes[b0 * words + w]
+                        & self.ingested_planes[b1 * words + w]
+                        & self.ingested_planes[b2 * words + w];
+                }
+                let no_fine = self.no_ingested_fine_mask[w];
+                let no_coarse = self.no_ingested_coarse_mask[w];
+                (no_fine & no_coarse) | (!no_fine & fine_hit) | (!no_coarse & coarse_hit)
+            }
+            IngestedWindowProbes::CoarseOnly { coarse, coarse_len } => {
+                let mut coarse_hit = 0u64;
+                for &h in &coarse[..*coarse_len] {
+                    let [b0, b1, b2] = bloom4096_bits_u64(h);
+                    coarse_hit |= self.ingested_planes[b0 * words + w]
+                        & self.ingested_planes[b1 * words + w]
+                        & self.ingested_planes[b2 * words + w];
+                }
+                self.no_ingested_coarse_mask[w] | coarse_hit
+            }
         }
     }
 
@@ -398,18 +677,9 @@ impl LiveCatalog {
                     continue;
                 }
             }
-            if let IngestedWindowProbes::Buckets { hashes, len } = &plan.ingested_probes {
-                let mut any_hit = 0u64;
-                for &h in &hashes[..*len] {
-                    let [b0, b1, b2] = bloom4096_bits_u64(h);
-                    any_hit |= self.ingested_planes[b0 * words + w]
-                        & self.ingested_planes[b1 * words + w]
-                        & self.ingested_planes[b2 * words + w];
-                }
-                mask &= self.no_ingested_bloom_mask[w] | any_hit;
-                if mask == 0 {
-                    continue;
-                }
+            mask &= self.probe_ingested_word(w, &plan.ingested_probes);
+            if mask == 0 {
+                continue;
             }
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
@@ -484,18 +754,51 @@ impl LiveCatalog {
                 }
             }
         }
-        if let IngestedWindowProbes::Buckets { hashes, len } = &plan.ingested_probes
-            && self.no_ingested_bloom_mask[w] & bit == 0
-        {
-            let matched = hashes[..*len].iter().any(|&h| {
-                let [b0, b1, b2] = bloom4096_bits_u64(h);
-                let ok = self.ingested_planes[b0 * words + w]
-                    & self.ingested_planes[b1 * words + w]
-                    & self.ingested_planes[b2 * words + w];
-                ok & bit != 0
-            });
-            if !matched {
-                return false;
+        match &plan.ingested_probes {
+            IngestedWindowProbes::None => {}
+            IngestedWindowProbes::FineOrCoarse {
+                fine,
+                fine_len,
+                coarse,
+                coarse_len,
+            } => {
+                let has_fine = self.no_ingested_fine_mask[w] & bit == 0;
+                let has_coarse = self.no_ingested_coarse_mask[w] & bit == 0;
+                if has_fine || has_coarse {
+                    let fine_matched = has_fine
+                        && fine[..*fine_len].iter().any(|&h| {
+                            let [b0, b1, b2] = bloom4096_bits_u64(h);
+                            let ok = self.ingested_planes[b0 * words + w]
+                                & self.ingested_planes[b1 * words + w]
+                                & self.ingested_planes[b2 * words + w];
+                            ok & bit != 0
+                        });
+                    let coarse_matched = has_coarse
+                        && coarse[..*coarse_len].iter().any(|&h| {
+                            let [b0, b1, b2] = bloom4096_bits_u64(h);
+                            let ok = self.ingested_planes[b0 * words + w]
+                                & self.ingested_planes[b1 * words + w]
+                                & self.ingested_planes[b2 * words + w];
+                            ok & bit != 0
+                        });
+                    if !fine_matched && !coarse_matched {
+                        return false;
+                    }
+                }
+            }
+            IngestedWindowProbes::CoarseOnly { coarse, coarse_len } => {
+                if self.no_ingested_coarse_mask[w] & bit == 0 {
+                    let matched = coarse[..*coarse_len].iter().any(|&h| {
+                        let [b0, b1, b2] = bloom4096_bits_u64(h);
+                        let ok = self.ingested_planes[b0 * words + w]
+                            & self.ingested_planes[b1 * words + w]
+                            & self.ingested_planes[b2 * words + w];
+                        ok & bit != 0
+                    });
+                    if !matched {
+                        return false;
+                    }
+                }
             }
         }
         true
@@ -555,7 +858,8 @@ fn populate_filter_planes(
     parent_planes: &mut [u64],
     has_parents_mask: &mut [u64],
     ingested_planes: &mut [u64],
-    no_ingested_bloom_mask: &mut [u64],
+    no_ingested_fine_mask: &mut [u64],
+    no_ingested_coarse_mask: &mut [u64],
 ) {
     if filter.has_fts {
         set_planes_from_u64_words(filter.fts_bloom.as_words(), fts_planes, words, w, bit_mask);
@@ -585,8 +889,15 @@ fn populate_filter_planes(
     }
     if let Some(bloom) = &filter.ingested_bloom {
         set_planes_from_u64_words(bloom.as_words(), ingested_planes, words, w, bit_mask);
+        if !filter.has_ingested_fine {
+            no_ingested_fine_mask[w] |= bit_mask;
+        }
+        if !filter.has_ingested_coarse {
+            no_ingested_coarse_mask[w] |= bit_mask;
+        }
     } else {
-        no_ingested_bloom_mask[w] |= bit_mask;
+        no_ingested_fine_mask[w] |= bit_mask;
+        no_ingested_coarse_mask[w] |= bit_mask;
     }
 }
 
@@ -657,7 +968,7 @@ impl CachedBlock {
 
 impl<'a> QueryPlan<'a> {
     fn build(query: &'a Query) -> Self {
-        let raw_text = query.text.as_deref();
+        let raw_text = query.text.as_deref().filter(|s| !s.is_empty());
         let fts_terms =
             raw_text.map_or_else(|| QueryTerms::from_needle(""), QueryTerms::from_needle);
         let ingested_probes =
@@ -684,25 +995,42 @@ fn build_ingested_window_probes(
     }
     let fine_lo = s.as_millis() >> INGESTED_SHIFT_FINE;
     let fine_hi = u.as_millis() >> INGESTED_SHIFT_FINE;
-    if fine_hi >= fine_lo && (fine_hi - fine_lo) < 8 {
-        let mut hashes = [0u64; 8];
-        let len = usize::try_from(fine_hi - fine_lo + 1).unwrap_or(0);
-        for (i, slot) in hashes.iter_mut().take(len).enumerate() {
-            let b = fine_lo + i64::try_from(i).unwrap_or(0);
-            *slot = ingested_fine_hash(Timestamp::from_millis(b << INGESTED_SHIFT_FINE));
-        }
-        return IngestedWindowProbes::Buckets { hashes, len };
-    }
     let coarse_lo = s.as_millis() >> INGESTED_SHIFT_COARSE;
     let coarse_hi = u.as_millis() >> INGESTED_SHIFT_COARSE;
-    if coarse_hi >= coarse_lo && (coarse_hi - coarse_lo) < 8 {
-        let mut hashes = [0u64; 8];
-        let len = usize::try_from(coarse_hi - coarse_lo + 1).unwrap_or(0);
-        for (i, slot) in hashes.iter_mut().take(len).enumerate() {
-            let b = coarse_lo + i64::try_from(i).unwrap_or(0);
+    if fine_hi >= fine_lo && fine_hi.abs_diff(fine_lo) < 8 {
+        let mut fine = [0u64; 8];
+        let fine_len = usize::try_from(fine_hi.abs_diff(fine_lo) + 1).unwrap_or(0);
+        for (i, slot) in fine.iter_mut().take(fine_len).enumerate() {
+            let b = fine_lo.wrapping_add(i64::try_from(i).unwrap_or(0));
+            *slot = ingested_fine_hash(Timestamp::from_millis(b << INGESTED_SHIFT_FINE));
+        }
+        let mut coarse = [0u64; 8];
+        let coarse_span = coarse_hi.abs_diff(coarse_lo);
+        let coarse_len = if coarse_hi >= coarse_lo && coarse_span < 8 {
+            let len = usize::try_from(coarse_span + 1).unwrap_or(0);
+            for (i, slot) in coarse.iter_mut().take(len).enumerate() {
+                let b = coarse_lo.wrapping_add(i64::try_from(i).unwrap_or(0));
+                *slot = ingested_coarse_hash(Timestamp::from_millis(b << INGESTED_SHIFT_COARSE));
+            }
+            len
+        } else {
+            0
+        };
+        return IngestedWindowProbes::FineOrCoarse {
+            fine,
+            fine_len,
+            coarse,
+            coarse_len,
+        };
+    }
+    if coarse_hi >= coarse_lo && coarse_hi.abs_diff(coarse_lo) < 8 {
+        let mut coarse = [0u64; 8];
+        let coarse_len = usize::try_from(coarse_hi.abs_diff(coarse_lo) + 1).unwrap_or(0);
+        for (i, slot) in coarse.iter_mut().take(coarse_len).enumerate() {
+            let b = coarse_lo.wrapping_add(i64::try_from(i).unwrap_or(0));
             *slot = ingested_coarse_hash(Timestamp::from_millis(b << INGESTED_SHIFT_COARSE));
         }
-        return IngestedWindowProbes::Buckets { hashes, len };
+        return IngestedWindowProbes::CoarseOnly { coarse, coarse_len };
     }
     IngestedWindowProbes::None
 }
@@ -754,8 +1082,20 @@ impl Store {
         }
 
         let leases = LeaseTable::new();
+        {
+            let manifest_for_hook = Arc::clone(&manifest);
+            leases.set_unlink_hook(Arc::new(move |seg_id| {
+                let _ = manifest_for_hook.purge_retired(&[seg_id]);
+            }));
+        }
         let live_raw = manifest.live_segments_with_filters()?;
-        let mut last_seq = live_raw.iter().map(|(seg, _)| seg.max_seq).max();
+        let live_rel_paths: HashSet<String> = live_raw
+            .iter()
+            .map(|(meta, _)| meta.rel_path.clone())
+            .collect();
+        sweep_orphan_segment_files(&config.data_dir, &live_rel_paths);
+
+        let mut last_seq = manifest.max_assigned_sequence()?;
         let live_items: Vec<(SegmentMeta, Option<SegmentFilter>)> = live_raw
             .into_iter()
             .map(|(meta, blob)| {
@@ -767,8 +1107,10 @@ impl Store {
                 (meta, filter)
             })
             .collect();
-        let catalog = LiveCatalog::build(live_items, Arc::clone(&leases), Arc::clone(&manifest));
+        let catalog = LiveCatalog::build(live_items, &leases);
 
+        let wal_dir = config.data_dir.join("wal");
+        sweep_orphan_wal_temps(&wal_dir);
         let sealed_wals = manifest.sealed_wals()?;
         let min_wal_id = sealed_wals
             .iter()
@@ -776,15 +1118,20 @@ impl Store {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let (recovered, active_wal) =
-            ActiveWal::open_all(&config.data_dir.join("wal"), min_wal_id)?;
+        let (recovered, active_wal) = ActiveWal::open_unsealed(&wal_dir, min_wal_id, &sealed_wals)?;
 
         let mut buffers = VecDeque::new();
         let mut hot_count = 0usize;
+        let mut removed_sealed = false;
+        let mut all_sealed_removed = true;
         for entry in recovered {
             if sealed_wals.contains(&entry.wal_id) {
                 if entry.wal_id != active_wal.wal_id() {
-                    let _ = fs::remove_file(&entry.path);
+                    match fs::remove_file(&entry.path) {
+                        Ok(()) => removed_sealed = true,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => all_sealed_removed = false,
+                    }
                 }
                 continue;
             }
@@ -801,10 +1148,17 @@ impl Store {
                 });
             }
         }
-        if active_wal.wal_id() > 1 {
+        if removed_sealed {
+            let _ = sync_dir(&wal_dir);
+        }
+        if all_sealed_removed && active_wal.wal_id() > 1 {
             let _ = manifest.prune_sealed_wals(active_wal.wal_id());
         }
 
+        let hydrated_cache = HydratedSegmentCache::open(
+            config.data_dir.join("cache/segments"),
+            config.hydrated_cache_max_bytes,
+        );
         let readers_enabled = config.reader_cache_entries > 0;
         let blocks_enabled = config.block_cache_entries > 0;
         Ok(Self {
@@ -814,6 +1168,10 @@ impl Store {
             manifest,
             state,
             leases,
+            hydrated_cache,
+            seal_mu: Mutex::new(()),
+            compact_mu: Mutex::new(()),
+            catalog_mu: Mutex::new(()),
             distributed: RwLock::new(None),
             write: WriteHot {
                 writer_epoch: AtomicU64::new(epoch),
@@ -860,6 +1218,7 @@ impl Store {
     }
 
     pub fn evict_local_segment(&self, seg_id: SegmentId, rel_path: &str) -> bool {
+        let _ = self.refresh_catalog(&[]);
         self.evict_segment_id_caches(seg_id);
         let abs_path = self.config.data_dir.join(rel_path);
         if !abs_path.exists() {
@@ -913,6 +1272,7 @@ impl Store {
     }
 
     pub fn seal_wal(&self) -> Result<Vec<SegmentId>, StoreError> {
+        let _seal_guard = self.seal_mu.lock();
         let to_seal = self.drain_sealable_wals()?;
         let mut created = Vec::with_capacity(to_seal.len());
         if !to_seal.is_empty() {
@@ -920,6 +1280,10 @@ impl Store {
         }
         for (wal_id, path, events) in to_seal {
             if events.is_empty() {
+                {
+                    let mut hot = self.write.hot.write();
+                    hot.retain(|entry| entry.wal_id != wal_id);
+                }
                 let _ = fs::remove_file(&path);
                 continue;
             }
@@ -932,13 +1296,13 @@ impl Store {
             }
         }
         if !created.is_empty() {
-            self.refresh_catalog(&[])?;
             self.health_errors.lock().last_seal = None;
         }
         Ok(created)
     }
 
     pub fn compact_step(&self) -> Result<bool, StoreError> {
+        let _compact_guard = self.compact_mu.lock();
         let outcome = self.run_compaction_once();
         match &outcome {
             Ok(_) => self.health_errors.lock().last_merge = None,
@@ -954,6 +1318,7 @@ impl Store {
     }
 
     fn refresh_catalog(&self, retired: &[SegmentMeta]) -> Result<(), StoreError> {
+        let _catalog_guard = self.catalog_mu.lock();
         let live_raw = self.manifest.live_segments_with_filters()?;
         let items: Vec<(SegmentMeta, Option<SegmentFilter>)> = live_raw
             .into_iter()
@@ -966,18 +1331,15 @@ impl Store {
                 (meta, filter)
             })
             .collect();
-        let next = Arc::new(LiveCatalog::build(
-            items,
-            Arc::clone(&self.leases),
-            Arc::clone(&self.manifest),
-        ));
+        let next = Arc::new(LiveCatalog::build(items, &self.leases));
         let prev = self.read.catalog.swap(next);
-        if !retired.is_empty() {
-            let mut drop_list = prev.retired_on_drop.lock();
-            for seg in retired {
-                drop_list.push((seg.seg_id, self.config.data_dir.join(&seg.rel_path)));
-            }
+        for seg in retired {
+            let _ = self
+                .leases
+                .retire(seg.seg_id, self.config.data_dir.join(&seg.rel_path));
+            self.hydrated_cache.remove(seg.seg_id);
         }
+        drop(prev);
         Ok(())
     }
 
@@ -1043,6 +1405,7 @@ impl Store {
             let _ = fs::remove_file(&abs_path);
             return Err(StoreError::Manifest(error));
         }
+        self.refresh_catalog(&[])?;
         {
             let mut hot = self.write.hot.write();
             hot.retain(|entry| entry.wal_id != wal_id);
@@ -1057,7 +1420,11 @@ impl Store {
                 .sum();
             self.write.hot_events.store(remaining, Ordering::Release);
         }
-        let _ = fs::remove_file(wal_path);
+        if fs::remove_file(wal_path).is_ok()
+            && let Some(parent) = wal_path.parent()
+        {
+            let _ = sync_dir(parent);
+        }
         Ok(seg_id)
     }
 
@@ -1089,8 +1456,14 @@ impl Store {
                 l2_by_bucket.entry(bucket).or_default().push(seg.clone());
             }
         }
-        for (bucket, group) in l2_by_bucket {
+        for (bucket, mut group) in l2_by_bucket {
             if group.len() >= self.config.l2_bucket_compaction_trigger {
+                for seg in live
+                    .iter()
+                    .filter(|s| s.level == SegmentLevel::L3 && s.bucket == Some(bucket))
+                {
+                    group.push(seg.clone());
+                }
                 self.compact_into_single(&group, SegmentLevel::L3, Some(bucket))?;
                 return Ok(true);
             }
@@ -1139,8 +1512,8 @@ impl Store {
         } else {
             self.manifest.commit_compaction(epoch, &retire_ids, &[])?;
         }
-        self.evict_segment_caches(inputs);
         self.refresh_catalog(inputs)?;
+        self.evict_segment_caches(inputs);
         Ok(())
     }
 
@@ -1178,8 +1551,7 @@ impl Store {
             tasks.push((bucket, seg_id, rel_path, abs_path, bucket_events));
         }
 
-        let per_file_sync = !cfg!(target_vendor = "apple");
-        let opts = self.write_options_for(SegmentLevel::L2, per_file_sync);
+        let opts = self.write_options_for(SegmentLevel::L2, true);
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().min(8))
             .unwrap_or(1)
@@ -1219,8 +1591,11 @@ impl Store {
                     }));
                 }
                 for handle in handles {
-                    if let Ok(part) = handle.join() {
-                        results.extend(part);
+                    match handle.join() {
+                        Ok(part) => results.extend(part),
+                        Err(_) => results.push(Err(StoreError::Io(io::Error::other(
+                            "compaction worker panicked",
+                        )))),
                     }
                 }
             });
@@ -1245,13 +1620,6 @@ impl Store {
             return Err(error);
         }
 
-        #[cfg(target_vendor = "apple")]
-        if let Some((_, _, last_path)) = created.last()
-            && let Ok(file) = File::open(last_path)
-        {
-            file.sync_all()?;
-        }
-
         let retire_ids: Vec<SegmentId> = inputs.iter().map(|seg| seg.seg_id).collect();
         let add_refs: Vec<(&SegmentMeta, &[u8])> = created
             .iter()
@@ -1266,8 +1634,8 @@ impl Store {
             }
             return Err(StoreError::Manifest(error));
         }
-        self.evict_segment_caches(inputs);
         self.refresh_catalog(inputs)?;
+        self.evict_segment_caches(inputs);
         Ok(())
     }
 
@@ -1283,11 +1651,11 @@ impl Store {
             } else {
                 "L3"
             };
-            let dir = self
-                .config
-                .data_dir
-                .join(format!("blocks/{prefix}/b{bucket:02x}"));
-            fs::create_dir_all(dir)?;
+            let level_dir = self.config.data_dir.join(format!("blocks/{prefix}"));
+            let dir = level_dir.join(format!("b{bucket:02x}"));
+            fs::create_dir_all(&dir)?;
+            sync_dir(&dir)?;
+            sync_dir(&level_dir)?;
             flags[usize::from(bucket)].store(true, Ordering::Release);
         }
         Ok(())
@@ -1331,35 +1699,34 @@ impl Store {
         if let Some(cached) = self.read.readers.get(meta.seg_id, hash) {
             return Ok(cached);
         }
+        let _lease = self.leases.acquire(meta.seg_id);
         let abs_path = self.config.data_dir.join(&meta.rel_path);
-        let open_path = if abs_path.exists() {
-            abs_path
-        } else if let Some((storage, runtime)) = self.distributed_storage() {
-            let hydrated_dir = self.config.data_dir.join("cache/segments");
-            fs::create_dir_all(&hydrated_dir)?;
-            let hydrated = hydrated_dir.join(format!("s{:016x}.eblk", meta.seg_id.0));
-            if !hydrated.exists() {
-                let key = ObjectKey::try_from(meta.rel_path.as_str()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "invalid segment object key")
-                })?;
-                let sha = meta.sha256;
-                let bytes = run_store_async(&runtime, async move {
-                    storage.get_all_verified(&key, sha).await
-                })
-                .map_err(|err| io::Error::other(err.to_string()))?;
-                let tmp = hydrated.with_extension("eblk.tmp");
-                fs::write(&tmp, &bytes)?;
-                fs::rename(&tmp, &hydrated)?;
-            }
-            hydrated
-        } else {
-            abs_path
-        };
-        let reader = Arc::new(SegmentReader::open_with_size(
-            &open_path,
+        let reader = match SegmentReader::open_with_size(
+            &abs_path,
             meta.size_bytes,
             Arc::clone(&self.codecs),
-        )?);
+        ) {
+            Ok(reader) => reader,
+            Err(SegmentError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some((storage, runtime)) = self.distributed_storage() {
+                    let hydrated = self
+                        .hydrated_cache
+                        .get_or_hydrate(meta, &storage, &runtime)?;
+                    SegmentReader::open_with_size(
+                        &hydrated,
+                        meta.size_bytes,
+                        Arc::clone(&self.codecs),
+                    )?
+                } else {
+                    return Err(StoreError::Segment(SegmentError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("segment missing: {}", abs_path.display()),
+                    ))));
+                }
+            }
+            Err(err) => return Err(StoreError::Segment(err)),
+        };
+        let reader = Arc::new(reader);
         self.read
             .readers
             .insert(meta.seg_id, hash, Arc::clone(&reader));
@@ -1526,20 +1893,6 @@ impl Store {
         }
     }
 
-    fn min_hot_seq(&self) -> Option<Sequence> {
-        if !self.has_hot() {
-            return None;
-        }
-        let hot = self.write.hot.read();
-        for buf in hot.iter() {
-            let slice = buf.frozen.as_deref().unwrap_or(buf.events.as_slice());
-            if let Some(first) = slice.first() {
-                return Some(first.sequence);
-            }
-        }
-        None
-    }
-
     fn row_matches_full(
         &self,
         stored: &StoredEvent,
@@ -1600,12 +1953,6 @@ impl Store {
         use_bmh: bool,
     ) -> bool {
         let payload = event.payload.as_ref();
-        if wanted_sender.is_none()
-            && let Some(needle) = raw_text
-            && !matches_text_fast(payload, needle, scratch, use_bmh)
-        {
-            return false;
-        }
         scratch.extracted.clear();
         let mut matched_shape = false;
         for shape in &self.shapes {
@@ -1790,13 +2137,15 @@ impl Store {
                     return Ok(SegmentMatchIds::Empty);
                 };
                 let shift = reader.row_bits();
-                doc_list.retain(|&doc_id| {
-                    reader
-                        .block_meta_by_id(doc_id >> shift)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|m| m.stream_idx == wanted_sidx)
-                });
+                let mut filtered = Vec::with_capacity(doc_list.len());
+                for doc_id in doc_list {
+                    if let Some(meta) = reader.block_meta_by_id(doc_id >> shift)?
+                        && meta.stream_idx == wanted_sidx
+                    {
+                        filtered.push(doc_id);
+                    }
+                }
+                doc_list = filtered;
             }
             if doc_list.is_empty() {
                 return Ok(SegmentMatchIds::Empty);
@@ -2041,156 +2390,6 @@ impl Store {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn replay_segment_order(
-        &self,
-        catalog: &LiveCatalog,
-        min_wanted: Sequence,
-        limit: usize,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        let min_hot = self.min_hot_seq();
-        let mut block_tasks: Vec<(SegmentId, Arc<SegmentReader>, BlockMeta)> = Vec::new();
-        let mut estimated = 0usize;
-        for seg in &catalog.metas {
-            if estimated >= limit {
-                break;
-            }
-            if seg.max_seq < min_wanted {
-                continue;
-            }
-            let reader = self
-                .open_segment(seg)
-                .map_err(|error| to_storage_err("open segment", error))?;
-            reader
-                .for_each_all_blocks(|block| -> Result<bool, StoreError> {
-                    if block.max_seq < min_wanted {
-                        return Ok(true);
-                    }
-                    block_tasks.push((seg.seg_id, Arc::clone(&reader), *block));
-                    if block.min_seq >= min_wanted {
-                        estimated = estimated.saturating_add(block.event_count as usize);
-                    }
-                    Ok(estimated < limit)
-                })
-                .map_err(|error| to_storage_err("read segment index", error))?;
-        }
-
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(1);
-        let mut found = Vec::with_capacity(limit.min(131_072));
-        if workers <= 1 || block_tasks.len() < 8 {
-            let mut raw_buf = Vec::new();
-            let mut tmp = Vec::new();
-            for (seg_id, reader, block) in block_tasks {
-                if found.len() >= limit {
-                    break;
-                }
-                let hash = hash_seg_u32(seg_id, block.block_id);
-                if let Some(hit) = self
-                    .read
-                    .blocks
-                    .get_borrowed((seg_id, block.block_id), hash)
-                    && let Some(cached) = hit.get()
-                {
-                    append_block_slice_filtered(cached.rows(), min_wanted, limit, &mut found);
-                    continue;
-                }
-                if block.min_seq >= min_wanted && found.len() + block.event_count as usize <= limit
-                {
-                    reader
-                        .read_block_into(&block, &mut raw_buf, &mut found)
-                        .map_err(|error| to_storage_err("read segment block", error))?;
-                } else {
-                    tmp.clear();
-                    reader
-                        .read_block_into(&block, &mut raw_buf, &mut tmp)
-                        .map_err(|error| to_storage_err("read segment block", error))?;
-                    append_block_slice_filtered(&tmp, min_wanted, limit, &mut found);
-                }
-            }
-        } else {
-            let chunk_size = block_tasks.len().div_ceil(workers);
-            let mut parts: Vec<Result<Vec<StoredEvent>, SegmentError>> =
-                Vec::with_capacity(workers);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for slice in block_tasks.chunks(chunk_size) {
-                    let blocks_cache = &self.read.blocks;
-                    handles.push(
-                        scope.spawn(move || -> Result<Vec<StoredEvent>, SegmentError> {
-                            let mut raw_buf = Vec::new();
-                            let mut part = Vec::with_capacity(slice.len() * 256);
-                            let mut tmp = Vec::new();
-                            for (seg_id, reader, block) in slice {
-                                let hash = hash_seg_u32(*seg_id, block.block_id);
-                                if let Some(hit) =
-                                    blocks_cache.get_borrowed((*seg_id, block.block_id), hash)
-                                    && let Some(cached) = hit.get()
-                                {
-                                    if block.min_seq >= min_wanted {
-                                        part.extend_from_slice(cached.rows());
-                                    } else {
-                                        for stored in cached.rows() {
-                                            if stored.sequence >= min_wanted {
-                                                part.push(stored.clone());
-                                            }
-                                        }
-                                    }
-                                    continue;
-                                }
-                                if block.min_seq >= min_wanted {
-                                    reader.read_block_into(block, &mut raw_buf, &mut part)?;
-                                } else {
-                                    tmp.clear();
-                                    reader.read_block_into(block, &mut raw_buf, &mut tmp)?;
-                                    for stored in tmp.drain(..) {
-                                        if stored.sequence >= min_wanted {
-                                            part.push(stored);
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(part)
-                        }),
-                    );
-                }
-                for handle in handles {
-                    if let Ok(res) = handle.join() {
-                        parts.push(res);
-                    }
-                }
-            });
-            for part_res in parts {
-                let part = part_res.map_err(|error| to_storage_err("read segment block", error))?;
-                let take = (limit - found.len()).min(part.len());
-                found.extend(part.into_iter().take(take));
-                if found.len() >= limit {
-                    break;
-                }
-            }
-        }
-
-        if found.len() < limit
-            && let Some(hot_start) = min_hot
-        {
-            let mut seen_hot: HashSet<Sequence, FastBuildHasher> =
-                HashSet::with_hasher(FastBuildHasher);
-            for stored in &found {
-                if stored.sequence >= hot_start {
-                    seen_hot.insert(stored.sequence);
-                }
-            }
-            self.for_each_hot_event_from(min_wanted, |stored| {
-                if seen_hot.insert(stored.sequence) {
-                    found.push(stored.clone());
-                }
-                found.len() < limit
-            });
-        }
-        Ok(found)
-    }
-
     fn replay_strict(
         &self,
         catalog: &LiveCatalog,
@@ -2294,8 +2493,11 @@ impl Store {
                     );
                 }
                 for handle in handles {
-                    if let Ok(res) = handle.join() {
-                        parts.push(res);
+                    match handle.join() {
+                        Ok(res) => parts.push(res),
+                        Err(_) => parts.push(Err(SegmentError::Io(io::Error::other(
+                            "replay worker panicked",
+                        )))),
                     }
                 }
             });
@@ -2387,11 +2589,6 @@ impl Store {
             .map_err(|error| to_storage_err("append wal batch", error))?;
         let wal_id = wal.wal_id();
         let wal_path = wal.path().to_path_buf();
-        if wal_size >= self.config.wal_rotate_bytes {
-            let _ = wal
-                .rotate()
-                .map_err(|error| to_storage_err("rotate wal file", error))?;
-        }
 
         let added = events.len();
         let stored: Vec<StoredEvent> = events
@@ -2421,21 +2618,60 @@ impl Store {
             self.write.hot_events.fetch_add(added, Ordering::Release);
         }
         self.write.last_seq.store(last.get(), Ordering::Release);
+        if wal_size >= self.config.wal_rotate_bytes
+            && let Err(error) = wal.rotate()
+        {
+            self.health_errors.lock().last_seal = Some(format!("rotate wal file: {error}"));
+        }
         drop(wal);
         Ok(first)
     }
 
     fn append_leader_drain(&self, events: &[Event]) -> Result<Sequence, StorageError> {
+        let mut leader_guard = LeaderGuard {
+            queue: &self.write.group_commit,
+            active: true,
+        };
         let leader_res = self.append_committed_batch(events);
+        let mut rounds = 0usize;
         loop {
             let drained: Vec<Arc<(Mutex<GroupCommitWaiter>, Condvar)>> = {
                 let mut gc = self.write.group_commit.lock();
                 if gc.waiters.is_empty() {
                     gc.leader_active = false;
+                    leader_guard.active = false;
                     return leader_res;
                 }
-                gc.waiters.drain(..).collect()
+                if rounds >= MAX_LEADER_DRAIN_ROUNDS {
+                    gc.leader_active = false;
+                    leader_guard.active = false;
+                    let handoff_waiters: Vec<_> = gc.waiters.drain(..).collect();
+                    drop(gc);
+                    for waiter in handoff_waiters {
+                        let mut guard = waiter.0.lock();
+                        guard.handoff = true;
+                        guard.done = true;
+                        waiter.1.notify_one();
+                    }
+                    return leader_res;
+                }
+                let mut batch = Vec::new();
+                let mut bytes = 0usize;
+                while let Some(front) = gc.waiters.front() {
+                    let entry_bytes = front.0.lock().approx_bytes;
+                    if !batch.is_empty()
+                        && bytes.saturating_add(entry_bytes) > MAX_GROUP_COMMIT_BYTES
+                    {
+                        break;
+                    }
+                    if let Some(item) = gc.waiters.pop_front() {
+                        bytes = bytes.saturating_add(entry_bytes);
+                        batch.push(item);
+                    }
+                }
+                batch
             };
+            rounds += 1;
             let mut combined = Vec::new();
             let mut offsets = Vec::with_capacity(drained.len());
             for waiter in &drained {
@@ -2483,38 +2719,49 @@ impl JournalWriter for Store {
             }
         }
 
-        let waiter = {
-            let mut gc = self.write.group_commit.lock();
-            if gc.leader_active {
-                let entry = Arc::new((
-                    Mutex::new(GroupCommitWaiter {
-                        events: events.to_vec(),
-                        result: None,
-                        done: false,
-                    }),
-                    Condvar::new(),
-                ));
-                gc.waiters.push_back(Arc::clone(&entry));
-                Some(entry)
-            } else {
-                gc.leader_active = true;
-                None
-            }
-        };
+        let approx_bytes: usize = events
+            .iter()
+            .map(|e| e.payload.as_ref().len().saturating_add(128))
+            .sum();
+        loop {
+            let waiter = {
+                let mut gc = self.write.group_commit.lock();
+                if gc.leader_active {
+                    let entry = Arc::new((
+                        Mutex::new(GroupCommitWaiter {
+                            events: events.to_vec(),
+                            approx_bytes,
+                            result: None,
+                            handoff: false,
+                            done: false,
+                        }),
+                        Condvar::new(),
+                    ));
+                    gc.waiters.push_back(Arc::clone(&entry));
+                    Some(entry)
+                } else {
+                    gc.leader_active = true;
+                    None
+                }
+            };
 
-        if let Some(entry) = waiter {
-            let mut guard = entry.0.lock();
-            while !guard.done {
-                entry.1.wait(&mut guard);
+            if let Some(entry) = waiter {
+                let mut guard = entry.0.lock();
+                while !guard.done {
+                    entry.1.wait(&mut guard);
+                }
+                if guard.handoff {
+                    continue;
+                }
+                return guard.result.take().unwrap_or_else(|| {
+                    Err(StorageError::Failed {
+                        action: "group commit wal",
+                        source: Box::new(io::Error::other("missing group commit result")),
+                    })
+                });
             }
-            return guard.result.take().unwrap_or_else(|| {
-                Err(StorageError::Failed {
-                    action: "group commit wal",
-                    source: Box::new(io::Error::other("missing group commit result")),
-                })
-            });
+            return self.append_leader_drain(events);
         }
-        self.append_leader_drain(events)
     }
 
     fn last(&self) -> Result<Option<Sequence>, StorageError> {
@@ -2536,9 +2783,8 @@ impl JournalReader for Store {
         let min_wanted = position.map_or(Sequence::FIRST, |seq| seq.plus(1));
         let catalog = self.read.catalog.load();
         match order {
-            ReplayOrder::StrictSequence => self.replay_strict(&catalog, min_wanted, limit.get()),
-            ReplayOrder::SegmentOrder => {
-                self.replay_segment_order(&catalog, min_wanted, limit.get())
+            ReplayOrder::StrictSequence | ReplayOrder::SegmentOrder => {
+                self.replay_strict(&catalog, min_wanted, limit.get())
             }
         }
     }
@@ -2549,16 +2795,17 @@ impl JournalReader for Store {
         before: Option<Cursor>,
         limit: NonZeroUsize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
+        let cap = limit.get();
         let bucket = usize::from(stream_bucket(stream));
         let catalog = self.read.catalog.load();
         let bucket_segs = &catalog.by_bucket[bucket];
         if !self.has_hot() && bucket_segs.len() == 1 {
-            let mut found = Vec::with_capacity(limit.get());
+            let mut found = Vec::with_capacity(cap);
             self.visit_latest_single_segment(
                 &catalog.metas[bucket_segs[0] as usize],
                 stream,
                 before,
-                limit.get(),
+                cap,
                 |stored| {
                     found.push(stored.clone());
                     true
@@ -2567,42 +2814,67 @@ impl JournalReader for Store {
             return Ok(found);
         }
 
-        let mut found = Vec::with_capacity(limit.get());
+        let mut top: BTreeMap<Cursor, StoredEvent> = BTreeMap::new();
         self.for_each_hot_event(|stored| {
             if stream.holds(&stored.event)
                 && before.is_none_or(|cursor| Cursor::of(stored) < cursor)
             {
-                found.push(stored.clone());
+                push_top_latest(&mut top, stored, cap);
             }
             true
         });
-        for &idx in bucket_segs {
-            let seg = &catalog.metas[idx as usize];
+
+        let mut seg_order: Vec<usize> = bucket_segs.iter().map(|&idx| idx as usize).collect();
+        seg_order.sort_unstable_by_key(|&idx| Reverse(catalog.latest_at[idx]));
+
+        for idx in seg_order {
+            let seg = &catalog.metas[idx];
             if before.is_some_and(|cursor| seg.earliest_at > cursor.at) {
+                continue;
+            }
+            if top.len() >= cap
+                && top
+                    .first_key_value()
+                    .is_some_and(|(min_c, _)| seg.latest_at < min_c.at)
+            {
                 continue;
             }
             let reader = self
                 .open_segment(seg)
                 .map_err(|error| to_storage_err("open segment", error))?;
             reader
-                .for_each_stream_block(stream, |block| -> Result<bool, StoreError> {
+                .for_each_stream_block_rev(stream, |block| -> Result<bool, StoreError> {
                     if before.is_some_and(|cursor| block.earliest_at > cursor.at) {
                         return Ok(true);
                     }
+                    if top.len() >= cap
+                        && top
+                            .first_key_value()
+                            .is_some_and(|(min_c, _)| block.latest_at < min_c.at)
+                    {
+                        return Ok(false);
+                    }
                     let cached = self.read_block_cached(seg.seg_id, &reader, block)?;
-                    for stored in cached.rows() {
-                        if before.is_none_or(|cursor| Cursor::of(stored) < cursor) {
-                            found.push(stored.clone());
+                    let rows = cached.rows();
+                    let end = before.map_or(rows.len(), |cursor| {
+                        rows.partition_point(|stored| Cursor::of(stored) < cursor)
+                    });
+                    for stored in rows[..end].iter().rev() {
+                        let cursor = Cursor::of(stored);
+                        if top.len() >= cap
+                            && top
+                                .first_key_value()
+                                .is_some_and(|(&oldest, _)| cursor <= oldest)
+                        {
+                            break;
                         }
+                        push_top_latest(&mut top, stored, cap);
                     }
                     Ok(true)
                 })
                 .map_err(|error| to_storage_err("read stream blocks", error))?;
         }
-        found.sort_by_key(|entry| std::cmp::Reverse(Cursor::of(entry)));
-        found.dedup_by_key(|entry| entry.sequence);
-        found.truncate(limit.get());
-        Ok(found)
+        Ok(top.into_values().rev().collect())
     }
 
     fn visit_latest(
@@ -2886,10 +3158,10 @@ impl JournalReader for Store {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().min(8))
             .unwrap_or(1);
-        if workers > 1
+        let run_parallel = workers > 1
             && hits.len() >= PARALLEL_COLD_SEG_THRESHOLD
-            && cold_misses >= PARALLEL_COLD_MISS_THRESHOLD
-        {
+            && cold_misses >= PARALLEL_COLD_MISS_THRESHOLD;
+        if run_parallel {
             let chunk_size = hits.len().div_ceil(workers);
             let mut parts: Vec<Result<Vec<StoredEvent>, StoreError>> = Vec::with_capacity(workers);
             std::thread::scope(|scope| {
@@ -2919,8 +3191,11 @@ impl JournalReader for Store {
                     );
                 }
                 for handle in handles {
-                    if let Ok(part) = handle.join() {
-                        parts.push(part);
+                    match handle.join() {
+                        Ok(part) => parts.push(part),
+                        Err(_) => parts.push(Err(StoreError::Io(io::Error::other(
+                            "query worker panicked",
+                        )))),
                     }
                 }
             });
@@ -2944,20 +3219,9 @@ impl JournalReader for Store {
                 )
                 .map_err(|error| to_storage_err("query segment", error))?;
             }
-            if out.len() < limit {
-                self.for_each_hot_event(|stored| {
-                    if self.row_matches_full(stored, query, &plan, &mut scratch, false) {
-                        out.push(stored.clone());
-                    }
-                    out.len() < limit
-                });
-            }
         }
 
-        if hits.len() >= PARALLEL_COLD_SEG_THRESHOLD
-            && cold_misses >= PARALLEL_COLD_MISS_THRESHOLD
-            && out.len() < limit
-        {
+        if out.len() < limit {
             let mut scratch = ScanScratch::new();
             self.for_each_hot_event(|stored| {
                 if self.row_matches_full(stored, query, &plan, &mut scratch, false) {
@@ -3150,19 +3414,75 @@ fn text_matches_extracted(
     found
 }
 
-fn append_block_slice_filtered(
-    rows: &[StoredEvent],
-    min_wanted: Sequence,
-    limit: usize,
-    out: &mut Vec<StoredEvent>,
-) {
-    for stored in rows {
-        if stored.sequence >= min_wanted {
-            out.push(stored.clone());
-            if out.len() >= limit {
-                break;
+fn push_top_latest(top: &mut BTreeMap<Cursor, StoredEvent>, stored: &StoredEvent, cap: usize) {
+    let cursor = Cursor::of(stored);
+    if top.contains_key(&cursor) {
+        return;
+    }
+    if top.len() < cap {
+        top.insert(cursor, stored.clone());
+    } else if let Some((&oldest, _)) = top.first_key_value()
+        && cursor > oldest
+    {
+        top.pop_first();
+        top.insert(cursor, stored.clone());
+    }
+}
+
+fn sweep_orphan_wal_temps(wal_dir: &Path) {
+    let Ok(entries) = fs::read_dir(wal_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn sweep_orphan_segment_files(data_dir: &Path, live_rel_paths: &HashSet<String>) {
+    fn walk(root: &Path, dir: &Path, live_rel_paths: &HashSet<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(root, &path, live_rel_paths);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+            {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("eblk"))
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !live_rel_paths.contains(&rel_str) {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
+    }
+    let blocks_dir = data_dir.join("blocks");
+    if blocks_dir.exists() {
+        walk(data_dir, &blocks_dir, live_rel_paths);
     }
 }
 
@@ -3323,15 +3643,24 @@ fn segment_rel_path(level: SegmentLevel, bucket: Option<u8>, seg_id: SegmentId) 
     }
 }
 
-fn run_store_async<F, T>(handle: &tokio::runtime::Handle, fut: F) -> T
+fn run_store_async<F, T>(handle: &tokio::runtime::Handle, fut: F) -> io::Result<T>
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
 {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::task::block_in_place(|| handle.block_on(fut))
-    } else {
-        handle.block_on(fut)
+    if let Ok(current) = tokio::runtime::Handle::try_current() {
+        if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
+        }
+        let h = handle.clone();
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(move || h.block_on(fut))
+                .join()
+                .map_err(|_| io::Error::other("store async bridge panicked"))
+        });
     }
+    Ok(handle.block_on(fut))
 }
 
 fn to_storage_err<E: std::error::Error + Send + Sync + 'static>(

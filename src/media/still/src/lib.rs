@@ -239,11 +239,15 @@ impl Encoder {
                 return Ok(stream);
             };
             if packet.kind == aom::AOM_CODEC_CX_FRAME_PKT {
-                let bytes = unsafe {
-                    let data = packet.data.frame;
-                    std::slice::from_raw_parts(data.buf.cast::<u8>(), data.sz)
-                };
-                stream.extend_from_slice(bytes);
+                let data = unsafe { packet.data.frame };
+                if data.sz > 0 {
+                    if data.buf.is_null() {
+                        return Err(EncodeError::Empty);
+                    }
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(data.buf.cast::<u8>(), data.sz) };
+                    stream.extend_from_slice(bytes);
+                }
             }
         }
     }

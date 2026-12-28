@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;
@@ -43,12 +44,19 @@ pub struct ActiveWal {
     path: PathBuf,
     file: File,
     size: u64,
-    dirty_since_sync: bool,
     scratch: Vec<u8>,
 }
 
 impl ActiveWal {
     pub fn open_all(dir: &Path, min_wal_id: u64) -> Result<(Vec<WalEntry>, Self), WalError> {
+        Self::open_unsealed(dir, min_wal_id, &HashSet::new())
+    }
+
+    pub fn open_unsealed(
+        dir: &Path,
+        min_wal_id: u64,
+        skip_wal_ids: &HashSet<u64>,
+    ) -> Result<(Vec<WalEntry>, Self), WalError> {
         fs::create_dir_all(dir)?;
         let mut files = list_wal_files(dir)?;
         files.sort_by_key(|(id, _)| *id);
@@ -58,6 +66,14 @@ impl ActiveWal {
         let mut reusable_last: Option<(u64, PathBuf, File, u64)> = None;
         for (idx, (wal_id, path)) in files.iter().enumerate() {
             let is_last = idx + 1 == total;
+            if skip_wal_ids.contains(wal_id) {
+                recovered.push(WalEntry {
+                    wal_id: *wal_id,
+                    path: path.clone(),
+                    events: Vec::new(),
+                });
+                continue;
+            }
             let (events, file, offset) = read_wal_file_inner(path, is_last)?;
             recovered.push(WalEntry {
                 wal_id: *wal_id,
@@ -77,7 +93,6 @@ impl ActiveWal {
                 path,
                 file,
                 size,
-                dirty_since_sync: false,
                 scratch: Vec::with_capacity(64 << 10),
             }
         } else {
@@ -110,9 +125,16 @@ impl ActiveWal {
         let crc = crc32c::crc32c(body);
         self.scratch[0..4].copy_from_slice(&len.to_be_bytes());
         self.scratch[4..8].copy_from_slice(&crc.to_be_bytes());
-        self.file.write_all(&self.scratch)?;
-        self.file.sync_data()?;
-        self.dirty_since_sync = false;
+        if let Err(err) = self
+            .file
+            .write_all(&self.scratch)
+            .and_then(|()| self.file.sync_data())
+        {
+            let _ = self.file.set_len(self.size);
+            let _ = self.file.seek(SeekFrom::Start(self.size));
+            let _ = self.file.sync_all();
+            return Err(WalError::Io(err));
+        }
         self.size = self.size.saturating_add(self.scratch.len() as u64);
         if self.scratch.capacity() > SCRATCH_RETENTION_CAP {
             self.scratch.clear();
@@ -122,10 +144,7 @@ impl ActiveWal {
     }
 
     pub fn rotate(&mut self) -> Result<(u64, PathBuf), WalError> {
-        if self.dirty_since_sync {
-            self.file.sync_all()?;
-            self.dirty_since_sync = false;
-        }
+        self.file.sync_all()?;
         let old_id = self.wal_id;
         let old_path = self.path.clone();
         let next = Self::create_new(&self.dir, old_id.saturating_add(1))?;
@@ -135,24 +154,49 @@ impl ActiveWal {
 
     fn create_new(dir: &Path, wal_id: u64) -> Result<Self, WalError> {
         let path = wal_path(dir, wal_id);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        file.write_all(WAL_MAGIC)?;
-        file.sync_all()?;
+        let tmp_path = dir.join(format!(".{wal_id:020}.elog.tmp"));
+        let create_res = (|| -> io::Result<()> {
+            let mut tmp = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)?;
+            tmp.write_all(WAL_MAGIC)?;
+            tmp.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = create_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(WalError::Io(err));
+        }
+        if let Err(err) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(WalError::Io(err));
+        }
+        sync_dir(dir)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        file.seek(SeekFrom::Start(WAL_MAGIC.len() as u64))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             wal_id,
             path,
             file,
             size: WAL_MAGIC.len() as u64,
-            dirty_since_sync: false,
             scratch: Vec::with_capacity(64 << 10),
         })
     }
+}
+
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 pub fn wal_path(dir: &Path, wal_id: u64) -> PathBuf {
@@ -186,6 +230,12 @@ fn read_wal_file_inner(
         .open(path)?;
     let total_len = file.metadata()?.len();
     if total_len < WAL_MAGIC.len() as u64 {
+        if allow_tail_truncate && total_len == 0 {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(WAL_MAGIC)?;
+            file.sync_all()?;
+            return Ok((Vec::new(), file, WAL_MAGIC.len() as u64));
+        }
         return Err(WalError::Corrupt {
             path: path.to_path_buf(),
             reason: "missing wal magic header",
@@ -219,6 +269,18 @@ fn read_wal_file_inner(
         file.read_exact(&mut header)?;
         let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let expected_crc = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        if allow_tail_truncate && len == 0 && expected_crc == 0 {
+            let mut rest = Vec::new();
+            file.read_to_end(&mut rest)?;
+            if rest.iter().all(|&b| b == 0) {
+                truncate_tail(&mut file, offset)?;
+                break;
+            }
+            return Err(WalError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "malformed batch payload",
+            });
+        }
         if len > MAX_FRAME_BYTES {
             return Err(WalError::Corrupt {
                 path: path.to_path_buf(),

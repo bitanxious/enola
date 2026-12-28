@@ -28,9 +28,10 @@ pub use object::{
 };
 pub use pack::{
     ActivePackWriter, BlobLocation, CHUNK_MAGIC, ChunkManifest, ChunkRef, DEFAULT_CHUNK_SIZE,
-    DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, FLAG_CHUNKED, FLAG_CLOSE_COPY,
-    IDX_MAGIC, PACK_MAGIC, PackError, PackId, SealedPackSummary, ShardBloom, ShardTableReader,
-    read_sealed_pack_footer, read_sealed_pack_footer_bytes, write_shard_table,
+    DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, FLAG_CHUNK_MEMBER, FLAG_CHUNKED,
+    FLAG_CLOSE_COPY, IDX_MAGIC, PACK_MAGIC, PackError, PackId, SealedPackSummary, ShardBloom,
+    ShardTableReader, hash_file_path_streaming, read_sealed_pack_footer,
+    read_sealed_pack_footer_bytes, write_shard_table,
 };
 pub use placement::{
     DiskReadCache, DistributedStorage, DurabilityMode, PeerTarget, PlacementPolicy,

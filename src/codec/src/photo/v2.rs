@@ -1,25 +1,127 @@
-use std::fs;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::thread::available_parallelism;
 
 use kernel::{Codec, CodecError, CodecId};
+use parking_lot::{Condvar, Mutex};
 
 use crate::PHOTO_2;
+use crate::dict::{read_bounded_regular_file, write_file_atomic};
 use crate::photo::coder::{Decoder, Encoder};
 use crate::photo::container::{STORED, Skeleton, read_number, write_number};
-use crate::photo::jpeg::Block;
+use crate::photo::jpeg::{Block, Frame};
 use crate::photo::model::{CompMeta, code_strip};
 use crate::photo::tables::{TableError, Tables};
 
 pub const DEFAULT_STRIP_MCU_ROWS: u8 = 16;
 
 const MAX_JPEG_BYTES: usize = 1 << 26;
+const MAX_TABLE_FILE_BYTES: u64 = 32 << 20;
 const CHECKSUM_BYTES: usize = 4;
 const LEAST_BITS_PER_BLOCK: usize = 1;
 const STRIPPED: u8 = 2;
+const MAX_POOL_WORKERS: usize = 16;
 
-type FrameStrips<'a> = (Vec<CompMeta>, Vec<Vec<&'a mut [Block]>>);
+type Job = Box<dyn FnOnce() + Send + 'static>;
+type StripBlocks = Vec<Vec<Block>>;
+
+static STRIP_POOL: OnceLock<StripPool> = OnceLock::new();
+
+struct PoolState {
+    queue: VecDeque<Job>,
+}
+
+struct StripPool {
+    workers: usize,
+    state: Arc<(Mutex<PoolState>, Condvar)>,
+}
+
+impl StripPool {
+    fn global() -> &'static Self {
+        STRIP_POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let desired = available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, MAX_POOL_WORKERS);
+        let state = Arc::new((
+            Mutex::new(PoolState {
+                queue: VecDeque::new(),
+            }),
+            Condvar::new(),
+        ));
+        let mut spawned = 0usize;
+        if desired > 1 {
+            for idx in 0..desired {
+                let shared = Arc::clone(&state);
+                let res = std::thread::Builder::new()
+                    .name(format!("photo2-{idx}"))
+                    .spawn(move || worker_loop(&shared));
+                if res.is_ok() {
+                    spawned += 1;
+                }
+            }
+        }
+        Self {
+            workers: spawned.max(1),
+            state,
+        }
+    }
+
+    fn execute(&self, job: Job) {
+        let (lock, cv) = &*self.state;
+        lock.lock().queue.push_back(job);
+        cv.notify_one();
+    }
+}
+
+fn worker_loop(state: &(Mutex<PoolState>, Condvar)) {
+    let (lock, cv) = state;
+    loop {
+        let job = {
+            let mut guard = lock.lock();
+            while guard.queue.is_empty() {
+                cv.wait(&mut guard);
+            }
+            guard.queue.pop_front()
+        };
+        if let Some(job) = job {
+            let _ = catch_unwind(AssertUnwindSafe(job));
+        }
+    }
+}
+
+struct Barrier {
+    pending: Mutex<usize>,
+    done: Condvar,
+}
+
+impl Barrier {
+    fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(count),
+            done: Condvar::new(),
+        })
+    }
+
+    fn finish_one(&self) {
+        let mut guard = self.pending.lock();
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            self.done.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        let mut guard = self.pending.lock();
+        while *guard > 0 {
+            self.done.wait(&mut guard);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Photo2 {
@@ -52,19 +154,13 @@ impl Photo2 {
     }
 
     pub fn open_or_cache_zstd(path: &Path) -> Result<Self, TableError> {
-        if let Ok(bytes) = fs::read(path)
+        if let Ok(bytes) = read_bounded_regular_file(path, MAX_TABLE_FILE_BYTES)
             && let Ok(codec) = Self::from_zstd_tables(&bytes)
         {
             return Ok(codec);
         }
         let packed = Tables::pack_zstd_builtin(3)?;
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("zst.tmp");
-        if fs::write(&tmp, &packed).is_ok() {
-            let _ = fs::rename(&tmp, path);
-        }
+        let _ = write_file_atomic(path, &packed);
         Self::from_zstd_tables(&packed)
     }
 
@@ -84,16 +180,17 @@ impl Photo2 {
         }
     }
 
-    fn tables(&self) -> Result<&Tables, CodecError> {
+    fn tables(&self) -> Result<Arc<Tables>, CodecError> {
         let tables = self.tables.get_or_init(Tables::builtin);
         tables
-            .as_deref()
+            .as_ref()
+            .map(Arc::clone)
             .map_err(|_| CodecError::Damaged("built-in photo table"))
     }
 
     fn model(&self, jpeg: &[u8]) -> Result<Option<Vec<u8>>, CodecError> {
         let tables = self.tables()?;
-        Ok(model_strips(tables, jpeg, self.effective_strip_rows()))
+        Ok(model_strips(&tables, jpeg, self.effective_strip_rows()))
     }
 
     fn rebuild(&self, mut body: &[u8], raw_size: usize) -> Result<Vec<u8>, CodecError> {
@@ -106,8 +203,10 @@ impl Photo2 {
         body = rest;
         let skeleton = Skeleton::read(&mut body).ok_or(CodecError::Damaged("header"))?;
         let mut headers = skeleton.headers().ok_or(CodecError::Damaged("markers"))?;
+        let block_count = headers.frame.block_count();
         if headers.frame.units.height == 0
-            || headers.frame.block_count() * LEAST_BITS_PER_BLOCK > raw_size * 8
+            || block_count == 0
+            || block_count * LEAST_BITS_PER_BLOCK > raw_size * 8
         {
             return Err(CodecError::Damaged("size does not match"));
         }
@@ -121,6 +220,9 @@ impl Photo2 {
         let mut total_bytes = 0usize;
         for _ in 0..strip_count {
             let len = read_number(&mut body).ok_or(CodecError::Damaged("strip length"))?;
+            if len == 0 {
+                return Err(CodecError::Damaged("empty strip"));
+            }
             total_bytes = total_bytes
                 .checked_add(len)
                 .ok_or(CodecError::Damaged("strip length overflow"))?;
@@ -141,7 +243,7 @@ impl Photo2 {
 
         headers.frame.allocate();
         let tables = self.tables()?;
-        decode_strips_parallel(tables, &mut headers.frame, strip_rows, &strip_inputs)
+        decode_strips_parallel(&tables, &mut headers.frame, strip_rows, &strip_inputs)
             .ok_or(CodecError::Damaged("coefficients"))?;
 
         let jpeg = skeleton
@@ -200,7 +302,7 @@ impl Codec for Photo2 {
     }
 }
 
-fn model_strips(tables: &Tables, jpeg: &[u8], strip_mcu_rows: u8) -> Option<Vec<u8>> {
+fn model_strips(tables: &Arc<Tables>, jpeg: &[u8], strip_mcu_rows: u8) -> Option<Vec<u8>> {
     let (skeleton, mut headers) = Skeleton::split(jpeg)?;
     if headers.frame.units.height == 0 {
         return None;
@@ -226,53 +328,50 @@ fn model_strips(tables: &Tables, jpeg: &[u8], strip_mcu_rows: u8) -> Option<Vec<
     Some(packed)
 }
 
-fn split_frame_strips<'a>(
-    frame: &'a mut crate::photo::jpeg::Frame,
-    strip_rows: usize,
-) -> Option<FrameStrips<'a>> {
-    let strip_count = frame.units.height.div_ceil(strip_rows);
-    if strip_count == 0 {
-        return None;
-    }
-    let comp_count = frame.components.len();
-    let mut meta = Vec::with_capacity(comp_count);
-    let mut strips: Vec<Vec<&'a mut [Block]>> = (0..strip_count)
-        .map(|_| Vec::with_capacity(comp_count))
-        .collect();
-    for comp in &mut frame.components {
-        meta.push(CompMeta {
+fn extract_comp_meta(frame: &Frame) -> Vec<CompMeta> {
+    frame
+        .components
+        .iter()
+        .map(|comp| CompMeta {
             across: comp.across,
             down: comp.down,
             width: comp.stored.width,
             quant: comp.quant,
-        });
-        let chunk_blocks = strip_rows
-            .checked_mul(comp.down)?
-            .checked_mul(comp.stored.width)?;
-        if chunk_blocks == 0 {
-            return None;
-        }
-        let mut count = 0usize;
-        for (idx, chunk) in comp.blocks.chunks_mut(chunk_blocks).enumerate() {
-            strips.get_mut(idx)?.push(chunk);
-            count += 1;
-        }
-        if count != strip_count {
-            return None;
-        }
-    }
-    Some((meta, strips))
+        })
+        .collect()
+}
+
+fn strip_chunk_blocks(meta: CompMeta, strip_rows: usize) -> Option<usize> {
+    let count = strip_rows.checked_mul(meta.down)?.checked_mul(meta.width)?;
+    (count > 0).then_some(count)
 }
 
 fn encode_strips_parallel(
-    tables: &Tables,
-    frame: &mut crate::photo::jpeg::Frame,
+    tables: &Arc<Tables>,
+    frame: &mut Frame,
     strip_rows: usize,
 ) -> Option<Vec<Vec<u8>>> {
-    let (meta, mut strips) = split_frame_strips(frame, strip_rows)?;
-    let strip_count = strips.len();
-    let workers = worker_count(strip_count);
-    if workers <= 1 {
+    let strip_count = frame.units.height.div_ceil(strip_rows);
+    if strip_count == 0 {
+        return None;
+    }
+    let meta = extract_comp_meta(frame);
+    let pool = StripPool::global();
+    if strip_count == 1 || pool.workers <= 1 {
+        let mut strips: Vec<Vec<&mut [Block]>> = (0..strip_count)
+            .map(|_| Vec::with_capacity(meta.len()))
+            .collect();
+        for (comp, &cm) in frame.components.iter_mut().zip(&meta) {
+            let chunk_blocks = strip_chunk_blocks(cm, strip_rows)?;
+            let mut count = 0usize;
+            for (idx, chunk) in comp.blocks.chunks_mut(chunk_blocks).enumerate() {
+                strips.get_mut(idx)?.push(chunk);
+                count += 1;
+            }
+            if count != strip_count {
+                return None;
+            }
+        }
         let mut out = Vec::with_capacity(strip_count);
         for strip in &mut strips {
             let mut encoder = Encoder::new();
@@ -281,76 +380,121 @@ fn encode_strips_parallel(
         }
         return Some(out);
     }
-    let chunk_size = strip_count.div_ceil(workers);
-    let mut results: Vec<Option<Vec<u8>>> = vec![None; strip_count];
-    std::thread::scope(|scope| {
-        for (strip_chunk, result_chunk) in strips
-            .chunks_mut(chunk_size)
-            .zip(results.chunks_mut(chunk_size))
-        {
-            let meta = &meta;
-            scope.spawn(move || {
-                for (strip, slot) in strip_chunk.iter_mut().zip(result_chunk.iter_mut()) {
-                    let mut encoder = Encoder::new();
-                    if code_strip(tables, &mut encoder, meta, strip).is_some() {
-                        *slot = Some(encoder.finish());
-                    }
-                }
-            });
+
+    let meta_arc: Arc<[CompMeta]> = Arc::from(meta);
+    let results: Arc<Mutex<Vec<Option<Vec<u8>>>>> = Arc::new(Mutex::new(vec![None; strip_count]));
+    let barrier = Barrier::new(strip_count);
+    for strip_idx in 0..strip_count {
+        let mut owned_strip: Vec<Vec<Block>> = Vec::with_capacity(frame.components.len());
+        for (comp, &cm) in frame.components.iter().zip(meta_arc.iter()) {
+            let chunk_blocks = strip_chunk_blocks(cm, strip_rows)?;
+            let start = strip_idx.checked_mul(chunk_blocks)?;
+            let end = start.saturating_add(chunk_blocks).min(comp.blocks.len());
+            if start >= end {
+                return None;
+            }
+            owned_strip.push(comp.blocks[start..end].to_vec());
         }
-    });
-    results.into_iter().collect()
+        let tables = Arc::clone(tables);
+        let meta = Arc::clone(&meta_arc);
+        let results = Arc::clone(&results);
+        let barrier = Arc::clone(&barrier);
+        pool.execute(Box::new(move || {
+            let mut refs: Vec<&mut [Block]> =
+                owned_strip.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut encoder = Encoder::new();
+            let packed =
+                code_strip(&tables, &mut encoder, &meta, &mut refs).map(|()| encoder.finish());
+            results.lock()[strip_idx] = packed;
+            barrier.finish_one();
+        }));
+    }
+    barrier.wait();
+    let guard = results.lock();
+    guard.iter().cloned().collect()
 }
 
 fn decode_strips_parallel(
-    tables: &Tables,
-    frame: &mut crate::photo::jpeg::Frame,
+    tables: &Arc<Tables>,
+    frame: &mut Frame,
     strip_rows: usize,
     inputs: &[&[u8]],
 ) -> Option<()> {
-    let (meta, mut strips) = split_frame_strips(frame, strip_rows)?;
-    let strip_count = strips.len();
-    if strip_count != inputs.len() {
+    let strip_count = frame.units.height.div_ceil(strip_rows);
+    if strip_count == 0 || strip_count != inputs.len() {
         return None;
     }
-    let workers = worker_count(strip_count);
-    if workers <= 1 {
+    let meta = extract_comp_meta(frame);
+    let pool = StripPool::global();
+    if strip_count == 1 || pool.workers <= 1 {
+        let mut strips: Vec<Vec<&mut [Block]>> = (0..strip_count)
+            .map(|_| Vec::with_capacity(meta.len()))
+            .collect();
+        for (comp, &cm) in frame.components.iter_mut().zip(&meta) {
+            let chunk_blocks = strip_chunk_blocks(cm, strip_rows)?;
+            let mut count = 0usize;
+            for (idx, chunk) in comp.blocks.chunks_mut(chunk_blocks).enumerate() {
+                strips.get_mut(idx)?.push(chunk);
+                count += 1;
+            }
+            if count != strip_count {
+                return None;
+            }
+        }
         for (strip, &bytes) in strips.iter_mut().zip(inputs) {
             let mut decoder = Decoder::new(bytes);
             code_strip(tables, &mut decoder, &meta, strip)?;
         }
         return Some(());
     }
-    let chunk_size = strip_count.div_ceil(workers);
-    let mut ok = vec![false; strip_count];
-    std::thread::scope(|scope| {
-        for ((strip_chunk, input_chunk), ok_chunk) in strips
-            .chunks_mut(chunk_size)
-            .zip(inputs.chunks(chunk_size))
-            .zip(ok.chunks_mut(chunk_size))
-        {
-            let meta = &meta;
-            scope.spawn(move || {
-                for ((strip, &bytes), flag) in strip_chunk
-                    .iter_mut()
-                    .zip(input_chunk.iter())
-                    .zip(ok_chunk.iter_mut())
-                {
-                    let mut decoder = Decoder::new(bytes);
-                    *flag = code_strip(tables, &mut decoder, meta, strip).is_some();
-                }
-            });
-        }
-    });
-    ok.into_iter().all(|flag| flag).then_some(())
-}
 
-fn worker_count(strip_count: usize) -> usize {
-    if strip_count <= 1 {
-        return 1;
+    let meta_arc: Arc<[CompMeta]> = Arc::from(meta);
+    let results: Arc<Mutex<Vec<Option<StripBlocks>>>> =
+        Arc::new(Mutex::new(vec![None; strip_count]));
+    let barrier = Barrier::new(strip_count);
+    for (strip_idx, &input) in inputs.iter().enumerate() {
+        let mut lens = Vec::with_capacity(frame.components.len());
+        for (comp, &cm) in frame.components.iter().zip(meta_arc.iter()) {
+            let chunk_blocks = strip_chunk_blocks(cm, strip_rows)?;
+            let start = strip_idx.checked_mul(chunk_blocks)?;
+            let end = start.saturating_add(chunk_blocks).min(comp.blocks.len());
+            if start >= end {
+                return None;
+            }
+            lens.push(end - start);
+        }
+        let owned_input = input.to_vec();
+        let tables = Arc::clone(tables);
+        let meta = Arc::clone(&meta_arc);
+        let results = Arc::clone(&results);
+        let barrier = Arc::clone(&barrier);
+        pool.execute(Box::new(move || {
+            let mut owned_strip: Vec<Vec<Block>> =
+                lens.into_iter().map(|n| vec![[0; 64]; n]).collect();
+            let mut refs: Vec<&mut [Block]> =
+                owned_strip.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut decoder = Decoder::new(&owned_input);
+            let blocks = code_strip(&tables, &mut decoder, &meta, &mut refs).map(|()| owned_strip);
+            results.lock()[strip_idx] = blocks;
+            barrier.finish_one();
+        }));
     }
-    let cores = available_parallelism().map_or(1, usize::from);
-    strip_count.min(cores)
+    barrier.wait();
+    let decoded_strips = results.lock().drain(..).collect::<Option<Vec<_>>>()?;
+    for (strip_idx, strip_comps) in decoded_strips.into_iter().enumerate() {
+        for ((comp, &cm), blocks) in frame
+            .components
+            .iter_mut()
+            .zip(meta_arc.iter())
+            .zip(strip_comps)
+        {
+            let chunk_blocks = strip_chunk_blocks(cm, strip_rows)?;
+            let start = strip_idx.checked_mul(chunk_blocks)?;
+            let end = start.checked_add(blocks.len())?;
+            comp.blocks.get_mut(start..end)?.copy_from_slice(&blocks);
+        }
+    }
+    Some(())
 }
 
 fn checksum(jpeg: &[u8]) -> [u8; CHECKSUM_BYTES] {

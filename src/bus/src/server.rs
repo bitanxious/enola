@@ -3,29 +3,42 @@ use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::{
     Capabilities, DedupKey, DeliveryMode, DynamicSession, Event, FileHash, HandleOutcome,
     IngressLane, InstanceName, Interest, KernelClient, Manifest, MediaHint, NodeId, Query,
-    ReplayOrder, SavedFile, Sequence, StartPosition, StorageError,
+    ReplayOrder, SavedFile, Sequence, StartPosition, StorageError, StoredEvent,
 };
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::identity::{NodeSecret, PeerRole, TrustedPeers, server_tls_config};
+use crate::identity::{NodePublicKey, NodeSecret, PeerRole, TrustedPeers, server_tls_config};
 use crate::relay::{DedupWindow, RelayDeduplicator, RelayReceiverConfig};
 use crate::transport::{
-    Incoming, Multiplexer, PeerAuth, StreamRx, TlsBusListener, TransportError, UnixBusListener,
-    handshake_and_spawn,
+    HANDSHAKE_TIMEOUT, Incoming, Multiplexer, PeerAuth, StreamRx, TlsBusListener, TransportError,
+    UnixBusListener, complete_tls_handshake, handshake_and_spawn,
 };
-use crate::wire::{FILE_CHUNK_BYTES, Frame, FrameKind, Message, QueryReplyEncoder};
+use crate::wire::{
+    FILE_CHUNK_BYTES, Frame, FrameKind, MAX_BATCH_WIRE_BUDGET, Message, QueryReplyEncoder,
+    WireError, estimate_event_wire_bytes,
+};
 
 const INITIAL_CREDITS: u32 = 128;
 const FILE_PIPE_CHUNKS: usize = 8;
 const RELAY_PIPELINE_DEPTH: usize = 8;
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+const MAX_CONCURRENT_CONNECTIONS: usize = 1_024;
+const MAX_CONCURRENT_HANDLERS_PER_CONN: usize = 64;
+const MAX_CONCURRENT_UPLOADS: usize = 32;
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
+const COMMAND_FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -55,30 +68,57 @@ pub trait ObjectHandler: Send + Sync + 'static {
     async fn delete(&self, key: &str) -> Result<bool, ObjectError>;
 }
 
+type ActiveSessions = Arc<Mutex<HashMap<NodePublicKey, Vec<(u64, CancellationToken)>>>>;
+
 pub struct BusServer {
     client: KernelClient,
     trusted: TrustedPeers,
     relay: Arc<RelayDeduplicator>,
     objects: Option<Arc<dyn ObjectHandler>>,
     cancel: CancellationToken,
+    handshake_sem: Arc<Semaphore>,
+    conn_sem: Arc<Semaphore>,
+    upload_sem: Arc<Semaphore>,
+    next_session_id: AtomicU64,
+    active_sessions: ActiveSessions,
+    conn_tasks: Arc<AsyncMutex<JoinSet<()>>>,
 }
 
 pub struct BusServerHandle {
     cancel: CancellationToken,
+    trusted: TrustedPeers,
+    active_sessions: ActiveSessions,
     tasks: JoinSet<()>,
+    conn_tasks: Arc<AsyncMutex<JoinSet<()>>>,
 }
 
 struct SessionState {
     client: KernelClient,
+    trusted: TrustedPeers,
     relay: Arc<RelayDeduplicator>,
     objects: Option<Arc<dyn ObjectHandler>>,
+    upload_sem: Arc<Semaphore>,
     role: PeerRole,
     granted: Capabilities,
+    peer_key: Option<NodePublicKey>,
+    peer_node_id: Option<NodeId>,
     dynamic: Option<Arc<DynamicSession>>,
+    conn_cancel: CancellationToken,
+}
+
+struct ActiveSessionGuard {
+    sessions: ActiveSessions,
+    key: NodePublicKey,
+    session_id: u64,
+}
+
+enum UploadMsg {
+    Chunk(Vec<u8>),
+    Finish,
 }
 
 struct VerifiedChannelReader {
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<UploadMsg>,
     current: Vec<u8>,
     offset: usize,
     hasher: Sha256,
@@ -110,6 +150,27 @@ struct ReadyRelay {
     end_stream: bool,
 }
 
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        let mut guard = self.sessions.lock();
+        if let Some(list) = guard.get_mut(&self.key) {
+            list.retain(|(id, tok)| *id != self.session_id && !tok.is_cancelled());
+            if list.is_empty() {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl SessionState {
+    fn is_still_trusted(&self) -> bool {
+        let Some(key) = self.peer_key else {
+            return true;
+        };
+        self.trusted.read().contains_key(&key)
+    }
+}
+
 impl BusServer {
     pub fn new(
         client: KernelClient,
@@ -122,6 +183,12 @@ impl BusServer {
             relay: Arc::new(RelayDeduplicator::new(relay_config)),
             objects: None,
             cancel: CancellationToken::new(),
+            handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
+            conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            next_session_id: AtomicU64::new(1),
+            active_sessions: Arc::default(),
+            conn_tasks: Arc::new(AsyncMutex::new(JoinSet::new())),
         }
     }
 
@@ -135,6 +202,16 @@ impl BusServer {
         self
     }
 
+    async fn spawn_connection_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut set = self.conn_tasks.lock().await;
+        while set.try_join_next().is_some() {}
+        set.spawn(fut);
+    }
+
+    #[allow(clippy::too_many_lines)]
     pub async fn start(
         self,
         unix_path: Option<&Path>,
@@ -154,13 +231,25 @@ impl BusServer {
                     };
                     match accepted {
                         Ok((stream, auth)) => {
+                            let Ok(permit) = Arc::clone(&server.conn_sem).try_acquire_owned()
+                            else {
+                                tracing::warn!("unix bus connection limit reached");
+                                continue;
+                            };
                             let srv = Arc::clone(&server);
-                            tokio::spawn(async move {
-                                srv.serve_connection(stream, auth).await;
-                            });
+                            server
+                                .spawn_connection_task(async move {
+                                    let _conn_permit = permit;
+                                    srv.serve_connection(stream, auth).await;
+                                })
+                                .await;
                         }
                         Err(error) => {
                             tracing::warn!(%error, "unix bus accept failed");
+                            tokio::select! {
+                                () = sleep(ACCEPT_ERR_BACKOFF) => {}
+                                () = server.cancel.cancelled() => break,
+                            }
                         }
                     }
                 }
@@ -173,22 +262,54 @@ impl BusServer {
                 .map_err(|error| TransportError::Io(io::Error::other(error.to_string())))?;
             let listener = TlsBusListener::bind(addr, tls_cfg).await?;
             bound_addr = Some(listener.local_addr()?);
+            let acceptor = listener.acceptor();
             let server = Arc::clone(&shared);
             tasks.spawn(async move {
                 loop {
                     let accepted = tokio::select! {
-                        res = listener.accept() => res,
+                        res = listener.accept_tcp() => res,
                         () = server.cancel.cancelled() => break,
                     };
                     match accepted {
-                        Ok((stream, auth)) => {
+                        Ok(tcp) => {
+                            let Ok(conn_permit) = Arc::clone(&server.conn_sem).try_acquire_owned()
+                            else {
+                                tracing::warn!("mtls bus connection limit reached");
+                                continue;
+                            };
+                            let Ok(hs_permit) =
+                                Arc::clone(&server.handshake_sem).try_acquire_owned()
+                            else {
+                                tracing::warn!("mtls handshake limit reached");
+                                continue;
+                            };
                             let srv = Arc::clone(&server);
-                            tokio::spawn(async move {
-                                srv.serve_connection(stream, auth).await;
-                            });
+                            let acc = acceptor.clone();
+                            server
+                                .spawn_connection_task(async move {
+                                    let _conn_permit = conn_permit;
+                                    let tls_res = tokio::select! {
+                                        res = complete_tls_handshake(acc, tcp) => res,
+                                        () = srv.cancel.cancelled() => return,
+                                    };
+                                    drop(hs_permit);
+                                    match tls_res {
+                                        Ok((stream, auth)) => {
+                                            srv.serve_connection(stream, auth).await;
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!(%error, "mtls handshake failed");
+                                        }
+                                    }
+                                })
+                                .await;
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "mtls bus accept failed");
+                            tracing::warn!(%error, "mtls tcp accept failed");
+                            tokio::select! {
+                                () = sleep(ACCEPT_ERR_BACKOFF) => {}
+                                () = server.cancel.cancelled() => break,
+                            }
                         }
                     }
                 }
@@ -198,12 +319,16 @@ impl BusServer {
         Ok((
             BusServerHandle {
                 cancel: shared.cancel.clone(),
+                trusted: Arc::clone(&shared.trusted),
+                active_sessions: Arc::clone(&shared.active_sessions),
                 tasks,
+                conn_tasks: Arc::clone(&shared.conn_tasks),
             },
             bound_addr,
         ))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn serve_connection<S>(&self, stream: S, auth: PeerAuth)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -212,7 +337,12 @@ impl BusServer {
         let Ok(mut conn) = handshake_and_spawn(stream, true, conn_cancel.clone()).await else {
             return;
         };
-        let Some(hello_frame) = conn.control.recv().await else {
+        let hello_recv = tokio::select! {
+            res = timeout(HANDSHAKE_TIMEOUT, conn.control.recv()) => res,
+            () = conn_cancel.cancelled() => return,
+        };
+        let Ok(Some(hello_frame)) = hello_recv else {
+            conn_cancel.cancel();
             return;
         };
         let Ok(Message::Hello {
@@ -223,6 +353,7 @@ impl BusServer {
         }) = Message::decode(&hello_frame)
         else {
             send_error(&conn.mux, 0, 400, "expected hello frame").await;
+            conn_cancel.cancel();
             return;
         };
 
@@ -230,30 +361,69 @@ impl BusServer {
             Ok(pair) => pair,
             Err(message) => {
                 send_error(&conn.mux, 0, 403, &message).await;
+                conn_cancel.cancel();
                 return;
             }
         };
 
-        let dynamic = match register_dynamic_if_requested(
-            &self.client,
-            instance,
-            manifest,
-            granted,
-            conn_cancel.clone(),
-        ) {
-            Ok(session) => session.map(Arc::new),
-            Err(message) => {
-                send_error(&conn.mux, 0, 409, &message).await;
-                return;
+        let (peer_key, peer_node_id, _session_guard) = match &auth {
+            PeerAuth::RemoteMtls { public_key } => {
+                let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut sessions = self.active_sessions.lock();
+                    sessions
+                        .entry(*public_key)
+                        .or_default()
+                        .push((session_id, conn_cancel.clone()));
+                }
+                let guard = ActiveSessionGuard {
+                    sessions: Arc::clone(&self.active_sessions),
+                    key: *public_key,
+                    session_id,
+                };
+                (Some(*public_key), Some(public_key.node_id()), Some(guard))
             }
+            PeerAuth::LocalUnix { .. } => (None, None, None),
         };
 
+        let dynamic = if instance.is_some() || manifest.is_some() {
+            if !matches!(role, PeerRole::Module | PeerRole::Admin) {
+                send_error(
+                    &conn.mux,
+                    0,
+                    403,
+                    "dynamic module registration requires module or admin role",
+                )
+                .await;
+                conn_cancel.cancel();
+                return;
+            }
+            match register_dynamic_if_requested(
+                &self.client,
+                instance,
+                manifest,
+                granted,
+                conn_cancel.clone(),
+            ) {
+                Ok(session) => session.map(Arc::new),
+                Err(message) => {
+                    send_error(&conn.mux, 0, 409, &message).await;
+                    conn_cancel.cancel();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        conn.mux.mark_authenticated();
         let ack = Message::HelloAck {
             node_id: self.client.node_id(),
             granted,
             credits: INITIAL_CREDITS,
         };
         if conn.mux.send(0, &ack, false).await.is_err() {
+            conn_cancel.cancel();
             return;
         }
 
@@ -271,15 +441,27 @@ impl BusServer {
 
         let state = Arc::new(SessionState {
             client: self.client.clone(),
+            trusted: Arc::clone(&self.trusted),
             relay: Arc::clone(&self.relay),
             objects: self.objects.clone(),
+            upload_sem: Arc::clone(&self.upload_sem),
             role,
             granted,
+            peer_key,
+            peer_node_id,
             dynamic,
+            conn_cancel: conn_cancel.clone(),
         });
 
         let mut handlers = JoinSet::new();
         loop {
+            while handlers.try_join_next().is_some() {}
+            while handlers.len() >= MAX_CONCURRENT_HANDLERS_PER_CONN {
+                tokio::select! {
+                    _ = handlers.join_next() => {}
+                    () = conn_cancel.cancelled() => break,
+                }
+            }
             let next = tokio::select! {
                 item = conn.incoming.recv() => item,
                 () = conn_cancel.cancelled() => None,
@@ -287,6 +469,10 @@ impl BusServer {
             let Some(item) = next else {
                 break;
             };
+            if !state.is_still_trusted() {
+                send_error(&conn.mux, 0, 403, "peer trust revoked").await;
+                break;
+            }
             let mux = Arc::clone(&conn.mux);
             let session = Arc::clone(&state);
             let cancel = conn_cancel.clone();
@@ -334,9 +520,25 @@ impl BusServer {
 }
 
 impl BusServerHandle {
+    pub fn revoke_peer(&self, key: &NodePublicKey) {
+        self.trusted.write().remove(key);
+        let tokens = self.active_sessions.lock().remove(key);
+        if let Some(list) = tokens {
+            for (_, token) in list {
+                token.cancel();
+            }
+        }
+    }
+
+    pub fn active_remote_sessions(&self) -> usize {
+        self.active_sessions.lock().values().map(Vec::len).sum()
+    }
+
     pub async fn stop(mut self) {
         self.cancel.cancel();
         while self.tasks.join_next().await.is_some() {}
+        let mut conns = self.conn_tasks.lock().await;
+        while conns.join_next().await.is_some() {}
     }
 }
 
@@ -352,33 +554,43 @@ impl Read for VerifiedChannelReader {
             return Ok(0);
         }
         while self.offset >= self.current.len() {
-            if let Some(chunk) = self.rx.blocking_recv() {
-                self.seen = self.seen.saturating_add(chunk.len() as u64);
-                if self.seen > self.expected_size {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "uploaded file exceeds declared size",
-                    ));
+            match self.rx.blocking_recv() {
+                Some(UploadMsg::Chunk(chunk)) => {
+                    self.seen = self.seen.saturating_add(chunk.len() as u64);
+                    if self.seen > self.expected_size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "uploaded file exceeds declared size",
+                        ));
+                    }
+                    self.hasher.update(&chunk);
+                    self.current = chunk;
+                    self.offset = 0;
                 }
-                self.hasher.update(&chunk);
-                self.current = chunk;
-                self.offset = 0;
-            } else {
-                self.finished = true;
-                if self.seen != self.expected_size {
+                Some(UploadMsg::Finish) => {
+                    self.finished = true;
+                    if self.seen != self.expected_size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "uploaded file ended before declared size",
+                        ));
+                    }
+                    let digest: [u8; 32] = self.hasher.clone().finalize().into();
+                    if FileHash::from(digest) != self.expected_hash {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "uploaded file checksum does not match expected hash",
+                        ));
+                    }
+                    return Ok(0);
+                }
+                None => {
+                    self.finished = true;
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        "uploaded file ended before declared size",
+                        "uploaded file stream closed without finish",
                     ));
                 }
-                let digest: [u8; 32] = self.hasher.clone().finalize().into();
-                if FileHash::from(digest) != self.expected_hash {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "uploaded file checksum does not match expected hash",
-                    ));
-                }
-                return Ok(0);
             }
         }
         let available = &self.current[self.offset..];
@@ -428,13 +640,18 @@ fn spawn_command_forwarder(
                 command: request.command().to_owned(),
                 payload: request.payload().clone(),
             };
-            match mux.request(&wire).await {
-                Ok(Message::CommandReply { outcome }) => request.answer(outcome),
-                Ok(Message::Error { message, .. }) => request.answer(Err(message)),
-                Ok(_) => request.answer(Err("unexpected reply from external module".to_owned())),
-                Err(_) => {
+            match timeout(COMMAND_FORWARD_TIMEOUT, mux.request(&wire)).await {
+                Ok(Ok(Message::CommandReply { outcome })) => request.answer(outcome),
+                Ok(Ok(Message::Error { message, .. })) => request.answer(Err(message)),
+                Ok(Ok(_)) => {
+                    request.answer(Err("unexpected reply from external module".to_owned()));
+                }
+                Ok(Err(_)) => {
                     request.answer(Err("external module disconnected".to_owned()));
                     break;
+                }
+                Err(_) => {
+                    request.answer(Err("external module command timed out".to_owned()));
                 }
             }
         }
@@ -465,6 +682,11 @@ fn spawn_control_loop(
 }
 
 async fn handle_unary(stream_id: u32, frame: &Frame, mux: &Multiplexer, session: &SessionState) {
+    if !session.is_still_trusted() {
+        send_error(mux, stream_id, 403, "peer trust revoked").await;
+        session.conn_cancel.cancel();
+        return;
+    }
     let Ok(msg) = Message::decode(frame) else {
         send_error(mux, stream_id, 400, "invalid request frame").await;
         return;
@@ -542,6 +764,11 @@ async fn handle_stream(
     session: Arc<SessionState>,
     cancel: CancellationToken,
 ) {
+    if !session.is_still_trusted() {
+        send_error(&mux, stream_id, 403, "peer trust revoked").await;
+        session.conn_cancel.cancel();
+        return;
+    }
     let Ok(Some((first, end))) = rx.recv_message().await else {
         return;
     };
@@ -569,6 +796,7 @@ async fn handle_stream(
                 total_size,
                 &mux,
                 &session,
+                cancel,
             )
             .await;
         }
@@ -577,7 +805,10 @@ async fn handle_stream(
             total_size,
             sha256,
         } => {
-            handle_object_put(stream_id, rx, key, total_size, sha256, &mux, &session).await;
+            handle_object_put(
+                stream_id, rx, key, total_size, sha256, &mux, &session, cancel,
+            )
+            .await;
         }
         Message::RelayBatch { via, lane, events } if !end => {
             handle_relay_stream(stream_id, rx, via, lane, events, mux, session, cancel).await;
@@ -586,6 +817,36 @@ async fn handle_stream(
             dispatch_unary(stream_id, other, &mux, &session).await;
         }
     }
+}
+
+fn validate_relay_peer_origins(
+    session: &SessionState,
+    via: &[NodeId],
+    events: &[Event],
+) -> Result<Vec<NodeId>, (u16, String)> {
+    let mut effective_via = via.to_vec();
+    if let Some(peer_node) = session.peer_node_id {
+        if session.role == PeerRole::RelayEdge {
+            for event in events {
+                let Some(origin) = event.origin else {
+                    return Err((422, "relayed event is missing its origin stamp".to_owned()));
+                };
+                if origin.node != peer_node {
+                    return Err((
+                        403,
+                        format!(
+                            "relay edge {} cannot emit origin {}",
+                            peer_node, origin.node
+                        ),
+                    ));
+                }
+            }
+        }
+        if !effective_via.contains(&peer_node) {
+            effective_via.push(peer_node);
+        }
+    }
+    Ok(effective_via)
 }
 
 async fn handle_relay_unary(
@@ -600,9 +861,16 @@ async fn handle_relay_unary(
         send_error(mux, stream_id, 403, "relay_emit capability required").await;
         return;
     }
+    let effective_via = match validate_relay_peer_origins(session, via, &events) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            send_error(mux, stream_id, code, &msg).await;
+            return;
+        }
+    };
     match session
         .relay
-        .accept_batch(&session.client, via, lane, events)
+        .accept_batch(&session.client, &effective_via, lane, events)
         .await
     {
         Ok(outcome) => {
@@ -669,6 +937,15 @@ async fn handle_relay_stream(
         let Ok(Some((msg, end))) = next else {
             break;
         };
+        if !session.is_still_trusted() {
+            let _ = ack_tx
+                .send(InFlightRelay::Error {
+                    code: 403,
+                    message: "peer trust revoked".to_owned(),
+                })
+                .await;
+            break;
+        }
         let Message::RelayBatch { via, lane, events } = msg else {
             let _ = ack_tx
                 .send(InFlightRelay::Error {
@@ -709,11 +986,18 @@ async fn submit_relay_step(
     stream_keys: &mut DedupWindow,
     ack_tx: &mpsc::Sender<InFlightRelay>,
 ) -> bool {
+    let effective_via = match validate_relay_peer_origins(session, via, &events) {
+        Ok(v) => v,
+        Err((code, message)) => {
+            let _ = ack_tx.send(InFlightRelay::Error { code, message }).await;
+            return false;
+        }
+    };
     let filtered = match session
         .relay
         .prepare_batch(
             &session.client,
-            via,
+            &effective_via,
             events,
             Some(stream_hwm),
             Some(stream_keys),
@@ -969,17 +1253,7 @@ async fn handle_emit(
     let result = if wait_ack {
         ctx.emit_batch(drafts, lane).await
     } else {
-        let mut error = None;
-        for draft in drafts {
-            if let Err(err) = ctx.emit_lane(draft, lane).await {
-                error = Some(err);
-                break;
-            }
-        }
-        match error {
-            Some(err) => Err(err),
-            None => Ok(None),
-        }
+        ctx.emit_many_unacked(drafts, lane).await.map(|()| None)
     };
     match result {
         Ok(first_sequence) => {
@@ -993,7 +1267,7 @@ async fn handle_emit(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_subscribe(
     stream_id: u32,
     mut rx: StreamRx,
@@ -1018,6 +1292,10 @@ async fn handle_subscribe(
     let limit = std::num::NonZeroUsize::MIN.saturating_add(511);
 
     while !cancel.is_cancelled() {
+        if !session.is_still_trusted() {
+            send_error(mux, stream_id, 403, "peer trust revoked").await;
+            return;
+        }
         let head = *head_rx.borrow_and_update();
         let page = if (caught_up || order == ReplayOrder::StrictSequence)
             && let Some(ring_page) = session.client.read_live_ring(position, limit.get())
@@ -1026,15 +1304,21 @@ async fn handle_subscribe(
         } else {
             let reader = Arc::clone(session.client.journal());
             let read_pos = position;
-            let Ok(Ok(page)) =
-                tokio::task::spawn_blocking(move || reader.read_after(read_pos, limit, order))
-                    .await
-            else {
-                break;
-            };
-            page
+            match tokio::task::spawn_blocking(move || reader.read_after(read_pos, limit, order))
+                .await
+            {
+                Ok(Ok(page)) => page,
+                Ok(Err(error)) => {
+                    send_error(mux, stream_id, 500, &error.to_string()).await;
+                    return;
+                }
+                Err(_) => {
+                    send_error(mux, stream_id, 500, "subscribe read interrupted").await;
+                    return;
+                }
+            }
         };
-        let Some(last) = page.last().map(|entry| entry.sequence) else {
+        let Some(page_last) = page.last().map(|entry| entry.sequence) else {
             caught_up = true;
             let changed = tokio::select! {
                 res = head_rx.changed() => res.is_ok(),
@@ -1058,38 +1342,93 @@ async fn handle_subscribe(
                 .collect()
         };
         if wanted.is_empty() {
-            position = Some(last);
+            position = Some(page_last);
             continue;
         }
-        let batch = Message::SubscribeBatch {
-            events: wanted,
-            mode,
-            head: head.unwrap_or(last).max(last),
-        };
-        if mux.send(stream_id, &batch, false).await.is_err() {
-            break;
-        }
-        let ack = tokio::select! {
-            msg = rx.recv_message() => msg,
-            () = cancel.cancelled() => break,
-        };
-        match ack {
-            Ok(Some((Message::SubscribeAck { outcome }, end))) => {
-                match outcome {
-                    HandleOutcome::Ack => position = Some(last),
-                    HandleOutcome::DeadLetter { sequence, .. } => position = Some(sequence),
-                    HandleOutcome::Retry(_) => {}
-                }
-                if end {
-                    break;
-                }
+        let sub_batches = split_owned_by_wire_budget(wanted);
+        let num_sub = sub_batches.len();
+        let mut advance_to_page_last = true;
+        for (idx, chunk) in sub_batches.into_iter().enumerate() {
+            let chunk_last = chunk.last().map_or(page_last, |e| e.sequence);
+            let is_final = idx + 1 == num_sub;
+            let batch_seqs: Vec<Sequence> = chunk.iter().map(|e| e.sequence).collect();
+            let batch = Message::SubscribeBatch {
+                events: chunk,
+                mode,
+                head: head.unwrap_or(page_last).max(page_last),
+            };
+            if mux.send(stream_id, &batch, false).await.is_err() {
+                return;
             }
-            _ => break,
+            let ack = tokio::select! {
+                msg = rx.recv_message() => msg,
+                () = cancel.cancelled() => return,
+            };
+            match ack {
+                Ok(Some((Message::SubscribeAck { outcome }, end))) => {
+                    match outcome {
+                        HandleOutcome::Ack => {
+                            position = Some(if is_final { page_last } else { chunk_last });
+                        }
+                        HandleOutcome::DeadLetter { sequence, .. } => {
+                            if !batch_seqs.contains(&sequence) {
+                                send_error(
+                                    mux,
+                                    stream_id,
+                                    400,
+                                    "dead letter sequence outside batch",
+                                )
+                                .await;
+                                return;
+                            }
+                            position = Some(sequence);
+                            advance_to_page_last = false;
+                            if end {
+                                return;
+                            }
+                            break;
+                        }
+                        HandleOutcome::Retry(_) => {
+                            advance_to_page_last = false;
+                            if end {
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                    if end {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+        if advance_to_page_last {
+            position = Some(page_last);
         }
     }
 }
 
-fn interest_matches(interest: &Interest, stored: &kernel::StoredEvent) -> bool {
+fn split_owned_by_wire_budget(events: Vec<StoredEvent>) -> Vec<Vec<StoredEvent>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut acc = 64usize;
+    for stored in events {
+        let est = estimate_event_wire_bytes(&stored.event) + 8;
+        if !cur.is_empty() && acc.saturating_add(est) > MAX_BATCH_WIRE_BUDGET {
+            out.push(std::mem::take(&mut cur));
+            acc = 64;
+        }
+        acc = acc.saturating_add(est);
+        cur.push(stored);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn interest_matches(interest: &Interest, stored: &StoredEvent) -> bool {
     let event = &stored.event;
     if let Some(source) = &interest.source
         && &event.source != source
@@ -1148,6 +1487,7 @@ async fn handle_file_check(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_file_put(
     stream_id: u32,
     mut rx: StreamRx,
@@ -1156,12 +1496,21 @@ async fn handle_file_put(
     total_size: u64,
     mux: &Multiplexer,
     session: &SessionState,
+    cancel: CancellationToken,
 ) {
     if !session.granted.contains(Capabilities::WRITE_FILES) {
         send_error(mux, stream_id, 403, "write_files capability required").await;
         return;
     }
-    let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<u8>>(FILE_PIPE_CHUNKS);
+    let permit_res = tokio::select! {
+        res = Arc::clone(&session.upload_sem).acquire_owned() => res,
+        () = cancel.cancelled() => return,
+    };
+    let Ok(_upload_permit) = permit_res else {
+        send_error(mux, stream_id, 503, "upload queue unavailable").await;
+        return;
+    };
+    let (chunk_tx, chunk_rx) = mpsc::channel::<UploadMsg>(FILE_PIPE_CHUNKS);
     let files = Arc::clone(session.client.files());
     let writer_task = tokio::task::spawn_blocking(move || -> Result<SavedFile, StorageError> {
         let mut reader = VerifiedChannelReader {
@@ -1178,15 +1527,24 @@ async fn handle_file_put(
     });
 
     let mut transfer_ok = false;
-    while let Ok(Some((msg, _))) = rx.recv_message().await {
+    loop {
+        let next = tokio::select! {
+            msg = rx.recv_message() => msg,
+            () = cancel.cancelled() => break,
+        };
+        let Ok(Some((msg, _))) = next else {
+            break;
+        };
         match msg {
             Message::FilePutChunk { data } => {
-                if chunk_tx.send(data).await.is_err() {
+                if chunk_tx.send(UploadMsg::Chunk(data)).await.is_err() {
                     break;
                 }
             }
             Message::FilePutFinish => {
-                transfer_ok = true;
+                if chunk_tx.send(UploadMsg::Finish).await.is_ok() {
+                    transfer_ok = true;
+                }
                 break;
             }
             _ => break,
@@ -1195,6 +1553,7 @@ async fn handle_file_put(
     drop(chunk_tx);
 
     if !transfer_ok {
+        let _ = writer_task.await;
         send_error(mux, stream_id, 400, "incomplete file upload").await;
         return;
     }
@@ -1286,6 +1645,7 @@ async fn handle_file_get(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_object_put(
     stream_id: u32,
     mut rx: StreamRx,
@@ -1294,14 +1654,30 @@ async fn handle_object_put(
     sha256: [u8; 32],
     mux: &Multiplexer,
     session: &SessionState,
+    cancel: CancellationToken,
 ) {
     let Some(handler) = require_object_handler(stream_id, mux, session).await else {
+        return;
+    };
+    let permit_res = tokio::select! {
+        res = Arc::clone(&session.upload_sem).acquire_owned() => res,
+        () = cancel.cancelled() => return,
+    };
+    let Ok(_upload_permit) = permit_res else {
+        send_error(mux, stream_id, 503, "upload queue unavailable").await;
         return;
     };
     let (tx, chunk_rx) = mpsc::channel(FILE_PIPE_CHUNKS);
     let task = tokio::spawn(async move { handler.put(key, total_size, sha256, chunk_rx).await });
     let mut finished = false;
-    while let Ok(Some((msg, _))) = rx.recv_message().await {
+    loop {
+        let next = tokio::select! {
+            msg = rx.recv_message() => msg,
+            () = cancel.cancelled() => break,
+        };
+        let Ok(Some((msg, _))) = next else {
+            break;
+        };
         match msg {
             Message::ObjectPutChunk { data } => {
                 if tx.send(data).await.is_err() {
@@ -1315,11 +1691,13 @@ async fn handle_object_put(
             _ => break,
         }
     }
-    drop(tx);
     if !finished {
+        task.abort();
+        drop(tx);
         send_error(mux, stream_id, 400, "incomplete object upload").await;
         return;
     }
+    drop(tx);
     match task.await {
         Ok(Ok(())) => {
             let _ = mux.send(stream_id, &Message::ObjectPutAck, true).await;
@@ -1346,9 +1724,18 @@ async fn handle_object_get(
     };
     match handler.get_range(key, offset, len).await {
         Ok(bytes) => {
-            let _ = mux
+            if let Err(TransportError::Wire(WireError::FrameTooLarge(n))) = mux
                 .send(stream_id, &Message::ObjectData { bytes }, true)
+                .await
+            {
+                send_error(
+                    mux,
+                    stream_id,
+                    413,
+                    &format!("requested object range ({n} bytes) exceeds frame limit"),
+                )
                 .await;
+            }
         }
         Err(ObjectError::NotFound(missing)) => {
             send_error(mux, stream_id, 404, &missing).await;

@@ -7,6 +7,9 @@
     clippy::unreadable_literal
 )]
 
+#[cfg(panic = "abort")]
+compile_error!("media crate requires panic = \"unwind\" to isolate third-party decoder panics");
+
 mod choice;
 mod colour;
 mod container;
@@ -29,7 +32,7 @@ pub use choice::Judge;
 pub use encoder::{Format, Settings};
 pub use mixing::TableError;
 pub use still::{Effort, EncodeError, Quality};
-pub use stored::{STILL_1, STILL_2, StillCodec, register};
+pub use stored::{STILL_1, StillCodec, register};
 
 pub const MOST_PIXELS: usize = 2_560 * 2_560;
 
@@ -85,10 +88,13 @@ impl Still {
 
     pub fn decode(&self, file: &[u8]) -> Result<Image, MediaError> {
         let (colour, picture) = self.unpack(file)?;
-        let rgb = match colour {
-            Colour::Opponent => colour::rgb_from_opponent(&picture),
-            Colour::Video => colour::rgb_from_video(&picture),
-        };
+        let rgb = contained(|| {
+            Some(match colour {
+                Colour::Opponent => colour::rgb_from_opponent(&picture),
+                Colour::Video => colour::rgb_from_video(&picture),
+            })
+        })
+        .ok_or(MediaError::Damaged("colour decode"))?;
         Ok(Image {
             width: picture.width,
             height: picture.height,
@@ -112,12 +118,18 @@ impl Still {
 
     fn read(&self, payload: &[u8]) -> Option<Picture> {
         let (mut coder, [sequence, mut frame]) = Coder::decoder(&self.knowledge, payload.to_vec());
+        if coder.is_exhausted() {
+            return None;
+        }
         let (width, height) = obu::dimensions(&sequence)?;
+        if width.checked_mul(height)? > payload.len().saturating_mul(16_384).max(16_384) {
+            return None;
+        }
         coder.resize(width, height);
         frame.extend(TILE_PADDING);
         let stream = obu::join(&sequence, &frame);
         let (picture, coder) = packed::decode(&stream, Some(coder)).ok()?;
-        coder.map(|_| picture)
+        coder.filter(|c| !c.is_exhausted()).map(|_| picture)
     }
 }
 

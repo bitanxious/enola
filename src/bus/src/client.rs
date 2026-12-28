@@ -10,16 +10,19 @@ use kernel::{
 };
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::identity::{IdentityError, NodePublicKey, NodeSecret, PeerRole, client_tls_config};
 use crate::relay::{BandwidthPacer, RelayOutcome};
 use crate::transport::{
-    Incoming, Multiplexer, StreamRx, TransportError, connect_tls, connect_unix, handshake_and_spawn,
+    HANDSHAKE_TIMEOUT, Incoming, Multiplexer, StreamRx, TransportError, connect_tls, connect_unix,
+    handshake_and_spawn,
 };
 use crate::wire::{FILE_CHUNK_BYTES, FrameKind, Message};
 
 const INITIAL_CREDITS: u32 = 128;
+const MAX_FILE_GET_BYTES: usize = 256 << 20;
 
 type IncomingStreams = Arc<Mutex<Option<mpsc::Receiver<Incoming>>>>;
 
@@ -46,9 +49,18 @@ pub struct HelloOptions {
     pub manifest: Option<Manifest>,
 }
 
+struct MuxCloseGuard(Arc<Multiplexer>);
+
+impl Drop for MuxCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 #[derive(Clone)]
 pub struct BusClient {
     mux: Arc<Multiplexer>,
+    lifetime: Arc<MuxCloseGuard>,
     server_node_id: NodeId,
     granted: Capabilities,
     incoming: IncomingStreams,
@@ -56,12 +68,14 @@ pub struct BusClient {
 
 pub struct RemoteSubscription {
     mux: Arc<Multiplexer>,
+    _lifetime: Arc<MuxCloseGuard>,
     stream_id: u32,
     rx: StreamRx,
 }
 
 pub struct RelayStream {
     mux: Arc<Multiplexer>,
+    _lifetime: Arc<MuxCloseGuard>,
     stream_id: u32,
     rx: StreamRx,
 }
@@ -104,7 +118,10 @@ impl BusClient {
             credits: INITIAL_CREDITS,
         };
         conn.mux.send(0, &hello_msg, false).await?;
-        let Some(reply_frame) = conn.control.recv().await else {
+        let Some(reply_frame) = timeout(HANDSHAKE_TIMEOUT, conn.control.recv())
+            .await
+            .map_err(|_| TransportError::HandshakeTimeout)?
+        else {
             return Err(ClientError::Transport(TransportError::Closed));
         };
         let reply = Message::decode(&reply_frame).map_err(TransportError::Wire)?;
@@ -113,25 +130,34 @@ impl BusClient {
                 node_id, granted, ..
             } => (node_id, granted),
             Message::Error { code, message } => {
+                conn.mux.close();
                 return Err(ClientError::Remote { code, message });
             }
-            _ => return Err(ClientError::UnexpectedReply),
+            _ => {
+                conn.mux.close();
+                return Err(ClientError::UnexpectedReply);
+            }
         };
 
-        let control_mux = Arc::clone(&conn.mux);
+        let weak_mux = Arc::downgrade(&conn.mux);
         let mut control_rx = conn.control;
         tokio::spawn(async move {
             while let Some(frame) = control_rx.recv().await {
+                let Some(mux) = weak_mux.upgrade() else {
+                    break;
+                };
                 if frame.kind == FrameKind::Ping
                     && let Ok(Message::Ping(nonce)) = Message::decode(&frame)
                 {
-                    let _ = control_mux.send(0, &Message::Pong(nonce), false).await;
+                    let _ = mux.send(0, &Message::Pong(nonce), false).await;
                 }
             }
         });
 
+        let lifetime = Arc::new(MuxCloseGuard(Arc::clone(&conn.mux)));
         Ok(Self {
             mux: conn.mux,
+            lifetime,
             server_node_id,
             granted,
             incoming: Arc::new(Mutex::new(Some(conn.incoming))),
@@ -223,6 +249,7 @@ impl BusClient {
         self.mux.send(stream_id, &req, false).await?;
         Ok(RemoteSubscription {
             mux: Arc::clone(&self.mux),
+            _lifetime: Arc::clone(&self.lifetime),
             stream_id,
             rx,
         })
@@ -326,12 +353,34 @@ impl BusClient {
             }
             _ => return Err(ClientError::UnexpectedReply),
         };
-        let cap = usize::try_from(meta.raw_size).unwrap_or(0);
+        if meta.raw_size > MAX_FILE_GET_BYTES as u64 {
+            return Err(ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "remote file exceeds maximum in-memory size",
+            )));
+        }
+        let cap = usize::try_from(meta.raw_size).unwrap_or(0).min(4 << 20);
         let mut bytes = Vec::with_capacity(cap);
         while let Some((msg, _)) = rx.recv_message().await? {
             match msg {
-                Message::FileGetChunk { data } => bytes.extend_from_slice(&data),
-                Message::FileGetFinish => return Ok(Some((meta, bytes))),
+                Message::FileGetChunk { data } => {
+                    if bytes.len().saturating_add(data.len()) > MAX_FILE_GET_BYTES {
+                        return Err(ClientError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "remote file stream exceeded maximum size",
+                        )));
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+                Message::FileGetFinish => {
+                    if meta.is_exact && FileHash::of(&bytes) != hash {
+                        return Err(ClientError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "downloaded file checksum mismatch",
+                        )));
+                    }
+                    return Ok(Some((meta, bytes)));
+                }
                 Message::Error { code, message } => {
                     return Err(ClientError::Remote { code, message });
                 }
@@ -345,6 +394,7 @@ impl BusClient {
         let (stream_id, rx) = self.mux.open_stream();
         RelayStream {
             mux: Arc::clone(&self.mux),
+            _lifetime: Arc::clone(&self.lifetime),
             stream_id,
             rx,
         }
@@ -418,6 +468,81 @@ impl BusClient {
         }
     }
 
+    pub async fn object_put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        total_size: u64,
+        sha256: [u8; 32],
+    ) -> Result<(), ClientError> {
+        let owned_path = path.to_path_buf();
+        let (tx, mut rx_chunks) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let reader_handle = tokio::task::spawn_blocking(move || {
+            let mut file = match std::fs::File::open(&owned_path) {
+                Ok(f) => f,
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    return;
+                }
+            };
+            let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.blocking_send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (stream_id, mut rx) = self.mux.open_stream();
+        self.mux
+            .send(
+                stream_id,
+                &Message::ObjectPutStart {
+                    key: key.to_owned(),
+                    total_size,
+                    sha256,
+                },
+                false,
+            )
+            .await?;
+        let mut sent = 0u64;
+        while let Some(item) = rx_chunks.recv().await {
+            let chunk = item.map_err(|err| ClientError::Transport(TransportError::Io(err)))?;
+            sent = sent.saturating_add(chunk.len() as u64);
+            self.mux
+                .send(stream_id, &Message::ObjectPutChunk { data: chunk }, false)
+                .await?;
+        }
+        let _ = reader_handle.await;
+        if sent != total_size {
+            return Err(ClientError::Transport(TransportError::Io(
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "file size changed during streaming object upload",
+                ),
+            )));
+        }
+        self.mux
+            .send(stream_id, &Message::ObjectPutFinish, true)
+            .await?;
+        match rx.recv_message().await? {
+            Some((Message::ObjectPutAck, _)) => Ok(()),
+            Some((Message::Error { code, message }, _)) => {
+                Err(ClientError::Remote { code, message })
+            }
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
     pub async fn object_get_range(
         &self,
         key: &str,
@@ -470,7 +595,9 @@ impl BusClient {
     {
         let mut incoming = self.incoming.lock().take()?;
         let mux = Arc::clone(&self.mux);
+        let lifetime = Arc::clone(&self.lifetime);
         Some(tokio::spawn(async move {
+            let _keep = lifetime;
             while let Some(next) = incoming.recv().await {
                 let (stream_id, msg) = match next {
                     Incoming::Unary { stream_id, frame } => {

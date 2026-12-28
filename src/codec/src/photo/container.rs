@@ -33,6 +33,7 @@ const AVATAR_BIT: u8 = 1 << 6;
 const AVATAR_SIDE: u16 = 160;
 const USUAL_QUALITIES: [u8; 2] = [87, 93];
 const LONGEST_NUMBER: usize = 5;
+const MAX_SKELETON_PARTS: usize = 4_096;
 
 pub(super) const STORED: u8 = 6;
 const LISTED: u8 = 7;
@@ -265,7 +266,10 @@ impl Skeleton {
             return None;
         }
         let count = read_number(bytes)?;
-        let mut parts = Vec::new();
+        if count > MAX_SKELETON_PARTS {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(count.min(64));
         for _ in 0..count {
             let size = read_number(bytes)?;
             if size == 0 {

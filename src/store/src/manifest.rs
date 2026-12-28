@@ -3,7 +3,7 @@ use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kernel::{NodeId, Sequence, Timestamp};
 use parking_lot::Mutex;
@@ -195,20 +195,20 @@ pub struct MemoryLeaseStore {
     leases: Mutex<HashMap<u16, PartitionLease>>,
 }
 
-pub struct LeaseTable {
-    slots: Mutex<HashMap<SegmentId, Arc<LeaseSlot>>>,
+type UnlinkHook = Arc<dyn Fn(SegmentId) + Send + Sync>;
+
+struct LeaseSlot {
+    count: usize,
+    retired_path: Option<PathBuf>,
 }
 
-#[derive(Default)]
-struct LeaseSlot {
-    count: AtomicUsize,
-    retired: AtomicBool,
-    path: Mutex<Option<PathBuf>>,
+pub struct LeaseTable {
+    slots: Mutex<HashMap<SegmentId, LeaseSlot>>,
+    on_unlink: Mutex<Option<UnlinkHook>>,
 }
 
 pub struct SegmentLease {
     seg_id: SegmentId,
-    slot: Arc<LeaseSlot>,
     table: Arc<LeaseTable>,
 }
 
@@ -290,69 +290,94 @@ impl LeaseTable {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             slots: Mutex::default(),
+            on_unlink: Mutex::new(None),
         })
     }
 
+    pub fn set_unlink_hook(&self, hook: UnlinkHook) {
+        *self.on_unlink.lock() = Some(hook);
+    }
+
     pub fn acquire(self: &Arc<Self>, seg_id: SegmentId) -> SegmentLease {
-        let slot = {
-            let mut slots = self.slots.lock();
-            let slot = Arc::clone(slots.entry(seg_id).or_default());
-            slot.count.fetch_add(1, Ordering::AcqRel);
-            slot
-        };
+        let mut slots = self.slots.lock();
+        let slot = slots.entry(seg_id).or_insert(LeaseSlot {
+            count: 0,
+            retired_path: None,
+        });
+        slot.count = slot.count.saturating_add(1);
         SegmentLease {
             seg_id,
-            slot,
             table: Arc::clone(self),
         }
     }
 
     pub fn retire(&self, seg_id: SegmentId, abs_path: PathBuf) -> bool {
-        let slot = {
-            let slots = self.slots.lock();
-            slots.get(&seg_id).cloned()
+        let unlink_now = {
+            let mut slots = self.slots.lock();
+            if let Some(slot) = slots.get_mut(&seg_id) {
+                if slot.count > 0 {
+                    slot.retired_path = Some(abs_path);
+                    None
+                } else {
+                    slots.remove(&seg_id);
+                    Some(abs_path)
+                }
+            } else {
+                Some(abs_path)
+            }
         };
-        let Some(slot) = slot else {
-            let _ = fs::remove_file(abs_path);
-            return true;
-        };
-        *slot.path.lock() = Some(abs_path);
-        slot.retired.store(true, Ordering::Release);
-        if slot.count.load(Ordering::Acquire) == 0 {
-            return self.try_unlink(seg_id, &slot);
+        if let Some(path) = unlink_now {
+            let removed = match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+            };
+            if removed {
+                self.notify_unlinked(seg_id);
+            }
+            return removed;
         }
         false
     }
 
-    fn try_unlink(&self, seg_id: SegmentId, slot: &LeaseSlot) -> bool {
-        let path = {
-            let mut guard = slot.path.lock();
-            if slot.count.load(Ordering::Acquire) > 0 {
-                return false;
-            }
-            guard.take()
-        };
-        if let Some(path) = path {
-            let _ = fs::remove_file(path);
+    fn release(&self, seg_id: SegmentId) {
+        let unlink_path = {
             let mut slots = self.slots.lock();
-            if slots
-                .get(&seg_id)
-                .is_some_and(|cur| cur.count.load(Ordering::Acquire) == 0)
-            {
+            let mut remove_key = false;
+            let mut path = None;
+            if let Some(slot) = slots.get_mut(&seg_id) {
+                slot.count = slot.count.saturating_sub(1);
+                if slot.count == 0 {
+                    path = slot.retired_path.take();
+                    remove_key = true;
+                }
+            }
+            if remove_key {
                 slots.remove(&seg_id);
             }
-            return true;
+            path
+        };
+        if let Some(path) = unlink_path {
+            let removed = match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+            };
+            if removed {
+                self.notify_unlinked(seg_id);
+            }
         }
-        false
+    }
+
+    fn notify_unlinked(&self, seg_id: SegmentId) {
+        let hook = self.on_unlink.lock().clone();
+        if let Some(cb) = hook {
+            cb(seg_id);
+        }
     }
 }
 
 impl Drop for SegmentLease {
     fn drop(&mut self) {
-        let prev = self.slot.count.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 && self.slot.retired.load(Ordering::Acquire) {
-            self.table.try_unlink(self.seg_id, &self.slot);
-        }
+        self.table.release(self.seg_id);
     }
 }
 
@@ -368,6 +393,9 @@ impl ManifestDb {
         partition: PartitionSpec,
         initial_epoch: u64,
     ) -> Result<Self, ManifestError> {
+        if partition.bucket_start > partition.bucket_end {
+            return Err(ManifestError::Corrupt("invalid partition bucket range"));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -379,19 +407,33 @@ impl ManifestDb {
              PRAGMA busy_timeout = 5000;",
         )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(ManifestError::Corrupt("unsupported newer manifest schema"));
+        }
         if version != SCHEMA_VERSION {
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(SCHEMA)?;
-            if version == 3 {
-                let _ = tx.execute(
+            if version > 0 && version < 4 && !table_has_column(&tx, "packs", "created_at_ms")? {
+                tx.execute(
                     "ALTER TABLE packs ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0",
                     [],
-                );
+                )?;
             }
             init_meta(&tx, partition, initial_epoch.max(1))?;
             tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             tx.commit()?;
+        }
+        if version > 0 {
+            let stored_pid = get_meta_u64(&conn, "partition_id")?;
+            let stored_start = get_meta_u64(&conn, "bucket_start")?;
+            let stored_end = get_meta_u64(&conn, "bucket_end")?;
+            if stored_pid != u64::from(partition.partition_id)
+                || stored_start != u64::from(partition.bucket_start)
+                || stored_end != u64::from(partition.bucket_end)
+            {
+                return Err(ManifestError::Corrupt("partition spec mismatch"));
+            }
         }
         let stored_next = get_meta_u64(&conn, "next_segment_id")?;
         let max_seg: u64 = conn
@@ -413,6 +455,25 @@ impl ManifestDb {
             next_segment_id: AtomicU64::new(next_id),
             next_pack_id: AtomicU64::new(next_pack),
         })
+    }
+
+    pub fn advance_pack_id(&self, min_next: u64) {
+        self.next_pack_id
+            .fetch_max(min_next.max(1), Ordering::AcqRel);
+    }
+
+    pub fn max_assigned_sequence(&self) -> Result<Option<Sequence>, ManifestError> {
+        let conn = self.conn.lock();
+        let meta_val = get_meta_u64(&conn, "max_assigned_seq").unwrap_or(0);
+        let seg_val: u64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(max_seq), 0) FROM segments WHERE live = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?
+            .cast_unsigned();
+        let highest = meta_val.max(seg_val);
+        Ok(NonZeroU64::new(highest).map(Sequence::new))
     }
 
     pub const fn partition(&self) -> PartitionSpec {
@@ -548,16 +609,49 @@ impl ManifestDb {
         Ok(out)
     }
 
+    pub fn update_pack_replicas_fenced(
+        &self,
+        writer_epoch: u64,
+        pack_id: PackId,
+        replicas: u64,
+    ) -> Result<u64, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_epoch(&tx, writer_epoch)?;
+        tx.execute(
+            "UPDATE packs SET replicas = ?1 WHERE pack_id = ?2",
+            params![replicas.cast_signed(), pack_id.0.cast_signed()],
+        )?;
+        let gen_id = bump_generation(&tx)?;
+        tx.commit()?;
+        Ok(gen_id)
+    }
+
+    pub fn update_segment_replicas_fenced(
+        &self,
+        writer_epoch: u64,
+        seg_id: SegmentId,
+        replicas: u64,
+    ) -> Result<u64, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_epoch(&tx, writer_epoch)?;
+        tx.execute(
+            "UPDATE segments SET replicas = ?1 WHERE seg_id = ?2",
+            params![replicas.cast_signed(), seg_id.0.cast_signed()],
+        )?;
+        let gen_id = bump_generation(&tx)?;
+        tx.commit()?;
+        Ok(gen_id)
+    }
+
     pub fn update_pack_replicas(
         &self,
         pack_id: PackId,
         replicas: u64,
     ) -> Result<(), ManifestError> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE packs SET replicas = ?1 WHERE pack_id = ?2",
-            params![replicas.cast_signed(), pack_id.0.cast_signed()],
-        )?;
+        let epoch = self.epoch()?;
+        let _ = self.update_pack_replicas_fenced(epoch, pack_id, replicas)?;
         Ok(())
     }
 
@@ -566,11 +660,8 @@ impl ManifestDb {
         seg_id: SegmentId,
         replicas: u64,
     ) -> Result<(), ManifestError> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE segments SET replicas = ?1 WHERE seg_id = ?2",
-            params![replicas.cast_signed(), seg_id.0.cast_signed()],
-        )?;
+        let epoch = self.epoch()?;
+        let _ = self.update_segment_replicas_fenced(epoch, seg_id, replicas)?;
         Ok(())
     }
 
@@ -603,6 +694,17 @@ impl ManifestDb {
         Ok(out)
     }
 
+    pub fn known_pack_ids(&self) -> Result<HashSet<PackId>, ManifestError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("SELECT pack_id FROM packs")?;
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(PackId(row?.cast_unsigned()));
+        }
+        Ok(set)
+    }
+
     pub fn sealed_wals(&self) -> Result<HashSet<u64>, ManifestError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached("SELECT wal_id FROM wal_sealed")?;
@@ -633,11 +735,15 @@ impl ManifestDb {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_epoch(&tx, writer_epoch)?;
-        insert_segment(&tx, segment, filter_blob)?;
         tx.execute(
-            "INSERT OR REPLACE INTO wal_sealed (wal_id, seg_id) VALUES (?1, ?2)",
+            "INSERT INTO wal_sealed (wal_id, seg_id) VALUES (?1, ?2)",
             params![wal_id.cast_signed(), segment.seg_id.0.cast_signed()],
         )?;
+        insert_segment(&tx, segment, filter_blob)?;
+        let prev_max = get_meta_u64(&tx, "max_assigned_seq").unwrap_or(0);
+        if segment.max_seq.get() > prev_max {
+            set_meta_u64(&tx, "max_assigned_seq", segment.max_seq.get())?;
+        }
         let next_id = self
             .next_segment_id
             .load(Ordering::Acquire)
@@ -658,16 +764,33 @@ impl ManifestDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_epoch(&tx, writer_epoch)?;
         let mut max_added = 0u64;
+        let mut max_seq_seen = get_meta_u64(&tx, "max_assigned_seq").unwrap_or(0);
+        for &old in retire {
+            let old_max: Option<i64> = tx
+                .query_row(
+                    "SELECT max_seq FROM segments WHERE seg_id = ?1 AND live = 1",
+                    params![old.0.cast_signed()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(old_max) = old_max else {
+                return Err(ManifestError::Corrupt("compaction input already retired"));
+            };
+            max_seq_seen = max_seq_seen.max(old_max.cast_unsigned());
+            let changed = tx.execute(
+                "UPDATE segments SET live = 0 WHERE seg_id = ?1 AND live = 1",
+                params![old.0.cast_signed()],
+            )?;
+            if changed != 1 {
+                return Err(ManifestError::Corrupt("compaction input already retired"));
+            }
+        }
         for &(seg, filter_blob) in add {
             insert_segment(&tx, seg, filter_blob)?;
             max_added = max_added.max(seg.seg_id.0);
+            max_seq_seen = max_seq_seen.max(seg.max_seq.get());
         }
-        for &old in retire {
-            tx.execute(
-                "UPDATE segments SET live = 0 WHERE seg_id = ?1",
-                params![old.0.cast_signed()],
-            )?;
-        }
+        set_meta_u64(&tx, "max_assigned_seq", max_seq_seen)?;
         let next_id = self
             .next_segment_id
             .load(Ordering::Acquire)
@@ -751,13 +874,51 @@ impl ManifestDb {
     }
 
     pub fn snapshot(&self) -> Result<ManifestSnapshot, ManifestError> {
-        let conn = self.conn.lock();
-        let epoch = get_meta_u64(&conn, "epoch")?;
-        let generation = get_meta_u64(&conn, "manifest_gen")?;
-        drop(conn);
-        let segments = self.live_segments()?;
-        let packs = self.live_packs()?;
-        let dicts = self.live_dicts()?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let epoch = get_meta_u64(&tx, "epoch")?;
+        let generation = get_meta_u64(&tx, "manifest_gen")?;
+        let mut segments = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
+                        min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
+                        latest_ingested_at, replicas, filter_blob
+                 FROM segments
+                 WHERE live = 1
+                 ORDER BY level DESC, bucket ASC, seg_id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_segment_with_filter)?;
+            for row in rows {
+                segments.push(row?.0);
+            }
+        }
+        let mut packs = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT pack_id, path, epoch, size_bytes, sha256, entry_count, replicas, created_at_ms
+                 FROM packs
+                 WHERE live = 1
+                 ORDER BY pack_id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_pack)?;
+            for row in rows {
+                packs.push(row?);
+            }
+        }
+        let mut dicts = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT dict_id, path, size_bytes, sha256, replicas, created_at_ms
+                 FROM dicts
+                 ORDER BY created_at_ms ASC, dict_id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_dict)?;
+            for row in rows {
+                dicts.push(row?);
+            }
+        }
+        tx.commit()?;
         Ok(ManifestSnapshot {
             partition: self.partition,
             epoch,
@@ -767,6 +928,17 @@ impl ManifestDb {
             dicts,
         })
     }
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, ManifestError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in rows {
+        if name? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn init_meta(
@@ -782,6 +954,7 @@ fn init_meta(
         ("manifest_gen", "0".to_owned()),
         ("next_segment_id", "1".to_owned()),
         ("next_pack_id", "1".to_owned()),
+        ("max_assigned_seq", "0".to_owned()),
     ];
     for (key, value) in defaults {
         conn.execute(

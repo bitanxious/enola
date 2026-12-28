@@ -41,10 +41,10 @@ struct Hidden {
 }
 
 impl<'a> Lanes<'a> {
-    fn start(decoder: &'a Decoder, packed: &'a [u8]) -> Option<(Self, usize)> {
+    fn start(decoder: &'a Decoder, packed: &'a [u8], raw_size: usize) -> Option<(Self, usize)> {
         let (symbols, first) = read_varint(packed)?;
         let (words, second) = read_varint(packed.get(first..)?)?;
-        let at = first + second + CLASS_BYTES;
+        let at = first.checked_add(second)?.checked_add(CLASS_BYTES)?;
         let mut marks = [0; 8];
         marks[..CLASS_BYTES].copy_from_slice(packed.get(first + second..at)?);
         let marks = u64::from_le_bytes(marks);
@@ -52,13 +52,18 @@ impl<'a> Lanes<'a> {
         for (lane, class) in classes.iter_mut().enumerate().skip(1) {
             *class = (marks >> (CLASS_BITS * (lane - 1))) as usize & 31;
         }
-        let end = at + words * 2;
+        let end = at.checked_add(words.checked_mul(2)?)?;
         let tail = packed.len().checked_sub(STATE_BYTES)?;
         let mut states = [0; LANES];
         for (state, bytes) in states.iter_mut().zip(packed[tail..].as_chunks::<4>().0) {
             *state = u32::from_le_bytes(*bytes);
         }
-        let plausible = end <= tail && symbols <= (packed.len() + 1) * MAX_SYMBOLS_PER_BYTE;
+        let max_from_raw = raw_size.saturating_mul(2).saturating_add(4);
+        let max_from_packed = packed
+            .len()
+            .saturating_add(1)
+            .saturating_mul(MAX_SYMBOLS_PER_BYTE);
+        let plausible = end <= tail && symbols <= max_from_raw.min(max_from_packed);
         let lanes = Self {
             decoder,
             packed,
@@ -130,7 +135,7 @@ impl<'a> Lanes<'a> {
             .all(|&state| state == 1 << 16);
         let low = |lane: usize| self.states[lane] & 0xffff;
         let size = (low(2) | low(3) << 16) as usize;
-        let allowed = size <= MAX_BLOCK_BYTES && size <= count * MAX_BYTES_PER_SYMBOL;
+        let allowed = size <= MAX_BLOCK_BYTES && size <= count.saturating_mul(MAX_BYTES_PER_SYMBOL);
         (settled && unused && allowed).then(|| Hidden {
             checksum: low(0) | low(1) << 16,
             size,
@@ -154,13 +159,16 @@ impl Values<'_> {
 }
 
 impl Decoder {
-    pub(crate) fn decode(&self, packed: &[u8]) -> Option<Vec<u8>> {
-        let (mut lanes, count) = Lanes::start(self, packed)?;
+    pub(crate) fn decode(&self, packed: &[u8], raw_size: usize) -> Option<Vec<u8>> {
+        let (mut lanes, count) = Lanes::start(self, packed, raw_size)?;
         DECODE_SYMBOLS.with(|cell| {
             let mut buf = cell.borrow_mut();
             let result = (|| {
                 lanes.run_into(count, &mut buf)?;
                 let hidden = lanes.hidden(count)?;
+                if hidden.size != raw_size {
+                    return None;
+                }
                 let values = Values {
                     symbols: &buf[..count],
                     packed,

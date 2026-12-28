@@ -1,4 +1,5 @@
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use kernel::{Change, State, StorageError};
@@ -28,13 +29,22 @@ impl StateDb {
         }
         let conn = Connection::open(path).map_err(|source| storage_err("open state db", source))?;
         conn.execute_batch(
-            "PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = FULL;
              PRAGMA busy_timeout = 5000;",
         )
         .map_err(|source| storage_err("configure state db", source))?;
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|source| storage_err("read state schema version", source))?;
+        if version > SCHEMA_VERSION {
+            return Err(storage_err(
+                "check state schema version",
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported state schema version {version}"),
+                ),
+            ));
+        }
         if version != SCHEMA_VERSION {
             conn.execute_batch("PRAGMA journal_mode = WAL;")
                 .map_err(|source| storage_err("enable state wal", source))?;
@@ -148,8 +158,17 @@ impl State for StateDb {
 
     fn sync(&self) -> Result<(), StorageError> {
         let conn = self.conn.lock();
-        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+        let (busy, log, checkpointed): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(FULL);", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .map_err(|source| storage_err("checkpoint state db", source))?;
+        if busy != 0 && checkpointed < log {
+            return Err(storage_err(
+                "checkpoint state db",
+                io::Error::new(io::ErrorKind::WouldBlock, "state wal checkpoint busy"),
+            ));
+        }
         Ok(())
     }
 }
@@ -157,7 +176,9 @@ impl State for StateDb {
 fn next_prefix(prefix: &str) -> Option<String> {
     let mut chars: Vec<char> = prefix.chars().collect();
     while let Some(last) = chars.pop() {
-        if let Some(next) = char::from_u32(u32::from(last) + 1) {
+        let cp = u32::from(last);
+        let next_cp = if cp == 0xD7FF { 0xE000 } else { cp + 1 };
+        if let Some(next) = char::from_u32(next_cp) {
             chars.push(next);
             return Some(chars.into_iter().collect());
         }
@@ -197,15 +218,15 @@ mod tests {
                     },
                     Change {
                         key: "other".to_owned(),
-                        value: Some(b"x".to_vec()),
+                        value: Some(b"three".to_vec()),
                     },
                 ],
             ),
             (
-                "position/a",
+                "module/b",
                 &[Change {
-                    key: "sequence".to_owned(),
-                    value: Some(42u64.to_be_bytes().to_vec()),
+                    key: "cursor".to_owned(),
+                    value: Some(vec![1, 2, 3]),
                 }],
             ),
         ])
@@ -217,15 +238,39 @@ mod tests {
         assert_eq!(prefixed[0].0, "k/1");
         assert_eq!(prefixed[1].0, "k/2");
 
-        db.write(
+        db.write_many(&[(
             "module/a",
             &[Change {
                 key: "k/1".to_owned(),
                 value: None,
             }],
-        )
+        )])
         .unwrap();
         assert!(db.get("module/a", "k/1").unwrap().is_none());
         db.sync().unwrap();
+    }
+
+    #[test]
+    fn prefix_listing_handles_unicode_surrogate_boundary() {
+        assert_eq!(next_prefix("a\u{D7FF}").as_deref(), Some("a\u{E000}"));
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&dir.path().join("state.db")).unwrap();
+        db.write_many(&[(
+            "m",
+            &[
+                Change {
+                    key: "a\u{D7FF}x".to_owned(),
+                    value: Some(b"hit".to_vec()),
+                },
+                Change {
+                    key: "a\u{E000}x".to_owned(),
+                    value: Some(b"miss".to_vec()),
+                },
+            ],
+        )])
+        .unwrap();
+        let found = db.list("m", "a\u{D7FF}").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "a\u{D7FF}x");
     }
 }

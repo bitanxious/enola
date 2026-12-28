@@ -51,7 +51,7 @@ impl Photo {
         let skeleton = Skeleton::read(&mut body).ok_or(CodecError::Damaged("header"))?;
         let headers = skeleton.headers().ok_or(CodecError::Damaged("markers"));
         let mut headers = headers?;
-        if headers.frame.block_count() * LEAST_BITS_PER_BLOCK > raw_size * 8 {
+        if body.is_empty() || headers.frame.block_count() * LEAST_BITS_PER_BLOCK > raw_size * 8 {
             return Err(CodecError::Damaged("size does not match"));
         }
         headers.frame.allocate();

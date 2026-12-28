@@ -13,6 +13,8 @@ const HASH_SIZE: usize = 1 << HASH_BITS;
 const SEARCH_STEPS: usize = 512;
 const GOOD_MATCH: usize = 400;
 const MIN_MATCH: usize = 3;
+const MAX_DISTANCE: usize = (1 << 18) - 1;
+const MAX_MATCHES_PER_POS: usize = 8;
 const EVERY_LENGTH_UP_TO: u32 = 48;
 const NOWHERE: u32 = u32::MAX;
 const WAYS: usize = 2;
@@ -422,12 +424,18 @@ impl Encoder {
         let (start, slot) =
             reached[at].cheapest(|class| self.costs[class * self.phrases + copy as usize]);
         for &Match { length, distance } in matches {
-            let base = start + self.distance_costs[number_code(distance).0];
+            let Some(&dist_cost) = self.distance_costs.get(number_code(distance).0) else {
+                continue;
+            };
+            let base = start + dist_cost;
             let whole = (length > EVERY_LENGTH_UP_TO).then_some(length.min(MAX_COPY));
             let short = MIN_MATCH as u32..=length.min(EVERY_LENGTH_UP_TO);
             for length in short.chain(whole) {
+                let Some(&len_cost) = self.length_costs.get(number_code(length).0) else {
+                    continue;
+                };
                 reached[at + length as usize].offer(Way {
-                    cost: base + self.length_costs[number_code(length).0],
+                    cost: base + len_cost,
                     class: AFTER_COPY,
                     from: at,
                     slot,
@@ -477,6 +485,7 @@ fn find_matches_into(block: &[u8], scratch: &mut EncodeScratch) {
             });
             if let Some(Match { length, distance }) = running
                 && length as usize > GOOD_MATCH
+                && (distance as usize) <= MAX_DISTANCE
             {
                 scratch.items.push(Match {
                     length: length - 1,
@@ -486,27 +495,38 @@ fn find_matches_into(block: &[u8], scratch: &mut EncodeScratch) {
                 search(block, at, candidate, &scratch.previous, &mut scratch.items);
             }
         }
-        scratch.starts.push(scratch.items.len() as u32);
+        let item_idx = u32::try_from(scratch.items.len()).unwrap_or(u32::MAX);
+        scratch.starts.push(item_idx);
     }
 }
 
 fn search(block: &[u8], at: usize, mut candidate: u32, previous: &[u32], matches: &mut Vec<Match>) {
     let mut best = MIN_MATCH - 1;
+    let start_len = matches.len();
     for _ in 0..SEARCH_STEPS {
         if candidate == NOWHERE || best >= GOOD_MATCH {
             break;
         }
         let from = candidate as usize;
+        let distance = at - from;
+        if distance > MAX_DISTANCE {
+            break;
+        }
         let promising = at + best < block.len()
             && block[from + best] == block[at + best]
             && block[from] == block[at];
         if promising {
             let length = common_prefix_len(&block[at..], &block[from..]);
             if length > best {
-                matches.push(Match {
+                let entry = Match {
                     length: length as u32,
-                    distance: (at - from) as u32,
-                });
+                    distance: distance as u32,
+                };
+                if matches.len() - start_len < MAX_MATCHES_PER_POS {
+                    matches.push(entry);
+                } else if let Some(last) = matches.last_mut() {
+                    *last = entry;
+                }
                 best = length;
             }
         }

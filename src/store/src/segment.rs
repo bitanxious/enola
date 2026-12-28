@@ -23,8 +23,11 @@ use crate::postings::{
     decode_posting_page, encode_blocked_postings, encode_ingested_index, zstd_compress_tl,
     zstd_decompress_tl,
 };
+use crate::wal::sync_dir;
 
 pub const SEGMENT_MAGIC: &[u8; 8] = b"ENOBLK\0\x02";
+const MAX_COLUMN_RAW_BYTES: usize = 1 << 28;
+const MAX_POSTING_PAGE_BYTES: usize = 64 << 20;
 pub const COLUMN_COUNT: usize = 11;
 pub const BLOCK_HEADER_BYTES: usize = COLUMN_COUNT * 20;
 pub const TRAILER_BYTES: usize = 32;
@@ -137,10 +140,13 @@ pub struct OverlayEntry {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SegmentFilter {
     pub has_parents: bool,
     pub has_fts: bool,
     pub has_senders: bool,
+    pub has_ingested_fine: bool,
+    pub has_ingested_coarse: bool,
     pub fts_bloom: Bloom4096,
     pub sender_bloom: Bloom2048,
     pub parent_bloom: Bloom2048,
@@ -239,7 +245,7 @@ struct SegmentIndexAcc {
     dicts: WriteDicts,
     blocks: Vec<BlockMeta>,
     key_filters: Vec<Bloom4096>,
-    overlays: BTreeMap<(u32, String), OverlayEntry>,
+    overlays: BTreeMap<(u32, String), (u32, OverlayEntry)>,
     fts_pairs: Vec<(u64, u32)>,
     sender_pairs: Vec<(u64, u32)>,
     parent_pairs: Vec<(u64, u32)>,
@@ -271,7 +277,29 @@ struct BuiltBlock {
     parent_pairs: Vec<(u64, u32)>,
     seq_strides: Vec<u64>,
     ingested_rows: Vec<(i64, u32)>,
-    overlays: Vec<(String, OverlayEntry)>,
+    overlays: Vec<(String, u32, OverlayEntry)>,
+}
+
+struct TempPathGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 struct BlockWorkItem<'a> {
@@ -342,6 +370,12 @@ impl SegmentFilter {
         if self.ingested_bloom.is_some() {
             flags |= 1 << 3;
         }
+        if self.has_ingested_fine {
+            flags |= 1 << 4;
+        }
+        if self.has_ingested_coarse {
+            flags |= 1 << 5;
+        }
         out.push(flags);
         self.fts_bloom.encode_into(&mut out);
         out.extend_from_slice(self.sender_bloom.as_bytes());
@@ -373,10 +407,14 @@ impl SegmentFilter {
         } else {
             None
         };
+        let has_ingested_fine = ingested_bloom.is_some() && (flags & (1 << 4) != 0);
+        let has_ingested_coarse = ingested_bloom.is_some() && (flags & (1 << 5) != 0);
         Some(Self {
             has_parents,
             has_fts,
             has_senders,
+            has_ingested_fine,
+            has_ingested_coarse,
             fts_bloom,
             sender_bloom,
             parent_bloom,
@@ -407,36 +445,47 @@ impl WriteDicts {
         id
     }
 
-    fn intern_kind(&mut self, kind: &Kind) -> u16 {
+    fn intern_kind(&mut self, kind: &Kind, path: &Path) -> Result<u16, SegmentError> {
         if let Some(&id) = self.kind_ids.get(kind) {
-            return id;
+            return Ok(id);
         }
-        let id = u16::try_from(self.kinds.len()).unwrap_or(u16::MAX);
+        let id = u16::try_from(self.kinds.len()).map_err(|_| SegmentError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "kind dictionary exceeded u16 capacity",
+        })?;
         self.kind_ids.insert(kind.clone(), id);
         self.kinds.push(kind.clone());
-        id
+        Ok(id)
     }
 
-    fn intern_node(&mut self, node: NodeId) -> u16 {
+    fn intern_node(&mut self, node: NodeId, path: &Path) -> Result<u16, SegmentError> {
         if let Some(&id) = self.node_ids.get(&node) {
-            return id;
+            return Ok(id);
         }
-        let id = u16::try_from(self.nodes.len()).unwrap_or(u16::MAX);
+        let id = u16::try_from(self.nodes.len()).map_err(|_| SegmentError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "node dictionary exceeded u16 capacity",
+        })?;
         self.node_ids.insert(node, id);
         self.nodes.push(node);
-        id
+        Ok(id)
     }
 
-    fn pre_intern_events(&mut self, events: &[StoredEvent]) {
+    fn pre_intern_events(
+        &mut self,
+        events: &[StoredEvent],
+        path: &Path,
+    ) -> Result<(), SegmentError> {
         for stored in events {
-            let _ = self.intern_kind(&stored.event.kind);
+            let _ = self.intern_kind(&stored.event.kind, path)?;
             if let Some(origin) = stored.event.origin {
-                let _ = self.intern_node(origin.node);
+                let _ = self.intern_node(origin.node, path)?;
             }
             if let Some(parent) = stored.event.parent {
-                let _ = self.intern_node(parent.node);
+                let _ = self.intern_node(parent.node, path)?;
             }
         }
+        Ok(())
     }
 
     fn snapshot(&self) -> DictSnapshot {
@@ -548,19 +597,24 @@ impl SegmentIndexAcc {
         }
         self.ingested_rows.extend_from_slice(&built.ingested_rows);
         let stream_idx = built.meta.stream_idx;
-        for (key, entry) in built.overlays {
-            let slot = self.overlays.entry((stream_idx, key)).or_insert(entry);
-            if entry.latest_seq >= slot.latest_seq {
-                *slot = entry;
-            }
+        for (key, count, entry) in built.overlays {
+            self.overlays
+                .entry((stream_idx, key))
+                .and_modify(|(prev_count, prev_entry)| {
+                    *prev_count = prev_count.saturating_add(count);
+                    if entry.latest_seq >= prev_entry.latest_seq {
+                        *prev_entry = entry;
+                    }
+                })
+                .or_insert((count, entry));
         }
         self.key_filters.push(built.key_bloom);
         self.blocks.push(built.meta);
     }
 
-    fn build_ingested_bloom(&self) -> Option<Bloom4096> {
+    fn build_ingested_bloom(&self) -> (Option<Bloom4096>, bool, bool) {
         if self.ingested_rows.is_empty() {
-            return None;
+            return (None, false, false);
         }
         let mut fine_count = 0usize;
         let mut coarse_count = 0usize;
@@ -579,11 +633,13 @@ impl SegmentIndexAcc {
             }
             if fine_count > INGESTED_BLOOM_MAX_BUCKETS && coarse_count > INGESTED_BLOOM_MAX_BUCKETS
             {
-                return None;
+                return (None, false, false);
             }
         }
         let mut bloom = Bloom4096::default();
-        if fine_count <= INGESTED_BLOOM_MAX_BUCKETS {
+        let has_fine = fine_count <= INGESTED_BLOOM_MAX_BUCKETS;
+        let has_coarse = coarse_count <= INGESTED_BLOOM_MAX_BUCKETS;
+        if has_fine {
             let mut prev: Option<i64> = None;
             for &(ts_ms, _) in &self.ingested_rows {
                 let f = ts_ms >> INGESTED_SHIFT_FINE;
@@ -593,7 +649,7 @@ impl SegmentIndexAcc {
                 }
             }
         }
-        if coarse_count <= INGESTED_BLOOM_MAX_BUCKETS {
+        if has_coarse {
             let mut prev: Option<i64> = None;
             for &(ts_ms, _) in &self.ingested_rows {
                 let c = ts_ms >> INGESTED_SHIFT_COARSE;
@@ -603,7 +659,7 @@ impl SegmentIndexAcc {
                 }
             }
         }
-        Some(bloom)
+        (Some(bloom), has_fine, has_coarse)
     }
 }
 
@@ -676,8 +732,9 @@ pub(crate) fn write_segment_presorted(
     }
     let block_cap = opts.block_events.clamp(1, u16::MAX as usize);
     let row_bits = compute_row_bits(block_cap);
+    let max_blocks = 1usize << (32 - usize::from(row_bits));
     let mut acc = SegmentIndexAcc::new(row_bits);
-    acc.dicts.pre_intern_events(events);
+    acc.dicts.pre_intern_events(events, path)?;
 
     let mut work: Vec<BlockWorkItem<'_>> = Vec::new();
     let mut start = 0usize;
@@ -691,6 +748,12 @@ pub(crate) fn write_segment_presorted(
         let mut chunk_start = start;
         while chunk_start < stream_end {
             let chunk_end = (chunk_start + block_cap).min(stream_end);
+            if work.len() >= max_blocks {
+                return Err(SegmentError::Corrupt {
+                    path: path.to_path_buf(),
+                    reason: "block id exceeds doc_id capacity",
+                });
+            }
             let block_id = u32::try_from(work.len()).unwrap_or(u32::MAX);
             work.push(BlockWorkItem {
                 block_id,
@@ -704,12 +767,13 @@ pub(crate) fn write_segment_presorted(
 
     let snap = acc.dicts.snapshot();
     let tmp_path = temp_path_for(path);
+    let mut tmp_guard = TempPathGuard::new(tmp_path.clone());
     let mut out = HashedWriter::create(&tmp_path)?;
     out.write_all(SEGMENT_MAGIC)?;
     let mut bounds = empty_bounds();
 
     for wave in work.chunks(PARALLEL_BLOCK_WAVE) {
-        let built_wave = build_block_wave(wave, row_bits, &snap, opts);
+        let built_wave = build_block_wave(path, wave, row_bits, &snap, opts)?;
         for built in built_wave {
             let file_offset = out.cursor;
             out.write_all(&built.bytes)?;
@@ -719,6 +783,12 @@ pub(crate) fn write_segment_presorted(
 
     let summary = finish_segment_file(out, &mut acc, &bounds, opts)?;
     fs::rename(&tmp_path, path)?;
+    tmp_guard.disarm();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        sync_dir(parent)?;
+    }
     Ok(summary)
 }
 
@@ -741,6 +811,7 @@ fn pop_next_stream_group(
     Some((cur_stream, sources))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn compact_segments_streaming(
     path: &Path,
     inputs: &[Arc<SegmentReader>],
@@ -767,8 +838,10 @@ pub(crate) fn compact_segments_streaming(
 
     let block_cap = opts.block_events.clamp(1, u16::MAX as usize);
     let row_bits = compute_row_bits(block_cap);
+    let max_blocks = 1usize << (32 - usize::from(row_bits));
     let mut acc = SegmentIndexAcc::new(row_bits);
     let tmp_path = temp_path_for(path);
+    let mut tmp_guard = TempPathGuard::new(tmp_path.clone());
     let mut out = HashedWriter::create(&tmp_path)?;
     out.write_all(SEGMENT_MAGIC)?;
     let mut bounds = empty_bounds();
@@ -809,13 +882,19 @@ pub(crate) fn compact_segments_streaming(
                 .then_with(|| a.sequence.cmp(&b.sequence))
         });
         let stream_idx = acc.dicts.intern_stream(cur_stream);
-        acc.dicts.pre_intern_events(&merged);
+        acc.dicts.pre_intern_events(&merged, path)?;
         if acc.dicts.kinds.len() != snap_kinds || acc.dicts.nodes.len() != snap_nodes {
             snap = acc.dicts.snapshot();
             snap_kinds = acc.dicts.kinds.len();
             snap_nodes = acc.dicts.nodes.len();
         }
         for chunk in merged.chunks(block_cap) {
+            if acc.blocks.len() >= max_blocks {
+                return Err(SegmentError::Corrupt {
+                    path: path.to_path_buf(),
+                    reason: "block id exceeds doc_id capacity",
+                });
+            }
             let block_id = u32::try_from(acc.blocks.len()).unwrap_or(u32::MAX);
             let built = build_single_block(
                 &BlockWorkItem {
@@ -836,11 +915,16 @@ pub(crate) fn compact_segments_streaming(
 
     if acc.blocks.is_empty() {
         drop(out);
-        let _ = fs::remove_file(&tmp_path);
         return Ok(None);
     }
     let summary = finish_segment_file(out, &mut acc, &bounds, opts)?;
     fs::rename(&tmp_path, path)?;
+    tmp_guard.disarm();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        sync_dir(parent)?;
+    }
     Ok(Some(summary))
 }
 
@@ -862,22 +946,24 @@ fn compute_row_bits(block_cap: usize) -> u8 {
 }
 
 fn build_block_wave(
+    path: &Path,
     wave: &[BlockWorkItem<'_>],
     row_bits: u8,
     snap: &DictSnapshot,
     opts: &SegmentWriteOptions<'_>,
-) -> Vec<BuiltBlock> {
+) -> Result<Vec<BuiltBlock>, SegmentError> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().min(8))
         .unwrap_or(1);
     if wave.len() < 4 || workers <= 1 {
-        return wave
+        return Ok(wave
             .iter()
             .map(|item| build_single_block(item, row_bits, snap, opts))
-            .collect();
+            .collect());
     }
     let chunk_size = wave.len().div_ceil(workers);
     let mut parts: Vec<Vec<BuiltBlock>> = Vec::with_capacity(workers);
+    let mut panicked = false;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for slice in wave.chunks(chunk_size) {
@@ -889,16 +975,23 @@ fn build_block_wave(
             }));
         }
         for handle in handles {
-            if let Ok(part) = handle.join() {
-                parts.push(part);
+            match handle.join() {
+                Ok(part) => parts.push(part),
+                Err(_) => panicked = true,
             }
         }
     });
+    if panicked {
+        return Err(SegmentError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "segment block worker panicked",
+        });
+    }
     let mut out = Vec::with_capacity(wave.len());
     for part in parts {
         out.extend(part);
     }
-    out
+    Ok(out)
 }
 
 fn build_single_block(
@@ -978,7 +1071,7 @@ struct EncodedBlockData {
     parent_pairs: Vec<(u64, u32)>,
     seq_strides: Vec<u64>,
     ingested_rows: Vec<(i64, u32)>,
-    overlays: Vec<(String, OverlayEntry)>,
+    overlays: Vec<(String, u32, OverlayEntry)>,
 }
 
 fn init_block_uniformity(
@@ -1111,10 +1204,9 @@ fn encode_block_rows(
 
     seq_strides.sort_unstable();
     seq_strides.dedup();
-    let overlays: Vec<(String, OverlayEntry)> = key_counts
+    let overlays: Vec<(String, u32, OverlayEntry)> = key_counts
         .into_iter()
-        .filter(|(_, (count, entry))| *count > 1 || entry.deleted)
-        .map(|(k, (_, entry))| (k.to_owned(), entry))
+        .map(|(k, (count, entry))| (k.to_owned(), count, entry))
         .collect();
     if !parent_items.is_empty() {
         cols.col_flags |= RAW_FLAG_HAS_PARENTS;
@@ -1278,13 +1370,20 @@ fn normalize_spans_in_place(payload: &[u8], spans: &mut Vec<Range<usize>>, match
     }
     if spans.len() == 1 {
         let r = &spans[0];
-        if r.start < r.end && r.end <= payload.len() {
+        if r.start < r.end
+            && r.end <= payload.len()
+            && std::str::from_utf8(&payload[r.start..r.end]).is_ok()
+        {
             return;
         }
         spans.clear();
         return;
     }
-    spans.retain(|r| r.start < r.end && r.end <= payload.len());
+    spans.retain(|r| {
+        r.start < r.end
+            && r.end <= payload.len()
+            && std::str::from_utf8(&payload[r.start..r.end]).is_ok()
+    });
     spans.sort_unstable_by_key(|r| (r.start, r.end));
     let mut cursor = 0usize;
     let mut write = 0usize;
@@ -1410,7 +1509,13 @@ fn write_segment_indexes(
     acc: &mut SegmentIndexAcc,
     opts: &SegmentWriteOptions<'_>,
 ) -> Result<WrittenIndexes, SegmentError> {
-    let overlays_raw = encode_overlays(&acc.overlays);
+    let filtered_overlays: BTreeMap<(u32, String), OverlayEntry> = acc
+        .overlays
+        .iter()
+        .filter(|(_, (count, entry))| *count > 1 || entry.deleted)
+        .map(|(k, (_, entry))| (k.clone(), *entry))
+        .collect();
+    let overlays_raw = encode_overlays(&filtered_overlays);
     let overlays_bytes = if overlays_raw.is_empty() {
         Vec::new()
     } else {
@@ -1490,11 +1595,13 @@ fn finish_segment_file(
     }
     let dicts_ref = out.write_section(&encode_dicts(&acc.dicts))?;
 
-    let ingested_bloom = acc.build_ingested_bloom();
+    let (ingested_bloom, has_ingested_fine, has_ingested_coarse) = acc.build_ingested_bloom();
     let filter = SegmentFilter {
         has_parents: acc.has_parents,
         has_fts: indexes.fts.len > 0,
         has_senders: indexes.senders.len > 0,
+        has_ingested_fine,
+        has_ingested_coarse,
         fts_bloom: acc.fts_bloom,
         sender_bloom: acc.sender_bloom,
         parent_bloom: acc.parent_bloom,
@@ -1708,6 +1815,13 @@ impl SegmentReader {
                 let _ = pages_cache[page_idx].set(decoded.into_boxed_slice());
             }
         }
+        let max_expected_blocks = dir.pages.len().saturating_mul(PAGE_BLOCKS);
+        if (dir.block_count as usize) > max_expected_blocks {
+            return Err(SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "block_count exceeds directory pages",
+            });
+        }
         let block_headers: Vec<OnceLock<[ColumnDesc; COLUMN_COUNT]>> = (0..dir.block_count
             as usize)
             .map(|_| OnceLock::new())
@@ -1763,6 +1877,10 @@ impl SegmentReader {
         &self.dicts.streams
     }
 
+    pub const fn filter(&self) -> &SegmentFilter {
+        &self.dir.filter
+    }
+
     #[inline]
     pub fn stream_index(&self, stream: &StreamId) -> Option<u32> {
         if let Some(map) = &self.dicts.stream_lookup {
@@ -1798,7 +1916,11 @@ impl SegmentReader {
             return Ok(None);
         }
         let page = self.read_page_cached(page_idx)?;
-        let offset = (block_id as usize) - (self.dir.pages[page_idx].first_block as usize);
+        let Some(offset) =
+            (block_id as usize).checked_sub(self.dir.pages[page_idx].first_block as usize)
+        else {
+            return Ok(None);
+        };
         Ok(page.get(offset).copied().filter(|m| m.block_id == block_id))
     }
 
@@ -2006,6 +2128,17 @@ impl SegmentReader {
             path: self.path.clone(),
             reason: "malformed posting directory",
         })?;
+        for page in &parsed.pages {
+            let end = u64::from(page.rel_offset).checked_add(u64::from(page.packed_len));
+            if end.is_none_or(|e| e > u64::from(section.len))
+                || (page.packed_len as usize) > MAX_POSTING_PAGE_BYTES
+            {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "posting page out of section bounds",
+                });
+            }
+        }
         let _ = cell.set(parsed);
         Ok(cell.get())
     }
@@ -2021,6 +2154,16 @@ impl SegmentReader {
             PostingSectionKind::Parents => self.dir.parents,
             PostingSectionKind::SeqMap => self.dir.seq_map,
         };
+        if (page_ref.packed_len as usize) > MAX_POSTING_PAGE_BYTES
+            || u64::from(page_ref.rel_offset)
+                .checked_add(u64::from(page_ref.packed_len))
+                .is_none_or(|end| end > u64::from(section.len))
+        {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "posting page exceeds section",
+            });
+        }
         let build_radix = !matches!(kind, PostingSectionKind::SeqMap);
         let abs_offset = section.offset + u64::from(page_ref.rel_offset);
         let mut packed = vec![0u8; page_ref.packed_len as usize];
@@ -2066,6 +2209,17 @@ impl SegmentReader {
             path: self.path.clone(),
             reason: "malformed ingested directory",
         })?;
+        for page in &parsed.pages {
+            let end = u64::from(page.rel_offset).checked_add(u64::from(page.packed_len));
+            if end.is_none_or(|e| e > u64::from(section.len))
+                || (page.packed_len as usize) > MAX_POSTING_PAGE_BYTES
+            {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "ingested page out of section bounds",
+                });
+            }
+        }
         let _ = self.ingested_dir.set(parsed);
         Ok(self.ingested_dir.get())
     }
@@ -2074,7 +2228,18 @@ impl SegmentReader {
         &self,
         page_ref: IngestedPageRef,
     ) -> Result<DecodedIngestedPage, SegmentError> {
-        let abs_offset = self.dir.ingested_index.offset + u64::from(page_ref.rel_offset);
+        let section = self.dir.ingested_index;
+        if (page_ref.packed_len as usize) > MAX_POSTING_PAGE_BYTES
+            || u64::from(page_ref.rel_offset)
+                .checked_add(u64::from(page_ref.packed_len))
+                .is_none_or(|end| end > u64::from(section.len))
+        {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "ingested page exceeds section",
+            });
+        }
+        let abs_offset = section.offset + u64::from(page_ref.rel_offset);
         let mut packed = vec![0u8; page_ref.packed_len as usize];
         read_exact_at(&self.file, abs_offset, &mut packed)?;
         decode_ingested_page(&packed, page_ref).ok_or_else(|| SegmentError::Corrupt {
@@ -2349,6 +2514,9 @@ fn unpack_column(
     raw_len: usize,
     codecs: &Codecs,
 ) -> Result<Vec<u8>, SegmentError> {
+    if raw_len > MAX_COLUMN_RAW_BYTES {
+        return Err(SegmentError::Codec(CodecError::TooLarge(raw_len)));
+    }
     if codec_id == RAW_CODEC {
         if packed.len() != raw_len {
             return Err(SegmentError::Codec(CodecError::Damaged(

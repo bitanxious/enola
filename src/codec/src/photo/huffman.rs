@@ -32,9 +32,17 @@ impl Code {
         let (&id, rest) = body.split_first()?;
         let (&lengths, rest) = rest.split_first_chunk::<LONGEST>()?;
         let count: usize = lengths.iter().copied().map(usize::from).sum();
+        let kraft: u32 = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| u32::from(c) << (LONGEST - 1 - i))
+            .sum();
+        if count > SYMBOLS || kraft > (1u32 << LONGEST) {
+            return None;
+        }
         let (symbols, rest) = rest.split_at_checked(count)?;
         let symbols = symbols.to_vec();
-        (count <= SYMBOLS).then_some((id, Self { lengths, symbols }, rest))
+        Some((id, Self { lengths, symbols }, rest))
     }
 
     pub(super) fn write(&self, id: u8, out: &mut Vec<u8>) {

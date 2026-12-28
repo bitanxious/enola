@@ -13,6 +13,13 @@ const DEFAULT_BATCH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(511);
 const DEFAULT_RING_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(65_535);
 const DEFAULT_REPLAY_IO_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 const DEFAULT_CIRCUIT_BREAKER: u32 = 12;
+const MAX_QUEUE: usize = 1_048_576;
+const MAX_BATCH: usize = 65_536;
+const MAX_RING_CAPACITY: usize = 16_777_216;
+const MAX_REPLAY_IO_LIMIT: usize = 1_024;
+const MAX_FLUSH_MS: u64 = 3_600_000;
+const MAX_SHUTDOWN_MS: u64 = 3_600_000;
+const MAX_RESTART_MS: u64 = 86_400_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -89,19 +96,34 @@ impl Default for KernelConfig {
 
 impl KernelConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.flush_ms == 0 {
-            return Err(ConfigError::Invalid("flushMs must be positive"));
+        if self.flush_ms == 0 || self.flush_ms > MAX_FLUSH_MS {
+            return Err(ConfigError::Invalid("flushMs out of allowed range"));
         }
-        if self.shutdown_ms == 0 {
-            return Err(ConfigError::Invalid("shutdownMs must be positive"));
+        if self.shutdown_ms == 0 || self.shutdown_ms > MAX_SHUTDOWN_MS {
+            return Err(ConfigError::Invalid("shutdownMs out of allowed range"));
         }
-        if self.restart_min_ms == 0 || self.restart_max_ms == 0 {
-            return Err(ConfigError::Invalid("restart delays must be positive"));
+        if self.restart_min_ms == 0
+            || self.restart_max_ms == 0
+            || self.restart_max_ms > MAX_RESTART_MS
+        {
+            return Err(ConfigError::Invalid("restart delays out of allowed range"));
         }
         if self.restart_min_ms > self.restart_max_ms {
             return Err(ConfigError::Invalid(
                 "restartMinMs must not exceed restartMaxMs",
             ));
+        }
+        if self.queue.get() > MAX_QUEUE {
+            return Err(ConfigError::Invalid("queue exceeds maximum"));
+        }
+        if self.batch.get() > MAX_BATCH {
+            return Err(ConfigError::Invalid("batch exceeds maximum"));
+        }
+        if self.ring_capacity.get() > MAX_RING_CAPACITY {
+            return Err(ConfigError::Invalid("ringCapacity exceeds maximum"));
+        }
+        if self.replay_io_limit.get() > MAX_REPLAY_IO_LIMIT {
+            return Err(ConfigError::Invalid("replayIoLimit exceeds maximum"));
         }
         Ok(())
     }

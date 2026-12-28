@@ -197,6 +197,7 @@ where
             return;
         }
         for shard in &self.shards {
+            let _mu = shard.write_mu.lock();
             let cur = shard.table.load();
             if cur.valid == 0 {
                 continue;
@@ -208,8 +209,7 @@ where
             if !any {
                 continue;
             }
-            let _mu = shard.write_mu.lock();
-            let mut next = (**shard.table.load()).clone();
+            let mut next = (**cur).clone();
             let mut changed = false;
             for slot in 0..WAYS {
                 if (next.valid & (1u8 << slot)) != 0

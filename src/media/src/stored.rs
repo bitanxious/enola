@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 use std::thread::available_parallelism;
+use std::time::{Duration, Instant};
 
 use kernel::{CloseCodec, CodecError, CodecId, Codecs};
 use mixing::TableError;
@@ -9,9 +10,10 @@ use png::{BitDepth, ColorType, Encoder, SrgbRenderingIntent};
 use crate::{Image, MediaError, Quality, Still};
 
 pub const STILL_1: CodecId = CodecId(4);
-pub const STILL_2: CodecId = CodecId(7);
 
 const MOST_READERS: usize = 2;
+const MAX_MEDIA_BYTES: usize = 1 << 26;
+const LIMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct StillCodec {
     still: OnceLock<Result<Still, TableError>>,
@@ -39,11 +41,16 @@ impl Limit {
         }
     }
 
-    fn turn(&self) -> Turn<'_> {
+    fn turn(&self) -> Option<Turn<'_>> {
+        let deadline = Instant::now() + LIMIT_WAIT_TIMEOUT;
         let mut free = self.free.lock();
-        self.freed.wait_while(&mut free, |free| *free == 0);
+        while *free == 0 {
+            if self.freed.wait_until(&mut free, deadline).timed_out() && *free == 0 {
+                return None;
+            }
+        }
         *free -= 1;
-        Turn(self)
+        Some(Turn(self))
     }
 }
 
@@ -83,14 +90,26 @@ impl CloseCodec for StillCodec {
     }
 
     fn shrink(&self, file: &[u8]) -> Result<Vec<u8>, CodecError> {
+        if file.len() > MAX_MEDIA_BYTES {
+            return Err(CodecError::TooLarge(file.len()));
+        }
         let still = self.still()?;
-        let _turn = self.writers.turn();
+        let _turn = self
+            .writers
+            .turn()
+            .ok_or(CodecError::Unsuitable("still encoder busy"))?;
         Ok(still.encode(file, self.quality)?)
     }
 
     fn restore(&self, packed: &[u8]) -> Result<Vec<u8>, CodecError> {
+        if packed.len() > MAX_MEDIA_BYTES {
+            return Err(CodecError::TooLarge(packed.len()));
+        }
         let still = self.still()?;
-        let _turn = self.readers.turn();
+        let _turn = self
+            .readers
+            .turn()
+            .ok_or(CodecError::Unsuitable("still decoder busy"))?;
         png(&still.decode(packed)?).ok_or(CodecError::Damaged("image size"))
     }
 }
@@ -162,7 +181,7 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
-                    let _turn = limit.turn();
+                    let _turn = limit.turn().unwrap();
                     let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
                     most.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(5));

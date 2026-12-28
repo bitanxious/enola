@@ -3,7 +3,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -19,10 +19,12 @@ use tokio_util::sync::CancellationToken;
 use crate::identity::{NodePublicKey, peer_public_key};
 use crate::wire::{BUS_MAGIC, FLAG_END, Frame, HEADER_BYTES, Message, WireError};
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_QUEUE: usize = 256;
 const STREAM_QUEUE: usize = 64;
 const INCOMING_STREAMS: usize = 128;
+const MAX_REMOTE_STREAMS: usize = 128;
 const COALESCE_MAX_BYTES: usize = 64 << 10;
 const WRITE_BUF_CAP_MAX: usize = 256 << 10;
 
@@ -61,11 +63,16 @@ pub enum Incoming {
     Stream { stream_id: u32, rx: StreamRx },
 }
 
+enum StreamCleanup {
+    Local(Arc<Mutex<HashMap<u32, PendingRx>>>),
+    Remote(Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>>),
+}
+
 pub struct StreamRx {
     stream_id: u32,
     rx: mpsc::Receiver<Frame>,
-    pending: Arc<Mutex<HashMap<u32, PendingRx>>>,
-    is_local_open: bool,
+    cleanup: StreamCleanup,
+    active: bool,
 }
 
 struct UnaryGuard<'a> {
@@ -78,6 +85,8 @@ pub struct Multiplexer {
     writer: mpsc::Sender<Frame>,
     pending: Arc<Mutex<HashMap<u32, PendingRx>>>,
     next_stream_id: AtomicU32,
+    is_server: bool,
+    authed: Arc<AtomicBool>,
     closed: watch::Receiver<bool>,
     cancel: CancellationToken,
 }
@@ -106,7 +115,7 @@ impl StreamRx {
     pub async fn recv(&mut self) -> Option<Frame> {
         let frame = self.rx.recv().await?;
         if frame.flags & FLAG_END != 0 {
-            self.is_local_open = false;
+            self.active = false;
         }
         Some(frame)
     }
@@ -123,8 +132,16 @@ impl StreamRx {
 
 impl Drop for StreamRx {
     fn drop(&mut self) {
-        if self.is_local_open {
-            self.pending.lock().remove(&self.stream_id);
+        if !self.active {
+            return;
+        }
+        match &self.cleanup {
+            StreamCleanup::Local(pending) => {
+                pending.lock().remove(&self.stream_id);
+            }
+            StreamCleanup::Remote(remote) => {
+                remote.lock().remove(&self.stream_id);
+            }
         }
     }
 }
@@ -138,24 +155,46 @@ impl Drop for UnaryGuard<'_> {
 }
 
 impl Multiplexer {
+    pub fn mark_authenticated(&self) {
+        self.authed.store(true, Ordering::Release);
+    }
+
+    fn alloc_stream_id(&self, map: &HashMap<u32, PendingRx>) -> u32 {
+        let first = if self.is_server { 2 } else { 1 };
+        loop {
+            let candidate = self.next_stream_id.fetch_add(2, Ordering::SeqCst);
+            if candidate == 0 || candidate.is_multiple_of(2) != self.is_server {
+                self.next_stream_id.store(first, Ordering::SeqCst);
+                continue;
+            }
+            if !map.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
     pub fn open_stream(&self) -> (u32, StreamRx) {
-        let stream_id = self.next_stream_id.fetch_add(2, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(STREAM_QUEUE);
-        self.pending.lock().insert(stream_id, PendingRx::Stream(tx));
+        let stream_id = {
+            let mut map = self.pending.lock();
+            let id = self.alloc_stream_id(&map);
+            map.insert(id, PendingRx::Stream(tx));
+            id
+        };
         let receiver = StreamRx {
             stream_id,
             rx,
-            pending: Arc::clone(&self.pending),
-            is_local_open: true,
+            cleanup: StreamCleanup::Local(Arc::clone(&self.pending)),
+            active: true,
         };
         (stream_id, receiver)
     }
 
     pub async fn send_frame(&self, frame: Frame) -> Result<(), TransportError> {
-        self.writer
-            .send(frame)
-            .await
-            .map_err(|_| TransportError::Closed)
+        tokio::select! {
+            res = self.writer.send(frame) => res.map_err(|_| TransportError::Closed),
+            () = self.cancel.cancelled() => Err(TransportError::Closed),
+        }
     }
 
     pub async fn send(
@@ -172,17 +211,24 @@ impl Multiplexer {
         &self,
         encode: impl FnOnce(u32) -> Result<Frame, WireError>,
     ) -> Result<Message, TransportError> {
-        let stream_id = self.next_stream_id.fetch_add(2, Ordering::SeqCst);
-        let frame = encode(stream_id)?;
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(stream_id, PendingRx::Unary(tx));
+        let stream_id = {
+            let mut map = self.pending.lock();
+            let id = self.alloc_stream_id(&map);
+            map.insert(id, PendingRx::Unary(tx));
+            id
+        };
         let mut guard = UnaryGuard {
             stream_id,
             pending: &self.pending,
             armed: true,
         };
+        let frame = encode(stream_id)?;
         self.send_frame(frame).await?;
-        let reply = rx.await.map_err(|_| TransportError::Closed)?;
+        let reply = tokio::select! {
+            res = rx => res.map_err(|_| TransportError::Closed)?,
+            () = self.cancel.cancelled() => return Err(TransportError::Closed),
+        };
         guard.armed = false;
         Ok(Message::decode(&reply)?)
     }
@@ -203,7 +249,17 @@ impl Multiplexer {
 
 impl UnixBusListener {
     pub fn bind(path: &Path) -> Result<Self, TransportError> {
-        if path.exists() {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !meta.file_type().is_socket() {
+                    return Err(TransportError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "unix socket path exists and is not a socket",
+                    )));
+                }
+            }
             let _ = fs::remove_file(path);
         }
         if let Some(parent) = path.parent()
@@ -252,18 +308,34 @@ impl TlsBusListener {
         Ok(self.listener.local_addr()?)
     }
 
+    pub fn acceptor(&self) -> TlsAcceptor {
+        self.acceptor.clone()
+    }
+
+    pub async fn accept_tcp(&self) -> Result<TcpStream, TransportError> {
+        let (tcp, _) = self.listener.accept().await?;
+        let _ = tcp.set_nodelay(true);
+        Ok(tcp)
+    }
+
     pub async fn accept(
         &self,
     ) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, PeerAuth), TransportError> {
-        let (tcp, _) = self.listener.accept().await?;
-        let _ = tcp.set_nodelay(true);
-        let tls = timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(tcp))
-            .await
-            .map_err(|_| TransportError::HandshakeTimeout)??;
-        let public_key = peer_public_key(tls.get_ref().1.peer_certificates())
-            .ok_or(TransportError::MissingPeerCertificate)?;
-        Ok((tls, PeerAuth::RemoteMtls { public_key }))
+        let tcp = self.accept_tcp().await?;
+        complete_tls_handshake(self.acceptor.clone(), tcp).await
     }
+}
+
+pub async fn complete_tls_handshake(
+    acceptor: TlsAcceptor,
+    tcp: TcpStream,
+) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, PeerAuth), TransportError> {
+    let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+        .await
+        .map_err(|_| TransportError::HandshakeTimeout)??;
+    let public_key = peer_public_key(tls.get_ref().1.peer_certificates())
+        .ok_or(TransportError::MissingPeerCertificate)?;
+    Ok((tls, PeerAuth::RemoteMtls { public_key }))
 }
 
 pub async fn connect_unix(path: &Path) -> Result<UnixStream, TransportError> {
@@ -308,6 +380,7 @@ where
     let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(INCOMING_STREAMS);
     let (control_tx, control_rx) = mpsc::channel::<Frame>(STREAM_QUEUE);
     let pending: Arc<Mutex<HashMap<u32, PendingRx>>> = Arc::default();
+    let authed = Arc::new(AtomicBool::new(!is_server));
     let (closed_tx, closed_rx) = watch::channel(false);
     let conn_cancel = cancel.child_token();
 
@@ -318,6 +391,7 @@ where
         reader,
         is_server,
         Arc::clone(&pending),
+        Arc::clone(&authed),
         incoming_tx,
         control_tx,
         closed_tx,
@@ -327,6 +401,8 @@ where
         writer: write_tx,
         pending,
         next_stream_id: AtomicU32::new(first_id),
+        is_server,
+        authed,
         closed: closed_rx,
         cancel: conn_cancel,
     });
@@ -373,7 +449,15 @@ fn spawn_writer_task<W>(
             if write_buf.is_empty() {
                 break;
             }
-            if writer.write_all(&write_buf).await.is_err() || writer.flush().await.is_err() {
+            let write_io = async {
+                writer.write_all(&write_buf).await?;
+                writer.flush().await
+            };
+            let write_ok = tokio::select! {
+                res = timeout(WRITE_TIMEOUT, write_io) => matches!(res, Ok(Ok(()))),
+                () = cancel.cancelled() => false,
+            };
+            if !write_ok {
                 break;
             }
             if write_buf.capacity() > WRITE_BUF_CAP_MAX {
@@ -381,7 +465,8 @@ fn spawn_writer_task<W>(
                 write_buf.shrink_to(COALESCE_MAX_BYTES);
             }
         }
-        let _ = writer.shutdown().await;
+        cancel.cancel();
+        let _ = timeout(Duration::from_secs(2), writer.shutdown()).await;
         let _ = closed_tx.send(true);
     });
 }
@@ -394,10 +479,12 @@ fn append_frame(buf: &mut Vec<u8>, frame: &Frame) -> Result<(), WireError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn spawn_reader_task<R>(
     mut reader: R,
     is_server: bool,
     pending: Arc<Mutex<HashMap<u32, PendingRx>>>,
+    authed: Arc<AtomicBool>,
     incoming_tx: mpsc::Sender<Incoming>,
     control_tx: mpsc::Sender<Frame>,
     closed_tx: watch::Sender<bool>,
@@ -406,7 +493,7 @@ fn spawn_reader_task<R>(
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut remote_streams: HashMap<u32, mpsc::Sender<Frame>> = HashMap::new();
+        let remote_streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>> = Arc::default();
         loop {
             let frame = tokio::select! {
                 read = read_frame(&mut reader) => read,
@@ -418,10 +505,17 @@ fn spawn_reader_task<R>(
             let stream_id = frame.stream_id;
             let end = frame.flags & FLAG_END != 0;
             if stream_id == 0 {
-                if control_tx.send(frame).await.is_err() {
+                let sent = tokio::select! {
+                    res = control_tx.send(frame) => res.is_ok(),
+                    () = cancel.cancelled() => false,
+                };
+                if !sent {
                     break;
                 }
                 continue;
+            }
+            if !authed.load(Ordering::Acquire) {
+                break;
             }
             let is_remote = if is_server {
                 stream_id % 2 == 1
@@ -429,39 +523,59 @@ fn spawn_reader_task<R>(
                 stream_id % 2 == 0
             };
             if is_remote {
-                if let Some(existing) = remote_streams.get(&stream_id).cloned() {
+                let existing = {
+                    let mut map = remote_streams.lock();
                     if end {
-                        remote_streams.remove(&stream_id);
+                        map.remove(&stream_id)
+                    } else {
+                        map.get(&stream_id).cloned()
                     }
-                    if existing.send(frame).await.is_err() {
-                        remote_streams.remove(&stream_id);
+                };
+                if let Some(tx) = existing {
+                    let sent = tokio::select! {
+                        res = tx.send(frame) => res.is_ok(),
+                        () = cancel.cancelled() => false,
+                    };
+                    if !sent {
+                        remote_streams.lock().remove(&stream_id);
                     }
                 } else if end {
-                    if incoming_tx
-                        .send(Incoming::Unary { stream_id, frame })
-                        .await
-                        .is_err()
-                    {
+                    let sent = tokio::select! {
+                        res = incoming_tx.send(Incoming::Unary { stream_id, frame }) => res.is_ok(),
+                        () = cancel.cancelled() => false,
+                    };
+                    if !sent {
                         break;
                     }
                 } else {
                     let (stx, srx) = mpsc::channel(STREAM_QUEUE);
-                    remote_streams.insert(stream_id, stx.clone());
+                    {
+                        let mut map = remote_streams.lock();
+                        if map.len() >= MAX_REMOTE_STREAMS {
+                            break;
+                        }
+                        map.insert(stream_id, stx.clone());
+                    }
                     let rx = StreamRx {
                         stream_id,
                         rx: srx,
-                        pending: Arc::clone(&pending),
-                        is_local_open: false,
+                        cleanup: StreamCleanup::Remote(Arc::clone(&remote_streams)),
+                        active: true,
                     };
-                    if incoming_tx
-                        .send(Incoming::Stream { stream_id, rx })
-                        .await
-                        .is_err()
-                    {
+                    let dispatched = tokio::select! {
+                        res = incoming_tx.send(Incoming::Stream { stream_id, rx }) => res.is_ok(),
+                        () = cancel.cancelled() => false,
+                    };
+                    if !dispatched {
+                        remote_streams.lock().remove(&stream_id);
                         break;
                     }
-                    if stx.send(frame).await.is_err() {
-                        remote_streams.remove(&stream_id);
+                    let sent = tokio::select! {
+                        res = stx.send(frame) => res.is_ok(),
+                        () = cancel.cancelled() => false,
+                    };
+                    if !sent {
+                        remote_streams.lock().remove(&stream_id);
                     }
                 }
             } else {
@@ -481,13 +595,17 @@ fn spawn_reader_task<R>(
                         let _ = tx.send(frame);
                     }
                     Some(PendingRx::Stream(tx)) => {
-                        let _ = tx.send(frame).await;
+                        let _ = tokio::select! {
+                            res = tx.send(frame) => res.is_ok(),
+                            () = cancel.cancelled() => false,
+                        };
                     }
                     None => {}
                 }
             }
         }
         pending.lock().clear();
+        remote_streams.lock().clear();
         cancel.cancel();
         let _ = closed_tx.send(true);
     });

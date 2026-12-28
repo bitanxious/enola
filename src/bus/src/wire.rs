@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ pub const MAX_FRAME_BYTES: usize = 8 << 20;
 pub const FILE_CHUNK_BYTES: usize = 256 << 10;
 pub const FLAG_ZSTD: u8 = 0x01;
 pub const FLAG_END: u8 = 0x02;
+pub(crate) const MAX_BATCH_WIRE_BUDGET: usize = MAX_FRAME_BYTES - (512 << 10);
 
 const ZSTD_MIN_BYTES: usize = 512;
 const ZSTD_LEVEL: i32 = 1;
@@ -27,8 +29,6 @@ const SLAB_PAYLOAD_MAX: usize = 4_096;
 
 thread_local! {
     static WIRE_ZSTD_COMP: RefCell<Option<zstd::bulk::Compressor<'static>>> =
-        const { RefCell::new(None) };
-    static WIRE_ZSTD_DECOMP: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { RefCell::new(None) };
 }
 
@@ -341,6 +341,9 @@ impl QueryReplyEncoder {
             return Err(WireError::Invalid("list too large"));
         }
         self.writer.stored_event(stored)?;
+        if self.writer.0.len() > MAX_FRAME_BYTES {
+            return Err(WireError::FrameTooLarge(self.writer.0.len()));
+        }
         self.count += 1;
         Ok(())
     }
@@ -421,6 +424,17 @@ impl Message {
     pub fn decode(frame: &Frame) -> Result<Self, WireError> {
         let unpacked;
         let bytes = if frame.flags & FLAG_ZSTD != 0 {
+            if matches!(
+                frame.kind,
+                FrameKind::Hello
+                    | FrameKind::HelloAck
+                    | FrameKind::Credit
+                    | FrameKind::Ping
+                    | FrameKind::Pong
+                    | FrameKind::Error
+            ) {
+                return Err(WireError::Invalid("compressed control frame disallowed"));
+            }
             if frame.body.len() < 4 {
                 return Err(WireError::Truncated);
             }
@@ -430,8 +444,8 @@ impl Message {
             if raw_len > MAX_FRAME_BYTES {
                 return Err(WireError::FrameTooLarge(raw_len));
             }
-            unpacked =
-                decompress_wire_zstd(&frame.body[4..], raw_len).ok_or(WireError::Decompress)?;
+            unpacked = decompress_wire_zstd_bounded(&frame.body[4..], raw_len)
+                .ok_or(WireError::Decompress)?;
             if unpacked.len() != raw_len {
                 return Err(WireError::Decompress);
             }
@@ -938,7 +952,7 @@ impl Message {
             FrameKind::FileGetFinish => Ok(Self::FileGetFinish),
             FrameKind::RelayBatch => {
                 let via_count = r.count()?;
-                let mut via = Vec::with_capacity(via_count);
+                let mut via = Vec::with_capacity(via_count.min(256));
                 for _ in 0..via_count {
                     via.push(NodeId::from(r.array::<16>()?));
                 }
@@ -950,7 +964,7 @@ impl Message {
                 let accepted = r.u64()?;
                 let deduplicated = r.u64()?;
                 let count = r.count()?;
-                let mut high_water = Vec::with_capacity(count);
+                let mut high_water = Vec::with_capacity(count.min(256));
                 for _ in 0..count {
                     let node = NodeId::from(r.array::<16>()?);
                     let seq = r.seq()?;
@@ -1636,6 +1650,15 @@ impl PayloadSlab {
     }
 }
 
+pub(crate) fn estimate_event_wire_bytes(event: &Event) -> usize {
+    128usize
+        .saturating_add(event.source.as_ref().len())
+        .saturating_add(event.kind.as_ref().len())
+        .saturating_add(event.stream.as_ref().len())
+        .saturating_add(event.key.as_ref().map_or(0, |k| k.as_ref().len()))
+        .saturating_add(event.payload.as_ref().len())
+}
+
 fn finish_frame(
     stream_id: u32,
     kind: FrameKind,
@@ -1643,6 +1666,9 @@ fn finish_frame(
     compressible: bool,
     raw: Vec<u8>,
 ) -> Result<Frame, WireError> {
+    if raw.len() > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge(raw.len()));
+    }
     let mut flags = if end_stream { FLAG_END } else { 0 };
     let body = if compressible && raw.len() >= ZSTD_MIN_BYTES {
         if let Some(packed) = compress_wire_zstd(&raw)
@@ -1682,16 +1708,15 @@ fn compress_wire_zstd(raw: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-fn decompress_wire_zstd(packed: &[u8], raw_len: usize) -> Option<Vec<u8>> {
-    WIRE_ZSTD_DECOMP.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        if guard.is_none() {
-            *guard = zstd::bulk::Decompressor::new().ok();
-        }
-        guard
-            .as_mut()
-            .and_then(|decomp| decomp.decompress(packed, raw_len).ok())
-    })
+fn decompress_wire_zstd_bounded(packed: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut decoder = zstd::stream::read::Decoder::new(packed).ok()?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::with_capacity(max_bytes.min(64 << 10));
+    decoder.by_ref().take(limit).read_to_end(&mut out).ok()?;
+    if out.len() > max_bytes {
+        return None;
+    }
+    Some(out)
 }
 
 fn checked_len(len: usize) -> Result<u32, WireError> {

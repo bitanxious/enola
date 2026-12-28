@@ -392,6 +392,7 @@ async fn mtls_enforces_pinned_keys_and_least_privilege_edge_isolation() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn end_to_end_mtls_relay_transfers_media_and_deduplicates() {
     let hub_secret = NodeSecret::generate().unwrap();
     let edge_secret = Arc::new(NodeSecret::generate().unwrap());
@@ -401,10 +402,20 @@ async fn end_to_end_mtls_relay_transfers_media_and_deduplicates() {
     let mut hub_registry = Registry::default();
     hub_registry.register_shape(FileRefShape);
     let hub = start_node(hub_pub.node_id(), hub_registry, "");
+    let edge_beta_secret = NodeSecret::generate().unwrap();
+    let edge_beta_pub = edge_beta_secret.public_key().unwrap();
     let trusted = trust_one(
         edge_pub,
         PeerRole::RelayEdge,
         PeerRole::RelayEdge.default_capabilities(),
+    );
+    trusted.write().insert(
+        edge_beta_pub,
+        PeerPolicy {
+            public_key: edge_beta_pub,
+            role: PeerRole::RelayEdge,
+            capabilities: PeerRole::RelayEdge.default_capabilities(),
+        },
     );
     let (bus_handle, addr) =
         BusServer::new(hub.handle.client(), trusted, RelayReceiverConfig::default())
@@ -494,7 +505,14 @@ async fn end_to_end_mtls_relay_transfers_media_and_deduplicates() {
         Timestamp::from_millis(1_700_000_003_000)
     );
 
-    verify_relay_guards(addr, &edge_secret, hub_pub, &hub_events[0].event).await;
+    verify_relay_guards(
+        addr,
+        &edge_secret,
+        &edge_beta_secret,
+        hub_pub,
+        &hub_events[0].event,
+    )
+    .await;
 
     drop(source);
     edge.handle.stop().await.unwrap();
@@ -505,10 +523,12 @@ async fn end_to_end_mtls_relay_transfers_media_and_deduplicates() {
 async fn verify_relay_guards(
     addr: SocketAddr,
     edge_secret: &NodeSecret,
+    edge_beta_secret: &NodeSecret,
     hub_pub: NodePublicKey,
     event: &kernel::Event,
 ) {
     let edge_node = edge_secret.node_id().unwrap();
+    let edge_beta_node = edge_beta_secret.node_id().unwrap();
     let direct = BusClient::connect_mtls(
         addr,
         edge_secret,
@@ -531,18 +551,39 @@ async fn verify_relay_guards(
 
     let mut other_edge = event.clone();
     other_edge.origin = Some(Origin {
-        node: NodeId::from_public_key(b"edge-beta"),
+        node: edge_beta_node,
         sequence: Sequence::FIRST,
     });
-    let semantic = direct
-        .send_relay_batch(
-            vec![NodeId::from_public_key(b"edge-beta")],
-            IngressLane::Live,
-            vec![other_edge],
-        )
+    assert!(matches!(
+        direct
+            .send_relay_batch(
+                vec![edge_beta_node],
+                IngressLane::Live,
+                vec![other_edge.clone()],
+            )
+            .await,
+        Err(ClientError::Remote { code: 403, .. })
+    ));
+
+    let beta = BusClient::connect_mtls(
+        addr,
+        edge_beta_secret,
+        hub_pub,
+        HelloOptions {
+            node_id: edge_beta_node,
+            role: PeerRole::RelayEdge,
+            instance: None,
+            manifest: None,
+        },
+    )
+    .await
+    .unwrap();
+    let semantic = beta
+        .send_relay_batch(vec![edge_beta_node], IngressLane::Live, vec![other_edge])
         .await
         .unwrap();
     assert_eq!((semantic.accepted, semantic.deduplicated), (0, 1));
+    beta.close();
 
     let mut dangling = event.clone();
     dangling.origin = Some(Origin {
@@ -824,6 +865,96 @@ async fn pipelined_relay_stream_delivers_in_order_and_deduplicates_retries() {
     assert_eq!(stored.len(), 128);
 
     client.close();
+    bus_handle.stop().await;
+    hub.handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn slowloris_live_revocation_client_drop_and_key_permissions() {
+    let hub_secret = NodeSecret::generate().unwrap();
+    let admin_secret = NodeSecret::generate().unwrap();
+    let hub_pub = hub_secret.public_key().unwrap();
+    let admin_pub = admin_secret.public_key().unwrap();
+
+    let hub = start_node(hub_pub.node_id(), Registry::default(), "");
+    let trusted = trust_one(admin_pub, PeerRole::Admin, Capabilities::ALL);
+    let (bus_handle, addr) =
+        BusServer::new(hub.handle.client(), trusted, RelayReceiverConfig::default())
+            .start(None, Some((localhost_any(), &hub_secret)))
+            .await
+            .unwrap();
+    let addr = addr.unwrap();
+
+    let mut slow_sockets = Vec::new();
+    for _ in 0..4 {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slow_sockets.push(tcp);
+    }
+
+    let client = timeout(
+        Duration::from_secs(2),
+        BusClient::connect_mtls(
+            addr,
+            &admin_secret,
+            hub_pub,
+            HelloOptions {
+                node_id: admin_pub.node_id(),
+                role: PeerRole::Admin,
+                instance: None,
+                manifest: None,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(client.status().await.unwrap().node_id, hub_pub.node_id());
+    assert_eq!(bus_handle.active_remote_sessions(), 1);
+
+    drop(client);
+    timeout(Duration::from_secs(2), async {
+        while bus_handle.active_remote_sessions() > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let client2 = BusClient::connect_mtls(
+        addr,
+        &admin_secret,
+        hub_pub,
+        HelloOptions {
+            node_id: admin_pub.node_id(),
+            role: PeerRole::Admin,
+            instance: None,
+            manifest: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bus_handle.active_remote_sessions(), 1);
+    bus_handle.revoke_peer(&admin_pub);
+    timeout(Duration::from_secs(2), async {
+        while bus_handle.active_remote_sessions() > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(client2.status().await.is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("loose.key");
+        let _ = NodeSecret::load_or_create(&key_path).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(NodeSecret::load(&key_path).is_err());
+    }
+
+    drop(slow_sockets);
     bus_handle.stop().await;
     hub.handle.stop().await.unwrap();
 }

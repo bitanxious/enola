@@ -1,16 +1,17 @@
 use std::cell::RefCell;
+use std::io::Read;
 
 use kernel::{Codec, CodecError, CodecId};
-use zstd::bulk::{Compressor, Decompressor};
+use zstd::bulk::Compressor;
 
 use crate::ZSTD;
 
 const DEFAULT_LEVEL: i32 = 3;
 const MAX_BLOCK_BYTES: usize = 1 << 28;
+const INITIAL_DECODE_CAP: usize = 64 << 10;
 
 thread_local! {
     static COMPRESSOR: RefCell<Option<(i32, Compressor<'static>)>> = const { RefCell::new(None) };
-    static DECOMPRESSOR: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,19 +67,20 @@ impl Codec for Zstd {
         if raw_size > MAX_BLOCK_BYTES {
             return Err(CodecError::TooLarge(raw_size));
         }
-        DECOMPRESSOR.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot.is_none() {
-                let decompressor =
-                    Decompressor::new().map_err(|_| CodecError::Damaged("zstd body"))?;
-                *slot = Some(decompressor);
-            }
-            let Some(decompressor) = slot.as_mut() else {
-                return Err(CodecError::Damaged("zstd body"));
-            };
-            decompressor
-                .decompress(packed, raw_size)
-                .map_err(|_| CodecError::Damaged("zstd body"))
-        })
+        let out =
+            decompress_zstd_bounded(packed, raw_size).ok_or(CodecError::Damaged("zstd body"))?;
+        if out.len() != raw_size {
+            return Err(CodecError::Damaged("size does not match"));
+        }
+        Ok(out)
     }
+}
+
+pub(crate) fn decompress_zstd_bounded(body: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(body).ok()?;
+    let limit = u64::try_from(max_bytes).ok()?.checked_add(1)?;
+    let mut limited = decoder.take(limit);
+    let mut out = Vec::with_capacity(max_bytes.min(INITIAL_DECODE_CAP));
+    limited.read_to_end(&mut out).ok()?;
+    (out.len() <= max_bytes).then_some(out)
 }

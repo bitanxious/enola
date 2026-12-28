@@ -63,6 +63,8 @@ impl RangeEncoder {
     }
 }
 
+const MAX_DECODE_OVERREAD: usize = 32;
+
 #[derive(Debug, Clone)]
 pub(crate) struct RangeDecoder {
     bytes: Vec<u8>,
@@ -104,9 +106,16 @@ impl RangeDecoder {
 
     #[inline]
     fn next_byte(&mut self) -> u32 {
+        if self.position > self.bytes.len().saturating_add(MAX_DECODE_OVERREAD) {
+            return 0;
+        }
         let byte = self.bytes.get(self.position).copied().unwrap_or(0);
         self.position += 1;
         u32::from(byte)
+    }
+
+    pub(crate) const fn is_exhausted(&self) -> bool {
+        self.position > self.bytes.len().saturating_add(MAX_DECODE_OVERREAD)
     }
 }
 

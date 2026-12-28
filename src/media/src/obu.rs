@@ -3,6 +3,7 @@ use crate::MOST_PIXELS;
 const SEQUENCE: u8 = 1;
 const FRAME: u8 = 6;
 const STILL_REDUCED: usize = 3;
+const LONGEST_SIDE: usize = 16_384;
 
 pub(crate) fn still_parts(stream: &[u8]) -> Option<[&[u8]; 2]> {
     let mut sequence = None;
@@ -56,7 +57,12 @@ pub(crate) fn dimensions(sequence: &[u8]) -> Option<(usize, usize)> {
     bits.take(5)?;
     let (width_bits, height_bits) = (bits.take(4)? + 1, bits.take(4)? + 1);
     let (width, height) = (bits.take(width_bits)? + 1, bits.take(height_bits)? + 1);
-    (width * height <= MOST_PIXELS).then_some((width, height))
+    let ok = width <= LONGEST_SIDE
+        && height <= LONGEST_SIDE
+        && width
+            .checked_mul(height)
+            .is_some_and(|pixels| pixels <= MOST_PIXELS);
+    ok.then_some((width, height))
 }
 
 fn take_size(rest: &mut &[u8]) -> Option<usize> {

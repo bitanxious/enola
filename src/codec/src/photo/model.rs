@@ -197,6 +197,9 @@ impl<K: Coder> Plane<'_, K> {
         for y in 0..height {
             let mut left = Edge::default();
             for x in 0..width {
+                if K::DECODES && self.coder.exhausted() {
+                    return None;
+                }
                 let across = luma
                     .map(|luma| Across::from_planes(luma, sibling, comp.across, comp.down, x, y));
                 let (before, rest) = blocks.split_at_mut(y * width + x);
@@ -219,6 +222,9 @@ impl<K: Coder> Plane<'_, K> {
         for y in 0..component.stored.height {
             let mut left = Edge::default();
             for x in 0..width {
+                if K::DECODES && self.coder.exhausted() {
+                    return None;
+                }
                 let across = Across::new(done, component, x, y);
                 let (before, rest) = component.blocks.split_at_mut(y * width + x);
                 let current = rest.first_mut()?;

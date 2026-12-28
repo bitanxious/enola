@@ -182,11 +182,11 @@ impl Matrix {
 }
 
 impl Network {
-    pub(super) fn read(cursor: &mut Cursor<'_>) -> Result<Self, TableError> {
+    pub(super) fn read(cursor: &mut Cursor<'_>, expect_chroma: bool) -> Result<Self, TableError> {
         cursor.number()?;
         let (hidden, width) = (cursor.size()?, cursor.size()?);
         let (deeper, chroma) = (cursor.number()?, cursor.number()? != 0);
-        let known = matches!(width, 32 | 48 | 64) && deeper == 0;
+        let known = matches!(width, 32 | 48 | 64) && deeper == 0 && chroma == expect_chroma;
         if !known || !(CHUNK..=LONGEST_HIDDEN).contains(&hidden) || !hidden.is_multiple_of(CHUNK) {
             return Err(TableError::Invalid("network shape"));
         }

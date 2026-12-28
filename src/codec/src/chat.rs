@@ -1,10 +1,11 @@
 use std::cell::RefCell;
 
 use kernel::{Codec, CodecError, CodecId};
-use zstd::bulk::{Compressor, Decompressor};
+use zstd::bulk::Compressor;
 
 #[cfg(feature = "builtin-chat-1")]
 use crate::CHAT_1;
+use crate::general::decompress_zstd_bounded;
 use crate::model::{Decoder, Encoder, build};
 use crate::table::{Table, TableError, read_varint, write_varint};
 
@@ -16,8 +17,6 @@ const CHECKSUM_BYTES: usize = 4;
 
 thread_local! {
     static FALLBACK_COMPRESSOR: RefCell<Option<Compressor<'static>>> = const { RefCell::new(None) };
-    static FALLBACK_DECOMPRESSOR: RefCell<Option<Decompressor<'static>>> =
-        const { RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +69,7 @@ impl Chat {
     fn phrases(&self, block: &[u8]) -> Option<Vec<u8>> {
         let body = self.encoder.encode(block)?;
         #[cfg(debug_assertions)]
-        if self.decoder.decode(&body)? != block {
+        if self.decoder.decode(&body, block.len())? != block {
             return None;
         }
         let mut packed = Vec::with_capacity(1 + body.len());
@@ -114,9 +113,9 @@ impl Codec for Chat {
         let block = match Mode::try_from(mode)? {
             Mode::Phrases => self
                 .decoder
-                .decode(rest)
+                .decode(rest, raw_size)
                 .ok_or(CodecError::Damaged("phrase body"))?,
-            mode => decode_plain(mode, rest)?,
+            mode => decode_plain(mode, rest, raw_size)?,
         };
         if block.len() == raw_size {
             return Ok(block);
@@ -134,7 +133,11 @@ pub(crate) fn encode_plain(mode: Mode, block: &[u8], body: &[u8]) -> Vec<u8> {
     packed
 }
 
-pub(crate) fn decode_plain(mode: Mode, rest: &[u8]) -> Result<Vec<u8>, CodecError> {
+pub(crate) fn decode_plain(
+    mode: Mode,
+    rest: &[u8],
+    expected_size: usize,
+) -> Result<Vec<u8>, CodecError> {
     let short = CodecError::Damaged("block is too short");
     let (size, used) = read_varint(rest).ok_or_else(|| short.clone())?;
     let (checksum, body) = rest[used..]
@@ -143,9 +146,15 @@ pub(crate) fn decode_plain(mode: Mode, rest: &[u8]) -> Result<Vec<u8>, CodecErro
     if size > MAX_BLOCK_BYTES {
         return Err(CodecError::TooLarge(size));
     }
+    if size != expected_size {
+        return Err(CodecError::Damaged("size does not match"));
+    }
     let block = if mode == Mode::Zstd {
-        decompress_fallback(body, size)?
+        decompress_zstd_bounded(body, size).ok_or(CodecError::Damaged("zstd body"))?
     } else {
+        if body.len() != size {
+            return Err(CodecError::Damaged("size does not match"));
+        }
         body.to_vec()
     };
     if block.len() == size && crc32c::crc32c(&block) == u32::from_le_bytes(*checksum) {
@@ -165,20 +174,5 @@ pub(crate) fn compress_fallback(block: &[u8]) -> Result<Vec<u8>, CodecError> {
             return Err(CodecError::Damaged("zstd refused the block"));
         };
         compressor.compress(block).map_err(refused)
-    })
-}
-
-fn decompress_fallback(body: &[u8], size: usize) -> Result<Vec<u8>, CodecError> {
-    FALLBACK_DECOMPRESSOR.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(Decompressor::new().map_err(|_| CodecError::Damaged("zstd body"))?);
-        }
-        let Some(decompressor) = slot.as_mut() else {
-            return Err(CodecError::Damaged("zstd body"));
-        };
-        decompressor
-            .decompress(body, size)
-            .map_err(|_| CodecError::Damaged("zstd body"))
     })
 }
