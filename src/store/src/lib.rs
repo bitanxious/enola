@@ -1,19 +1,38 @@
 mod cache;
 mod engine;
+mod files;
 mod index;
 mod manifest;
+mod object;
+mod pack;
+mod placement;
 mod postings;
 mod segment;
 mod state;
 mod wal;
 
 pub use engine::{Store, StoreConfig, StoreError};
+pub use files::{FileStore, FileStoreConfig, PackLease, PackLeaseTable, sealed_pack_rel_path};
 pub use index::{
     Bloom128, Bloom256, Bloom2048, Bloom4096, query_trigrams, stream_bucket, stream_bucket_parts,
 };
 pub use manifest::{
     LeaseStore, LeaseTable, ManifestDb, ManifestError, ManifestSnapshot, MemoryLeaseStore,
-    PartitionLease, PartitionSpec, SegmentId, SegmentLease, SegmentLevel, SegmentMeta,
+    PackMeta, PartitionLease, PartitionSpec, SegmentId, SegmentLease, SegmentLevel, SegmentMeta,
+};
+pub use object::{
+    CloudflareR2Backend, LocalFsBackend, LocalObjectHandler, ObjectBackend, ObjectBackendError,
+    ObjectKey, ObjectMeta, PeerNodeBackend, PeerNodeConfig, PutCondition, R2Config, R2LeaseStore,
+};
+pub use pack::{
+    ActivePackWriter, BlobLocation, CHUNK_MAGIC, ChunkManifest, ChunkRef, DEFAULT_CHUNK_SIZE,
+    DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, FLAG_CHUNKED, FLAG_CLOSE_COPY,
+    IDX_MAGIC, PACK_MAGIC, PackError, PackId, SealedPackSummary, ShardBloom, ShardTableReader,
+    read_sealed_pack_footer, write_shard_table,
+};
+pub use placement::{
+    DiskReadCache, DistributedStorage, DurabilityMode, PeerTarget, PlacementPolicy,
+    REPLICA_BIT_LOCAL, REPLICA_BIT_R2, ReplicationReport, ScrubReport, select_rendezvous_peers,
 };
 pub use segment::{
     BlockMeta, ColumnKind, IndexConfig, OverlayEntry, SEGMENT_MAGIC, SegmentError, SegmentFilter,

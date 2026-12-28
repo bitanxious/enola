@@ -6,17 +6,17 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use bus::{
-    BusClient, BusServer, HelloOptions, NodePublicKey, NodeSecret, PeerRole, RelayReceiverConfig,
-    TrustedPeers,
+    BusClient, BusServer, HelloOptions, NodePublicKey, NodeSecret, ObjectHandler, PeerRole,
+    RelayReceiverConfig, TrustedPeers,
 };
 use clap::{Args, Parser, Subcommand};
 use kernel::{
-    Codecs, Config, JournalReader, JournalWriter, Kernel, MemoryFiles, MemoryJournal, MemoryState,
-    NodeId, Payload, Registry, State,
+    Codecs, Config, Files, JournalReader, JournalWriter, Kernel, MemoryFiles, MemoryJournal,
+    MemoryState, NodeId, Payload, Registry, State,
 };
 use media::Quality;
 use parking_lot::RwLock;
-use store::{Store, StoreConfig};
+use store::{FileStore, FileStoreConfig, LocalFsBackend, LocalObjectHandler, Store, StoreConfig};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_STILL_QUALITY: u8 = 55;
@@ -34,6 +34,8 @@ struct OpenedStorage {
     writer: Arc<dyn JournalWriter>,
     reader: Arc<dyn JournalReader>,
     state: Arc<dyn State>,
+    files: Arc<dyn Files>,
+    objects: Option<Arc<dyn ObjectHandler>>,
     wal_hwms: HashMap<NodeId, kernel::Sequence>,
 }
 
@@ -264,15 +266,28 @@ async fn run(
     let registry = Registry::default();
     let opened = if let Some(dir) = data_dir {
         let store = Arc::new(
-            Store::open(StoreConfig::new(dir), codecs, registry.shapes().to_vec())
-                .with_context(|| format!("failed to open store at {}", dir.display()))?,
+            Store::open(
+                StoreConfig::new(dir),
+                Arc::clone(&codecs),
+                registry.shapes().to_vec(),
+            )
+            .with_context(|| format!("failed to open store at {}", dir.display()))?,
         );
+        let file_store =
+            FileStore::open_with_manifest(FileStoreConfig::new(dir), codecs, store.manifest_arc())
+                .with_context(|| format!("failed to open file store at {}", dir.display()))?;
+        let local_objects = LocalFsBackend::new(dir)
+            .with_context(|| format!("failed to open object root at {}", dir.display()))?;
+        let objects: Arc<dyn ObjectHandler> =
+            Arc::new(LocalObjectHandler::new(Arc::new(local_objects)));
         let wal_hwms = store.wal_origin_hwms();
         let state = store.state() as Arc<dyn State>;
         OpenedStorage {
             writer: Arc::clone(&store) as Arc<dyn JournalWriter>,
             reader: store as Arc<dyn JournalReader>,
             state,
+            files: Arc::new(file_store) as Arc<dyn Files>,
+            objects: Some(objects),
             wal_hwms,
         }
     } else {
@@ -281,10 +296,11 @@ async fn run(
             writer: Arc::clone(&journal) as Arc<dyn JournalWriter>,
             reader: journal as Arc<dyn JournalReader>,
             state: Arc::new(MemoryState::default()) as Arc<dyn State>,
+            files: Arc::new(MemoryFiles::default()) as Arc<dyn Files>,
+            objects: None,
             wal_hwms: HashMap::new(),
         }
     };
-    let files = Arc::new(MemoryFiles::default());
     let kernel = Kernel::new(
         node_id,
         registry,
@@ -292,14 +308,17 @@ async fn run(
         opened.writer,
         opened.reader,
         opened.state,
-        files,
+        opened.files,
     )
     .context("failed to build kernel")?;
     let handle = kernel.start();
 
     let trusted: TrustedPeers = Arc::new(RwLock::new(HashMap::new()));
-    let server = BusServer::new(handle.client(), trusted, RelayReceiverConfig::default());
+    let mut server = BusServer::new(handle.client(), trusted, RelayReceiverConfig::default());
     server.seed_relay_hwms(opened.wal_hwms);
+    if let Some(objects) = opened.objects {
+        server = server.with_object_handler(objects);
+    }
     let tls_bind = listen.map(|addr| (addr, &secret));
     let (bus_handle, bound_addr) = if socket_path.is_some() || tls_bind.is_some() {
         let (bh, addr) = server

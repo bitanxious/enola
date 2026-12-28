@@ -1,0 +1,922 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use kernel::{CodecId, FileHash, FileMeta};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::index::splitmix64;
+
+pub const PACK_MAGIC: &[u8; 8] = b"ENOFIL\0\x02";
+pub const IDX_MAGIC: &[u8; 8] = b"ENOIDX\0\x02";
+pub const CHUNK_MAGIC: &[u8; 8] = b"ENOCHK\0\x02";
+
+pub const FLAG_CHUNKED: u16 = 1 << 0;
+pub const FLAG_CLOSE_COPY: u16 = 1 << 1;
+
+pub const DEFAULT_PACK_TARGET_BYTES: u64 = 1 << 30;
+pub const DEFAULT_LARGE_BLOB_THRESHOLD: usize = 16 << 20;
+pub const DEFAULT_CHUNK_SIZE: usize = 4 << 20;
+
+const PACK_HEADER_BYTES: usize = 20;
+const PACK_RECORD_HEADER_BYTES: usize = 60;
+const PACK_FOOTER_ENTRY_BYTES: usize = 60;
+const PACK_TRAILER_BYTES: usize = 32;
+const IDX_HEADER_BYTES: usize = 20;
+const IDX_ENTRY_BYTES: usize = 68;
+const INTERP_WINDOW_ENTRIES: usize = 64;
+const HASH_BUF_BYTES: usize = 256 << 10;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PackError {
+    #[error("pack io failed")]
+    Io(#[from] io::Error),
+    #[error("pack file {path} is corrupt: {reason}")]
+    Corrupt { path: PathBuf, reason: &'static str },
+    #[error("blob size {0} exceeds pack record limit")]
+    TooLarge(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PackId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobLocation {
+    pub hash: FileHash,
+    pub pack_id: PackId,
+    pub data_offset: u64,
+    pub raw_size: u64,
+    pub packed_size: u32,
+    pub codec: CodecId,
+    pub flags: u16,
+    pub crc32c: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedPackSummary {
+    pub pack_id: PackId,
+    pub entry_count: u32,
+    pub size_bytes: u64,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkRef {
+    pub hash: FileHash,
+    pub raw_len: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkManifest {
+    pub raw_size: u64,
+    pub chunk_size: u32,
+    pub chunks: Vec<ChunkRef>,
+}
+
+pub struct ActivePackWriter {
+    pack_id: PackId,
+    path: PathBuf,
+    file: File,
+    cursor: u64,
+    entries: Vec<BlobLocation>,
+    sync_per_blob: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShardBloom {
+    words: Box<[u64]>,
+    mask: usize,
+}
+
+pub struct ShardTableReader {
+    gen_id: u64,
+    path: PathBuf,
+    file: File,
+    entry_count: usize,
+    entries_offset: u64,
+    bloom: ShardBloom,
+}
+
+impl BlobLocation {
+    pub const fn is_chunked(self) -> bool {
+        self.flags & FLAG_CHUNKED != 0
+    }
+
+    pub const fn is_exact(self) -> bool {
+        self.flags & FLAG_CLOSE_COPY == 0
+    }
+
+    pub const fn to_file_meta(self) -> FileMeta {
+        FileMeta {
+            hash: self.hash,
+            raw_size: self.raw_size,
+            packed_size: self.packed_size as u64,
+            codec: self.codec,
+            is_exact: self.is_exact(),
+        }
+    }
+}
+
+impl ChunkManifest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + self.chunks.len() * 36);
+        out.extend_from_slice(CHUNK_MAGIC);
+        out.extend_from_slice(&self.raw_size.to_be_bytes());
+        out.extend_from_slice(&self.chunk_size.to_be_bytes());
+        let count = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&count.to_be_bytes());
+        for chunk in &self.chunks {
+            out.extend_from_slice(chunk.hash.as_bytes());
+            out.extend_from_slice(&chunk.raw_len.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 24 || &bytes[0..8] != CHUNK_MAGIC {
+            return None;
+        }
+        let raw_size = u64::from_be_bytes(bytes[8..16].try_into().ok()?);
+        let chunk_size = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        if chunk_size == 0 {
+            return None;
+        }
+        let count = u32::from_be_bytes(bytes[20..24].try_into().ok()?) as usize;
+        let expected_len = 24usize.checked_add(count.checked_mul(36)?)?;
+        if bytes.len() != expected_len {
+            return None;
+        }
+        let mut chunks = Vec::with_capacity(count);
+        for idx in 0..count {
+            let base = 24 + idx * 36;
+            let raw_hash: [u8; 32] = bytes[base..base + 32].try_into().ok()?;
+            let raw_len = u32::from_be_bytes(bytes[base + 32..base + 36].try_into().ok()?);
+            chunks.push(ChunkRef {
+                hash: FileHash::from(raw_hash),
+                raw_len,
+            });
+        }
+        Some(Self {
+            raw_size,
+            chunk_size,
+            chunks,
+        })
+    }
+}
+
+impl ActivePackWriter {
+    pub fn create(
+        path: impl Into<PathBuf>,
+        pack_id: PackId,
+        sync_per_blob: bool,
+    ) -> Result<Self, PackError> {
+        let path = path.into();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let mut header = [0u8; PACK_HEADER_BYTES];
+        header[0..8].copy_from_slice(PACK_MAGIC);
+        header[8..16].copy_from_slice(&pack_id.0.to_be_bytes());
+        file.write_all(&header)?;
+        file.sync_all()?;
+        Ok(Self {
+            pack_id,
+            path,
+            file,
+            cursor: PACK_HEADER_BYTES as u64,
+            entries: Vec::new(),
+            sync_per_blob,
+        })
+    }
+
+    pub fn open_recover(
+        path: impl Into<PathBuf>,
+        pack_id: PackId,
+        sync_per_blob: bool,
+    ) -> Result<Self, PackError> {
+        let path = path.into();
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < PACK_HEADER_BYTES as u64 {
+            return Err(PackError::Corrupt {
+                path,
+                reason: "pack shorter than header",
+            });
+        }
+        let mut header = [0u8; PACK_HEADER_BYTES];
+        file.read_exact(&mut header)?;
+        if &header[0..8] != PACK_MAGIC {
+            return Err(PackError::Corrupt {
+                path,
+                reason: "invalid pack magic",
+            });
+        }
+        let header_id = u64::from_be_bytes(header[8..16].try_into().unwrap_or([0; 8]));
+        if header_id != pack_id.0 {
+            return Err(PackError::Corrupt {
+                path,
+                reason: "pack id mismatch",
+            });
+        }
+
+        let mut entries = Vec::new();
+        let mut pos = PACK_HEADER_BYTES as u64;
+        let mut rec_hdr = [0u8; PACK_RECORD_HEADER_BYTES];
+        let mut body = Vec::new();
+        while pos < file_len {
+            let rem = file_len - pos;
+            if rem < PACK_RECORD_HEADER_BYTES as u64 {
+                file.set_len(pos)?;
+                file.sync_all()?;
+                break;
+            }
+            file.seek(SeekFrom::Start(pos))?;
+            file.read_exact(&mut rec_hdr)?;
+            let expected_hdr_crc =
+                u32::from_be_bytes([rec_hdr[52], rec_hdr[53], rec_hdr[54], rec_hdr[55]]);
+            if crc32c::crc32c(&rec_hdr[..52]) != expected_hdr_crc {
+                if is_sealed_footer_at(&file, file_len, pos)? {
+                    return Err(PackError::Corrupt {
+                        path,
+                        reason: "attempted to open sealed pack for append",
+                    });
+                }
+                return Err(PackError::Corrupt {
+                    path,
+                    reason: "record header checksum mismatch",
+                });
+            }
+            let raw_hash: [u8; 32] = rec_hdr[0..32].try_into().unwrap_or([0; 32]);
+            let raw_size = u64::from_be_bytes(rec_hdr[32..40].try_into().unwrap_or([0; 8]));
+            let packed_size =
+                u32::from_be_bytes([rec_hdr[40], rec_hdr[41], rec_hdr[42], rec_hdr[43]]);
+            let codec = CodecId(u16::from_be_bytes([rec_hdr[44], rec_hdr[45]]));
+            let flags = u16::from_be_bytes([rec_hdr[46], rec_hdr[47]]);
+            let data_crc = u32::from_be_bytes([rec_hdr[48], rec_hdr[49], rec_hdr[50], rec_hdr[51]]);
+
+            let data_offset = pos + PACK_RECORD_HEADER_BYTES as u64;
+            let next_pos = data_offset + u64::from(packed_size);
+            if next_pos > file_len {
+                file.set_len(pos)?;
+                file.sync_all()?;
+                break;
+            }
+            body.resize(packed_size as usize, 0);
+            if packed_size > 0 {
+                file.read_exact(&mut body)?;
+            }
+            if crc32c::crc32c(&body) != data_crc {
+                return Err(PackError::Corrupt {
+                    path,
+                    reason: "record body checksum mismatch",
+                });
+            }
+            entries.push(BlobLocation {
+                hash: FileHash::from(raw_hash),
+                pack_id,
+                data_offset,
+                raw_size,
+                packed_size,
+                codec,
+                flags,
+                crc32c: data_crc,
+            });
+            pos = next_pos;
+        }
+        file.seek(SeekFrom::Start(pos))?;
+        Ok(Self {
+            pack_id,
+            path,
+            file,
+            cursor: pos,
+            entries,
+            sync_per_blob,
+        })
+    }
+
+    pub const fn pack_id(&self) -> PackId {
+        self.pack_id
+    }
+
+    pub const fn size_bytes(&self) -> u64 {
+        self.cursor
+    }
+
+    pub const fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn entries(&self) -> &[BlobLocation] {
+        &self.entries
+    }
+
+    pub fn append(
+        &mut self,
+        hash: FileHash,
+        raw_size: u64,
+        codec: CodecId,
+        flags: u16,
+        packed_bytes: &[u8],
+    ) -> Result<BlobLocation, PackError> {
+        let packed_size = u32::try_from(packed_bytes.len())
+            .map_err(|_| PackError::TooLarge(packed_bytes.len()))?;
+        let data_crc = crc32c::crc32c(packed_bytes);
+        let mut rec_hdr = [0u8; PACK_RECORD_HEADER_BYTES];
+        rec_hdr[0..32].copy_from_slice(hash.as_bytes());
+        rec_hdr[32..40].copy_from_slice(&raw_size.to_be_bytes());
+        rec_hdr[40..44].copy_from_slice(&packed_size.to_be_bytes());
+        rec_hdr[44..46].copy_from_slice(&codec.0.to_be_bytes());
+        rec_hdr[46..48].copy_from_slice(&flags.to_be_bytes());
+        rec_hdr[48..52].copy_from_slice(&data_crc.to_be_bytes());
+        let hdr_crc = crc32c::crc32c(&rec_hdr[..52]);
+        rec_hdr[52..56].copy_from_slice(&hdr_crc.to_be_bytes());
+
+        self.file.write_all(&rec_hdr)?;
+        if !packed_bytes.is_empty() {
+            self.file.write_all(packed_bytes)?;
+        }
+        if self.sync_per_blob {
+            self.file.sync_data()?;
+        }
+        let data_offset = self.cursor + PACK_RECORD_HEADER_BYTES as u64;
+        self.cursor = data_offset + u64::from(packed_size);
+        let loc = BlobLocation {
+            hash,
+            pack_id: self.pack_id,
+            data_offset,
+            raw_size,
+            packed_size,
+            codec,
+            flags,
+            crc32c: data_crc,
+        };
+        self.entries.push(loc);
+        Ok(loc)
+    }
+
+    pub fn seal(mut self) -> Result<(SealedPackSummary, Vec<BlobLocation>), PackError> {
+        self.entries.sort_unstable_by_key(|entry| entry.hash);
+        let footer_offset = self.cursor;
+        let mut footer = Vec::with_capacity(self.entries.len() * PACK_FOOTER_ENTRY_BYTES);
+        for entry in &self.entries {
+            footer.extend_from_slice(entry.hash.as_bytes());
+            footer.extend_from_slice(&entry.data_offset.to_be_bytes());
+            footer.extend_from_slice(&entry.raw_size.to_be_bytes());
+            footer.extend_from_slice(&entry.packed_size.to_be_bytes());
+            footer.extend_from_slice(&entry.codec.0.to_be_bytes());
+            footer.extend_from_slice(&entry.flags.to_be_bytes());
+            footer.extend_from_slice(&entry.crc32c.to_be_bytes());
+        }
+        let footer_crc = crc32c::crc32c(&footer);
+        let entry_count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        let mut trailer = [0u8; PACK_TRAILER_BYTES];
+        trailer[0..8].copy_from_slice(&footer_offset.to_be_bytes());
+        trailer[8..12].copy_from_slice(&entry_count.to_be_bytes());
+        trailer[12..16].copy_from_slice(&footer_crc.to_be_bytes());
+        trailer[24..32].copy_from_slice(PACK_MAGIC);
+
+        self.file.write_all(&footer)?;
+        self.file.write_all(&trailer)?;
+        self.file.sync_all()?;
+        self.cursor = footer_offset + footer.len() as u64 + PACK_TRAILER_BYTES as u64;
+
+        let sha256 = hash_file_streaming(&mut self.file)?;
+        let summary = SealedPackSummary {
+            pack_id: self.pack_id,
+            entry_count,
+            size_bytes: self.cursor,
+            sha256,
+        };
+        Ok((summary, self.entries))
+    }
+}
+
+pub fn read_sealed_pack_footer(path: &Path) -> Result<(PackId, Vec<BlobLocation>), PackError> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < (PACK_HEADER_BYTES + PACK_TRAILER_BYTES) as u64 {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "sealed pack too short",
+        });
+    }
+    let mut header = [0u8; PACK_HEADER_BYTES];
+    file.read_exact(&mut header)?;
+    if &header[0..8] != PACK_MAGIC {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "bad pack header magic",
+        });
+    }
+    let pack_id = PackId(u64::from_be_bytes(
+        header[8..16].try_into().unwrap_or([0; 8]),
+    ));
+
+    let mut trailer = [0u8; PACK_TRAILER_BYTES];
+    file.seek(SeekFrom::Start(len - PACK_TRAILER_BYTES as u64))?;
+    file.read_exact(&mut trailer)?;
+    if &trailer[24..32] != PACK_MAGIC {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "bad pack trailer magic",
+        });
+    }
+    let footer_offset = u64::from_be_bytes(trailer[0..8].try_into().unwrap_or([0; 8]));
+    let entry_count =
+        u32::from_be_bytes([trailer[8], trailer[9], trailer[10], trailer[11]]) as usize;
+    let footer_crc = u32::from_be_bytes([trailer[12], trailer[13], trailer[14], trailer[15]]);
+    let footer_len = entry_count.saturating_mul(PACK_FOOTER_ENTRY_BYTES);
+    if footer_offset.saturating_add(footer_len as u64) != len - PACK_TRAILER_BYTES as u64 {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "pack footer bounds mismatch",
+        });
+    }
+    let mut footer = vec![0u8; footer_len];
+    file.seek(SeekFrom::Start(footer_offset))?;
+    file.read_exact(&mut footer)?;
+    if crc32c::crc32c(&footer) != footer_crc {
+        return Err(PackError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "pack footer checksum mismatch",
+        });
+    }
+    let mut out = Vec::with_capacity(entry_count);
+    for chunk in footer.chunks_exact(PACK_FOOTER_ENTRY_BYTES) {
+        let raw_hash: [u8; 32] = chunk[0..32].try_into().unwrap_or([0; 32]);
+        let data_offset = u64::from_be_bytes(chunk[32..40].try_into().unwrap_or([0; 8]));
+        let raw_size = u64::from_be_bytes(chunk[40..48].try_into().unwrap_or([0; 8]));
+        let packed_size = u32::from_be_bytes([chunk[48], chunk[49], chunk[50], chunk[51]]);
+        let codec = CodecId(u16::from_be_bytes([chunk[52], chunk[53]]));
+        let flags = u16::from_be_bytes([chunk[54], chunk[55]]);
+        let crc32c = u32::from_be_bytes([chunk[56], chunk[57], chunk[58], chunk[59]]);
+        out.push(BlobLocation {
+            hash: FileHash::from(raw_hash),
+            pack_id,
+            data_offset,
+            raw_size,
+            packed_size,
+            codec,
+            flags,
+            crc32c,
+        });
+    }
+    Ok((pack_id, out))
+}
+
+impl ShardBloom {
+    pub fn build(hashes: impl ExactSizeIterator<Item = FileHash>) -> Self {
+        let count = hashes.len();
+        let words_needed = (count.saturating_mul(10) / 64)
+            .next_power_of_two()
+            .clamp(16, 65_536);
+        let mut words = vec![0u64; words_needed];
+        let mask = words_needed - 1;
+        for hash in hashes {
+            let (word_idx, bit_mask) = bloom_probe(&hash, mask);
+            words[word_idx] |= bit_mask;
+        }
+        Self {
+            words: words.into_boxed_slice(),
+            mask,
+        }
+    }
+
+    pub fn from_words(words: Vec<u64>) -> Option<Self> {
+        if words.is_empty() || !words.len().is_power_of_two() {
+            return None;
+        }
+        let mask = words.len() - 1;
+        Some(Self {
+            words: words.into_boxed_slice(),
+            mask,
+        })
+    }
+
+    #[inline]
+    pub fn might_contain(&self, hash: &FileHash) -> bool {
+        let (word_idx, bit_mask) = bloom_probe(hash, self.mask);
+        (self.words[word_idx] & bit_mask) == bit_mask
+    }
+
+    pub fn word_count(&self) -> usize {
+        self.words.len()
+    }
+}
+
+impl ShardTableReader {
+    pub fn open(path: impl Into<PathBuf>, gen_id: u64) -> Result<Self, PackError> {
+        let path = path.into();
+        let file = File::open(&path)?;
+        let len = file.metadata()?.len();
+        if len < IDX_HEADER_BYTES as u64 {
+            return Err(PackError::Corrupt {
+                path,
+                reason: "shard index shorter than header",
+            });
+        }
+        let mut header = [0u8; IDX_HEADER_BYTES];
+        read_exact_at(&file, 0, &mut header)?;
+        if &header[0..8] != IDX_MAGIC {
+            return Err(PackError::Corrupt {
+                path,
+                reason: "bad shard index magic",
+            });
+        }
+        let entry_count =
+            u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+        let bloom_words =
+            u32::from_be_bytes([header[12], header[13], header[14], header[15]]) as usize;
+        let bloom_bytes_len = bloom_words.saturating_mul(8);
+        let entries_offset = (IDX_HEADER_BYTES + bloom_bytes_len) as u64;
+        let expected_len = entries_offset + (entry_count.saturating_mul(IDX_ENTRY_BYTES)) as u64;
+        if len != expected_len {
+            return Err(PackError::Corrupt {
+                path,
+                reason: "shard index size mismatch",
+            });
+        }
+        let mut bloom_raw = vec![0u8; bloom_bytes_len];
+        if !bloom_raw.is_empty() {
+            read_exact_at(&file, IDX_HEADER_BYTES as u64, &mut bloom_raw)?;
+        }
+        let mut words = Vec::with_capacity(bloom_words);
+        for chunk in bloom_raw.chunks_exact(8) {
+            words.push(u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8])));
+        }
+        let bloom = ShardBloom::from_words(words).ok_or_else(|| PackError::Corrupt {
+            path: path.clone(),
+            reason: "invalid shard bloom word count",
+        })?;
+        Ok(Self {
+            gen_id,
+            path,
+            file,
+            entry_count,
+            entries_offset,
+            bloom,
+        })
+    }
+
+    pub const fn gen_id(&self) -> u64 {
+        self.gen_id
+    }
+
+    pub const fn entry_count(&self) -> usize {
+        self.entry_count
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn lookup(&self, target: &FileHash) -> Result<Option<BlobLocation>, PackError> {
+        if self.entry_count == 0 || !self.bloom.might_contain(target) {
+            return Ok(None);
+        }
+        let target_bytes = target.as_bytes();
+        let est = estimate_hash_slot(target_bytes, self.entry_count);
+        let half = INTERP_WINDOW_ENTRIES / 2;
+        let win_start = est.saturating_sub(half);
+        let win_end = (win_start + INTERP_WINDOW_ENTRIES).min(self.entry_count);
+        let win_len = win_end - win_start;
+
+        let mut win_buf = [0u8; INTERP_WINDOW_ENTRIES * IDX_ENTRY_BYTES];
+        let win_slice = &mut win_buf[..win_len * IDX_ENTRY_BYTES];
+        read_exact_at(
+            &self.file,
+            self.entries_offset + (win_start * IDX_ENTRY_BYTES) as u64,
+            win_slice,
+        )?;
+
+        let target_slice = target_bytes.as_slice();
+        let first_key = &win_slice[0..32];
+        let last_off = (win_len - 1) * IDX_ENTRY_BYTES;
+        let last_key = &win_slice[last_off..last_off + 32];
+        if target_slice >= first_key && target_slice <= last_key {
+            return Ok(binary_search_idx_slice(win_slice, target_bytes));
+        }
+
+        let (mut lo, mut hi) = if target_slice < first_key {
+            (0usize, win_start)
+        } else {
+            (win_end, self.entry_count)
+        };
+        let mut rec = [0u8; IDX_ENTRY_BYTES];
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            read_exact_at(
+                &self.file,
+                self.entries_offset + (mid * IDX_ENTRY_BYTES) as u64,
+                &mut rec,
+            )?;
+            match rec[0..32].cmp(target_bytes) {
+                std::cmp::Ordering::Equal => return Ok(Some(decode_idx_entry(&rec))),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn read_all_entries(&self) -> Result<Vec<BlobLocation>, PackError> {
+        let mut raw = vec![0u8; self.entry_count * IDX_ENTRY_BYTES];
+        if !raw.is_empty() {
+            read_exact_at(&self.file, self.entries_offset, &mut raw)?;
+        }
+        let mut out = Vec::with_capacity(self.entry_count);
+        for chunk in raw.chunks_exact(IDX_ENTRY_BYTES) {
+            out.push(decode_idx_entry(chunk));
+        }
+        Ok(out)
+    }
+}
+
+pub fn write_shard_table(path: &Path, entries: &mut Vec<BlobLocation>) -> Result<(), PackError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    entries.sort_unstable_by(|a, b| a.hash.cmp(&b.hash).then_with(|| b.pack_id.cmp(&a.pack_id)));
+    entries.dedup_by(|later, kept| later.hash == kept.hash);
+
+    let bloom = ShardBloom::build(entries.iter().map(|e| e.hash));
+    let mut entries_raw = Vec::with_capacity(entries.len() * IDX_ENTRY_BYTES);
+    for entry in entries.iter() {
+        encode_idx_entry(entry, &mut entries_raw);
+    }
+    let entries_crc = crc32c::crc32c(&entries_raw);
+
+    let tmp_path = path.with_extension("idx.tmp");
+    {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_path)?;
+        let mut writer = BufWriter::new(file);
+        let mut header = [0u8; IDX_HEADER_BYTES];
+        header[0..8].copy_from_slice(IDX_MAGIC);
+        let count_u32 = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        let words_u32 = u32::try_from(bloom.word_count()).unwrap_or(u32::MAX);
+        header[8..12].copy_from_slice(&count_u32.to_be_bytes());
+        header[12..16].copy_from_slice(&words_u32.to_be_bytes());
+        header[16..20].copy_from_slice(&entries_crc.to_be_bytes());
+        writer.write_all(&header)?;
+        for &word in &bloom.words {
+            writer.write_all(&word.to_le_bytes())?;
+        }
+        writer.write_all(&entries_raw)?;
+        writer.flush()?;
+        let inner = writer.into_inner().map_err(io::Error::from)?;
+        inner.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+#[inline]
+fn bloom_probe(hash: &FileHash, mask: usize) -> (usize, u64) {
+    let b = hash.as_bytes();
+    let h1 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let h2 = splitmix64(u64::from_le_bytes([
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ]));
+    let word_idx = usize::try_from(h1 & (mask as u64)).unwrap_or(0);
+    let bits = (1u64 << (h2 & 63))
+        | (1u64 << ((h2 >> 6) & 63))
+        | (1u64 << ((h2 >> 12) & 63))
+        | (1u64 << ((h2 >> 18) & 63))
+        | (1u64 << ((h2 >> 24) & 63));
+    (word_idx, bits)
+}
+
+#[inline]
+fn estimate_hash_slot(hash_bytes: &[u8; 32], entry_count: usize) -> usize {
+    if entry_count <= 1 {
+        return 0;
+    }
+    let suffix = u64::from_be_bytes([
+        hash_bytes[1],
+        hash_bytes[2],
+        hash_bytes[3],
+        hash_bytes[4],
+        hash_bytes[5],
+        hash_bytes[6],
+        hash_bytes[7],
+        hash_bytes[8],
+    ]);
+    let prod = u128::from(suffix) * (entry_count as u128);
+    usize::try_from(prod >> 64)
+        .unwrap_or(entry_count - 1)
+        .min(entry_count - 1)
+}
+
+fn encode_idx_entry(entry: &BlobLocation, out: &mut Vec<u8>) {
+    out.extend_from_slice(entry.hash.as_bytes());
+    out.extend_from_slice(&entry.pack_id.0.to_be_bytes());
+    out.extend_from_slice(&entry.data_offset.to_be_bytes());
+    out.extend_from_slice(&entry.raw_size.to_be_bytes());
+    out.extend_from_slice(&entry.packed_size.to_be_bytes());
+    out.extend_from_slice(&entry.codec.0.to_be_bytes());
+    out.extend_from_slice(&entry.flags.to_be_bytes());
+    out.extend_from_slice(&entry.crc32c.to_be_bytes());
+}
+
+fn decode_idx_entry(slice: &[u8]) -> BlobLocation {
+    let raw_hash: [u8; 32] = slice[0..32].try_into().unwrap_or([0; 32]);
+    let pack_id = PackId(u64::from_be_bytes(
+        slice[32..40].try_into().unwrap_or([0; 8]),
+    ));
+    let data_offset = u64::from_be_bytes(slice[40..48].try_into().unwrap_or([0; 8]));
+    let raw_size = u64::from_be_bytes(slice[48..56].try_into().unwrap_or([0; 8]));
+    let packed_size = u32::from_be_bytes([slice[56], slice[57], slice[58], slice[59]]);
+    let codec = CodecId(u16::from_be_bytes([slice[60], slice[61]]));
+    let flags = u16::from_be_bytes([slice[62], slice[63]]);
+    let crc32c = u32::from_be_bytes([slice[64], slice[65], slice[66], slice[67]]);
+    BlobLocation {
+        hash: FileHash::from(raw_hash),
+        pack_id,
+        data_offset,
+        raw_size,
+        packed_size,
+        codec,
+        flags,
+        crc32c,
+    }
+}
+
+fn binary_search_idx_slice(slice: &[u8], target: &[u8; 32]) -> Option<BlobLocation> {
+    let count = slice.len() / IDX_ENTRY_BYTES;
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = mid * IDX_ENTRY_BYTES;
+        match slice[off..off + 32].cmp(target) {
+            std::cmp::Ordering::Equal => {
+                return Some(decode_idx_entry(&slice[off..off + IDX_ENTRY_BYTES]));
+            }
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    None
+}
+
+fn is_sealed_footer_at(file: &File, file_len: u64, pos: u64) -> Result<bool, io::Error> {
+    if file_len < PACK_TRAILER_BYTES as u64 {
+        return Ok(false);
+    }
+    let mut trailer = [0u8; PACK_TRAILER_BYTES];
+    read_exact_at(file, file_len - PACK_TRAILER_BYTES as u64, &mut trailer)?;
+    if &trailer[24..32] != PACK_MAGIC {
+        return Ok(false);
+    }
+    let footer_offset = u64::from_be_bytes(trailer[0..8].try_into().unwrap_or([0; 8]));
+    Ok(footer_offset == pos)
+}
+
+fn hash_file_streaming(file: &mut File) -> Result<[u8; 32], io::Error> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(unix)]
+pub(crate) fn read_exact_at(file: &File, offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut pos = offset;
+    while !buf.is_empty() {
+        let n = file.read_at(buf, pos)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected eof in pack or index file",
+            ));
+        }
+        pos += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(offset))?;
+    cloned.read_exact(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_seal_footer_and_recovery_work_and_detect_bit_rot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p0000000000000001.pack");
+        let mut writer = ActivePackWriter::create(&path, PackId(1), false).unwrap();
+        let b1 = b"first blob payload";
+        let b2 = b"second blob payload with more bytes";
+        let loc1 = writer
+            .append(FileHash::of(b1), b1.len() as u64, CodecId(0), 0, b1)
+            .unwrap();
+        let loc2 = writer
+            .append(FileHash::of(b2), b2.len() as u64, CodecId(0), 0, b2)
+            .unwrap();
+        drop(writer);
+
+        let mut raw = fs::read(&path).unwrap();
+        raw.extend_from_slice(&[0xaa; 19]);
+        fs::write(&path, &raw).unwrap();
+
+        let reopened = ActivePackWriter::open_recover(&path, PackId(1), false).unwrap();
+        assert_eq!(reopened.entry_count(), 2);
+        let (summary, entries) = reopened.seal().unwrap();
+        assert_eq!(summary.entry_count, 2);
+        assert_eq!(entries.len(), 2);
+
+        let (read_id, footer) = read_sealed_pack_footer(&path).unwrap();
+        assert_eq!(read_id, PackId(1));
+        assert!(footer.contains(&loc1));
+        assert!(footer.contains(&loc2));
+    }
+
+    #[test]
+    fn shard_index_bloom_and_interpolation_search_find_all_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx_path = dir.path().join("t00000001.idx");
+        let mut entries = Vec::new();
+        for i in 0..2_000u64 {
+            let mut hash_bytes = *FileHash::of(&i.to_be_bytes()).as_bytes();
+            hash_bytes[0] = 0x2a;
+            entries.push(BlobLocation {
+                hash: FileHash::from(hash_bytes),
+                pack_id: PackId(1 + (i % 5)),
+                data_offset: i * 128,
+                raw_size: 100,
+                packed_size: 80,
+                codec: CodecId(1),
+                flags: 0,
+                crc32c: u32::try_from(i).unwrap(),
+            });
+        }
+        write_shard_table(&idx_path, &mut entries).unwrap();
+        let reader = ShardTableReader::open(&idx_path, 1).unwrap();
+        assert_eq!(reader.entry_count(), entries.len());
+        for entry in &entries {
+            assert_eq!(reader.lookup(&entry.hash).unwrap(), Some(*entry));
+        }
+        let mut absent = *FileHash::of(b"not-present").as_bytes();
+        absent[0] = 0x2a;
+        assert_eq!(reader.lookup(&FileHash::from(absent)).unwrap(), None);
+    }
+
+    #[test]
+    fn chunk_manifest_round_trips() {
+        let manifest = ChunkManifest {
+            raw_size: 10_000_000,
+            chunk_size: 4 << 20,
+            chunks: vec![
+                ChunkRef {
+                    hash: FileHash::of(b"c0"),
+                    raw_len: 4 << 20,
+                },
+                ChunkRef {
+                    hash: FileHash::of(b"c1"),
+                    raw_len: 4 << 20,
+                },
+                ChunkRef {
+                    hash: FileHash::of(b"c2"),
+                    raw_len: 1_611_392,
+                },
+            ],
+        };
+        let encoded = manifest.encode();
+        assert_eq!(ChunkManifest::decode(&encoded), Some(manifest));
+    }
+}

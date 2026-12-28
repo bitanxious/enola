@@ -10,7 +10,9 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-const SCHEMA_VERSION: i64 = 2;
+use crate::pack::PackId;
+
+const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -48,6 +50,20 @@ const SCHEMA: &str = "
         wal_id INTEGER PRIMARY KEY,
         seg_id INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS packs (
+        pack_id INTEGER PRIMARY KEY,
+        path TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 BLOB NOT NULL,
+        entry_count INTEGER NOT NULL,
+        replicas INTEGER NOT NULL DEFAULT 1,
+        live INTEGER NOT NULL DEFAULT 1
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_packs_live
+        ON packs(live, pack_id);
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -107,11 +123,25 @@ pub struct SegmentMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PackMeta {
+    pub pack_id: PackId,
+    pub rel_path: String,
+    pub epoch: u64,
+    pub size_bytes: u64,
+    pub sha256: [u8; 32],
+    pub entry_count: u32,
+    pub replicas: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ManifestSnapshot {
     pub partition: PartitionSpec,
     pub epoch: u64,
     pub generation: u64,
     pub segments: Vec<SegmentMeta>,
+    #[serde(default)]
+    pub packs: Vec<PackMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +190,7 @@ pub struct ManifestDb {
     conn: Mutex<Connection>,
     partition: PartitionSpec,
     next_segment_id: AtomicU64,
+    next_pack_id: AtomicU64,
 }
 
 impl Default for PartitionSpec {
@@ -337,10 +368,18 @@ impl ManifestDb {
             })?
             .cast_unsigned();
         let next_id = stored_next.max(max_seg.saturating_add(1)).max(1);
+        let stored_next_pack = get_meta_u64(&conn, "next_pack_id").unwrap_or(1);
+        let max_pack: u64 = conn
+            .query_row("SELECT COALESCE(MAX(pack_id), 0) FROM packs", [], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .cast_unsigned();
+        let next_pack = stored_next_pack.max(max_pack.saturating_add(1)).max(1);
         Ok(Self {
             conn: Mutex::new(conn),
             partition,
             next_segment_id: AtomicU64::new(next_id),
+            next_pack_id: AtomicU64::new(next_pack),
         })
     }
 
@@ -375,6 +414,97 @@ impl ManifestDb {
 
     pub fn alloc_segment_id(&self) -> SegmentId {
         SegmentId(self.next_segment_id.fetch_add(1, Ordering::AcqRel))
+    }
+
+    pub fn alloc_pack_id(&self) -> PackId {
+        PackId(self.next_pack_id.fetch_add(1, Ordering::AcqRel))
+    }
+
+    pub fn commit_sealed_pack(
+        &self,
+        writer_epoch: u64,
+        pack: &PackMeta,
+    ) -> Result<u64, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_epoch(&tx, writer_epoch)?;
+        tx.execute(
+            "INSERT INTO packs (
+                pack_id, path, epoch, size_bytes, sha256, entry_count, replicas, live
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+            params![
+                pack.pack_id.0.cast_signed(),
+                pack.rel_path,
+                pack.epoch.cast_signed(),
+                pack.size_bytes.cast_signed(),
+                pack.sha256.as_slice(),
+                i64::from(pack.entry_count),
+                pack.replicas.cast_signed(),
+            ],
+        )?;
+        let next_id = self
+            .next_pack_id
+            .load(Ordering::Acquire)
+            .max(pack.pack_id.0.saturating_add(1));
+        set_meta_u64(&tx, "next_pack_id", next_id)?;
+        let generation = bump_generation(&tx)?;
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    pub fn update_pack_replicas(
+        &self,
+        pack_id: PackId,
+        replicas: u64,
+    ) -> Result<(), ManifestError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE packs SET replicas = ?1 WHERE pack_id = ?2",
+            params![replicas.cast_signed(), pack_id.0.cast_signed()],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_segment_replicas(
+        &self,
+        seg_id: SegmentId,
+        replicas: u64,
+    ) -> Result<(), ManifestError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE segments SET replicas = ?1 WHERE seg_id = ?2",
+            params![replicas.cast_signed(), seg_id.0.cast_signed()],
+        )?;
+        Ok(())
+    }
+
+    pub fn retire_pack(&self, writer_epoch: u64, pack_id: PackId) -> Result<u64, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_epoch(&tx, writer_epoch)?;
+        tx.execute(
+            "UPDATE packs SET live = 0 WHERE pack_id = ?1",
+            params![pack_id.0.cast_signed()],
+        )?;
+        let generation = bump_generation(&tx)?;
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    pub fn live_packs(&self) -> Result<Vec<PackMeta>, ManifestError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT pack_id, path, epoch, size_bytes, sha256, entry_count, replicas
+             FROM packs
+             WHERE live = 1
+             ORDER BY pack_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_pack)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn sealed_wals(&self) -> Result<HashSet<u64>, ManifestError> {
@@ -530,11 +660,13 @@ impl ManifestDb {
         let generation = get_meta_u64(&conn, "manifest_gen")?;
         drop(conn);
         let segments = self.live_segments()?;
+        let packs = self.live_packs()?;
         Ok(ManifestSnapshot {
             partition: self.partition,
             epoch,
             generation,
             segments,
+            packs,
         })
     }
 }
@@ -551,6 +683,7 @@ fn init_meta(
         ("epoch", initial_epoch.to_string()),
         ("manifest_gen", "0".to_owned()),
         ("next_segment_id", "1".to_owned()),
+        ("next_pack_id", "1".to_owned()),
     ];
     for (key, value) in defaults {
         conn.execute(
@@ -631,6 +764,28 @@ fn insert_segment(
         ],
     )?;
     Ok(())
+}
+
+fn row_to_pack(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackMeta> {
+    let pack_id = PackId(row.get::<_, i64>(0)?.cast_unsigned());
+    let rel_path: String = row.get(1)?;
+    let epoch = row.get::<_, i64>(2)?.cast_unsigned();
+    let size_bytes = row.get::<_, i64>(3)?.cast_unsigned();
+    let sha_vec: Vec<u8> = row.get(4)?;
+    let sha256: [u8; 32] = sha_vec
+        .try_into()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let entry_count = u32::try_from(row.get::<_, i64>(5)?).unwrap_or(u32::MAX);
+    let replicas = row.get::<_, i64>(6)?.cast_unsigned();
+    Ok(PackMeta {
+        pack_id,
+        rel_path,
+        epoch,
+        size_bytes,
+        sha256,
+        entry_count,
+        replicas,
+    })
 }
 
 fn row_to_segment_with_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SegmentMeta, Vec<u8>)> {

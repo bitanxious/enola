@@ -839,6 +839,10 @@ impl Store {
         &self.manifest
     }
 
+    pub fn manifest_arc(&self) -> Arc<ManifestDb> {
+        Arc::clone(&self.manifest)
+    }
+
     pub fn wal_origin_hwms(&self) -> HashMap<NodeId, Sequence> {
         let mut hwms: HashMap<NodeId, Sequence> = HashMap::new();
         let hot = self.write.hot.read();

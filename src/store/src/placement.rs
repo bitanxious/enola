@@ -1,0 +1,739 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use kernel::NodeId;
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
+use tokio::time::sleep;
+
+use crate::index::{hash_bytes_u64, splitmix64};
+use crate::object::{LocalFsBackend, ObjectBackend, ObjectBackendError, ObjectKey};
+
+const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(50);
+const DEFAULT_CACHE_MAX_BYTES: u64 = 512 << 20;
+const ASYNC_REPL_RETRIES: u32 = 4;
+const ASYNC_REPL_BASE_DELAY: Duration = Duration::from_millis(50);
+pub const REPLICA_BIT_LOCAL: u64 = 1 << 0;
+pub const REPLICA_BIT_R2: u64 = 1 << 63;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DurabilityMode {
+    LocalThenAsync,
+    SyncRemote { min_replicas: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct PlacementPolicy {
+    pub vps_replicas: usize,
+    pub use_r2: bool,
+    pub durability: DurabilityMode,
+    pub hedge_delay: Duration,
+    pub cache_max_bytes: u64,
+}
+
+#[derive(Clone)]
+pub struct PeerTarget {
+    pub node_id: NodeId,
+    pub weight: u32,
+    pub zone: String,
+    pub backend: Arc<dyn ObjectBackend>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplicationReport {
+    pub replica_mask: u64,
+    pub local_stored: bool,
+    pub remote_peers_stored: usize,
+    pub r2_stored: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScrubReport {
+    pub checked: usize,
+    pub healthy: usize,
+    pub repaired: usize,
+    pub unrecoverable: usize,
+}
+
+#[derive(Default)]
+struct CacheIndex {
+    entries: HashMap<u64, (u64, PathBuf)>,
+    order: VecDeque<u64>,
+    total_bytes: u64,
+}
+
+pub struct DiskReadCache {
+    dir: PathBuf,
+    max_bytes: u64,
+    index: Mutex<CacheIndex>,
+    next_tmp: AtomicU64,
+}
+
+pub struct DistributedStorage {
+    local: Option<Arc<LocalFsBackend>>,
+    peers: Vec<PeerTarget>,
+    r2: Option<Arc<dyn ObjectBackend>>,
+    cache: Option<Arc<DiskReadCache>>,
+    policy: PlacementPolicy,
+}
+
+impl Default for PlacementPolicy {
+    fn default() -> Self {
+        Self {
+            vps_replicas: 2,
+            use_r2: true,
+            durability: DurabilityMode::LocalThenAsync,
+            hedge_delay: DEFAULT_HEDGE_DELAY,
+            cache_max_bytes: DEFAULT_CACHE_MAX_BYTES,
+        }
+    }
+}
+
+impl DiskReadCache {
+    pub fn open(dir: impl Into<PathBuf>, max_bytes: u64) -> Result<Self, ObjectBackendError> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            max_bytes,
+            index: Mutex::default(),
+            next_tmp: AtomicU64::new(1),
+        })
+    }
+
+    pub fn get(&self, key: &ObjectKey, offset: u64, len: u32) -> Option<Vec<u8>> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let cache_id = range_cache_id(key, offset, len);
+        let path = self.index.lock().entries.get(&cache_id)?.1.clone();
+        fs::read(path).ok()
+    }
+
+    pub fn evict(&self, key: &ObjectKey, offset: u64, len: u32) {
+        let cache_id = range_cache_id(key, offset, len);
+        let removed = {
+            let mut idx = self.index.lock();
+            idx.entries.remove(&cache_id).map(|(size, path)| {
+                idx.total_bytes = idx.total_bytes.saturating_sub(size);
+                path
+            })
+        };
+        if let Some(path) = removed {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn put(&self, key: &ObjectKey, offset: u64, len: u32, bytes: &[u8]) {
+        let size = bytes.len() as u64;
+        if self.max_bytes == 0 || size == 0 || size > self.max_bytes {
+            return;
+        }
+        let cache_id = range_cache_id(key, offset, len);
+        let bucket = u8::try_from(cache_id & 0xff).unwrap_or(0);
+        let sub = self.dir.join(format!("{bucket:02x}"));
+        if fs::create_dir_all(&sub).is_err() {
+            return;
+        }
+        let target = sub.join(format!("{cache_id:016x}.bin"));
+        let seq = self.next_tmp.fetch_add(1, Ordering::Relaxed);
+        let tmp = sub.join(format!(".{cache_id:016x}.tmp.{seq}"));
+        let written = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(bytes))
+            .and_then(|()| fs::rename(&tmp, &target));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        let mut to_unlink = Vec::new();
+        {
+            let mut idx = self.index.lock();
+            if let Some((old_size, _)) = idx.entries.insert(cache_id, (size, target)) {
+                idx.total_bytes = idx.total_bytes.saturating_sub(old_size);
+            }
+            idx.total_bytes = idx.total_bytes.saturating_add(size);
+            idx.order.push_back(cache_id);
+            while idx.total_bytes > self.max_bytes {
+                let Some(oldest) = idx.order.pop_front() else {
+                    break;
+                };
+                if oldest == cache_id {
+                    continue;
+                }
+                if let Some((ev_size, ev_path)) = idx.entries.remove(&oldest) {
+                    idx.total_bytes = idx.total_bytes.saturating_sub(ev_size);
+                    to_unlink.push(ev_path);
+                }
+            }
+        }
+        for path in to_unlink {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn cached_bytes(&self) -> u64 {
+        self.index.lock().total_bytes
+    }
+}
+
+impl DistributedStorage {
+    pub fn new(
+        local: Option<Arc<LocalFsBackend>>,
+        peers: Vec<PeerTarget>,
+        r2: Option<Arc<dyn ObjectBackend>>,
+        cache: Option<Arc<DiskReadCache>>,
+        policy: PlacementPolicy,
+    ) -> Self {
+        Self {
+            local,
+            peers,
+            r2,
+            cache,
+            policy,
+        }
+    }
+
+    pub fn select_peers(&self, key: &ObjectKey) -> Vec<usize> {
+        select_rendezvous_peers(key, &self.peers, self.policy.vps_replicas)
+    }
+
+    pub fn local(&self) -> Option<&Arc<LocalFsBackend>> {
+        self.local.as_ref()
+    }
+
+    pub fn r2(&self) -> Option<&Arc<dyn ObjectBackend>> {
+        self.r2.as_ref()
+    }
+
+    pub fn cache(&self) -> Option<&Arc<DiskReadCache>> {
+        self.cache.as_ref()
+    }
+
+    pub async fn put_immutable(
+        &self,
+        key: &ObjectKey,
+        bytes: &[u8],
+        sha256: [u8; 32],
+    ) -> Result<ReplicationReport, ObjectBackendError> {
+        let actual: [u8; 32] = Sha256::digest(bytes).into();
+        if actual != sha256 {
+            return Err(ObjectBackendError::ChecksumMismatch);
+        }
+        let mut report = ReplicationReport::default();
+        if let Some(local) = &self.local {
+            local.put(key, bytes, sha256).await?;
+            report.local_stored = true;
+            report.replica_mask |= REPLICA_BIT_LOCAL;
+        }
+        match self.policy.durability {
+            DurabilityMode::SyncRemote { min_replicas } => {
+                let remote = self.replicate_remote_targets(key, bytes, sha256).await;
+                report.replica_mask |= remote.replica_mask;
+                report.remote_peers_stored = remote.remote_peers_stored;
+                report.r2_stored = remote.r2_stored;
+                let remote_total = remote.remote_peers_stored + usize::from(remote.r2_stored);
+                if remote_total < min_replicas {
+                    return Err(ObjectBackendError::Unavailable(format!(
+                        "sync replication reached {remote_total} of {min_replicas} required replicas"
+                    )));
+                }
+                Ok(report)
+            }
+            DurabilityMode::LocalThenAsync => {
+                if !report.local_stored {
+                    return self.replicate_now(key, bytes, sha256).await;
+                }
+                let targets = self.collect_remote_targets(key);
+                if !targets.is_empty() {
+                    let owned_key = key.clone();
+                    let owned_bytes: Arc<[u8]> = Arc::from(bytes);
+                    tokio::spawn(async move {
+                        replicate_with_backoff(owned_key, owned_bytes, sha256, targets).await;
+                    });
+                }
+                Ok(report)
+            }
+        }
+    }
+
+    pub async fn replicate_now(
+        &self,
+        key: &ObjectKey,
+        bytes: &[u8],
+        sha256: [u8; 32],
+    ) -> Result<ReplicationReport, ObjectBackendError> {
+        let actual: [u8; 32] = Sha256::digest(bytes).into();
+        if actual != sha256 {
+            return Err(ObjectBackendError::ChecksumMismatch);
+        }
+        let mut report = ReplicationReport::default();
+        if let Some(local) = &self.local {
+            local.put(key, bytes, sha256).await?;
+            report.local_stored = true;
+            report.replica_mask |= REPLICA_BIT_LOCAL;
+        }
+        let remote = self.replicate_remote_targets(key, bytes, sha256).await;
+        report.replica_mask |= remote.replica_mask;
+        report.remote_peers_stored = remote.remote_peers_stored;
+        report.r2_stored = remote.r2_stored;
+        Ok(report)
+    }
+
+    pub async fn get_range_verified(
+        &self,
+        key: &ObjectKey,
+        offset: u64,
+        len: u32,
+        expected_crc32c: Option<u32>,
+    ) -> Result<Vec<u8>, ObjectBackendError> {
+        if let Some(cache) = &self.cache
+            && let Some(hit) = cache.get(key, offset, len)
+        {
+            if verify_optional_crc(&hit, expected_crc32c) {
+                return Ok(hit);
+            }
+            cache.evict(key, offset, len);
+        }
+
+        if let Some(local) = &self.local
+            && let Ok(bytes) = local.get_range(key, offset, len).await
+        {
+            if verify_optional_crc(&bytes, expected_crc32c) {
+                return Ok(bytes);
+            }
+            tracing::warn!(%key, offset, len, "local replica failed crc32c; failing over");
+        }
+
+        let candidates = self.ordered_remote_candidates(key);
+        if candidates.is_empty() {
+            return Err(ObjectBackendError::NotFound(key.to_string()));
+        }
+
+        if let Some(bytes) = self
+            .fetch_range_hedged(&candidates, key, offset, len, expected_crc32c)
+            .await?
+        {
+            if let Some(cache) = &self.cache {
+                cache.put(key, offset, len, &bytes);
+            }
+            return Ok(bytes);
+        }
+        Err(ObjectBackendError::NotFound(key.to_string()))
+    }
+
+    pub async fn get_all_verified(
+        &self,
+        key: &ObjectKey,
+        expected_sha256: [u8; 32],
+    ) -> Result<Vec<u8>, ObjectBackendError> {
+        if let Some(local) = &self.local
+            && let Ok((bytes, _)) = local.get_all(key).await
+        {
+            let actual: [u8; 32] = Sha256::digest(&bytes).into();
+            if actual == expected_sha256 {
+                return Ok(bytes);
+            }
+            tracing::warn!(%key, "local object failed sha256; failing over");
+        }
+
+        let mut last_err = ObjectBackendError::NotFound(key.to_string());
+        for backend in self.ordered_remote_candidates(key) {
+            match backend.get_all(key).await {
+                Ok((bytes, _)) => {
+                    let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                    if actual == expected_sha256 {
+                        return Ok(bytes);
+                    }
+                    tracing::warn!(
+                        %key,
+                        backend = backend.name(),
+                        "remote object failed sha256; trying next replica"
+                    );
+                    last_err = ObjectBackendError::ChecksumMismatch;
+                }
+                Err(error) => {
+                    last_err = error;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    pub async fn scrub_and_repair(&self, objects: &[(ObjectKey, [u8; 32])]) -> ScrubReport {
+        let mut report = ScrubReport::default();
+        for (key, expected_sha256) in objects {
+            report.checked += 1;
+            let targets = self.collect_remote_targets(key);
+            let mut missing_or_corrupt: Vec<Arc<dyn ObjectBackend>> = Vec::new();
+            let mut healthy_bytes: Option<Vec<u8>> = None;
+
+            if let Some(local) = &self.local
+                && let Ok((bytes, _)) = local.get_all(key).await
+            {
+                let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                if actual == *expected_sha256 {
+                    healthy_bytes = Some(bytes);
+                }
+            }
+
+            for (_, backend) in &targets {
+                match backend.get_all(key).await {
+                    Ok((bytes, _)) => {
+                        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                        if actual == *expected_sha256 {
+                            if healthy_bytes.is_none() {
+                                healthy_bytes = Some(bytes);
+                            }
+                        } else {
+                            tracing::warn!(
+                                %key,
+                                backend = backend.name(),
+                                "scrubber detected bit-rot; scheduling repair"
+                            );
+                            missing_or_corrupt.push(Arc::clone(backend));
+                        }
+                    }
+                    Err(_) => {
+                        missing_or_corrupt.push(Arc::clone(backend));
+                    }
+                }
+            }
+
+            if missing_or_corrupt.is_empty() {
+                report.healthy += 1;
+                continue;
+            }
+
+            let Some(source_bytes) = healthy_bytes else {
+                report.unrecoverable += 1;
+                continue;
+            };
+            let mut all_fixed = true;
+            for backend in missing_or_corrupt {
+                if backend
+                    .put(key, &source_bytes, *expected_sha256)
+                    .await
+                    .is_err()
+                {
+                    all_fixed = false;
+                }
+            }
+            if all_fixed {
+                report.repaired += 1;
+            } else {
+                report.unrecoverable += 1;
+            }
+        }
+        report
+    }
+
+    fn collect_remote_targets(&self, key: &ObjectKey) -> Vec<(u64, Arc<dyn ObjectBackend>)> {
+        let mut out = Vec::new();
+        for idx in self.select_peers(key) {
+            let bit = peer_replica_bit(idx);
+            out.push((bit, Arc::clone(&self.peers[idx].backend)));
+        }
+        if self.policy.use_r2
+            && let Some(r2) = &self.r2
+        {
+            out.push((REPLICA_BIT_R2, Arc::clone(r2)));
+        }
+        out
+    }
+
+    fn ordered_remote_candidates(&self, key: &ObjectKey) -> Vec<Arc<dyn ObjectBackend>> {
+        let mut out = Vec::with_capacity(self.peers.len() + 1);
+        let mut seen = HashSet::new();
+        for idx in self.select_peers(key) {
+            seen.insert(idx);
+            out.push(Arc::clone(&self.peers[idx].backend));
+        }
+        for (idx, peer) in self.peers.iter().enumerate() {
+            if seen.insert(idx) {
+                out.push(Arc::clone(&peer.backend));
+            }
+        }
+        if let Some(r2) = &self.r2 {
+            out.push(Arc::clone(r2));
+        }
+        out
+    }
+
+    async fn replicate_remote_targets(
+        &self,
+        key: &ObjectKey,
+        bytes: &[u8],
+        sha256: [u8; 32],
+    ) -> ReplicationReport {
+        let targets = self.collect_remote_targets(key);
+        let mut report = ReplicationReport::default();
+        if targets.is_empty() {
+            return report;
+        }
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        let mut set = JoinSet::new();
+        for (bit, backend) in targets {
+            let k = key.clone();
+            let data = Arc::clone(&shared);
+            set.spawn(async move { (bit, backend.put(&k, &data, sha256).await) });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((bit, Ok(_))) = joined {
+                report.replica_mask |= bit;
+                if bit == REPLICA_BIT_R2 {
+                    report.r2_stored = true;
+                } else {
+                    report.remote_peers_stored += 1;
+                }
+            }
+        }
+        report
+    }
+
+    async fn fetch_range_hedged(
+        &self,
+        candidates: &[Arc<dyn ObjectBackend>],
+        key: &ObjectKey,
+        offset: u64,
+        len: u32,
+        expected_crc32c: Option<u32>,
+    ) -> Result<Option<Vec<u8>>, ObjectBackendError> {
+        let mut next_idx = 0usize;
+        let mut last_err: Option<ObjectBackendError> = None;
+
+        if candidates.len() >= 2 && !self.policy.hedge_delay.is_zero() {
+            let first_backend = Arc::clone(&candidates[0]);
+            let second_backend = Arc::clone(&candidates[1]);
+            next_idx = 2;
+
+            let mut first_fut =
+                Box::pin(async move { first_backend.get_range(key, offset, len).await });
+            tokio::select! {
+                res = &mut first_fut => {
+                    if let Ok(bytes) = check_range_result(res, expected_crc32c) {
+                        return Ok(Some(bytes));
+                    }
+                    let res2 = second_backend.get_range(key, offset, len).await;
+                    match check_range_result(res2, expected_crc32c) {
+                        Ok(bytes) => return Ok(Some(bytes)),
+                        Err(err2) => last_err = Some(err2),
+                    }
+                }
+                () = sleep(self.policy.hedge_delay) => {
+                    let mut second_fut =
+                        Box::pin(async move { second_backend.get_range(key, offset, len).await });
+                    tokio::select! {
+                        res1 = &mut first_fut => {
+                            if let Ok(bytes) = check_range_result(res1, expected_crc32c) {
+                                return Ok(Some(bytes));
+                            }
+                            match check_range_result(second_fut.await, expected_crc32c) {
+                                Ok(bytes) => return Ok(Some(bytes)),
+                                Err(err2) => last_err = Some(err2),
+                            }
+                        }
+                        res2 = &mut second_fut => {
+                            if let Ok(bytes) = check_range_result(res2, expected_crc32c) {
+                                return Ok(Some(bytes));
+                            }
+                            match check_range_result(first_fut.await, expected_crc32c) {
+                                Ok(bytes) => return Ok(Some(bytes)),
+                                Err(err1) => last_err = Some(err1),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for backend in &candidates[next_idx..] {
+            match check_range_result(backend.get_range(key, offset, len).await, expected_crc32c) {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+
+        match last_err {
+            Some(ObjectBackendError::NotFound(_)) | None => Ok(None),
+            Some(other) => Err(other),
+        }
+    }
+}
+
+pub fn select_rendezvous_peers(key: &ObjectKey, peers: &[PeerTarget], count: usize) -> Vec<usize> {
+    if peers.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    let key_hash = hash_bytes_u64(key.as_str().as_bytes());
+    let mut scored: Vec<(f64, NodeId, usize)> = peers
+        .iter()
+        .enumerate()
+        .map(|(idx, peer)| {
+            let score = hrw_score(key_hash, peer.node_id, peer.weight);
+            (score, peer.node_id, idx)
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let target = count.min(peers.len());
+    let mut chosen = Vec::with_capacity(target);
+    let mut used_zones: HashSet<&str> = HashSet::with_capacity(target);
+    let mut overflow = Vec::new();
+    for &(_, _, idx) in &scored {
+        let zone = peers[idx].zone.as_str();
+        if !zone.is_empty() && used_zones.insert(zone) {
+            chosen.push(idx);
+            if chosen.len() == target {
+                return chosen;
+            }
+        } else {
+            overflow.push(idx);
+        }
+    }
+    for idx in overflow {
+        chosen.push(idx);
+        if chosen.len() == target {
+            break;
+        }
+    }
+    chosen
+}
+
+fn hrw_score(key_hash: u64, node_id: NodeId, weight: u32) -> f64 {
+    let bytes = node_id.as_bytes();
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    let h = splitmix64(key_hash ^ splitmix64(lo) ^ splitmix64(hi));
+    let top = u32::try_from(h >> 32).unwrap_or(1).max(1);
+    let unit = f64::from(top) / (f64::from(u32::MAX) + 1.0);
+    -unit.ln() / f64::from(weight.max(1))
+}
+
+const fn peer_replica_bit(idx: usize) -> u64 {
+    if idx < 62 { 1u64 << (idx + 1) } else { 0 }
+}
+
+fn range_cache_id(key: &ObjectKey, offset: u64, len: u32) -> u64 {
+    let kh = hash_bytes_u64(key.as_str().as_bytes());
+    splitmix64(kh ^ splitmix64(offset) ^ splitmix64(u64::from(len)))
+}
+
+fn verify_optional_crc(bytes: &[u8], expected: Option<u32>) -> bool {
+    expected.is_none_or(|crc| crc32c::crc32c(bytes) == crc)
+}
+
+fn check_range_result(
+    res: Result<Vec<u8>, ObjectBackendError>,
+    expected_crc32c: Option<u32>,
+) -> Result<Vec<u8>, ObjectBackendError> {
+    let bytes = res?;
+    if !verify_optional_crc(&bytes, expected_crc32c) {
+        return Err(ObjectBackendError::ChecksumMismatch);
+    }
+    Ok(bytes)
+}
+
+async fn replicate_with_backoff(
+    key: ObjectKey,
+    bytes: Arc<[u8]>,
+    sha256: [u8; 32],
+    targets: Vec<(u64, Arc<dyn ObjectBackend>)>,
+) {
+    for (_, backend) in targets {
+        let mut delay = ASYNC_REPL_BASE_DELAY;
+        for attempt in 0..ASYNC_REPL_RETRIES {
+            match backend.put(&key, &bytes, sha256).await {
+                Ok(_) => break,
+                Err(error) => {
+                    if attempt + 1 == ASYNC_REPL_RETRIES {
+                        tracing::warn!(
+                            %key,
+                            backend = backend.name(),
+                            %error,
+                            "async replication failed after retries"
+                        );
+                    } else {
+                        sleep(delay).await;
+                        delay = delay.saturating_mul(2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_peer(label: &str, weight: u32, zone: &str, root: &std::path::Path) -> PeerTarget {
+        let backend = Arc::new(LocalFsBackend::new(root.join(label)).unwrap());
+        PeerTarget {
+            node_id: NodeId::from_public_key(label.as_bytes()),
+            weight,
+            zone: zone.to_owned(),
+            backend,
+        }
+    }
+
+    #[test]
+    fn rendezvous_prefers_distinct_zones_and_minimal_remap() {
+        let dir = tempfile::tempdir().unwrap();
+        let peers = vec![
+            dummy_peer("vps-1", 100, "eu-central", dir.path()),
+            dummy_peer("vps-2", 100, "eu-central", dir.path()),
+            dummy_peer("vps-3", 100, "us-east", dir.path()),
+            dummy_peer("vps-4", 100, "ap-south", dir.path()),
+        ];
+        for i in 0..100 {
+            let key = ObjectKey::try_from(format!("packs/p{i:06}.pack")).unwrap();
+            let chosen = select_rendezvous_peers(&key, &peers, 2);
+            assert_eq!(chosen.len(), 2);
+            assert_ne!(peers[chosen[0]].zone, peers[chosen[1]].zone);
+        }
+
+        let mut peers_plus = peers.clone();
+        peers_plus.push(dummy_peer("vps-5", 100, "us-west", dir.path()));
+        let mut moved = 0usize;
+        for i in 0..500 {
+            let key = ObjectKey::try_from(format!("blocks/L2/b00/{i:08x}.eblk")).unwrap();
+            let before = select_rendezvous_peers(&key, &peers, 1)[0];
+            let after = select_rendezvous_peers(&key, &peers_plus, 1)[0];
+            if before != after {
+                moved += 1;
+            }
+        }
+        assert!(
+            moved > 50 && moved < 160,
+            "expected ~20% remap, got {moved}/500"
+        );
+    }
+
+    #[test]
+    fn disk_read_cache_evicts_under_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskReadCache::open(dir.path().join("cache"), 100).unwrap();
+        for i in 0..5u64 {
+            let key = ObjectKey::try_from(format!("obj/{i}")).unwrap();
+            cache.put(&key, 0, 40, &[u8::try_from(i).unwrap(); 40]);
+        }
+        assert!(cache.cached_bytes() <= 100);
+        let newest = ObjectKey::try_from("obj/4").unwrap();
+        assert_eq!(cache.get(&newest, 0, 40).unwrap().len(), 40);
+    }
+}
