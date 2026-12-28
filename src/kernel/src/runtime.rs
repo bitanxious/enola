@@ -1,0 +1,1381 @@
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Config, ConfigError, KernelConfig, Settings};
+use crate::event::{
+    Event, InstanceName, KindVersion, NodeId, Origin, Payload, Sequence, StoredEvent, Timestamp,
+};
+use crate::files::Files;
+use crate::journal::{
+    Change, DeadLetter, JournalReader, JournalWriter, ReaderExt, ReplayOrder, State, StateArea,
+    StorageError, WriterExt,
+};
+use crate::module::{
+    Actor, BatchView, Capabilities, DeliveryMode, Entry, ErrorClass, HandleOutcome, Manifest,
+    ModuleContext, ModuleError, ModuleFailure, Registry, Request, Requests, StartPosition,
+    Subscriber,
+};
+
+const WAITING_REQUESTS: usize = 64;
+const POSITION_KEY: &str = "sequence";
+const CLOSING_RETRY: Duration = Duration::from_millis(50);
+const SKIPPED_BEFORE_FLUSH: u64 = 4_096;
+const CONSUMER_DRAIN_CAP: Duration = Duration::from_secs(2);
+const DRAIN_POLL: Duration = Duration::from_millis(20);
+const IDLE_AFTER: Duration = Duration::from_secs(1);
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BuildError {
+    #[error("{instance} uses unknown module {module}, available: {available}")]
+    UnknownModule {
+        instance: InstanceName,
+        module: String,
+        available: String,
+    },
+    #[error("failed to set up {instance}: {source}")]
+    Setup {
+        instance: InstanceName,
+        source: ModuleError,
+    },
+    #[error("invalid kernel configuration")]
+    InvalidConfig(#[from] ConfigError),
+    #[error("failed to open the journal")]
+    Journal(#[from] StorageError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StopError {
+    #[error("{0} events could not be stored before shutdown")]
+    Lost(u64),
+    #[error("writer did not stop in time, so some events may not be stored")]
+    WriterStuck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CommandError {
+    #[error("no running module is called {0}")]
+    UnknownTarget(String),
+    #[error("{target} has no command {command}")]
+    UnknownCommand { target: String, command: String },
+    #[error("{0}")]
+    Refused(String),
+    #[error("the module stopped before it answered")]
+    Unanswered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DynamicError {
+    #[error("instance {0} is already registered")]
+    AlreadyRegistered(InstanceName),
+    #[error("manifest is invalid: {0}")]
+    InvalidManifest(String),
+}
+
+struct Desk {
+    commands: Vec<String>,
+    requests: mpsc::Sender<Request>,
+}
+
+enum Built {
+    Actor(Box<dyn Actor>),
+    Subscriber(Box<dyn Subscriber>),
+}
+
+struct Instance {
+    name: InstanceName,
+    module: String,
+    manifest: Manifest,
+    settings: Settings,
+    first: Built,
+}
+
+struct LiveRing {
+    capacity: usize,
+    events: RwLock<VecDeque<StoredEvent>>,
+}
+
+struct Shared {
+    node_id: NodeId,
+    registry: Registry,
+    config: KernelConfig,
+    reader: Arc<dyn JournalReader>,
+    state: Arc<dyn State>,
+    files: Arc<dyn Files>,
+    ring: LiveRing,
+    replay_io: Arc<Semaphore>,
+    board: StatusBoard,
+    instances: RwLock<HashSet<InstanceName>>,
+    desks: RwLock<BTreeMap<InstanceName, Desk>>,
+    head: Arc<watch::Sender<Option<Sequence>>>,
+    ingress_wake: Arc<Notify>,
+    dynamic_live: mpsc::Sender<Pending>,
+    dynamic_backfill: mpsc::Sender<Pending>,
+}
+
+pub struct Kernel {
+    shared: Arc<Shared>,
+    writer: Arc<dyn JournalWriter>,
+    instances: Vec<Instance>,
+    dynamic_live_rx: mpsc::Receiver<Pending>,
+    dynamic_backfill_rx: mpsc::Receiver<Pending>,
+}
+
+#[derive(Clone)]
+pub struct KernelClient {
+    shared: Arc<Shared>,
+}
+
+pub struct KernelHandle {
+    client: KernelClient,
+    subscriber_names: Vec<InstanceName>,
+    stop_actors: CancellationToken,
+    stop_writer: CancellationToken,
+    stop_subscribers: CancellationToken,
+    actors: JoinSet<()>,
+    subscribers: JoinSet<()>,
+    writer: JoinHandle<u64>,
+}
+
+pub struct DynamicSession {
+    context: ModuleContext,
+    shared: Arc<Shared>,
+    instance: InstanceName,
+}
+
+struct Supervisor {
+    shared: Arc<Shared>,
+    instance: InstanceName,
+    module: String,
+    manifest: Manifest,
+    settings: Settings,
+    first: Option<Built>,
+    live_queue: Option<mpsc::Sender<Pending>>,
+    backfill_queue: Option<mpsc::Sender<Pending>>,
+    requests: Option<Requests>,
+    cancel: CancellationToken,
+}
+
+struct Runner {
+    shared: Arc<Shared>,
+    context: ModuleContext,
+    positions: StateArea,
+    dlq: StateArea,
+    head: watch::Receiver<Option<Sequence>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Activity {
+    #[default]
+    Starting,
+    Running,
+    WaitingToRestart,
+    Degraded,
+    Halted,
+    Finished,
+    Stopped,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModuleStatus {
+    pub activity: Activity,
+    pub restarts: u64,
+    pub dead_letters: u64,
+    pub last_error: Option<String>,
+    pub position: Option<Sequence>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WriterStatus {
+    pub stored: u64,
+    pub failed_writes: u64,
+    pub last_error: Option<String>,
+    pub last: Option<Sequence>,
+    pub last_ingest_lag_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KernelStatus {
+    pub node_id: NodeId,
+    pub modules: BTreeMap<InstanceName, ModuleStatus>,
+    pub writer: WriterStatus,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StatusBoard(Arc<Mutex<KernelStatus>>);
+
+pub(crate) enum Pending {
+    Event {
+        event: Event,
+        receipt: Option<oneshot::Sender<Sequence>>,
+    },
+    Batch {
+        events: Vec<Event>,
+        receipt: oneshot::Sender<Sequence>,
+    },
+    Barrier(oneshot::Sender<()>),
+}
+
+#[derive(Default)]
+struct Batch {
+    events: Vec<Event>,
+    receipts: Vec<(u64, oneshot::Sender<Sequence>)>,
+    barriers: Vec<oneshot::Sender<()>>,
+}
+
+struct Ingress {
+    live: Vec<mpsc::Receiver<Pending>>,
+    backfill: Vec<mpsc::Receiver<Pending>>,
+    wake: Arc<Notify>,
+    live_cursor: usize,
+    backfill_cursor: usize,
+    live_streak: usize,
+}
+
+struct Writer {
+    ingress: Ingress,
+    journal: Arc<dyn JournalWriter>,
+    shared: Arc<Shared>,
+    close: CancellationToken,
+    closing_since: Option<Instant>,
+}
+
+impl LiveRing {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            events: RwLock::new(VecDeque::with_capacity(capacity.min(4_096))),
+        }
+    }
+
+    fn push(&self, first: Sequence, events: &[Event]) {
+        let mut ring = self.events.write();
+        for (offset, event) in events.iter().enumerate() {
+            if ring.len() >= self.capacity {
+                ring.pop_front();
+            }
+            ring.push_back(StoredEvent {
+                sequence: first.plus(offset as u64),
+                event: event.clone(),
+            });
+        }
+    }
+
+    fn read_after(&self, position: Option<Sequence>, limit: usize) -> Option<Vec<StoredEvent>> {
+        let ring = self.events.read();
+        let oldest = ring.front()?.sequence;
+        let newest = ring.back()?.sequence;
+        let wanted = position.map_or(Sequence::FIRST, |seq| seq.plus(1));
+        if wanted < oldest {
+            return None;
+        }
+        if wanted == newest.plus(1) {
+            return Some(Vec::new());
+        }
+        if wanted > newest {
+            return None;
+        }
+        let offset = usize::try_from(wanted.get() - oldest.get()).ok()?;
+        if ring.get(offset)?.sequence != wanted {
+            return None;
+        }
+        let end = (offset + limit).min(ring.len());
+        Some(ring.range(offset..end).cloned().collect())
+    }
+}
+
+impl Kernel {
+    pub fn new(
+        node_id: NodeId,
+        registry: Registry,
+        config: Config,
+        writer: Arc<dyn JournalWriter>,
+        reader: Arc<dyn JournalReader>,
+        state: Arc<dyn State>,
+        files: Arc<dyn Files>,
+    ) -> Result<Self, BuildError> {
+        config.kernel.validate()?;
+        let last = writer.last()?;
+        let board = StatusBoard::default();
+        board.set_node(node_id);
+        board.writer(|state| state.last = last);
+        let mut instances = Vec::with_capacity(config.modules.len());
+        for (name, module) in config.modules {
+            if !module.enabled {
+                continue;
+            }
+            let wanted = module.module.unwrap_or_else(|| name.to_string());
+            let entry = registry
+                .get(&wanted)
+                .ok_or_else(|| BuildError::UnknownModule {
+                    instance: name.clone(),
+                    module: wanted.clone(),
+                    available: available(&registry),
+                })?;
+            let first =
+                Built::new(entry, &module.settings).map_err(|source| BuildError::Setup {
+                    instance: name.clone(),
+                    source,
+                })?;
+            board.module(&name, |_| {});
+            instances.push(Instance {
+                name,
+                module: wanted,
+                manifest: entry.manifest().clone(),
+                settings: module.settings,
+                first,
+            });
+        }
+        let queue_size = config.kernel.queue.get();
+        let (dynamic_live, dynamic_live_rx) = mpsc::channel(queue_size);
+        let (dynamic_backfill, dynamic_backfill_rx) = mpsc::channel(queue_size);
+        let ring = LiveRing::new(config.kernel.ring_capacity.get());
+        let replay_io = Arc::new(Semaphore::new(config.kernel.replay_io_limit.get()));
+        let active_names: HashSet<InstanceName> = instances
+            .iter()
+            .map(|instance| instance.name.clone())
+            .collect();
+        let shared = Arc::new(Shared {
+            node_id,
+            registry,
+            config: config.kernel,
+            reader,
+            state,
+            files,
+            ring,
+            replay_io,
+            board,
+            instances: RwLock::new(active_names),
+            desks: RwLock::default(),
+            head: Arc::new(watch::Sender::new(last)),
+            ingress_wake: Arc::new(Notify::new()),
+            dynamic_live,
+            dynamic_backfill,
+        });
+        Ok(Self {
+            shared,
+            writer,
+            instances,
+            dynamic_live_rx,
+            dynamic_backfill_rx,
+        })
+    }
+
+    pub fn start(self) -> KernelHandle {
+        let stop_actors = CancellationToken::new();
+        let stop_writer = CancellationToken::new();
+        let stop_subscribers = CancellationToken::new();
+        let mut live_rxs = vec![self.dynamic_live_rx];
+        let mut backfill_rxs = vec![self.dynamic_backfill_rx];
+        let mut actors = JoinSet::new();
+        let mut subscribers = JoinSet::new();
+        let mut subscriber_names = Vec::new();
+        let queue_cap = self.shared.config.queue.get();
+
+        for instance in self.instances {
+            let can_emit = instance.manifest.capabilities.contains(Capabilities::EMIT);
+            let (live_tx, backfill_tx) = if can_emit {
+                let (l_tx, l_rx) = mpsc::channel(queue_cap);
+                let (b_tx, b_rx) = mpsc::channel(queue_cap);
+                live_rxs.push(l_rx);
+                backfill_rxs.push(b_rx);
+                (Some(l_tx), Some(b_tx))
+            } else {
+                (None, None)
+            };
+            let requests = instance
+                .manifest
+                .capabilities
+                .contains(Capabilities::COMMANDS)
+                .then(|| open_desk(&self.shared, &instance.name, &instance.manifest));
+            let is_actor = matches!(instance.first, Built::Actor(_));
+            if !is_actor {
+                subscriber_names.push(instance.name.clone());
+            }
+            let (tasks, cancel) = if is_actor {
+                (&mut actors, stop_actors.clone())
+            } else {
+                (&mut subscribers, stop_subscribers.clone())
+            };
+            let supervisor = Supervisor {
+                shared: Arc::clone(&self.shared),
+                instance: instance.name,
+                module: instance.module,
+                manifest: instance.manifest,
+                settings: instance.settings,
+                first: Some(instance.first),
+                live_queue: live_tx,
+                backfill_queue: backfill_tx,
+                requests,
+                cancel,
+            };
+            tasks.spawn(supervisor.run());
+        }
+
+        let writer = Writer {
+            ingress: Ingress::new(
+                live_rxs,
+                backfill_rxs,
+                Arc::clone(&self.shared.ingress_wake),
+            ),
+            journal: self.writer,
+            shared: Arc::clone(&self.shared),
+            close: stop_writer.clone(),
+            closing_since: None,
+        };
+        KernelHandle {
+            client: KernelClient {
+                shared: self.shared,
+            },
+            subscriber_names,
+            stop_actors,
+            stop_writer,
+            stop_subscribers,
+            actors,
+            subscribers,
+            writer: tokio::spawn(writer.run()),
+        }
+    }
+}
+
+impl KernelClient {
+    pub fn node_id(&self) -> NodeId {
+        self.shared.node_id
+    }
+
+    pub fn newest(&self) -> watch::Receiver<Option<Sequence>> {
+        self.shared.head.subscribe()
+    }
+
+    pub fn status(&self) -> KernelStatus {
+        self.shared.board.snapshot()
+    }
+
+    pub fn journal(&self) -> &Arc<dyn JournalReader> {
+        &self.shared.reader
+    }
+
+    pub fn files(&self) -> &Arc<dyn Files> {
+        &self.shared.files
+    }
+
+    pub fn register_dynamic(
+        &self,
+        instance: InstanceName,
+        manifest: &Manifest,
+        cancel: CancellationToken,
+    ) -> Result<DynamicSession, DynamicError> {
+        manifest
+            .validate()
+            .map_err(|error| DynamicError::InvalidManifest(error.to_string()))?;
+        if !self.shared.instances.write().insert(instance.clone()) {
+            return Err(DynamicError::AlreadyRegistered(instance));
+        }
+        let requests = manifest
+            .capabilities
+            .contains(Capabilities::COMMANDS)
+            .then(|| open_desk(&self.shared, &instance, manifest));
+        self.shared
+            .board
+            .module(&instance, |status| status.activity = Activity::Running);
+        let emits: Arc<[KindVersion]> = Arc::from(manifest.emits.as_ref());
+        let context = ModuleContext {
+            node_id: self.shared.node_id,
+            instance: instance.clone(),
+            capabilities: manifest.capabilities,
+            emits,
+            live_queue: manifest
+                .capabilities
+                .contains(Capabilities::EMIT)
+                .then(|| self.shared.dynamic_live.clone()),
+            backfill_queue: manifest
+                .capabilities
+                .contains(Capabilities::EMIT)
+                .then(|| self.shared.dynamic_backfill.clone()),
+            ingress_wake: Arc::clone(&self.shared.ingress_wake),
+            requests,
+            state: StateArea::module(Arc::clone(&self.shared.state), &instance),
+            staged: Arc::default(),
+            journal: Arc::clone(&self.shared.reader),
+            files: Arc::clone(&self.shared.files),
+            cancel,
+        };
+        Ok(DynamicSession {
+            context,
+            shared: Arc::clone(&self.shared),
+            instance,
+        })
+    }
+
+    pub async fn command(
+        &self,
+        target: &str,
+        command: &str,
+        payload: Payload,
+    ) -> Result<Payload, CommandError> {
+        let unknown = || CommandError::UnknownTarget(target.to_owned());
+        let instance = InstanceName::try_from(target).map_err(|_| unknown())?;
+        let sender = {
+            let desks = self.shared.desks.read();
+            let desk = desks.get(&instance).ok_or_else(unknown)?;
+            if !desk.commands.iter().any(|known| known == command) {
+                return Err(CommandError::UnknownCommand {
+                    target: target.to_owned(),
+                    command: command.to_owned(),
+                });
+            }
+            desk.requests.clone()
+        };
+        let (answer, answered) = oneshot::channel();
+        let request = Request {
+            command: command.to_owned(),
+            payload,
+            answer,
+        };
+        sender
+            .send(request)
+            .await
+            .map_err(|_| CommandError::Unanswered)?;
+        answered
+            .await
+            .map_err(|_| CommandError::Unanswered)?
+            .map_err(CommandError::Refused)
+    }
+
+    pub async fn dead_letters(
+        &self,
+        instance: &InstanceName,
+    ) -> Result<Vec<DeadLetter>, StorageError> {
+        let area = StateArea::dlq(Arc::clone(&self.shared.state), instance);
+        let rows = area.list("").await?;
+        let mut found = Vec::with_capacity(rows.len());
+        for (_, bytes) in rows {
+            if let Some(letter) = decode_dlq(&bytes) {
+                found.push(letter);
+            }
+        }
+        Ok(found)
+    }
+
+    pub async fn drop_dead_letter(
+        &self,
+        instance: &InstanceName,
+        sequence: Sequence,
+    ) -> Result<(), StorageError> {
+        let area = StateArea::dlq(Arc::clone(&self.shared.state), instance);
+        area.write(vec![Change {
+            key: dlq_key(sequence),
+            value: None,
+        }])
+        .await
+    }
+
+    pub async fn seek_subscriber(
+        &self,
+        instance: &InstanceName,
+        position: Option<Sequence>,
+    ) -> Result<(), StorageError> {
+        let area = StateArea::position(Arc::clone(&self.shared.state), instance);
+        let value = position.map(|seq| seq.get().to_be_bytes().to_vec());
+        area.write(vec![Change {
+            key: POSITION_KEY.to_owned(),
+            value,
+        }])
+        .await
+    }
+}
+
+impl DynamicSession {
+    pub const fn context(&self) -> &ModuleContext {
+        &self.context
+    }
+}
+
+impl Drop for DynamicSession {
+    fn drop(&mut self) {
+        self.shared.instances.write().remove(&self.instance);
+        self.shared.desks.write().remove(&self.instance);
+        self.shared.board.module(&self.instance, |status| {
+            status.activity = Activity::Disconnected;
+        });
+    }
+}
+
+impl KernelHandle {
+    pub fn client(&self) -> KernelClient {
+        self.client.clone()
+    }
+
+    pub fn newest(&self) -> watch::Receiver<Option<Sequence>> {
+        self.client.newest()
+    }
+
+    pub fn status(&self) -> KernelStatus {
+        self.client.status()
+    }
+
+    pub async fn command(
+        &self,
+        target: &str,
+        command: &str,
+        payload: Payload,
+    ) -> Result<Payload, CommandError> {
+        self.client.command(target, command, payload).await
+    }
+
+    pub async fn stop(mut self) -> Result<(), StopError> {
+        self.stop_actors.cancel();
+        while self.actors.join_next().await.is_some() {}
+        self.stop_writer.cancel();
+        let shared = &self.client.shared;
+        let limit = shared.config.grace().saturating_mul(2) + shared.config.flush();
+        let written = timeout(limit, &mut self.writer).await;
+        self.drain_subscribers().await;
+        self.stop_subscribers.cancel();
+        while self.subscribers.join_next().await.is_some() {}
+        match written {
+            Ok(Ok(0)) => Ok(()),
+            Ok(Ok(lost)) => Err(StopError::Lost(lost)),
+            Ok(Err(_)) | Err(_) => Err(StopError::WriterStuck),
+        }
+    }
+
+    async fn drain_subscribers(&self) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        let Some(target) = *self.client.shared.head.borrow() else {
+            return;
+        };
+        let deadline = Instant::now() + self.client.shared.config.grace().min(CONSUMER_DRAIN_CAP);
+        loop {
+            let status = self.client.status();
+            let caught_up = self.subscriber_names.iter().all(|name| {
+                status.modules.get(name).is_none_or(|state| {
+                    !matches!(state.activity, Activity::Running | Activity::Degraded)
+                        || state.position >= Some(target)
+                })
+            });
+            if caught_up || Instant::now() >= deadline {
+                return;
+            }
+            sleep(DRAIN_POLL).await;
+        }
+    }
+}
+
+impl Drop for KernelHandle {
+    fn drop(&mut self) {
+        self.stop_actors.cancel();
+        self.stop_writer.cancel();
+        self.stop_subscribers.cancel();
+    }
+}
+
+impl Built {
+    fn new(entry: &Entry, settings: &Settings) -> Result<Self, ModuleError> {
+        match entry {
+            Entry::Actor { build, .. } => build(settings).map(Self::Actor),
+            Entry::Subscriber { build, .. } => build(settings).map(Self::Subscriber),
+        }
+    }
+}
+
+impl Supervisor {
+    async fn run(mut self) {
+        let salt = name_salt(self.instance.as_ref());
+        let mut failures = 0u32;
+        loop {
+            let activity = if failures > 0 {
+                Activity::Degraded
+            } else {
+                Activity::Running
+            };
+            self.set(activity);
+            let started = Instant::now();
+            let outcome = self.attempt().await;
+            if self.cancel.is_cancelled() {
+                if let Err((error, _)) = outcome {
+                    tracing::warn!(instance = %self.instance, %error, "module failed during shutdown");
+                }
+                return self.set(Activity::Stopped);
+            }
+            let Err((error, class)) = outcome else {
+                return self.set(Activity::Finished);
+            };
+            if started.elapsed() >= Duration::from_millis(self.shared.config.restart_max_ms) {
+                failures = 0;
+            }
+            failures = failures.saturating_add(1);
+            let limit = self.shared.config.circuit_breaker_failures;
+            let tripped = class == ErrorClass::Fatal || (limit > 0 && failures >= limit);
+            if tripped {
+                tracing::error!(instance = %self.instance, %error, failures, "module halted");
+                self.shared.board.module(&self.instance, |status| {
+                    status.activity = Activity::Halted;
+                    status.last_error = Some(error);
+                });
+                return;
+            }
+            let delay = self.shared.config.delay(failures - 1, salt);
+            tracing::warn!(instance = %self.instance, %error, ?delay, "module failed");
+            self.shared.board.module(&self.instance, |status| {
+                status.activity = Activity::WaitingToRestart;
+                status.restarts += 1;
+                status.last_error = Some(error);
+            });
+            tokio::select! {
+                () = sleep(delay) => {}
+                () = self.cancel.cancelled() => return self.set(Activity::Stopped),
+            }
+        }
+    }
+
+    async fn attempt(&mut self) -> Result<(), (String, ErrorClass)> {
+        let mut task = JoinSet::new();
+        let first = self.first.take();
+        let shared = Arc::clone(&self.shared);
+        let module = self.module.clone();
+        let settings = self.settings.clone();
+        let context = self.context();
+        let runner = self.runner(context.clone());
+        task.spawn(async move {
+            let built = if let Some(built) = first {
+                built
+            } else {
+                let entry = shared
+                    .registry
+                    .get(&module)
+                    .ok_or_else(|| ModuleFailure::fatal("module is not registered"))?;
+                Built::new(entry, &settings).map_err(ModuleFailure::transient)?
+            };
+            match built {
+                Built::Actor(actor) => actor.run(context).await,
+                Built::Subscriber(subscriber) => runner.run(subscriber).await,
+            }
+        });
+        let finished = tokio::select! {
+            finished = task.join_next() => finished,
+            () = self.cancel.cancelled() => {
+                timeout(self.shared.config.grace(), task.join_next()).await.ok().flatten()
+            }
+        };
+        match finished {
+            Some(Ok(Ok(()))) | None => Ok(()),
+            Some(Ok(Err(failure))) => Err((describe(failure.error.as_ref()), failure.class)),
+            Some(Err(error)) => Err((panic_message(error), ErrorClass::Transient)),
+        }
+    }
+
+    fn context(&self) -> ModuleContext {
+        ModuleContext {
+            node_id: self.shared.node_id,
+            instance: self.instance.clone(),
+            capabilities: self.manifest.capabilities,
+            emits: Arc::from(self.manifest.emits.as_ref()),
+            live_queue: self.live_queue.clone(),
+            backfill_queue: self.backfill_queue.clone(),
+            ingress_wake: Arc::clone(&self.shared.ingress_wake),
+            requests: self.requests.clone(),
+            state: StateArea::module(Arc::clone(&self.shared.state), &self.instance),
+            staged: Arc::default(),
+            journal: Arc::clone(&self.shared.reader),
+            files: Arc::clone(&self.shared.files),
+            cancel: self.cancel.clone(),
+        }
+    }
+
+    fn runner(&self, context: ModuleContext) -> Runner {
+        Runner {
+            shared: Arc::clone(&self.shared),
+            context,
+            positions: StateArea::position(Arc::clone(&self.shared.state), &self.instance),
+            dlq: StateArea::dlq(Arc::clone(&self.shared.state), &self.instance),
+            head: self.shared.head.subscribe(),
+        }
+    }
+
+    fn set(&self, activity: Activity) {
+        self.shared
+            .board
+            .module(&self.instance, |status| status.activity = activity);
+    }
+}
+
+impl Runner {
+    async fn run(mut self, mut subscriber: Box<dyn Subscriber>) -> Result<(), ModuleFailure> {
+        let interest = subscriber.interest();
+        let order = subscriber.replay_order();
+        let mut position = self.load(subscriber.start_position()).await?;
+        let mut flushed = position;
+        let mut skipped = 0u64;
+        let mut caught_up = false;
+        while !self.context.cancel.is_cancelled() {
+            let head = *self.head.borrow_and_update();
+            let page = self.read_next(position, order).await?;
+            let Some(last) = page.last().map(|stored| stored.sequence) else {
+                if !caught_up {
+                    caught_up = true;
+                    subscriber.on_caught_up(&self.context).await?;
+                }
+                if !self.wait_for_more(&mut *subscriber).await? {
+                    break;
+                }
+                continue;
+            };
+            let current_head = head.unwrap_or(last).max(last);
+            let mode = if caught_up {
+                DeliveryMode::Live
+            } else {
+                DeliveryMode::Replay
+            };
+            let page_len = page.len() as u64;
+            let wanted: Vec<StoredEvent> = page
+                .into_iter()
+                .filter(|stored| interest.matches(stored))
+                .collect();
+            self.context.clear_staged();
+            if wanted.is_empty() {
+                skipped = skipped.saturating_add(page_len);
+                if skipped >= SKIPPED_BEFORE_FLUSH {
+                    self.commit(last, Vec::new(), None).await?;
+                    flushed = Some(last);
+                    skipped = 0;
+                }
+                position = Some(last);
+            } else {
+                let Some(next_pos) = self
+                    .deliver(
+                        &mut *subscriber,
+                        &wanted,
+                        mode,
+                        current_head,
+                        position,
+                        last,
+                    )
+                    .await?
+                else {
+                    break;
+                };
+                flushed = Some(next_pos);
+                skipped = 0;
+                position = Some(next_pos);
+            }
+            self.report(position);
+        }
+        if let Some(pending) = position.filter(|_| position != flushed) {
+            self.commit(pending, Vec::new(), None).await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_more(
+        &mut self,
+        subscriber: &mut dyn Subscriber,
+    ) -> Result<bool, ModuleFailure> {
+        tokio::select! {
+            changed = self.head.changed() => Ok(changed.is_ok()),
+            () = sleep(IDLE_AFTER) => {
+                subscriber.on_idle(&self.context).await?;
+                Ok(true)
+            }
+            () = self.context.cancel.cancelled() => Ok(false),
+        }
+    }
+
+    async fn deliver(
+        &self,
+        subscriber: &mut dyn Subscriber,
+        wanted: &[StoredEvent],
+        mode: DeliveryMode,
+        head: Sequence,
+        position: Option<Sequence>,
+        last: Sequence,
+    ) -> Result<Option<Sequence>, ModuleFailure> {
+        let view = BatchView {
+            events: wanted,
+            mode,
+            head,
+        };
+        let outcome = subscriber.handle(view, &self.context).await?;
+        if self.context.cancel.is_cancelled() {
+            self.context.clear_staged();
+            return Ok(None);
+        }
+        match outcome {
+            HandleOutcome::Ack => {
+                let staged = self.context.take_staged();
+                self.commit(last, staged, None).await?;
+                Ok(Some(last))
+            }
+            HandleOutcome::Retry(reason) => {
+                self.context.clear_staged();
+                Err(ModuleFailure::transient(reason))
+            }
+            HandleOutcome::DeadLetter { sequence, reason } => {
+                if sequence > last || position.is_some_and(|pos| sequence <= pos) {
+                    self.context.clear_staged();
+                    return Err(ModuleFailure::fatal(
+                        "dead letter sequence is outside the current batch",
+                    ));
+                }
+                let staged = self.context.take_staged();
+                let letter = DeadLetter {
+                    sequence,
+                    reason,
+                    at_ms: Timestamp::now().as_millis(),
+                };
+                self.commit(sequence, staged, Some(letter)).await?;
+                self.shared.board.module(&self.context.instance, |status| {
+                    status.dead_letters += 1;
+                });
+                Ok(Some(sequence))
+            }
+        }
+    }
+
+    async fn read_next(
+        &self,
+        position: Option<Sequence>,
+        order: ReplayOrder,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let limit = self.shared.config.batch;
+        if let Some(cached) = self.shared.ring.read_after(position, limit.get()) {
+            return Ok(cached);
+        }
+        let Ok(_permit) = self.shared.replay_io.acquire().await else {
+            return Ok(Vec::new());
+        };
+        self.shared.reader.read_page(position, limit, order).await
+    }
+
+    async fn load(&self, start: StartPosition) -> Result<Option<Sequence>, ModuleFailure> {
+        let instance = &self.context.instance;
+        let head = *self.head.borrow();
+        let Some(bytes) = self.positions.get(POSITION_KEY).await? else {
+            let initial = match start {
+                StartPosition::Earliest => None,
+                StartPosition::Latest => head,
+                StartPosition::After(sequence) => Some(sequence),
+            };
+            self.report(initial);
+            return Ok(initial);
+        };
+        let position = <[u8; 8]>::try_from(bytes.as_slice())
+            .ok()
+            .and_then(|bytes| NonZeroU64::new(u64::from_be_bytes(bytes)))
+            .map(Sequence::from)
+            .ok_or_else(|| {
+                ModuleFailure::fatal(StorageError::DamagedPosition {
+                    instance: instance.clone(),
+                })
+            })?;
+        if Some(position) > head {
+            return Err(ModuleFailure::fatal(StorageError::PositionAhead {
+                instance: instance.clone(),
+            }));
+        }
+        self.report(Some(position));
+        Ok(Some(position))
+    }
+
+    async fn commit(
+        &self,
+        last: Sequence,
+        staged: Vec<Change>,
+        dead_letter: Option<DeadLetter>,
+    ) -> Result<(), StorageError> {
+        let mut writes = Vec::with_capacity(3);
+        if !staged.is_empty() {
+            writes.push((self.context.state.area_name(), staged));
+        }
+        if let Some(letter) = dead_letter {
+            writes.push((
+                self.dlq.area_name(),
+                vec![Change {
+                    key: dlq_key(letter.sequence),
+                    value: Some(encode_dlq(&letter)),
+                }],
+            ));
+        }
+        writes.push((
+            self.positions.area_name(),
+            vec![Change {
+                key: POSITION_KEY.to_owned(),
+                value: Some(last.get().to_be_bytes().to_vec()),
+            }],
+        ));
+        StateArea::commit_many(Arc::clone(&self.shared.state), writes).await
+    }
+
+    fn report(&self, position: Option<Sequence>) {
+        self.shared
+            .board
+            .module(&self.context.instance, |status| status.position = position);
+    }
+}
+
+impl StatusBoard {
+    fn set_node(&self, node_id: NodeId) {
+        self.0.lock().node_id = node_id;
+    }
+
+    pub(crate) fn snapshot(&self) -> KernelStatus {
+        self.0.lock().clone()
+    }
+
+    pub(crate) fn module(&self, instance: &InstanceName, change: impl FnOnce(&mut ModuleStatus)) {
+        change(self.0.lock().modules.entry(instance.clone()).or_default());
+    }
+
+    pub(crate) fn writer(&self, change: impl FnOnce(&mut WriterStatus)) {
+        change(&mut self.0.lock().writer);
+    }
+}
+
+impl Batch {
+    fn add(&mut self, pending: Pending) {
+        match pending {
+            Pending::Event { event, receipt } => {
+                if let Some(receipt) = receipt {
+                    self.receipts.push((self.events.len() as u64, receipt));
+                }
+                self.events.push(event);
+            }
+            Pending::Batch { events, receipt } => {
+                let offset = self.events.len() as u64;
+                self.events.extend(events);
+                self.receipts.push((offset, receipt));
+            }
+            Pending::Barrier(barrier) => self.barriers.push(barrier),
+        }
+    }
+}
+
+impl Ingress {
+    const fn new(
+        live: Vec<mpsc::Receiver<Pending>>,
+        backfill: Vec<mpsc::Receiver<Pending>>,
+        wake: Arc<Notify>,
+    ) -> Self {
+        Self {
+            live,
+            backfill,
+            wake,
+            live_cursor: 0,
+            backfill_cursor: 0,
+            live_streak: 0,
+        }
+    }
+
+    fn try_next(&mut self) -> Option<Pending> {
+        let prefer_backfill = self.live_streak >= 4;
+        if prefer_backfill {
+            if let Some(item) =
+                Self::poll_round_robin(&mut self.backfill, &mut self.backfill_cursor)
+            {
+                self.live_streak = 0;
+                return Some(item);
+            }
+            if let Some(item) = Self::poll_round_robin(&mut self.live, &mut self.live_cursor) {
+                return Some(item);
+            }
+            return None;
+        }
+        if let Some(item) = Self::poll_round_robin(&mut self.live, &mut self.live_cursor) {
+            self.live_streak += 1;
+            return Some(item);
+        }
+        if let Some(item) = Self::poll_round_robin(&mut self.backfill, &mut self.backfill_cursor) {
+            self.live_streak = 0;
+            return Some(item);
+        }
+        None
+    }
+
+    fn poll_round_robin(
+        queues: &mut [mpsc::Receiver<Pending>],
+        cursor: &mut usize,
+    ) -> Option<Pending> {
+        let total = queues.len();
+        if total == 0 {
+            return None;
+        }
+        for step in 0..total {
+            let index = (*cursor + step) % total;
+            if let Ok(item) = queues[index].try_recv() {
+                *cursor = (index + 1) % total;
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    fn close_all(&mut self) {
+        for rx in &mut self.live {
+            rx.close();
+        }
+        for rx in &mut self.backfill {
+            rx.close();
+        }
+    }
+
+    async fn recv_any(&mut self) -> Option<Pending> {
+        let wake = Arc::clone(&self.wake);
+        loop {
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.try_next() {
+                return Some(item);
+            }
+            let all_closed = self.live.iter().all(mpsc::Receiver::is_closed)
+                && self.backfill.iter().all(mpsc::Receiver::is_closed);
+            if all_closed {
+                return None;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Writer {
+    async fn run(mut self) -> u64 {
+        while let Some(first) = self.next().await {
+            let batch = self.fill(first).await;
+            let size = batch.events.len() as u64;
+            if !self.store(batch).await {
+                return size + self.discard();
+            }
+        }
+        0
+    }
+
+    async fn next(&mut self) -> Option<Pending> {
+        if !self.close.is_cancelled() {
+            tokio::select! {
+                pending = self.ingress.recv_any() => return pending,
+                () = self.close.cancelled() => {}
+            }
+        }
+        self.ingress.close_all();
+        self.ingress.try_next()
+    }
+
+    async fn fill(&mut self, first: Pending) -> Batch {
+        let deadline = Instant::now() + self.shared.config.flush();
+        let mut batch = Batch::default();
+        batch.add(first);
+        while batch.barriers.is_empty() && batch.events.len() < self.shared.config.batch.get() {
+            if let Some(pending) = self.ingress.try_next() {
+                batch.add(pending);
+                continue;
+            }
+            let Ok(Some(pending)) = timeout_at(deadline, self.ingress.recv_any()).await else {
+                break;
+            };
+            batch.add(pending);
+        }
+        batch
+    }
+
+    async fn store(&mut self, batch: Batch) -> bool {
+        let Batch {
+            mut events,
+            receipts,
+            barriers,
+        } = batch;
+        if events.is_empty() {
+            release(barriers);
+            return true;
+        }
+        let node = self.shared.node_id;
+        let next_guess = self
+            .shared
+            .head
+            .borrow()
+            .map_or(Sequence::FIRST, |seq| seq.plus(1));
+        for (offset, event) in events.iter_mut().enumerate() {
+            if event.origin.is_none() {
+                event.origin = Some(Origin {
+                    node,
+                    sequence: next_guess.plus(offset as u64),
+                });
+            }
+        }
+        let events: Arc<[Event]> = Arc::from(events);
+        let mut failures = 0u32;
+        loop {
+            match self.journal.append_batch(Arc::clone(&events)).await {
+                Ok(first) => {
+                    self.confirm(first, &events, receipts);
+                    release(barriers);
+                    return true;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, events = events.len(), "journal refused a batch");
+                    self.shared.board.writer(|writer| {
+                        writer.failed_writes += 1;
+                        writer.last_error = Some(error.to_string());
+                    });
+                }
+            }
+            if self.close.is_cancelled() {
+                let since = *self.closing_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= self.shared.config.grace() {
+                    return false;
+                }
+                sleep(CLOSING_RETRY).await;
+            } else {
+                tokio::select! {
+                    () = sleep(self.shared.config.delay(failures, 0)) => {}
+                    () = self.close.cancelled() => {}
+                }
+            }
+            failures = failures.saturating_add(1);
+        }
+    }
+
+    fn confirm(
+        &self,
+        first: Sequence,
+        events: &[Event],
+        receipts: Vec<(u64, oneshot::Sender<Sequence>)>,
+    ) {
+        let count = events.len() as u64;
+        let last = first.plus(count.saturating_sub(1));
+        let last_ingest_lag_ms = events.last().map(Event::ingest_lag_ms);
+        self.shared.ring.push(first, events);
+        self.shared.board.writer(|writer| {
+            writer.stored += count;
+            writer.last = Some(last);
+            writer.last_ingest_lag_ms = last_ingest_lag_ms;
+            writer.last_error = None;
+        });
+        for (offset, receipt) in receipts {
+            let _ = receipt.send(first.plus(offset));
+        }
+        self.shared.head.send_replace(Some(last));
+    }
+
+    fn discard(&mut self) -> u64 {
+        self.ingress.close_all();
+        let mut lost = 0;
+        while let Some(pending) = self.ingress.try_next() {
+            match pending {
+                Pending::Event { .. } => lost += 1,
+                Pending::Batch { events, .. } => lost += events.len() as u64,
+                Pending::Barrier(_) => {}
+            }
+        }
+        lost
+    }
+}
+
+fn open_desk(shared: &Shared, instance: &InstanceName, manifest: &Manifest) -> Requests {
+    let (sender, receiver) = mpsc::channel(WAITING_REQUESTS);
+    let commands = manifest
+        .commands
+        .iter()
+        .map(|cmd| cmd.as_ref().to_owned())
+        .collect();
+    shared.desks.write().insert(
+        instance.clone(),
+        Desk {
+            commands,
+            requests: sender,
+        },
+    );
+    Arc::new(tokio::sync::Mutex::new(receiver))
+}
+
+fn available(registry: &Registry) -> String {
+    let names: Vec<&str> = registry
+        .manifests()
+        .map(|manifest| manifest.name.as_ref())
+        .collect();
+    if names.is_empty() {
+        return "none".to_owned();
+    }
+    names.join(", ")
+}
+
+fn describe(error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+fn panic_message(error: JoinError) -> String {
+    let Ok(panic) = error.try_into_panic() else {
+        return "module task was cancelled".to_owned();
+    };
+    let message = panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown cause".to_owned());
+    format!("module panicked: {message}")
+}
+
+fn name_salt(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash.max(1)
+}
+
+fn dlq_key(sequence: Sequence) -> String {
+    format!("{:020}", sequence.get())
+}
+
+fn encode_dlq(letter: &DeadLetter) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + letter.reason.len());
+    out.extend_from_slice(&letter.sequence.get().to_be_bytes());
+    out.extend_from_slice(&letter.at_ms.to_be_bytes());
+    out.extend_from_slice(letter.reason.as_bytes());
+    out
+}
+
+fn decode_dlq(bytes: &[u8]) -> Option<DeadLetter> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let seq = u64::from_be_bytes(bytes[..8].try_into().ok()?);
+    let at_ms = i64::from_be_bytes(bytes[8..16].try_into().ok()?);
+    let reason = std::str::from_utf8(&bytes[16..]).ok()?.to_owned();
+    Some(DeadLetter {
+        sequence: Sequence::new(NonZeroU64::new(seq)?),
+        reason,
+        at_ms,
+    })
+}
+
+fn release(barriers: Vec<oneshot::Sender<()>>) {
+    for barrier in barriers {
+        let _ = barrier.send(());
+    }
+}

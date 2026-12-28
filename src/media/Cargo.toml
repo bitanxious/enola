@@ -1,0 +1,17 @@
+[package]
+name = "media"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kernel = { path = "../kernel" }
+mixing = { path = "mixing" }
+parking_lot = "0.12"
+png = "0.18"
+rav1d = { path = "rav1d" }
+still = { path = "still" }
+thiserror = "2"
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }

@@ -1,0 +1,198 @@
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::event::InstanceName;
+
+const DEFAULT_QUEUE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4_095);
+const DEFAULT_BATCH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(511);
+const DEFAULT_RING_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(65_535);
+const DEFAULT_REPLAY_IO_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
+const DEFAULT_CIRCUIT_BREAKER: u32 = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    #[error("failed to read configuration: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid configuration: {0}")]
+    Invalid(&'static str),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub kernel: KernelConfig,
+    #[serde(default)]
+    pub modules: BTreeMap<InstanceName, ModuleConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct KernelConfig {
+    pub queue: NonZeroUsize,
+    pub batch: NonZeroUsize,
+    pub flush_ms: u64,
+    pub restart_min_ms: u64,
+    pub restart_max_ms: u64,
+    pub shutdown_ms: u64,
+    pub ring_capacity: NonZeroUsize,
+    pub replay_io_limit: NonZeroUsize,
+    pub circuit_breaker_failures: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleConfig {
+    #[serde(rename = "use")]
+    pub module: Option<String>,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub settings: Settings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct Settings(toml::Table);
+
+impl FromStr for Config {
+    type Err = ConfigError;
+
+    fn from_str(text: &str) -> Result<Self, ConfigError> {
+        let config: Self = toml::from_str(text)?;
+        config.kernel.validate()?;
+        Ok(config)
+    }
+}
+
+impl Default for KernelConfig {
+    fn default() -> Self {
+        Self {
+            queue: DEFAULT_QUEUE,
+            batch: DEFAULT_BATCH,
+            flush_ms: 200,
+            restart_min_ms: 500,
+            restart_max_ms: 60_000,
+            shutdown_ms: 10_000,
+            ring_capacity: DEFAULT_RING_CAPACITY,
+            replay_io_limit: DEFAULT_REPLAY_IO_LIMIT,
+            circuit_breaker_failures: DEFAULT_CIRCUIT_BREAKER,
+        }
+    }
+}
+
+impl KernelConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.flush_ms == 0 {
+            return Err(ConfigError::Invalid("flushMs must be positive"));
+        }
+        if self.shutdown_ms == 0 {
+            return Err(ConfigError::Invalid("shutdownMs must be positive"));
+        }
+        if self.restart_min_ms == 0 || self.restart_max_ms == 0 {
+            return Err(ConfigError::Invalid("restart delays must be positive"));
+        }
+        if self.restart_min_ms > self.restart_max_ms {
+            return Err(ConfigError::Invalid(
+                "restartMinMs must not exceed restartMaxMs",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&self) -> Duration {
+        Duration::from_millis(self.flush_ms)
+    }
+
+    pub(crate) fn grace(&self) -> Duration {
+        Duration::from_millis(self.shutdown_ms)
+    }
+
+    pub(crate) fn delay(&self, failures: u32, salt: u64) -> Duration {
+        let factor = 1u64.checked_shl(failures).unwrap_or(u64::MAX);
+        let base = self
+            .restart_min_ms
+            .max(1)
+            .saturating_mul(factor)
+            .min(self.restart_max_ms.max(1));
+        if salt == 0 {
+            return Duration::from_millis(base);
+        }
+        let mixed = mix(salt ^ u64::from(failures));
+        let percent = 80 + (mixed % 41);
+        let jittered = base.saturating_mul(percent) / 100;
+        Duration::from_millis(jittered.max(1).min(self.restart_max_ms.max(1)))
+    }
+}
+
+impl Settings {
+    pub fn parse<T: DeserializeOwned>(&self) -> Result<T, ConfigError> {
+        Ok(self.0.clone().try_into()?)
+    }
+
+    pub fn table_mut(&mut self) -> &mut toml::Table {
+        &mut self.0
+    }
+}
+
+const fn enabled() -> bool {
+    true
+}
+
+fn mix(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Pool {
+        pool: String,
+    }
+
+    #[test]
+    fn instances_keep_only_their_own_settings() {
+        let config: Config = "[modules.spare]\nuse = 'relay'\nenabled = false\npool = 'b'"
+            .parse()
+            .unwrap();
+        let spare = &config.modules[&InstanceName::try_from("spare").unwrap()];
+        assert_eq!(spare.module.as_deref(), Some("relay"));
+        assert!(!spare.enabled);
+        assert_eq!(spare.settings.parse::<Pool>().unwrap().pool, "b");
+    }
+
+    #[test]
+    fn mistakes_are_refused() {
+        for text in [
+            "[kernel]\nqueue = 0",
+            "[kernel]\nflushMs = 0",
+            "[kernel]\nshutdownMs = 0",
+            "[kernel]\nrestartMinMs = 5000\nrestartMaxMs = 1000",
+            "[modules.'A/B']",
+            "[other]",
+        ] {
+            assert!(text.parse::<Config>().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn delays_grow_and_jitter_within_bounds() {
+        let config = KernelConfig::default();
+        assert_eq!(config.delay(0, 0), Duration::from_millis(500));
+        assert_eq!(config.delay(2, 0), Duration::from_secs(2));
+        let jittered = config.delay(2, 42);
+        assert!(jittered >= Duration::from_millis(1_600));
+        assert!(jittered <= Duration::from_millis(2_400));
+    }
+}

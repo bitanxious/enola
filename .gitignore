@@ -1,0 +1,7 @@
+/target
+/data
+/corpora
+.env
+*.session
+sessions.txt
+.DS_Store
