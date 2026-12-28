@@ -1,14 +1,15 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
 use kernel::{
-    Capabilities, DeliveryMode, Draft, Event, FileHash, FileMeta, HandleOutcome, IngressLane,
-    InstanceName, Interest, KernelStatus, Manifest, MediaHint, NodeId, Payload, Query, ReplayOrder,
-    SavedFile, Sequence, StartPosition, StoredEvent,
+    Capabilities, Cursor, DeliveryMode, Draft, Event, FileHash, FileMeta, HandleOutcome,
+    IngressLane, InstanceName, Interest, KernelStatus, Key, Manifest, MediaHint, NodeId, Payload,
+    Query, ReplayOrder, SavedFile, Sequence, StartPosition, StoredEvent, StreamId,
 };
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +24,7 @@ use crate::wire::{FILE_CHUNK_BYTES, FrameKind, Message};
 
 const INITIAL_CREDITS: u32 = 128;
 const MAX_FILE_GET_BYTES: usize = 256 << 20;
+const MAX_CLIENT_QUERY_BYTES: usize = 64 << 20;
 
 type IncomingStreams = Arc<Mutex<Option<mpsc::Receiver<Incoming>>>>;
 
@@ -208,9 +210,84 @@ impl BusClient {
         }
     }
 
+    async fn recv_query_stream(mut rx: StreamRx) -> Result<Vec<StoredEvent>, ClientError> {
+        let mut all = Vec::new();
+        let mut approx_bytes = 0usize;
+        while let Some((msg, end)) = rx.recv_message().await? {
+            match msg {
+                Message::QueryReply(events) => {
+                    for stored in &events {
+                        approx_bytes =
+                            approx_bytes.saturating_add(stored.event.payload.as_ref().len() + 128);
+                    }
+                    if approx_bytes > MAX_CLIENT_QUERY_BYTES {
+                        return Err(ClientError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "remote query reply exceeded client memory limit",
+                        )));
+                    }
+                    all.extend(events);
+                    if end {
+                        return Ok(all);
+                    }
+                }
+                Message::Error { code, message } => {
+                    return Err(ClientError::Remote { code, message });
+                }
+                _ => return Err(ClientError::UnexpectedReply),
+            }
+        }
+        Err(ClientError::Transport(TransportError::Closed))
+    }
+
     pub async fn query(&self, query: Query) -> Result<Vec<StoredEvent>, ClientError> {
-        match self.mux.request(&Message::QueryRequest(query)).await? {
-            Message::QueryReply(events) => Ok(events),
+        let (stream_id, rx) = self.mux.open_stream();
+        self.mux
+            .send(stream_id, &Message::QueryRequest(query), true)
+            .await?;
+        Self::recv_query_stream(rx).await
+    }
+
+    pub async fn streams(&self) -> Result<Vec<StreamId>, ClientError> {
+        match self.mux.request(&Message::StreamsRequest).await? {
+            Message::StreamsReply(streams) => Ok(streams),
+            Message::Error { code, message } => Err(ClientError::Remote { code, message }),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn latest(
+        &self,
+        stream: StreamId,
+        before: Option<Cursor>,
+        limit: u32,
+    ) -> Result<Vec<StoredEvent>, ClientError> {
+        let (stream_id, rx) = self.mux.open_stream();
+        self.mux
+            .send(
+                stream_id,
+                &Message::LatestRequest {
+                    stream,
+                    before,
+                    limit,
+                },
+                true,
+            )
+            .await?;
+        Self::recv_query_stream(rx).await
+    }
+
+    pub async fn find(&self, stream: StreamId, key: Key) -> Result<Vec<StoredEvent>, ClientError> {
+        let (stream_id, rx) = self.mux.open_stream();
+        self.mux
+            .send(stream_id, &Message::FindRequest { stream, key }, true)
+            .await?;
+        Self::recv_query_stream(rx).await
+    }
+
+    pub async fn file_head(&self, hash: FileHash) -> Result<Option<FileMeta>, ClientError> {
+        match self.mux.request(&Message::FileHeadRequest { hash }).await? {
+            Message::FileHeadReply { meta } => Ok(meta),
             Message::Error { code, message } => Err(ClientError::Remote { code, message }),
             _ => Err(ClientError::UnexpectedReply),
         }
@@ -222,7 +299,28 @@ impl BusClient {
         drafts: Vec<Draft>,
         wait_ack: bool,
     ) -> Result<Option<Sequence>, ClientError> {
+        self.emit_impl(None, lane, drafts, wait_ack).await
+    }
+
+    pub async fn emit_as(
+        &self,
+        source: InstanceName,
+        lane: IngressLane,
+        drafts: Vec<Draft>,
+        wait_ack: bool,
+    ) -> Result<Option<Sequence>, ClientError> {
+        self.emit_impl(Some(source), lane, drafts, wait_ack).await
+    }
+
+    async fn emit_impl(
+        &self,
+        source: Option<InstanceName>,
+        lane: IngressLane,
+        drafts: Vec<Draft>,
+        wait_ack: bool,
+    ) -> Result<Option<Sequence>, ClientError> {
         let req = Message::Emit {
+            source,
             lane,
             wait_ack,
             drafts,
@@ -380,6 +478,68 @@ impl BusClient {
                         )));
                     }
                     return Ok(Some((meta, bytes)));
+                }
+                Message::Error { code, message } => {
+                    return Err(ClientError::Remote { code, message });
+                }
+                _ => return Err(ClientError::UnexpectedReply),
+            }
+        }
+        Err(ClientError::Transport(TransportError::Closed))
+    }
+
+    pub async fn get_file_to_writer<W: Write + Send + 'static>(
+        &self,
+        hash: FileHash,
+        mut writer: W,
+    ) -> Result<Option<(FileMeta, W)>, ClientError> {
+        let (stream_id, mut rx) = self.mux.open_stream();
+        self.mux
+            .send(stream_id, &Message::FileGetRequest { hash }, true)
+            .await?;
+        let meta = match rx.recv_message().await? {
+            Some((Message::FileGetStart { meta }, _)) => meta,
+            Some((Message::Error { code: 404, .. }, _)) => return Ok(None),
+            Some((Message::Error { code, message }, _)) => {
+                return Err(ClientError::Remote { code, message });
+            }
+            _ => return Err(ClientError::UnexpectedReply),
+        };
+        let mut hasher = Sha256::new();
+        while let Some((msg, _)) = rx.recv_message().await? {
+            match msg {
+                Message::FileGetChunk { data } => {
+                    if meta.is_exact {
+                        hasher.update(&data);
+                    }
+                    let step = tokio::task::spawn_blocking(move || {
+                        let res = writer.write_all(&data);
+                        (writer, res)
+                    })
+                    .await
+                    .map_err(|_| TransportError::Closed)?;
+                    writer = step.0;
+                    step.1?;
+                }
+                Message::FileGetFinish => {
+                    let step = tokio::task::spawn_blocking(move || {
+                        let res = writer.flush();
+                        (writer, res)
+                    })
+                    .await
+                    .map_err(|_| TransportError::Closed)?;
+                    writer = step.0;
+                    step.1?;
+                    if meta.is_exact {
+                        let digest: [u8; 32] = hasher.finalize().into();
+                        if FileHash::from(digest) != hash {
+                            return Err(ClientError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "downloaded file checksum mismatch",
+                            )));
+                        }
+                    }
+                    return Ok(Some((meta, writer)));
                 }
                 Message::Error { code, message } => {
                     return Err(ClientError::Remote { code, message });

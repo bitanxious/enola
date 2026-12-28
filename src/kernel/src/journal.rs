@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task;
 
 use crate::event::{
-    Cursor, Event, InstanceName, Key, Origin, Sequence, StoredEvent, StreamId, Timestamp,
+    Cursor, Event, InstanceName, Key, Kind, Origin, Sequence, StoredEvent, StreamId, Timestamp,
 };
 
 type Entries = HashMap<(String, String), Vec<u8>>;
@@ -56,7 +56,9 @@ pub enum ReplayOrder {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
+    pub source: Option<InstanceName>,
     pub stream: Option<StreamId>,
+    pub kind: Option<Kind>,
     pub sender: Option<i64>,
     pub text: Option<String>,
     pub since: Option<Timestamp>,
@@ -309,6 +311,11 @@ impl JournalReader for MemoryJournal {
     }
 
     fn query(&self, query: &Query) -> Result<Vec<StoredEvent>, StorageError> {
+        if let (Some(source), Some(stream)) = (&query.source, &query.stream)
+            && &stream.source != source
+        {
+            return Ok(Vec::new());
+        }
         let stored = self.events.lock();
         let limit = if query.limit == 0 {
             usize::MAX
@@ -320,9 +327,17 @@ impl JournalReader for MemoryJournal {
             .iter()
             .filter(|entry| {
                 query
-                    .stream
+                    .source
                     .as_ref()
-                    .is_none_or(|stream| stream.holds(&entry.event))
+                    .is_none_or(|source| &entry.event.source == source)
+                    && query
+                        .stream
+                        .as_ref()
+                        .is_none_or(|stream| stream.holds(&entry.event))
+                    && query
+                        .kind
+                        .as_ref()
+                        .is_none_or(|kind| &entry.event.kind == kind)
                     && query.since.is_none_or(|since| entry.event.at >= since)
                     && query.until.is_none_or(|until| entry.event.at <= until)
                     && query

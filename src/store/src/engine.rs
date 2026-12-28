@@ -1902,8 +1902,18 @@ impl Store {
         use_bmh: bool,
     ) -> bool {
         let event = &stored.event;
+        if let Some(source) = &query.source
+            && &event.source != source
+        {
+            return false;
+        }
         if let Some(stream) = &query.stream
             && !stream.holds(event)
+        {
+            return false;
+        }
+        if let Some(kind) = &query.kind
+            && &event.kind != kind
         {
             return false;
         }
@@ -2172,6 +2182,16 @@ impl Store {
         out: &mut Vec<StoredEvent>,
     ) -> Result<(), StoreError> {
         let reader = self.open_segment(seg)?;
+        if let Some(source) = &query.source
+            && !reader.has_source(source)
+        {
+            return Ok(());
+        }
+        if let Some(kind) = &query.kind
+            && !reader.has_kind(kind)
+        {
+            return Ok(());
+        }
         let matched = self.resolve_segment_matches(seg, &reader, query, plan, scratch)?;
         match matched {
             SegmentMatchIds::Empty => Ok(()),
@@ -2236,6 +2256,13 @@ impl Store {
             let Some(meta) = reader.block_meta_by_id(block_id)? else {
                 continue;
             };
+            if let Some(source) = &query.source
+                && reader
+                    .stream_at(meta.stream_idx)
+                    .is_none_or(|stream| &stream.source != source)
+            {
+                continue;
+            }
             if !block_matches_bounds(&meta, query) {
                 continue;
             }
@@ -2282,6 +2309,16 @@ impl Store {
         skip_sender_extract: bool,
     ) -> bool {
         let event = &stored.event;
+        if let Some(source) = &query.source
+            && &event.source != source
+        {
+            return false;
+        }
+        if let Some(kind) = &query.kind
+            && &event.kind != kind
+        {
+            return false;
+        }
         if let Some(since) = query.since
             && event.at < since
         {
@@ -2338,6 +2375,13 @@ impl Store {
     ) -> Result<bool, StoreError> {
         if out.len() >= limit {
             return Ok(false);
+        }
+        if let Some(source) = &query.source
+            && reader
+                .stream_at(meta.stream_idx)
+                .is_none_or(|stream| &stream.source != source)
+        {
+            return Ok(true);
         }
         if !block_matches_bounds(meta, query) {
             return Ok(true);
@@ -3129,6 +3173,11 @@ impl JournalReader for Store {
 
     #[allow(clippy::too_many_lines)]
     fn query(&self, query: &Query) -> Result<Vec<StoredEvent>, StorageError> {
+        if let (Some(source), Some(stream)) = (&query.source, &query.stream)
+            && &stream.source != source
+        {
+            return Ok(Vec::new());
+        }
         let limit = if query.limit == 0 {
             usize::MAX
         } else {

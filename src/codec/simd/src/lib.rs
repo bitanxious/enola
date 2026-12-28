@@ -361,6 +361,7 @@ mod neon {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::cast_ptr_alignment)]
 mod avx2 {
     use core::arch::x86_64::{
         __m128i, __m256i, _mm_add_epi16, _mm_loadu_si128, _mm_mullo_epi16, _mm_set1_epi16,

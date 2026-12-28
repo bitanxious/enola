@@ -1877,6 +1877,21 @@ impl SegmentReader {
         &self.dicts.streams
     }
 
+    pub fn stream_at(&self, stream_idx: u32) -> Option<&StreamId> {
+        self.dicts.streams.get(stream_idx as usize)
+    }
+
+    pub fn has_source(&self, source: &InstanceName) -> bool {
+        self.dicts
+            .streams
+            .iter()
+            .any(|stream| &stream.source == source)
+    }
+
+    pub fn has_kind(&self, kind: &Kind) -> bool {
+        self.dicts.kinds.contains(kind)
+    }
+
     pub const fn filter(&self) -> &SegmentFilter {
         &self.dir.filter
     }

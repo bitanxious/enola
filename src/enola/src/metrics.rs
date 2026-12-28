@@ -7,13 +7,11 @@ use std::time::Duration;
 use anyhow::Result;
 use kernel::KernelClient;
 use store::Store;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
+use crate::http::{
+    BoxFuture, HttpBody, HttpHandler, HttpResponse, HttpServerConfig, HttpServerHandle, HttpWriter,
+    RequestHead,
+};
 use crate::maintenance::MaintenanceStats;
 
 const METRICS_MAX_CONNS: usize = 32;
@@ -27,157 +25,71 @@ pub struct MetricsSource {
     pub active_sessions_fn: Arc<dyn Fn() -> usize + Send + Sync>,
 }
 
+struct MetricsHandler {
+    source: Arc<MetricsSource>,
+}
+
 pub struct MetricsServerHandle {
-    addr: SocketAddr,
-    cancel: CancellationToken,
-    task: JoinHandle<()>,
+    inner: HttpServerHandle,
+}
+
+impl HttpHandler for MetricsHandler {
+    fn handle<'a, 'b>(
+        &'a self,
+        head: RequestHead,
+        _body: &'a mut HttpBody<'b>,
+        writer: &'a mut HttpWriter<'b>,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            if head.method != "GET" && head.method != "HEAD" {
+                let _ = writer
+                    .write_response(
+                        &HttpResponse::text("405 Method Not Allowed", "method not allowed\n"),
+                        true,
+                    )
+                    .await;
+                return false;
+            }
+            let resp = match head.path.as_str() {
+                "/healthz" => HttpResponse::text("200 OK", "ok\n"),
+                "/readyz" => {
+                    if self.source.ready.load(Ordering::Acquire) {
+                        HttpResponse::text("200 OK", "ready\n")
+                    } else {
+                        HttpResponse::text("503 Service Unavailable", "not ready\n")
+                    }
+                }
+                "/metrics" => HttpResponse {
+                    status: "200 OK",
+                    content_type: "text/plain; version=0.0.4; charset=utf-8",
+                    extra_headers: Vec::new(),
+                    body: render_openmetrics(&self.source).into_bytes(),
+                },
+                _ => HttpResponse::text("404 Not Found", "not found\n"),
+            };
+            writer.write_response(&resp, false).await.is_ok()
+        })
+    }
 }
 
 impl MetricsServerHandle {
     pub async fn start(bind: SocketAddr, source: Arc<MetricsSource>) -> Result<Self> {
-        let listener = TcpListener::bind(bind).await?;
-        let addr = listener.local_addr()?;
-        let cancel = CancellationToken::new();
-        let tok = cancel.clone();
-        let sem = Arc::new(Semaphore::new(METRICS_MAX_CONNS));
-        let task = tokio::spawn(async move {
-            loop {
-                let accepted = tokio::select! {
-                    res = listener.accept() => res,
-                    () = tok.cancelled() => break,
-                };
-                let Ok((stream, _)) = accepted else {
-                    continue;
-                };
-                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                    continue;
-                };
-                let src = Arc::clone(&source);
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = timeout(METRICS_IO_TIMEOUT, handle_http_conn(stream, &src)).await;
-                });
-            }
-        });
-        Ok(Self { addr, cancel, task })
+        let mut cfg = HttpServerConfig::new(bind);
+        cfg.max_connections = METRICS_MAX_CONNS;
+        cfg.header_timeout = METRICS_IO_TIMEOUT;
+        cfg.idle_timeout = METRICS_IO_TIMEOUT;
+        cfg.io_timeout = METRICS_IO_TIMEOUT;
+        let inner = HttpServerHandle::start(cfg, Arc::new(MetricsHandler { source })).await?;
+        Ok(Self { inner })
     }
 
     pub const fn local_addr(&self) -> SocketAddr {
-        self.addr
+        self.inner.local_addr()
     }
 
     pub async fn stop(self) {
-        self.cancel.cancel();
-        let _ = self.task.await;
+        self.inner.stop().await;
     }
-}
-
-async fn handle_http_conn(mut stream: TcpStream, source: &MetricsSource) {
-    let (read_half, mut write_half) = stream.split();
-    let mut reader = BufReader::new(read_half);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
-        return;
-    }
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-
-    let mut hdr_line = String::new();
-    for _ in 0..64 {
-        hdr_line.clear();
-        if reader.read_line(&mut hdr_line).await.unwrap_or(0) == 0
-            || hdr_line == "\r\n"
-            || hdr_line == "\n"
-        {
-            break;
-        }
-    }
-
-    if method != "GET" && method != "HEAD" {
-        let _ = write_response(
-            &mut write_half,
-            "405 Method Not Allowed",
-            "text/plain",
-            b"method not allowed\n",
-            method == "HEAD",
-        )
-        .await;
-        return;
-    }
-
-    match path {
-        "/healthz" => {
-            let _ = write_response(
-                &mut write_half,
-                "200 OK",
-                "text/plain; charset=utf-8",
-                b"ok\n",
-                method == "HEAD",
-            )
-            .await;
-        }
-        "/readyz" => {
-            if source.ready.load(Ordering::Acquire) {
-                let _ = write_response(
-                    &mut write_half,
-                    "200 OK",
-                    "text/plain; charset=utf-8",
-                    b"ready\n",
-                    method == "HEAD",
-                )
-                .await;
-            } else {
-                let _ = write_response(
-                    &mut write_half,
-                    "503 Service Unavailable",
-                    "text/plain; charset=utf-8",
-                    b"not ready\n",
-                    method == "HEAD",
-                )
-                .await;
-            }
-        }
-        "/metrics" => {
-            let body = render_openmetrics(source);
-            let _ = write_response(
-                &mut write_half,
-                "200 OK",
-                "text/plain; version=0.0.4; charset=utf-8",
-                body.as_bytes(),
-                method == "HEAD",
-            )
-            .await;
-        }
-        _ => {
-            let _ = write_response(
-                &mut write_half,
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                b"not found\n",
-                method == "HEAD",
-            )
-            .await;
-        }
-    }
-}
-
-async fn write_response<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-    is_head: bool,
-) -> std::io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    writer.write_all(header.as_bytes()).await?;
-    if !is_head {
-        writer.write_all(body).await?;
-    }
-    writer.flush().await
 }
 
 pub fn render_openmetrics(source: &MetricsSource) -> String {

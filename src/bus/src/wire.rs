@@ -6,10 +6,10 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use kernel::{
-    Activity, Capabilities, CodecId, DedupKey, DeliveryMode, Draft, Event, FileHash, FileMeta,
-    HandleOutcome, IngressLane, InstanceName, Interest, KernelStatus, Key, Kind, KindFilter,
-    KindVersion, Manifest, MediaHint, ModuleStatus, NodeId, Origin, Payload, Query, ReplayOrder,
-    Sequence, StartPosition, StoredEvent, Stream, StreamId, Timestamp, WriterStatus,
+    Activity, Capabilities, CodecId, Cursor, DedupKey, DeliveryMode, Draft, Event, FileHash,
+    FileMeta, HandleOutcome, IngressLane, InstanceName, Interest, KernelStatus, Key, Kind,
+    KindFilter, KindVersion, Manifest, MediaHint, ModuleStatus, NodeId, Origin, Payload, Query,
+    ReplayOrder, Sequence, StartPosition, StoredEvent, Stream, StreamId, Timestamp, WriterStatus,
 };
 
 use crate::identity::PeerRole;
@@ -69,6 +69,12 @@ pub enum FrameKind {
     SubscribeRequest = 18,
     SubscribeBatch = 19,
     SubscribeAck = 20,
+    StreamsRequest = 21,
+    StreamsReply = 22,
+    LatestRequest = 23,
+    FindRequest = 24,
+    FileHeadRequest = 25,
+    FileHeadReply = 26,
     FileCheck = 30,
     FileMissing = 31,
     FilePutStart = 32,
@@ -125,6 +131,7 @@ pub enum Message {
         message: String,
     },
     Emit {
+        source: Option<InstanceName>,
         lane: IngressLane,
         wait_ack: bool,
         drafts: Vec<Draft>,
@@ -156,6 +163,23 @@ pub enum Message {
     },
     SubscribeAck {
         outcome: HandleOutcome,
+    },
+    StreamsRequest,
+    StreamsReply(Vec<StreamId>),
+    LatestRequest {
+        stream: StreamId,
+        before: Option<Cursor>,
+        limit: u32,
+    },
+    FindRequest {
+        stream: StreamId,
+        key: Key,
+    },
+    FileHeadRequest {
+        hash: FileHash,
+    },
+    FileHeadReply {
+        meta: Option<FileMeta>,
     },
     FileCheck {
         hashes: Vec<FileHash>,
@@ -269,6 +293,12 @@ impl TryFrom<u8> for FrameKind {
             18 => Ok(Self::SubscribeRequest),
             19 => Ok(Self::SubscribeBatch),
             20 => Ok(Self::SubscribeAck),
+            21 => Ok(Self::StreamsRequest),
+            22 => Ok(Self::StreamsReply),
+            23 => Ok(Self::LatestRequest),
+            24 => Ok(Self::FindRequest),
+            25 => Ok(Self::FileHeadRequest),
+            26 => Ok(Self::FileHeadReply),
             30 => Ok(Self::FileCheck),
             31 => Ok(Self::FileMissing),
             32 => Ok(Self::FilePutStart),
@@ -346,6 +376,22 @@ impl QueryReplyEncoder {
         }
         self.count += 1;
         Ok(())
+    }
+
+    pub fn should_flush(&self, next: &StoredEvent) -> bool {
+        self.count > 0
+            && ((self.count as usize) >= MAX_ITEMS
+                || self
+                    .writer
+                    .0
+                    .len()
+                    .saturating_add(estimate_event_wire_bytes(&next.event) + 16)
+                    > MAX_BATCH_WIRE_BUDGET)
+    }
+
+    pub fn take_frame(&mut self, stream_id: u32, end_stream: bool) -> Result<Frame, WireError> {
+        let finished = std::mem::take(self);
+        finished.finish(stream_id, end_stream)
     }
 
     pub fn finish(mut self, stream_id: u32, end_stream: bool) -> Result<Frame, WireError> {
@@ -512,6 +558,12 @@ impl Message {
             | Self::SubscribeRequest { .. }
             | Self::SubscribeBatch { .. }
             | Self::SubscribeAck { .. } => self.serialize_module(&mut writer)?,
+            Self::StreamsRequest
+            | Self::StreamsReply(_)
+            | Self::LatestRequest { .. }
+            | Self::FindRequest { .. }
+            | Self::FileHeadRequest { .. }
+            | Self::FileHeadReply { .. } => self.serialize_query_and_head(&mut writer)?,
             Self::FileCheck { .. }
             | Self::FileMissing { .. }
             | Self::FilePutStart { .. }
@@ -588,10 +640,12 @@ impl Message {
     fn serialize_module(&self, writer: &mut Writer) -> Result<(FrameKind, bool), WireError> {
         Ok(match self {
             Self::Emit {
+                source,
                 lane,
                 wait_ack,
                 drafts,
             } => {
+                writer.opt_str(source.as_ref().map(AsRef::as_ref))?;
                 writer.u8(encode_lane(*lane));
                 writer.bool(*wait_ack);
                 writer.list(drafts, Writer::draft)?;
@@ -658,6 +712,59 @@ impl Message {
                 (FrameKind::SubscribeAck, false)
             }
             _ => return Err(WireError::Invalid("unexpected module message")),
+        })
+    }
+
+    fn serialize_query_and_head(
+        &self,
+        writer: &mut Writer,
+    ) -> Result<(FrameKind, bool), WireError> {
+        Ok(match self {
+            Self::StreamsRequest => (FrameKind::StreamsRequest, false),
+            Self::StreamsReply(streams) => {
+                writer.list(streams, |w, sid| {
+                    w.str(sid.source.as_ref())?;
+                    w.str(sid.stream.as_ref())
+                })?;
+                (FrameKind::StreamsReply, true)
+            }
+            Self::LatestRequest {
+                stream,
+                before,
+                limit,
+            } => {
+                writer.str(stream.source.as_ref())?;
+                writer.str(stream.stream.as_ref())?;
+                writer.opt(before.as_ref(), |w, cur| {
+                    w.i64(cur.at.as_millis());
+                    w.u64(cur.sequence.get());
+                    Ok(())
+                })?;
+                writer.u32(*limit);
+                (FrameKind::LatestRequest, false)
+            }
+            Self::FindRequest { stream, key } => {
+                writer.str(stream.source.as_ref())?;
+                writer.str(stream.stream.as_ref())?;
+                writer.str(key.as_ref())?;
+                (FrameKind::FindRequest, false)
+            }
+            Self::FileHeadRequest { hash } => {
+                writer.bytes(hash.as_bytes());
+                (FrameKind::FileHeadRequest, false)
+            }
+            Self::FileHeadReply { meta } => {
+                writer.opt(meta.as_ref(), |w, m| {
+                    w.bytes(m.hash.as_bytes());
+                    w.u64(m.raw_size);
+                    w.u64(m.packed_size);
+                    w.u16(m.codec.0);
+                    w.bool(m.is_exact);
+                    Ok(())
+                })?;
+                (FrameKind::FileHeadReply, false)
+            }
+            _ => return Err(WireError::Invalid("unexpected query message")),
         })
     }
 
@@ -817,6 +924,12 @@ impl Message {
             | FrameKind::SubscribeRequest
             | FrameKind::SubscribeBatch
             | FrameKind::SubscribeAck => Self::deserialize_control(kind, r),
+            FrameKind::StreamsRequest
+            | FrameKind::StreamsReply
+            | FrameKind::LatestRequest
+            | FrameKind::FindRequest
+            | FrameKind::FileHeadRequest
+            | FrameKind::FileHeadReply => Self::deserialize_query_and_head(kind, r),
             FrameKind::FileCheck
             | FrameKind::FileMissing
             | FrameKind::FilePutStart
@@ -870,6 +983,12 @@ impl Message {
                 message: r.string()?,
             }),
             FrameKind::Emit => Ok(Self::Emit {
+                source: r
+                    .opt_str_slice()?
+                    .map(|text| {
+                        InstanceName::try_from(text).map_err(|_| WireError::Invalid("source"))
+                    })
+                    .transpose()?,
                 lane: decode_lane(r.u8()?)?,
                 wait_ack: r.bool()?,
                 drafts: r.list_drafts()?,
@@ -909,6 +1028,63 @@ impl Message {
                 outcome: r.handle_outcome()?,
             }),
             _ => Err(WireError::Invalid("unexpected control frame")),
+        }
+    }
+
+    fn deserialize_query_and_head(kind: FrameKind, r: &mut Reader<'_>) -> Result<Self, WireError> {
+        match kind {
+            FrameKind::StreamsRequest => Ok(Self::StreamsRequest),
+            FrameKind::StreamsReply => Ok(Self::StreamsReply(r.list(|reader| {
+                let source = InstanceName::try_from(reader.str_slice()?)
+                    .map_err(|_| WireError::Invalid("stream source"))?;
+                let stream = Stream::try_from(reader.str_slice()?)
+                    .map_err(|_| WireError::Invalid("stream name"))?;
+                Ok(StreamId { source, stream })
+            })?)),
+            FrameKind::LatestRequest => {
+                let source = InstanceName::try_from(r.str_slice()?)
+                    .map_err(|_| WireError::Invalid("stream source"))?;
+                let stream = Stream::try_from(r.str_slice()?)
+                    .map_err(|_| WireError::Invalid("stream name"))?;
+                let before = r.opt(|reader| {
+                    Ok(Cursor {
+                        at: Timestamp::from_millis(reader.i64()?),
+                        sequence: reader.seq()?,
+                    })
+                })?;
+                let limit = r.u32()?;
+                Ok(Self::LatestRequest {
+                    stream: StreamId { source, stream },
+                    before,
+                    limit,
+                })
+            }
+            FrameKind::FindRequest => {
+                let source = InstanceName::try_from(r.str_slice()?)
+                    .map_err(|_| WireError::Invalid("stream source"))?;
+                let stream = Stream::try_from(r.str_slice()?)
+                    .map_err(|_| WireError::Invalid("stream name"))?;
+                let key = Key::try_from(r.str_slice()?).map_err(|_| WireError::Invalid("key"))?;
+                Ok(Self::FindRequest {
+                    stream: StreamId { source, stream },
+                    key,
+                })
+            }
+            FrameKind::FileHeadRequest => Ok(Self::FileHeadRequest {
+                hash: FileHash::from(r.array::<32>()?),
+            }),
+            FrameKind::FileHeadReply => Ok(Self::FileHeadReply {
+                meta: r.opt(|reader| {
+                    Ok(FileMeta {
+                        hash: FileHash::from(reader.array::<32>()?),
+                        raw_size: reader.u64()?,
+                        packed_size: reader.u64()?,
+                        codec: CodecId(reader.u16()?),
+                        is_exact: reader.bool()?,
+                    })
+                })?,
+            }),
+            _ => Err(WireError::Invalid("unexpected query frame")),
         }
     }
 
@@ -1164,10 +1340,12 @@ impl Writer {
     }
 
     fn query(&mut self, query: &Query) -> Result<(), WireError> {
+        self.opt_str(query.source.as_ref().map(AsRef::as_ref))?;
         self.opt(query.stream.as_ref(), |w, sid| {
             w.str(sid.source.as_ref())?;
             w.str(sid.stream.as_ref())
         })?;
+        self.opt_str(query.kind.as_ref().map(AsRef::as_ref))?;
         self.opt_i64(query.sender);
         self.opt_str(query.text.as_deref())?;
         self.opt_i64(query.since.map(Timestamp::as_millis));
@@ -1518,6 +1696,10 @@ impl<'a> Reader<'a> {
     }
 
     fn query(&mut self) -> Result<Query, WireError> {
+        let source = self
+            .opt_str_slice()?
+            .map(|text| InstanceName::try_from(text).map_err(|_| WireError::Invalid("source")))
+            .transpose()?;
         let stream = self.opt(|r| {
             let source = InstanceName::try_from(r.str_slice()?)
                 .map_err(|_| WireError::Invalid("stream source"))?;
@@ -1525,6 +1707,10 @@ impl<'a> Reader<'a> {
                 Stream::try_from(r.str_slice()?).map_err(|_| WireError::Invalid("stream name"))?;
             Ok(StreamId { source, stream })
         })?;
+        let kind = self
+            .opt_str_slice()?
+            .map(|text| Kind::try_from(text).map_err(|_| WireError::Invalid("kind")))
+            .transpose()?;
         let sender = self.opt_i64()?;
         let text = self.opt_str()?;
         let since = self.opt_i64()?.map(Timestamp::from_millis);
@@ -1534,7 +1720,9 @@ impl<'a> Reader<'a> {
         let parent = self.opt_origin()?;
         let limit = self.u32()? as usize;
         Ok(Query {
+            source,
             stream,
+            kind,
             sender,
             text,
             since,

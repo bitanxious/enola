@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::fs;
-use std::io::{self, Read as _};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read as _};
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,12 @@ use bus::{
     BusClient, BusServer, HelloOptions, NodePublicKey, NodeSecret, ObjectHandler, PeerRole,
     RelayReceiverConfig, RelaySender, RelaySenderConfig,
 };
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use enola::api::{
+    ApiServerConfig, ApiServerHandle, IngestDefaults, IngestRecord, ingest_record_to_draft,
+    parse_ingress_lane, parse_media_hint, parse_origin_str, parse_timestamp_str,
+    stored_event_to_json,
+};
 use enola::config::{LogFormat, NodeConfig};
 use enola::maintenance::MaintenanceRunner;
 use enola::metrics::{MetricsServerHandle, MetricsSource};
@@ -21,13 +27,17 @@ use enola::ops::{
     install_media_panic_hook, restore_from_snapshot, scoped_local_object_handler,
     train_dict_hardened, verify_data_dir,
 };
+use enola::shapes::parse_file_hash_hex;
 use kernel::{
-    Capabilities, Files, JournalReader, JournalWriter, Kernel, Manifest, MemoryFiles,
-    MemoryJournal, MemoryState, NodeId, Payload, Registry, StartPosition, State,
+    Capabilities, Cursor, Draft, FileHash, Files, InstanceName, JournalReader, JournalWriter,
+    Kernel, Key, Kind, MAX_PAYLOAD_BYTES, Manifest, MemoryFiles, MemoryJournal, MemoryState,
+    NodeId, Payload, Query, Registry, Sequence, StartPosition, State, StoredEvent, Stream,
+    StreamId, Timestamp,
 };
+use sha2::{Digest, Sha256};
 use store::{
     CloudflareR2Backend, ColdOffloadPolicy, DistributedStorage, FileStore, LocalFsBackend,
-    MediaReencodePolicy, ObjectBackend, Store, StoreConfig, TierEngine, TieringPolicy,
+    MediaReencodePolicy, ObjectBackend, Store, TierEngine, TieringPolicy,
 };
 use tokio::time::timeout;
 use tracing_subscriber::EnvFilter;
@@ -35,6 +45,14 @@ use tracing_subscriber::EnvFilter;
 const DEFAULT_SOCKET: &str = "enola.sock";
 const DEFAULT_KEY_PATH: &str = "node.key";
 const DEFAULT_CLI_TIMEOUT_SECS: u64 = 30;
+const INGEST_BATCH_WIRE_BUDGET: usize = 2 << 20;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum QueryOutputFormat {
+    #[default]
+    Jsonl,
+    Pretty,
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "enola", version)]
@@ -54,7 +72,7 @@ struct OpenedStorage {
     file_store: Option<FileStore>,
     distributed: Option<Arc<DistributedStorage>>,
     objects: Option<Arc<dyn ObjectHandler>>,
-    wal_hwms: HashMap<NodeId, kernel::Sequence>,
+    wal_hwms: HashMap<NodeId, Sequence>,
     _lock: Option<DataDirLock>,
 }
 
@@ -136,12 +154,126 @@ struct CommandArgs {
     payload_stdin: bool,
 }
 
+#[derive(Debug, Args)]
+struct IngestArgs {
+    #[command(flatten)]
+    target: ConnectArgs,
+    #[arg(long)]
+    source: String,
+    #[arg(long)]
+    stream: Option<String>,
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long, default_value_t = 1)]
+    version: u16,
+    #[arg(long, default_value = "live")]
+    lane: String,
+    #[arg(short, long)]
+    file: Option<PathBuf>,
+    #[arg(long, default_value_t = 512)]
+    batch_size: usize,
+    #[arg(long)]
+    plain_text: bool,
+}
+
+#[derive(Debug, Args)]
+struct QueryArgs {
+    #[command(flatten)]
+    target: ConnectArgs,
+    #[arg(long)]
+    source: Option<String>,
+    #[arg(long)]
+    stream: Option<String>,
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long)]
+    sender: Option<i64>,
+    #[arg(long)]
+    text: Option<String>,
+    #[arg(long)]
+    since: Option<String>,
+    #[arg(long)]
+    until: Option<String>,
+    #[arg(long)]
+    ingested_since: Option<String>,
+    #[arg(long)]
+    ingested_until: Option<String>,
+    #[arg(long)]
+    parent: Option<String>,
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+    #[arg(long, value_enum, default_value_t = QueryOutputFormat::Jsonl)]
+    format: QueryOutputFormat,
+}
+
+#[derive(Debug, Args)]
+struct LatestArgs {
+    #[command(flatten)]
+    target: ConnectArgs,
+    #[arg(long)]
+    source: String,
+    #[arg(long)]
+    stream: String,
+    #[arg(long)]
+    before_at: Option<String>,
+    #[arg(long)]
+    before_seq: Option<u64>,
+    #[arg(long, default_value_t = 50)]
+    limit: u32,
+    #[arg(long, value_enum, default_value_t = QueryOutputFormat::Jsonl)]
+    format: QueryOutputFormat,
+}
+
+#[derive(Debug, Args)]
+struct FindArgs {
+    #[command(flatten)]
+    target: ConnectArgs,
+    #[arg(long)]
+    source: String,
+    #[arg(long)]
+    stream: String,
+    #[arg(long)]
+    key: String,
+    #[arg(long, value_enum, default_value_t = QueryOutputFormat::Jsonl)]
+    format: QueryOutputFormat,
+}
+
+#[derive(Debug, Args)]
+struct PutFileArgs {
+    #[command(flatten)]
+    target: ConnectArgs,
+    path: PathBuf,
+    #[arg(long, default_value = "auto")]
+    hint: String,
+}
+
+#[derive(Debug, Args)]
+struct GetFileArgs {
+    #[command(flatten)]
+    target: ConnectArgs,
+    hash: String,
+    #[arg(short, long)]
+    output: PathBuf,
+}
+
 #[derive(Debug, Subcommand)]
 enum Action {
     Run(RunArgs),
+    Ingest(IngestArgs),
+    Query(QueryArgs),
+    Streams {
+        #[command(flatten)]
+        target: ConnectArgs,
+    },
+    Latest(LatestArgs),
+    Find(FindArgs),
+    PutFile(PutFileArgs),
+    GetFile(GetFileArgs),
     Compact {
         #[arg(short, long)]
         data: PathBuf,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
     },
     Verify {
         #[arg(short, long)]
@@ -194,7 +326,14 @@ async fn main() -> Result<()> {
 
     match cli.action {
         Action::Run(args) => run(&args).await,
-        Action::Compact { data } => compact_store(&data),
+        Action::Ingest(args) => run_ingest(&args).await,
+        Action::Query(args) => run_query(&args).await,
+        Action::Streams { target } => run_streams(&target).await,
+        Action::Latest(args) => run_latest(&args).await,
+        Action::Find(args) => run_find(&args).await,
+        Action::PutFile(args) => run_put_file(&args).await,
+        Action::GetFile(args) => run_get_file(&args).await,
+        Action::Compact { data, config } => compact_store(&data, config.as_deref()),
         Action::Verify { data } => run_verify(&data),
         Action::Snapshot { data, output } => run_snapshot(&data, &output),
         Action::Restore(args) => run_restore(&args).await,
@@ -261,7 +400,7 @@ fn run_verify(data_dir: &Path) -> Result<()> {
     }
     if !report.errors.is_empty() {
         return Err(anyhow!(
-            "verification failed with {} error(s)",
+            "verification failed with {} errors",
             report.errors.len()
         ));
     }
@@ -271,9 +410,7 @@ fn run_verify(data_dir: &Path) -> Result<()> {
 fn run_snapshot(data_dir: &Path, output: &Path) -> Result<()> {
     let snap = export_snapshot(data_dir, output)?;
     println!(
-        "partition={} epoch={} generation={} segments={} packs={} dicts={} output={}",
-        snap.partition.partition_id,
-        snap.epoch,
+        "generation={} segments={} packs={} dicts={} output={}",
         snap.generation,
         snap.segments.len(),
         snap.packs.len(),
@@ -324,7 +461,7 @@ fn run_tier(args: &TierArgs) -> Result<()> {
         Store::open(
             cfg.to_store_config(&args.data),
             Arc::clone(&codecs),
-            Vec::new(),
+            cfg.build_shapes(),
         )
         .with_context(|| format!("failed to open store at {}", args.data.display()))?,
     );
@@ -504,11 +641,458 @@ async fn send_command(args: &CommandArgs) -> Result<()> {
     Ok(())
 }
 
-fn compact_store(data_dir: &Path) -> Result<()> {
+#[allow(clippy::too_many_lines)]
+async fn run_ingest(args: &IngestArgs) -> Result<()> {
+    let default_source = InstanceName::try_from(args.source.as_str())
+        .map_err(|err| anyhow!("invalid --source: {err}"))?;
+    let default_stream = args
+        .stream
+        .as_deref()
+        .map(|s| Stream::try_from(s).map_err(|err| anyhow!("invalid --stream: {err}")))
+        .transpose()?;
+    let default_kind = args
+        .kind
+        .as_deref()
+        .map(|k| Kind::try_from(k).map_err(|err| anyhow!("invalid --kind: {err}")))
+        .transpose()?;
+    if args.plain_text && (default_stream.is_none() || default_kind.is_none()) {
+        return Err(anyhow!("--plain-text requires both --stream and --kind"));
+    }
+    let lane = parse_ingress_lane(&args.lane).map_err(|err| anyhow!("{err}"))?;
+    let batch_limit = args.batch_size.clamp(1, 4_096);
+    let defaults = IngestDefaults {
+        source: Some(default_source.clone()),
+        stream: default_stream.clone(),
+        kind: default_kind.clone(),
+        version: args.version.max(1),
+    };
+
+    let reader: Box<dyn BufRead> = match &args.file {
+        Some(path) => {
+            let file =
+                File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+            Box::new(BufReader::new(file))
+        }
+        None => Box::new(BufReader::new(io::stdin())),
+    };
+
+    let op_timeout = Duration::from_secs(args.target.timeout_secs.max(1));
+    let client = connect_admin(&args.target).await?;
+
+    let mut batch_source = default_source;
+    let mut batch: Vec<Draft> = Vec::with_capacity(batch_limit);
+    let mut batch_bytes = 0usize;
+    let mut accepted = 0u64;
+    let mut first_seq: Option<u64> = None;
+    let mut last_seq: Option<u64> = None;
+
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line_no = idx + 1;
+        let raw_line = line_res.with_context(|| format!("failed reading line {line_no}"))?;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (src, draft) = if args.plain_text {
+            let bytes = raw_line.into_bytes();
+            if bytes.len() > MAX_PAYLOAD_BYTES {
+                return Err(anyhow!(
+                    "line {line_no}: payload exceeds {MAX_PAYLOAD_BYTES} bytes (committed={accepted})"
+                ));
+            }
+            let (Some(st), Some(kd)) = (default_stream.clone(), default_kind.clone()) else {
+                return Err(anyhow!("--plain-text requires --stream and --kind"));
+            };
+            (
+                defaults
+                    .source
+                    .clone()
+                    .ok_or_else(|| anyhow!("missing source"))?,
+                Draft {
+                    kind: kd,
+                    version: defaults.version,
+                    stream: st,
+                    key: None,
+                    at: Timestamp::now(),
+                    ingested_at: None,
+                    origin: None,
+                    parent: None,
+                    dedup_key: None,
+                    payload: Payload::from(bytes),
+                },
+            )
+        } else {
+            let rec: IngestRecord = serde_json::from_str(trimmed)
+                .with_context(|| format!("line {line_no}: invalid json (committed={accepted})"))?;
+            ingest_record_to_draft(rec, &defaults)
+                .map_err(|err| anyhow!("line {line_no}: {err} (committed={accepted})"))?
+        };
+
+        let est = draft.payload.len() + 64;
+        if !batch.is_empty()
+            && (src != batch_source
+                || batch.len() >= batch_limit
+                || batch_bytes.saturating_add(est) > INGEST_BATCH_WIRE_BUDGET)
+        {
+            flush_cli_ingest_batch(
+                &client,
+                batch_source.clone(),
+                lane,
+                std::mem::take(&mut batch),
+                op_timeout,
+                &mut accepted,
+                &mut first_seq,
+                &mut last_seq,
+            )
+            .await?;
+            batch_bytes = 0;
+        }
+        batch_source = src;
+        batch_bytes = batch_bytes.saturating_add(est);
+        batch.push(draft);
+    }
+
+    if !batch.is_empty() {
+        flush_cli_ingest_batch(
+            &client,
+            batch_source,
+            lane,
+            batch,
+            op_timeout,
+            &mut accepted,
+            &mut first_seq,
+            &mut last_seq,
+        )
+        .await?;
+    }
+
+    println!(
+        "accepted={accepted} first_sequence={} last_sequence={}",
+        first_seq.map_or_else(|| "none".to_owned(), |s| s.to_string()),
+        last_seq.map_or_else(|| "none".to_owned(), |s| s.to_string())
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_cli_ingest_batch(
+    client: &BusClient,
+    source: InstanceName,
+    lane: kernel::IngressLane,
+    batch: Vec<Draft>,
+    op_timeout: Duration,
+    accepted: &mut u64,
+    first_seq: &mut Option<u64>,
+    last_seq: &mut Option<u64>,
+) -> Result<()> {
+    let count = batch.len() as u64;
+    let first = timeout(op_timeout, client.emit_as(source, lane, batch, true))
+        .await
+        .map_err(|_| anyhow!("ingest batch timed out (committed={})", *accepted))?
+        .with_context(|| format!("ingest batch failed (committed={})", *accepted))?;
+    *accepted = accepted.saturating_add(count);
+    if let Some(seq) = first {
+        if first_seq.is_none() {
+            *first_seq = Some(seq.get());
+        }
+        *last_seq = Some(seq.plus(count.saturating_sub(1)).get());
+    }
+    Ok(())
+}
+
+async fn run_query(args: &QueryArgs) -> Result<()> {
+    let source = args
+        .source
+        .as_deref()
+        .map(|s| InstanceName::try_from(s).map_err(|e| anyhow!("invalid --source: {e}")))
+        .transpose()?;
+    let stream = match &args.stream {
+        None => None,
+        Some(raw) => {
+            let src = source
+                .clone()
+                .ok_or_else(|| anyhow!("--source is required when --stream is specified"))?;
+            let st =
+                Stream::try_from(raw.as_str()).map_err(|e| anyhow!("invalid --stream: {e}"))?;
+            Some(StreamId {
+                source: src,
+                stream: st,
+            })
+        }
+    };
+    let kind = args
+        .kind
+        .as_deref()
+        .map(|k| Kind::try_from(k).map_err(|e| anyhow!("invalid --kind: {e}")))
+        .transpose()?;
+    let since = args
+        .since
+        .as_deref()
+        .map(|s| parse_timestamp_str(s).map_err(|e| anyhow!("{e}")))
+        .transpose()?;
+    let until = args
+        .until
+        .as_deref()
+        .map(|s| parse_timestamp_str(s).map_err(|e| anyhow!("{e}")))
+        .transpose()?;
+    let ingested_since = args
+        .ingested_since
+        .as_deref()
+        .map(|s| parse_timestamp_str(s).map_err(|e| anyhow!("{e}")))
+        .transpose()?;
+    let ingested_until = args
+        .ingested_until
+        .as_deref()
+        .map(|s| parse_timestamp_str(s).map_err(|e| anyhow!("{e}")))
+        .transpose()?;
+    let parent = args
+        .parent
+        .as_deref()
+        .map(|p| parse_origin_str(p).map_err(|e| anyhow!("{e}")))
+        .transpose()?;
+
+    let query = Query {
+        source,
+        stream,
+        kind,
+        sender: args.sender,
+        text: args.text.clone(),
+        since,
+        until,
+        ingested_since,
+        ingested_until,
+        parent,
+        limit: args.limit,
+    };
+    let op_timeout = Duration::from_secs(args.target.timeout_secs.max(1));
+    let client = connect_admin(&args.target).await?;
+    let events = timeout(op_timeout, client.query(query))
+        .await
+        .map_err(|_| anyhow!("query timed out"))?
+        .context("query failed")?;
+    print_events(&events, args.format)
+}
+
+async fn run_streams(target: &ConnectArgs) -> Result<()> {
+    let op_timeout = Duration::from_secs(target.timeout_secs.max(1));
+    let client = connect_admin(target).await?;
+    let streams = timeout(op_timeout, client.streams())
+        .await
+        .map_err(|_| anyhow!("streams request timed out"))?
+        .context("streams request failed")?;
+    for sid in streams {
+        println!("{}/{}", sid.source, sid.stream);
+    }
+    Ok(())
+}
+
+async fn run_latest(args: &LatestArgs) -> Result<()> {
+    let source = InstanceName::try_from(args.source.as_str())
+        .map_err(|e| anyhow!("invalid --source: {e}"))?;
+    let stream =
+        Stream::try_from(args.stream.as_str()).map_err(|e| anyhow!("invalid --stream: {e}"))?;
+    let before = match (&args.before_at, args.before_seq) {
+        (None, None) => None,
+        (Some(at_raw), Some(seq_u64)) => {
+            let at = parse_timestamp_str(at_raw).map_err(|e| anyhow!("{e}"))?;
+            let seq = NonZeroU64::new(seq_u64)
+                .map(Sequence::new)
+                .ok_or_else(|| anyhow!("--before-seq must be >= 1"))?;
+            Some(Cursor { at, sequence: seq })
+        }
+        _ => {
+            return Err(anyhow!(
+                "--before-at and --before-seq must both be provided"
+            ));
+        }
+    };
+    let op_timeout = Duration::from_secs(args.target.timeout_secs.max(1));
+    let client = connect_admin(&args.target).await?;
+    let events = timeout(
+        op_timeout,
+        client.latest(StreamId { source, stream }, before, args.limit),
+    )
+    .await
+    .map_err(|_| anyhow!("latest request timed out"))?
+    .context("latest request failed")?;
+    print_events(&events, args.format)
+}
+
+async fn run_find(args: &FindArgs) -> Result<()> {
+    let source = InstanceName::try_from(args.source.as_str())
+        .map_err(|e| anyhow!("invalid --source: {e}"))?;
+    let stream =
+        Stream::try_from(args.stream.as_str()).map_err(|e| anyhow!("invalid --stream: {e}"))?;
+    let key = Key::try_from(args.key.as_str()).map_err(|e| anyhow!("invalid --key: {e}"))?;
+    let op_timeout = Duration::from_secs(args.target.timeout_secs.max(1));
+    let client = connect_admin(&args.target).await?;
+    let events = timeout(op_timeout, client.find(StreamId { source, stream }, key))
+        .await
+        .map_err(|_| anyhow!("find request timed out"))?
+        .context("find request failed")?;
+    print_events(&events, args.format)
+}
+
+fn print_events(events: &[StoredEvent], format: QueryOutputFormat) -> Result<()> {
+    for stored in events {
+        match format {
+            QueryOutputFormat::Jsonl => {
+                let row = stored_event_to_json(stored, false, false);
+                let line = serde_json::to_string(&row)?;
+                println!("{line}");
+            }
+            QueryOutputFormat::Pretty => {
+                let ev = &stored.event;
+                let body = std::str::from_utf8(ev.payload.as_ref()).map_or_else(
+                    |_| format!("<{} binary bytes>", ev.payload.len()),
+                    ToOwned::to_owned,
+                );
+                println!(
+                    "#{} [{}/{}] {}:v{} at={} key={} {}",
+                    stored.sequence.get(),
+                    ev.source,
+                    ev.stream,
+                    ev.kind,
+                    ev.version,
+                    ev.at.as_millis(),
+                    ev.key.as_ref().map_or("-", AsRef::as_ref),
+                    body
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_put_file(args: &PutFileArgs) -> Result<()> {
+    let hint = parse_media_hint(&args.hint).map_err(|e| anyhow!("{e}"))?;
+    let path = args.path.clone();
+    let (hash, total_size) = tokio::task::spawn_blocking(move || -> Result<(FileHash, u64)> {
+        let mut file =
+            File::open(&path).with_context(|| format!("failed to open {}", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 << 10];
+        let mut total = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        Ok((FileHash::from(digest), total))
+    })
+    .await
+    .context("hash task interrupted")??;
+
+    let op_timeout = Duration::from_secs(args.target.timeout_secs.max(1));
+    let client = connect_admin(&args.target).await?;
+    let missing = timeout(op_timeout, client.file_check(&[hash]))
+        .await
+        .map_err(|_| anyhow!("file check timed out"))?
+        .context("file check failed")?;
+    if missing.is_empty() {
+        let packed_size = client
+            .file_head(hash)
+            .await
+            .ok()
+            .flatten()
+            .map_or(total_size, |m| m.packed_size);
+        println!("hash={hash} packed_size={packed_size} is_new=false");
+        return Ok(());
+    }
+    let file = File::open(&args.path)
+        .with_context(|| format!("failed to open {}", args.path.display()))?;
+    let saved = client
+        .put_file_reader(hash, hint, total_size, file, None)
+        .await
+        .context("file upload failed")?;
+    println!(
+        "hash={} packed_size={} is_new={}",
+        saved.hash, saved.packed_size, saved.is_new
+    );
+    Ok(())
+}
+
+async fn run_get_file(args: &GetFileArgs) -> Result<()> {
+    let hash =
+        parse_file_hash_hex(&args.hash).ok_or_else(|| anyhow!("invalid 64-char sha256 hash"))?;
+    let client = connect_admin(&args.target).await?;
+    if args.output.as_os_str() == "-" {
+        let res = client
+            .get_file_to_writer(hash, io::stdout())
+            .await
+            .context("file download failed")?;
+        if res.is_none() {
+            return Err(anyhow!("file {hash} not found"));
+        }
+        return Ok(());
+    }
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        args.output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("enola-download"),
+        std::process::id()
+    );
+    let tmp_path = args.output.with_file_name(tmp_name);
+    let tmp_file = File::create(&tmp_path)
+        .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+    let download = client.get_file_to_writer(hash, tmp_file).await;
+    match download {
+        Ok(Some((meta, file))) => {
+            let _ = file.sync_all();
+            drop(file);
+            fs::rename(&tmp_path, &args.output).with_context(|| {
+                format!(
+                    "failed to move {} to {}",
+                    tmp_path.display(),
+                    args.output.display()
+                )
+            })?;
+            println!(
+                "hash={} raw_size={} exact={} output={}",
+                meta.hash,
+                meta.raw_size,
+                meta.is_exact,
+                args.output.display()
+            );
+            Ok(())
+        }
+        Ok(None) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(anyhow!("file {hash} not found"))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err).context("file download failed")
+        }
+    }
+}
+
+fn compact_store(data_dir: &Path, config_path: Option<&Path>) -> Result<()> {
     let _lock = DataDirLock::acquire(data_dir)?;
-    let (codecs, _) = build_codecs(Some(data_dir), 55, None)?;
-    let store = Store::open(StoreConfig::new(data_dir), Arc::new(codecs), Vec::new())
-        .with_context(|| format!("failed to open store at {}", data_dir.display()))?;
+    let cfg = match config_path {
+        Some(path) => NodeConfig::load(path)?,
+        None => NodeConfig::default(),
+    };
+    let active_dict = cfg.active_chat2_dict_id()?;
+    let (codecs, _) = build_codecs(Some(data_dir), cfg.node.still_quality, active_dict)?;
+    let store = Store::open(
+        cfg.to_store_config(data_dir),
+        Arc::new(codecs),
+        cfg.build_shapes(),
+    )
+    .with_context(|| format!("failed to open store at {}", data_dir.display()))?;
     store.compact_all().context("failed to compact store")?;
     let health = kernel::JournalReader::health(&store);
     println!(
@@ -542,6 +1126,9 @@ async fn run(args: &RunArgs) -> Result<()> {
         cfg.node.metrics_listen = Some(metrics_listen);
     }
 
+    let api_tokens = cfg.build_api_tokens()?;
+    let api_tls = cfg.build_api_tls();
+
     let data_dir = cfg.node.data_dir.clone();
     let key_path = cfg
         .node
@@ -561,6 +1148,9 @@ async fn run(args: &RunArgs) -> Result<()> {
     let codecs = Arc::new(codecs);
 
     let mut registry = Registry::default();
+    for shape in cfg.build_json_shapes() {
+        registry.register_shape(shape);
+    }
     let mut kernel_cfg = cfg.to_kernel_config();
     for target in &cfg.relay.targets {
         let endpoints: Vec<_> = target
@@ -594,7 +1184,7 @@ async fn run(args: &RunArgs) -> Result<()> {
                 },
             )
             .with_context(|| format!("failed to register relay target {}", target.name))?;
-        let inst = kernel::InstanceName::try_from(target.name.as_str())
+        let inst = InstanceName::try_from(target.name.as_str())
             .map_err(|err| anyhow!("invalid relay target name {:?}: {err}", target.name))?;
         kernel_cfg
             .modules
@@ -710,6 +1300,16 @@ async fn run(args: &RunArgs) -> Result<()> {
         (None, None)
     };
 
+    let api_handle = if let Some(api_section) = &cfg.api {
+        let api_cfg = ApiServerConfig::from_section(api_section, api_tls, api_tokens);
+        let ah = ApiServerHandle::start(api_cfg, handle.client())
+            .await
+            .context("failed to start http api server")?;
+        Some(ah)
+    } else {
+        None
+    };
+
     let maintenance = MaintenanceRunner::start(
         &cfg.maintenance,
         cfg.tiering.clone(),
@@ -742,24 +1342,29 @@ async fn run(args: &RunArgs) -> Result<()> {
         None
     };
 
+    let api_addr = api_handle.as_ref().map(ApiServerHandle::local_addr);
     let metrics_addr = metrics_handle.as_ref().map(MetricsServerHandle::local_addr);
     tracing::info!(
         %node_id,
         %public_key,
         ?socket_path,
         ?bound_addr,
+        ?api_addr,
         ?metrics_addr,
         "enola started"
     );
     wait_for_shutdown().await?;
     ready.store(false, Ordering::Release);
-    if let Some(mh) = metrics_handle {
-        mh.stop().await;
+    if let Some(ah) = api_handle {
+        ah.stop().await;
     }
     if let Some(bh) = bus_handle
         && let Ok(owned) = Arc::try_unwrap(bh)
     {
         owned.stop().await;
+    }
+    if let Some(mh) = metrics_handle {
+        mh.stop().await;
     }
     handle
         .stop()

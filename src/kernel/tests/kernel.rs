@@ -987,3 +987,80 @@ async fn parent_links_derived_events_cryptographically_and_rejects_cycles() {
     drop(ingest);
     handle.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn ingest_drafts_allows_concurrent_writers_and_strips_client_provenance() {
+    let hub_node = NodeId::from_public_key(b"hub-ingest-drafts");
+    let journal = Arc::new(MemoryJournal::default());
+    let handle = Kernel::new(
+        hub_node,
+        Registry::default(),
+        Config::default(),
+        Arc::clone(&journal) as Arc<dyn JournalWriter>,
+        Arc::clone(&journal) as Arc<dyn JournalReader>,
+        Arc::new(MemoryState::default()),
+        Arc::new(MemoryFiles::default()),
+    )
+    .unwrap()
+    .start();
+
+    let client = handle.client();
+    let spoof_node = NodeId::from_public_key(b"spoofed-peer");
+    let real_parent = Origin {
+        node: spoof_node,
+        sequence: Sequence::new(NonZeroU64::new(77).unwrap()),
+    };
+    let src = InstanceName::try_from("friend").unwrap();
+
+    let mut d1 = draft("s1", Some("k1"), "alpha");
+    d1.origin = Some(Origin {
+        node: spoof_node,
+        sequence: Sequence::new(NonZeroU64::new(999).unwrap()),
+    });
+    d1.ingested_at = Some(Timestamp::from_millis(1234));
+    d1.parent = Some(real_parent);
+
+    let d2 = draft("s2", Some("k2"), "beta");
+
+    let c1 = client.clone();
+    let c2 = client.clone();
+    let s1 = src.clone();
+    let s2 = src.clone();
+    let (r1, r2) = tokio::join!(
+        c1.ingest_drafts(s1, vec![d1], IngressLane::Live),
+        c2.ingest_drafts(s2, vec![d2], IngressLane::Backfill),
+    );
+    assert!(r1.unwrap().is_some());
+    assert!(r2.unwrap().is_some());
+
+    let empty = journal
+        .query(&Query {
+            source: Some(src.clone()),
+            kind: Some(Kind::try_from("note").unwrap()),
+            ..Query::default()
+        })
+        .unwrap();
+    assert!(empty.is_empty());
+
+    let found = journal
+        .query(&Query {
+            source: Some(src),
+            kind: Some(Kind::try_from("post").unwrap()),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    for stored in &found {
+        let origin = stored.event.origin.unwrap();
+        assert_eq!(origin.node, hub_node);
+        assert_eq!(origin.sequence, stored.sequence);
+        assert!(stored.event.ingested_at.as_millis() > 1_000_000_000_000);
+    }
+    let alpha = found
+        .iter()
+        .find(|s| s.event.payload.as_ref() == b"alpha")
+        .unwrap();
+    assert_eq!(alpha.event.parent, Some(real_parent));
+
+    handle.stop().await.unwrap();
+}

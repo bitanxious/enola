@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 use crate::codec::Shape;
 use crate::config::{Config, ConfigError, KernelConfig, Settings};
 use crate::event::{
-    Event, IngressLane, InstanceName, KindVersion, MAX_PAYLOAD_BYTES, NodeId, Origin, Payload,
-    Sequence, StoredEvent, Timestamp,
+    Draft, Event, IngressLane, InstanceName, KindVersion, MAX_PAYLOAD_BYTES, NodeId, Origin,
+    Payload, Sequence, StoredEvent, Timestamp,
 };
 use crate::files::Files;
 use crate::journal::{
@@ -563,6 +563,39 @@ impl KernelClient {
         limit: usize,
     ) -> Option<Vec<StoredEvent>> {
         self.shared.ring.read_after(position, limit)
+    }
+
+    pub async fn ingest_drafts(
+        &self,
+        source: InstanceName,
+        drafts: Vec<Draft>,
+        lane: IngressLane,
+    ) -> Result<Option<Sequence>, EmitError> {
+        if drafts.is_empty() {
+            return Ok(None);
+        }
+        let now = Timestamp::now();
+        let mut events = Vec::with_capacity(drafts.len());
+        for mut draft in drafts {
+            let size = draft.payload.as_ref().len();
+            if size > MAX_PAYLOAD_BYTES {
+                return Err(EmitError::TooLarge(size));
+            }
+            draft.origin = None;
+            draft.ingested_at = None;
+            events.push(draft.into_event(source.clone(), now));
+        }
+        let queue = match lane {
+            IngressLane::Live => &self.shared.dynamic_live,
+            IngressLane::Backfill => &self.shared.dynamic_backfill,
+        };
+        let (receipt, stored) = oneshot::channel();
+        queue
+            .send(Pending::Batch { events, receipt })
+            .await
+            .map_err(|_| EmitError::Closed)?;
+        self.shared.ingress_wake.notify_one();
+        stored.await.map(Some).map_err(|_| EmitError::Closed)
     }
 
     pub async fn ingest_relayed_submit(

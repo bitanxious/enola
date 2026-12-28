@@ -708,3 +708,103 @@ fn seq_monotonicity_ingested_window_unicode_binary_shape_and_segment_order() {
     assert_eq!(latest_gamma[0].sequence.get(), 6);
     assert_eq!(latest_gamma[1].sequence.get(), 5);
 }
+
+#[test]
+fn query_filters_by_source_and_kind_across_hot_and_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(StoreConfig::new(dir.path()), codecs_with_chat(), Vec::new()).unwrap();
+
+    let src_a = InstanceName::try_from("alpha").unwrap();
+    let src_b = InstanceName::try_from("beta").unwrap();
+    let kind_msg = Kind::try_from("message").unwrap();
+    let kind_log = Kind::try_from("audit").unwrap();
+
+    let mk =
+        |src: &InstanceName, kind: &Kind, stream: &str, key: &str, text: &str, at: i64| Event {
+            source: src.clone(),
+            kind: kind.clone(),
+            version: 1,
+            stream: Stream::try_from(stream).unwrap(),
+            key: Some(Key::try_from(key).unwrap()),
+            at: Timestamp::from_millis(at),
+            ingested_at: Timestamp::from_millis(at + 10),
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(text.as_bytes()),
+        };
+
+    store
+        .append(&[
+            mk(
+                &src_a,
+                &kind_msg,
+                "room1",
+                "k1",
+                "shared keyword hello",
+                100,
+            ),
+            mk(
+                &src_a,
+                &kind_log,
+                "room1",
+                "k2",
+                "shared keyword audit",
+                200,
+            ),
+            mk(
+                &src_b,
+                &kind_msg,
+                "room2",
+                "k3",
+                "shared keyword hello",
+                300,
+            ),
+        ])
+        .unwrap();
+    store.seal_wal().unwrap();
+    store.compact_all().unwrap();
+
+    store
+        .append(&[
+            mk(&src_a, &kind_msg, "room3", "k4", "shared keyword hot", 400),
+            mk(&src_b, &kind_log, "room2", "k5", "shared keyword hot", 500),
+        ])
+        .unwrap();
+
+    let only_alpha = store
+        .query(&Query {
+            source: Some(src_a.clone()),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(only_alpha.len(), 3);
+    assert!(only_alpha.iter().all(|s| s.event.source == src_a));
+
+    let alpha_msgs = store
+        .query(&Query {
+            source: Some(src_a.clone()),
+            kind: Some(kind_msg.clone()),
+            text: Some("shared keyword".to_owned()),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(alpha_msgs.len(), 2);
+    assert!(
+        alpha_msgs
+            .iter()
+            .all(|s| s.event.source == src_a && s.event.kind == kind_msg)
+    );
+
+    let conflict = store
+        .query(&Query {
+            source: Some(src_a),
+            stream: Some(StreamId {
+                source: src_b,
+                stream: Stream::try_from("room2").unwrap(),
+            }),
+            ..Query::default()
+        })
+        .unwrap();
+    assert!(conflict.is_empty());
+}

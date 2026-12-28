@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,9 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::{
-    Capabilities, DedupKey, DeliveryMode, DynamicSession, Event, FileHash, HandleOutcome,
-    IngressLane, InstanceName, Interest, KernelClient, Manifest, MediaHint, NodeId, Query,
-    ReplayOrder, SavedFile, Sequence, StartPosition, StorageError, StoredEvent,
+    Capabilities, Cursor, DedupKey, DeliveryMode, DynamicSession, Event, FileHash, HandleOutcome,
+    IngressLane, InstanceName, Interest, KernelClient, Key, Manifest, MediaHint, NodeId, Query,
+    ReplayOrder, SavedFile, Sequence, StartPosition, StorageError, StoredEvent, StreamId,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -37,6 +38,8 @@ const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 const MAX_CONCURRENT_CONNECTIONS: usize = 1_024;
 const MAX_CONCURRENT_HANDLERS_PER_CONN: usize = 64;
 const MAX_CONCURRENT_UPLOADS: usize = 32;
+const MAX_BUS_QUERY_LIMIT: usize = 10_000;
+const QUERY_STREAM_BUFFER: usize = 8;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const COMMAND_FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -726,12 +729,29 @@ async fn dispatch_unary(stream_id: u32, msg: Message, mux: &Multiplexer, session
         Message::QueryRequest(query) => {
             handle_query(stream_id, query, mux, session).await;
         }
+        Message::StreamsRequest => {
+            handle_streams(stream_id, mux, session).await;
+        }
+        Message::LatestRequest {
+            stream,
+            before,
+            limit,
+        } => {
+            handle_latest(stream_id, stream, before, limit, mux, session).await;
+        }
+        Message::FindRequest { stream, key } => {
+            handle_find(stream_id, stream, key, mux, session).await;
+        }
+        Message::FileHeadRequest { hash } => {
+            handle_file_head(stream_id, hash, mux, session).await;
+        }
         Message::Emit {
+            source,
             lane,
             wait_ack,
             drafts,
         } => {
-            handle_emit(stream_id, lane, wait_ack, drafts, mux, session).await;
+            handle_emit(stream_id, source, lane, wait_ack, drafts, mux, session).await;
         }
         Message::FileCheck { hashes } => {
             handle_file_check(stream_id, hashes, mux, session).await;
@@ -1194,71 +1214,276 @@ async fn run_relay_ack_loop(
     }
 }
 
-async fn handle_query(stream_id: u32, query: Query, mux: &Multiplexer, session: &SessionState) {
+async fn stream_query_frames(
+    stream_id: u32,
+    mux: &Multiplexer,
+    mut rx: mpsc::Receiver<Result<Frame, String>>,
+    worker: tokio::task::JoinHandle<()>,
+) {
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok(frame) => {
+                if mux.send_frame(frame).await.is_err() {
+                    break;
+                }
+            }
+            Err(message) => {
+                send_error(mux, stream_id, 500, &message).await;
+                break;
+            }
+        }
+    }
+    drop(rx);
+    let _ = worker.await;
+}
+
+fn push_query_row(
+    stream_id: u32,
+    stored: &StoredEvent,
+    encoder: &mut QueryReplyEncoder,
+    tx: &mpsc::Sender<Result<Frame, String>>,
+    err_slot: &mut Option<String>,
+) -> bool {
+    if encoder.should_flush(stored) {
+        match encoder.take_frame(stream_id, false) {
+            Ok(frame) => {
+                if tx.blocking_send(Ok(frame)).is_err() {
+                    return false;
+                }
+            }
+            Err(err) => {
+                *err_slot = Some(err.to_string());
+                return false;
+            }
+        }
+    }
+    if let Err(err) = encoder.push(stored) {
+        *err_slot = Some(err.to_string());
+        return false;
+    }
+    true
+}
+
+fn finish_query_stream(
+    stream_id: u32,
+    encoder: QueryReplyEncoder,
+    err_slot: Option<String>,
+    visit_res: Result<(), StorageError>,
+    tx: &mpsc::Sender<Result<Frame, String>>,
+) {
+    if let Err(error) = visit_res {
+        let _ = tx.blocking_send(Err(error.to_string()));
+        return;
+    }
+    if let Some(err) = err_slot {
+        let _ = tx.blocking_send(Err(err));
+        return;
+    }
+    match encoder.finish(stream_id, true) {
+        Ok(frame) => {
+            let _ = tx.blocking_send(Ok(frame));
+        }
+        Err(error) => {
+            let _ = tx.blocking_send(Err(error.to_string()));
+        }
+    }
+}
+
+async fn handle_query(stream_id: u32, mut query: Query, mux: &Multiplexer, session: &SessionState) {
+    if !session.granted.contains(Capabilities::READ_JOURNAL) {
+        send_error(mux, stream_id, 403, "read_journal capability required").await;
+        return;
+    }
+    if query.limit == 0 || query.limit > MAX_BUS_QUERY_LIMIT {
+        query.limit = MAX_BUS_QUERY_LIMIT;
+    }
+    let reader = Arc::clone(session.client.journal());
+    let (tx, rx) = mpsc::channel(QUERY_STREAM_BUFFER);
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut encoder = QueryReplyEncoder::new();
+        let mut err_slot = None;
+        let visit_res = reader.visit_query(&query, &mut |stored| {
+            push_query_row(stream_id, stored, &mut encoder, &tx, &mut err_slot)
+        });
+        finish_query_stream(stream_id, encoder, err_slot, visit_res, &tx);
+    });
+    stream_query_frames(stream_id, mux, rx, worker).await;
+}
+
+async fn handle_streams(stream_id: u32, mux: &Multiplexer, session: &SessionState) {
     if !session.granted.contains(Capabilities::READ_JOURNAL) {
         send_error(mux, stream_id, 403, "read_journal capability required").await;
         return;
     }
     let reader = Arc::clone(session.client.journal());
-    let result = tokio::task::spawn_blocking(move || -> Result<Frame, String> {
-        let mut encoder = QueryReplyEncoder::new();
-        let mut wire_err = None;
-        reader
-            .visit_query(&query, &mut |stored| {
-                if let Err(err) = encoder.push(stored) {
-                    wire_err = Some(err);
-                    return false;
-                }
-                true
-            })
-            .map_err(|error| error.to_string())?;
-        if let Some(err) = wire_err {
-            return Err(err.to_string());
+    match tokio::task::spawn_blocking(move || reader.streams()).await {
+        Ok(Ok(streams)) => {
+            let _ = mux
+                .send(stream_id, &Message::StreamsReply(streams), true)
+                .await;
         }
-        encoder
-            .finish(stream_id, true)
-            .map_err(|error| error.to_string())
-    })
-    .await;
-    match result {
-        Ok(Ok(frame)) => {
-            let _ = mux.send_frame(frame).await;
-        }
-        Ok(Err(message)) => {
-            send_error(mux, stream_id, 500, &message).await;
+        Ok(Err(error)) => {
+            send_error(mux, stream_id, 500, &error.to_string()).await;
         }
         Err(_) => {
-            send_error(mux, stream_id, 500, "query task interrupted").await;
+            send_error(mux, stream_id, 500, "streams task interrupted").await;
+        }
+    }
+}
+
+async fn handle_latest(
+    stream_id: u32,
+    stream: StreamId,
+    before: Option<Cursor>,
+    limit: u32,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    if !session.granted.contains(Capabilities::READ_JOURNAL) {
+        send_error(mux, stream_id, 403, "read_journal capability required").await;
+        return;
+    }
+    let capped = (limit as usize).clamp(1, MAX_BUS_QUERY_LIMIT);
+    let Some(limit_nz) = NonZeroUsize::new(capped) else {
+        return;
+    };
+    let reader = Arc::clone(session.client.journal());
+    let (tx, rx) = mpsc::channel(QUERY_STREAM_BUFFER);
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut encoder = QueryReplyEncoder::new();
+        let mut err_slot = None;
+        let visit_res = reader.visit_latest(&stream, before, limit_nz, &mut |stored| {
+            push_query_row(stream_id, stored, &mut encoder, &tx, &mut err_slot)
+        });
+        finish_query_stream(stream_id, encoder, err_slot, visit_res, &tx);
+    });
+    stream_query_frames(stream_id, mux, rx, worker).await;
+}
+
+async fn handle_find(
+    stream_id: u32,
+    stream: StreamId,
+    key: Key,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    if !session.granted.contains(Capabilities::READ_JOURNAL) {
+        send_error(mux, stream_id, 403, "read_journal capability required").await;
+        return;
+    }
+    let reader = Arc::clone(session.client.journal());
+    let (tx, rx) = mpsc::channel(QUERY_STREAM_BUFFER);
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut encoder = QueryReplyEncoder::new();
+        let mut err_slot = None;
+        let visit_res = reader.visit_find(&stream, &key, &mut |stored| {
+            push_query_row(stream_id, stored, &mut encoder, &tx, &mut err_slot)
+        });
+        finish_query_stream(stream_id, encoder, err_slot, visit_res, &tx);
+    });
+    stream_query_frames(stream_id, mux, rx, worker).await;
+}
+
+async fn handle_file_head(
+    stream_id: u32,
+    hash: FileHash,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    if !session.granted.contains(Capabilities::READ_FILES) {
+        send_error(mux, stream_id, 403, "read_files capability required").await;
+        return;
+    }
+    let files = Arc::clone(session.client.files());
+    match tokio::task::spawn_blocking(move || files.exists(&hash)).await {
+        Ok(Ok(meta)) => {
+            let _ = mux
+                .send(stream_id, &Message::FileHeadReply { meta }, true)
+                .await;
+        }
+        Ok(Err(error)) => {
+            send_error(mux, stream_id, 500, &error.to_string()).await;
+        }
+        Err(_) => {
+            send_error(mux, stream_id, 500, "file head task interrupted").await;
         }
     }
 }
 
 async fn handle_emit(
     stream_id: u32,
+    source: Option<InstanceName>,
     lane: IngressLane,
     wait_ack: bool,
-    drafts: Vec<kernel::Draft>,
+    mut drafts: Vec<kernel::Draft>,
     mux: &Multiplexer,
     session: &SessionState,
 ) {
-    let Some(dynamic) = &session.dynamic else {
-        send_error(mux, stream_id, 403, "dynamic module session required").await;
-        return;
-    };
     if !session.granted.contains(Capabilities::EMIT) {
         send_error(mux, stream_id, 403, "emit capability required").await;
         return;
     }
-    let ctx = dynamic.context();
-    let result = if wait_ack {
-        ctx.emit_batch(drafts, lane).await
-    } else {
-        ctx.emit_many_unacked(drafts, lane).await.map(|()| None)
+    if let Some(dynamic) = &session.dynamic {
+        if let Some(ref requested) = source
+            && requested != dynamic.context().instance()
+        {
+            send_error(
+                mux,
+                stream_id,
+                403,
+                "emit source must match registered module instance",
+            )
+            .await;
+            return;
+        }
+        if session.peer_node_id.is_some() {
+            for draft in &mut drafts {
+                draft.origin = None;
+            }
+        }
+        let ctx = dynamic.context();
+        let result = if wait_ack {
+            ctx.emit_batch(drafts, lane).await
+        } else {
+            ctx.emit_many_unacked(drafts, lane).await.map(|()| None)
+        };
+        match result {
+            Ok(first_sequence) => {
+                let _ = mux
+                    .send(stream_id, &Message::EmitAck { first_sequence }, true)
+                    .await;
+            }
+            Err(error) => {
+                send_error(mux, stream_id, 400, &error.to_string()).await;
+            }
+        }
+        return;
+    }
+    if !matches!(session.role, PeerRole::Admin | PeerRole::Module) {
+        send_error(mux, stream_id, 403, "admin or module role required").await;
+        return;
+    }
+    let Some(src) = source else {
+        send_error(
+            mux,
+            stream_id,
+            400,
+            "source instance required when not registered as dynamic module",
+        )
+        .await;
+        return;
     };
-    match result {
+    match session.client.ingest_drafts(src, drafts, lane).await {
         Ok(first_sequence) => {
+            let reply_seq = if wait_ack { first_sequence } else { None };
             let _ = mux
-                .send(stream_id, &Message::EmitAck { first_sequence }, true)
+                .send(
+                    stream_id,
+                    &Message::EmitAck {
+                        first_sequence: reply_seq,
+                    },
+                    true,
+                )
                 .await;
         }
         Err(error) => {

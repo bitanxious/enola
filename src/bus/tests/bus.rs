@@ -958,3 +958,142 @@ async fn slowloris_live_revocation_client_drop_and_key_permissions() {
     bus_handle.stop().await;
     hub.handle.stop().await.unwrap();
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn emit_as_multi_frame_query_streams_latest_find_and_streaming_file_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("enola.sock");
+    let hub_id = NodeId::from_public_key(b"hub-g2");
+    let hub = start_node(hub_id, Registry::default(), "");
+    let (bus_handle, _) = BusServer::new(
+        hub.handle.client(),
+        Arc::default(),
+        RelayReceiverConfig::default(),
+    )
+    .start(Some(&sock), None)
+    .await
+    .unwrap();
+
+    let c1 = BusClient::connect_unix(
+        &sock,
+        HelloOptions {
+            node_id: NodeId::from_public_key(b"admin-1"),
+            role: PeerRole::Admin,
+            instance: None,
+            manifest: None,
+        },
+    )
+    .await
+    .unwrap();
+    let c2 = BusClient::connect_unix(
+        &sock,
+        HelloOptions {
+            node_id: NodeId::from_public_key(b"admin-2"),
+            role: PeerRole::Admin,
+            instance: None,
+            manifest: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let src = InstanceName::try_from("friend").unwrap();
+    let mut spoofed = post_draft("first", Some(1_000), None);
+    spoofed.key = Some(Key::try_from("k1").unwrap());
+    spoofed.origin = Some(Origin {
+        node: NodeId::from_public_key(b"attacker"),
+        sequence: Sequence::new(NonZeroU64::new(999).unwrap()),
+    });
+
+    let mut second = post_draft("second", None, None);
+    second.key = Some(Key::try_from("k2").unwrap());
+    second.at = Timestamp::from_millis(1_700_000_005_000);
+
+    let (r1, r2) = tokio::join!(
+        c1.emit_as(src.clone(), IngressLane::Live, vec![spoofed], true),
+        c2.emit_as(src.clone(), IngressLane::Backfill, vec![second], true),
+    );
+    assert!(r1.unwrap().is_some());
+    assert!(r2.unwrap().is_some());
+
+    let streams = c1.streams().await.unwrap();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0].source, src);
+    assert_eq!(streams[0].stream.as_ref(), "room");
+
+    let found_k1 = c1
+        .find(streams[0].clone(), Key::try_from("k1").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(found_k1.len(), 1);
+    assert_eq!(found_k1[0].event.origin.unwrap().node, hub_id);
+    assert!(found_k1[0].event.ingested_at.as_millis() > 1_000_000_000_000);
+
+    let latest_1 = c1.latest(streams[0].clone(), None, 1).await.unwrap();
+    assert_eq!(latest_1.len(), 1);
+    assert_eq!(latest_1[0].event.payload.as_ref(), b"second");
+
+    let mut big_drafts = Vec::new();
+    for idx in 0..5u32 {
+        let mut blob = vec![0u8; 2 << 20];
+        for (pos, byte) in blob.iter_mut().enumerate() {
+            let mixed = (pos.wrapping_mul(31) ^ (idx as usize).wrapping_mul(97)) & 0xff;
+            *byte = u8::try_from(mixed).unwrap();
+        }
+        big_drafts.push(Draft {
+            kind: Kind::try_from("blob").unwrap(),
+            version: 1,
+            stream: Stream::try_from("large").unwrap(),
+            key: Some(Key::try_from(format!("b-{idx}").as_str()).unwrap()),
+            at: Timestamp::from_millis(1_700_000_010_000 + i64::from(idx)),
+            ingested_at: None,
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(blob),
+        });
+    }
+    for draft in big_drafts {
+        c1.emit_as(src.clone(), IngressLane::Backfill, vec![draft], true)
+            .await
+            .unwrap();
+    }
+    let big_rows = c1
+        .query(Query {
+            source: Some(src.clone()),
+            kind: Some(Kind::try_from("blob").unwrap()),
+            ..Query::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(big_rows.len(), 5);
+    assert_eq!(big_rows[4].event.payload.len(), 2 << 20);
+
+    let file_data = vec![0x5au8; 512 << 10];
+    let saved = c1
+        .put_file_bytes(file_data.clone(), MediaHint::Raw)
+        .await
+        .unwrap();
+    let head = c1.file_head(saved.hash).await.unwrap().unwrap();
+    assert_eq!(head.raw_size, file_data.len() as u64);
+    assert!(
+        c1.file_head(FileHash::of(b"missing"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let (meta, downloaded) = c1
+        .get_file_to_writer(saved.hash, Vec::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.hash, saved.hash);
+    assert_eq!(downloaded, file_data);
+
+    c1.close();
+    c2.close();
+    bus_handle.stop().await;
+    hub.handle.stop().await.unwrap();
+}

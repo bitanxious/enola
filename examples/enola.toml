@@ -1,0 +1,68 @@
+# Example Enola H. node configuration.
+# Run with:
+#   export ENOLA_API_TOKEN="replace-with-a-long-random-secret-token"
+#   enola run --config examples/enola.toml
+
+[node]
+dataDir = "./data"
+socket = "./data/enola.sock"
+# listen = "0.0.0.0:7443"
+metricsListen = "127.0.0.1:9100"
+logFormat = "pretty"
+stillQuality = 55
+
+[api]
+listen = "127.0.0.1:8080"
+# For non-loopback binds, configure TLS or set allowInsecureNonLoopback = true behind a TLS proxy.
+# tlsCert = "/etc/enola/fullchain.pem"
+# tlsKey = "/etc/enola/privkey.pem"
+maxConnections = 128
+maxConcurrentUploads = 16
+maxEventsBodyMib = 64
+maxFileUploadMib = 2048
+
+[[api.tokens]]
+name = "friend"
+tokenEnv = "ENOLA_API_TOKEN"
+# tokenFile = "/run/secrets/enola_friend.token"
+capabilities = ["emit", "readJournal", "writeFiles", "readFiles"]
+allowedSources = ["friend"]
+
+# Optional declarative JSON shapes for structured FTS, sender, file-hash, and dedup indexing.
+# Plain UTF-8 and arbitrary JSON payloads already index and compress automatically without shapes.
+[[shapes]]
+kind = "message"
+version = 1
+textFields = ["body", "author.name"]
+senderField = "sender_id"
+fileHashFields = ["attachments", "media_sha256"]
+dedupField = "external_id"
+
+[storage]
+walRotateBytes = 16777216
+blockEvents = 512
+textCodec = "chat-1"
+
+[maintenance]
+enabled = true
+sealIntervalSecs = 30
+compactIntervalSecs = 60
+packSealIntervalSecs = 300
+scrubIntervalSecs = 3600
+tierIntervalSecs = 3600
+
+# Optional pinned Ed25519 mTLS peers and multi-node relay:
+# [[cluster.trustedPeers]]
+# publicKey = "<64-char-hex-ed25519-public-key>"
+# role = "relayEdge"
+#
+# [[relay.targets]]
+# name = "hub_primary"
+# endpoints = [{ addr = "10.0.0.10:7443", serverKey = "<64-char-hex-hub-public-key>" }]
+
+# Optional Cloudflare R2 cold/shared storage (credentials load only from env vars):
+# [r2]
+# endpoint = "https://<account-id>.r2.cloudflarestorage.com"
+# bucket = "enola-archive"
+# accessKeyEnv = "R2_ACCESS_KEY_ID"
+# secretKeyEnv = "R2_SECRET_ACCESS_KEY"

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use bus::{NodePublicKey, NodeSecret, PeerPolicy, PeerRole, RelayEndpoint, TrustedPeers};
 use clap::ValueEnum;
 use codec::DictId;
-use kernel::{Capabilities, Config, InstanceName, KernelConfig, ModuleConfig};
+use kernel::{Capabilities, Config, InstanceName, KernelConfig, Kind, ModuleConfig, Shape};
 use parking_lot::RwLock;
 use serde::Deserialize;
 use store::{
@@ -20,11 +20,19 @@ use store::{
     R2Config, StoreConfig, TieringPolicy,
 };
 
+use crate::http::{HttpTlsConfig, sha256_bytes};
+use crate::shapes::{JsonShape, validate_field_path};
+
 const DEFAULT_STILL_QUALITY: u8 = 55;
 const DEFAULT_RPC_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_HEDGE_DELAY_MS: u64 = 50;
 const DEFAULT_READ_CACHE_BYTES: u64 = 512 << 20;
 const DEFAULT_DEDUP_WINDOW: usize = 100_000;
+const MIN_API_TOKEN_BYTES: usize = 16;
+const DEFAULT_API_MAX_CONNS: usize = 128;
+const DEFAULT_API_MAX_UPLOADS: usize = 16;
+const DEFAULT_API_MAX_EVENTS_MIB: u64 = 64;
+const DEFAULT_API_MAX_FILE_MIB: u64 = 2_048;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +46,8 @@ pub enum LogFormat {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct NodeConfig {
     pub node: NodeSection,
+    pub api: Option<ApiSection>,
+    pub shapes: Vec<ShapeConfig>,
     pub kernel: KernelConfig,
     pub modules: BTreeMap<InstanceName, ModuleConfig>,
     pub storage: StorageSection,
@@ -46,6 +56,66 @@ pub struct NodeConfig {
     pub relay: RelaySection,
     pub maintenance: MaintenanceSection,
     pub tiering: TieringPolicy,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApiSection {
+    pub listen: SocketAddr,
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_insecure_non_loopback: bool,
+    #[serde(default = "default_api_max_conns")]
+    pub max_connections: usize,
+    #[serde(default = "default_api_max_uploads")]
+    pub max_concurrent_uploads: usize,
+    #[serde(default = "default_api_max_events_mib")]
+    pub max_events_body_mib: u64,
+    #[serde(default = "default_api_max_file_mib")]
+    pub max_file_upload_mib: u64,
+    #[serde(default)]
+    pub tokens: Vec<ApiTokenConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApiTokenConfig {
+    pub name: String,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub allowed_sources: Option<Vec<InstanceName>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedApiToken {
+    pub name: String,
+    pub sha256: [u8; 32],
+    pub capabilities: Capabilities,
+    pub allowed_sources: Option<Vec<InstanceName>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShapeConfig {
+    pub kind: Kind,
+    #[serde(default = "default_shape_version")]
+    pub version: u16,
+    #[serde(default)]
+    pub text_fields: Vec<String>,
+    #[serde(default)]
+    pub sender_field: Option<String>,
+    #[serde(default)]
+    pub file_hash_fields: Vec<String>,
+    #[serde(default)]
+    pub dedup_field: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -316,7 +386,70 @@ impl NodeConfig {
                 let _ = ep.to_relay_endpoint()?;
             }
         }
+        if let Some(api) = &self.api {
+            validate_api_section(api)?;
+        }
+        validate_shapes(&self.shapes)?;
         Ok(())
+    }
+
+    pub fn build_json_shapes(&self) -> Vec<JsonShape> {
+        self.shapes
+            .iter()
+            .map(|cfg| {
+                JsonShape::new(
+                    &cfg.kind,
+                    cfg.version,
+                    cfg.text_fields.clone(),
+                    cfg.sender_field.clone(),
+                    cfg.file_hash_fields.clone(),
+                    cfg.dedup_field.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn build_shapes(&self) -> Vec<Arc<dyn Shape>> {
+        self.build_json_shapes()
+            .into_iter()
+            .map(|s| Arc::new(s) as Arc<dyn Shape>)
+            .collect()
+    }
+
+    pub fn build_api_tokens(&self) -> Result<Vec<ResolvedApiToken>> {
+        let Some(api) = &self.api else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(api.tokens.len());
+        for token in &api.tokens {
+            let secret = load_api_token_secret(token)?;
+            if secret.len() < MIN_API_TOKEN_BYTES {
+                return Err(anyhow!(
+                    "api token {:?} must be at least {} bytes",
+                    token.name,
+                    MIN_API_TOKEN_BYTES
+                ));
+            }
+            let capabilities = parse_capabilities(&token.capabilities)?;
+            out.push(ResolvedApiToken {
+                name: token.name.clone(),
+                sha256: sha256_bytes(secret.as_bytes()),
+                capabilities,
+                allowed_sources: token.allowed_sources.clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn build_api_tls(&self) -> Option<HttpTlsConfig> {
+        let api = self.api.as_ref()?;
+        match (&api.tls_cert, &api.tls_key) {
+            (Some(cert_path), Some(key_path)) => Some(HttpTlsConfig {
+                cert_path: cert_path.clone(),
+                key_path: key_path.clone(),
+            }),
+            _ => None,
+        }
     }
 
     pub fn active_chat2_dict_id(&self) -> Result<Option<DictId>> {
@@ -479,4 +612,150 @@ const fn default_timeout_secs() -> u64 {
 
 fn default_r2_region() -> String {
     "auto".to_owned()
+}
+
+const fn default_shape_version() -> u16 {
+    1
+}
+
+const fn default_api_max_conns() -> usize {
+    DEFAULT_API_MAX_CONNS
+}
+
+const fn default_api_max_uploads() -> usize {
+    DEFAULT_API_MAX_UPLOADS
+}
+
+const fn default_api_max_events_mib() -> u64 {
+    DEFAULT_API_MAX_EVENTS_MIB
+}
+
+const fn default_api_max_file_mib() -> u64 {
+    DEFAULT_API_MAX_FILE_MIB
+}
+
+fn validate_api_section(api: &ApiSection) -> Result<()> {
+    if api.tls_cert.is_some() != api.tls_key.is_some() {
+        return Err(anyhow!("api.tlsCert and api.tlsKey must both be set"));
+    }
+    if !api.listen.ip().is_loopback() && api.tls_cert.is_none() && !api.allow_insecure_non_loopback
+    {
+        return Err(anyhow!(
+            "refusing to bind cleartext api on non-loopback address {}; configure tlsCert/tlsKey or set allowInsecureNonLoopback = true",
+            api.listen
+        ));
+    }
+    if !(1..=4_096).contains(&api.max_connections) {
+        return Err(anyhow!("api.maxConnections must be between 1 and 4096"));
+    }
+    if !(1..=256).contains(&api.max_concurrent_uploads) {
+        return Err(anyhow!(
+            "api.maxConcurrentUploads must be between 1 and 256"
+        ));
+    }
+    if !(1..=512).contains(&api.max_events_body_mib) {
+        return Err(anyhow!("api.maxEventsBodyMib must be between 1 and 512"));
+    }
+    if !(1..=16_384).contains(&api.max_file_upload_mib) {
+        return Err(anyhow!("api.maxFileUploadMib must be between 1 and 16384"));
+    }
+    if api.tokens.is_empty() {
+        return Err(anyhow!("api.tokens must configure at least one token"));
+    }
+    let mut names = HashSet::with_capacity(api.tokens.len());
+    for token in &api.tokens {
+        if token.name.trim().is_empty() {
+            return Err(anyhow!("api token name cannot be empty"));
+        }
+        if !names.insert(token.name.as_str()) {
+            return Err(anyhow!("duplicate api token name {:?}", token.name));
+        }
+        if token.token_env.is_some() == token.token_file.is_some() {
+            return Err(anyhow!(
+                "api token {:?} must set exactly one of tokenEnv or tokenFile",
+                token.name
+            ));
+        }
+        let _ = parse_capabilities(&token.capabilities)?;
+        if let Some(sources) = &token.allowed_sources
+            && sources.is_empty()
+        {
+            return Err(anyhow!(
+                "api token {:?} allowedSources cannot be empty; omit for unrestricted",
+                token.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_shapes(shapes: &[ShapeConfig]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(shapes.len());
+    for shape in shapes {
+        if shape.version == 0 {
+            return Err(anyhow!("shape {} version must be >= 1", shape.kind));
+        }
+        if !seen.insert((shape.kind.clone(), shape.version)) {
+            return Err(anyhow!(
+                "duplicate shape for kind {} version {}",
+                shape.kind,
+                shape.version
+            ));
+        }
+        for field in &shape.text_fields {
+            if !validate_field_path(field) {
+                return Err(anyhow!("invalid shape text field path {field:?}"));
+            }
+        }
+        for field in &shape.file_hash_fields {
+            if !validate_field_path(field) {
+                return Err(anyhow!("invalid shape fileHash field path {field:?}"));
+            }
+        }
+        if let Some(field) = &shape.sender_field
+            && !validate_field_path(field)
+        {
+            return Err(anyhow!("invalid shape senderField path {field:?}"));
+        }
+        if let Some(field) = &shape.dedup_field
+            && !validate_field_path(field)
+        {
+            return Err(anyhow!("invalid shape dedupField path {field:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn load_api_token_secret(token: &ApiTokenConfig) -> Result<String> {
+    if let Some(env_name) = &token.token_env {
+        let value = env::var(env_name).with_context(|| {
+            format!(
+                "missing environment variable {} for api token {:?}",
+                env_name, token.name
+            )
+        })?;
+        return Ok(value.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    if let Some(path) = &token.token_file {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("failed to stat api token file {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(anyhow!(
+                    "api token file {} has overly permissive mode {:04o}; expected 0600",
+                    path.display(),
+                    mode
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read api token file {}", path.display()))?;
+        return Ok(raw.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    Err(anyhow!("api token {:?} has no secret source", token.name))
 }
