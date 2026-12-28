@@ -808,3 +808,116 @@ fn query_filters_by_source_and_kind_across_hot_and_sealed() {
         .unwrap();
     assert!(conflict.is_empty());
 }
+
+#[test]
+fn query_kind_prunes_blocks_via_kind_mask_without_missing_mixed_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = codecs_with_chat();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 16;
+    let store = Store::open(cfg, Arc::clone(&codecs), Vec::new()).unwrap();
+
+    let src = InstanceName::try_from("ops").unwrap();
+    let kind_post = Kind::try_from("post").unwrap();
+    let kind_peer = Kind::try_from("peer_change").unwrap();
+    let kind_del = Kind::try_from("deletion").unwrap();
+    let kind_missing = Kind::try_from("nonexistent").unwrap();
+
+    let mk = |kind: &Kind, stream: &str, at: i64, body: String| Event {
+        source: src.clone(),
+        kind: kind.clone(),
+        version: 1,
+        stream: Stream::try_from(stream).unwrap(),
+        key: None,
+        at: Timestamp::from_millis(at),
+        ingested_at: Timestamp::from_millis(at + 100),
+        origin: None,
+        parent: None,
+        dedup_key: None,
+        payload: Payload::from(body.into_bytes()),
+    };
+
+    let mut batch = Vec::new();
+    for i in 0..160i64 {
+        batch.push(mk(
+            &kind_post,
+            &format!("feed-{}", i % 4),
+            1_700_000_000_000 + i * 10,
+            format!("post payload {i} sharedneedle"),
+        ));
+    }
+    for i in 0..12i64 {
+        batch.push(mk(
+            &kind_peer,
+            "peer-audit",
+            1_700_000_100_000 + i * 10,
+            format!("peer change {i}"),
+        ));
+    }
+    for i in 0..16i64 {
+        let is_del = i == 3 || i == 11;
+        let kind = if is_del { &kind_del } else { &kind_post };
+        let body = if is_del {
+            format!("deleted item {i} sharedneedle")
+        } else {
+            format!("mixed post {i} sharedneedle")
+        };
+        batch.push(mk(kind, "mixed-room", 1_700_000_200_000 + i * 10, body));
+    }
+    store.append(&batch).unwrap();
+    store.seal_wal().unwrap();
+
+    let l0_segs = store.manifest().live_segments().unwrap();
+    assert_eq!(l0_segs.len(), 1);
+    let l0_reader =
+        SegmentReader::open(&dir.path().join(&l0_segs[0].rel_path), Arc::clone(&codecs)).unwrap();
+    assert!(l0_reader.kind_index(&kind_missing).is_none());
+    let del_idx = l0_reader.kind_index(&kind_del).unwrap();
+    let l0_blocks = l0_reader.all_blocks().unwrap();
+    assert!(l0_blocks.len() >= 12);
+    assert_eq!(
+        l0_blocks
+            .iter()
+            .filter(|b| b.may_contain_kind(del_idx))
+            .count(),
+        1
+    );
+
+    store.compact_all().unwrap();
+
+    let peers = store
+        .query(&Query {
+            kind: Some(kind_peer.clone()),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(peers.len(), 12);
+    assert!(peers.iter().all(|s| s.event.kind == kind_peer));
+
+    let dels = store
+        .query(&Query {
+            kind: Some(kind_del.clone()),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(dels.len(), 2);
+    assert!(dels.iter().all(|s| s.event.kind == kind_del));
+
+    let del_fts = store
+        .query(&Query {
+            kind: Some(kind_del.clone()),
+            text: Some("sharedneedle".to_owned()),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(del_fts.len(), 2);
+    assert!(del_fts.iter().all(|s| s.event.kind == kind_del));
+
+    let none = store
+        .query(&Query {
+            kind: Some(kind_missing),
+            ..Query::default()
+        })
+        .unwrap();
+    assert!(none.is_empty());
+}

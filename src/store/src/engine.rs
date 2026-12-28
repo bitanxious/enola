@@ -2187,19 +2187,40 @@ impl Store {
         {
             return Ok(());
         }
-        if let Some(kind) = &query.kind
-            && !reader.has_kind(kind)
-        {
-            return Ok(());
-        }
+        let wanted_kind_idx = match &query.kind {
+            Some(kind) => match reader.kind_index(kind) {
+                Some(idx) => Some(idx),
+                None => return Ok(()),
+            },
+            None => None,
+        };
         let matched = self.resolve_segment_matches(seg, &reader, query, plan, scratch)?;
         match matched {
             SegmentMatchIds::Empty => Ok(()),
-            SegmentMatchIds::ExactDocs(doc_ids) => self
-                .materialize_exact_docs(seg, &reader, &doc_ids, query, plan, limit, scratch, out),
+            SegmentMatchIds::ExactDocs(doc_ids) => self.materialize_exact_docs(
+                seg,
+                &reader,
+                &doc_ids,
+                query,
+                wanted_kind_idx,
+                plan,
+                limit,
+                scratch,
+                out,
+            ),
             SegmentMatchIds::BlockIds(ids) => {
                 let mut visit = |meta: &BlockMeta| -> Result<bool, StoreError> {
-                    self.query_candidate_block(seg, &reader, meta, query, plan, limit, scratch, out)
+                    self.query_candidate_block(
+                        seg,
+                        &reader,
+                        meta,
+                        query,
+                        wanted_kind_idx,
+                        plan,
+                        limit,
+                        scratch,
+                        out,
+                    )
                 };
                 if let Some(sid) = &query.stream {
                     reader.for_each_stream_block(sid, |meta| {
@@ -2215,7 +2236,17 @@ impl Store {
             }
             SegmentMatchIds::AllBlocks => {
                 let visit = |meta: &BlockMeta| -> Result<bool, StoreError> {
-                    self.query_candidate_block(seg, &reader, meta, query, plan, limit, scratch, out)
+                    self.query_candidate_block(
+                        seg,
+                        &reader,
+                        meta,
+                        query,
+                        wanted_kind_idx,
+                        plan,
+                        limit,
+                        scratch,
+                        out,
+                    )
                 };
                 if let Some(sid) = &query.stream {
                     reader.for_each_stream_block(sid, visit)
@@ -2233,6 +2264,7 @@ impl Store {
         reader: &SegmentReader,
         doc_ids: &[u32],
         query: &Query,
+        wanted_kind_idx: Option<u16>,
         plan: &QueryPlan<'_>,
         limit: usize,
         scratch: &mut ScanScratch,
@@ -2263,7 +2295,7 @@ impl Store {
             {
                 continue;
             }
-            if !block_matches_bounds(&meta, query) {
+            if !block_matches_bounds(&meta, query, wanted_kind_idx) {
                 continue;
             }
             let hash = hash_seg_u32(seg.seg_id, block_id);
@@ -2368,6 +2400,7 @@ impl Store {
         reader: &SegmentReader,
         meta: &BlockMeta,
         query: &Query,
+        wanted_kind_idx: Option<u16>,
         plan: &QueryPlan<'_>,
         limit: usize,
         scratch: &mut ScanScratch,
@@ -2383,7 +2416,7 @@ impl Store {
         {
             return Ok(true);
         }
-        if !block_matches_bounds(meta, query) {
+        if !block_matches_bounds(meta, query, wanted_kind_idx) {
             return Ok(true);
         }
         let hash = hash_seg_u32(seg.seg_id, meta.block_id);
@@ -3625,7 +3658,12 @@ fn collect_strict_block(
     Ok(())
 }
 
-fn block_matches_bounds(meta: &BlockMeta, query: &Query) -> bool {
+fn block_matches_bounds(meta: &BlockMeta, query: &Query, wanted_kind_idx: Option<u16>) -> bool {
+    if let Some(kind_idx) = wanted_kind_idx
+        && !meta.may_contain_kind(kind_idx)
+    {
+        return false;
+    }
     if let Some(since) = query.since
         && meta.latest_at < since
     {

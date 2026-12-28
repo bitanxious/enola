@@ -346,6 +346,13 @@ impl Default for IndexConfig {
     }
 }
 
+impl BlockMeta {
+    #[inline]
+    pub const fn may_contain_kind(&self, kind_idx: u16) -> bool {
+        (self.kind_mask & (1u64 << (kind_idx % 64))) != 0
+    }
+}
+
 impl SegmentFilter {
     pub fn encode(&self) -> Vec<u8> {
         let cap = 1
@@ -1888,8 +1895,12 @@ impl SegmentReader {
             .any(|stream| &stream.source == source)
     }
 
-    pub fn has_kind(&self, kind: &Kind) -> bool {
-        self.dicts.kinds.contains(kind)
+    pub fn kind_index(&self, kind: &Kind) -> Option<u16> {
+        self.dicts
+            .kinds
+            .iter()
+            .position(|k| k == kind)
+            .and_then(|idx| u16::try_from(idx).ok())
     }
 
     pub const fn filter(&self) -> &SegmentFilter {
