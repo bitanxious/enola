@@ -24,8 +24,8 @@ use enola::maintenance::MaintenanceRunner;
 use enola::metrics::{MetricsServerHandle, MetricsSource};
 use enola::ops::{
     DataDirLock, DistributedDictFetcher, build_codecs, build_distributed_storage, export_snapshot,
-    install_media_panic_hook, restore_from_snapshot, scoped_local_object_handler,
-    train_dict_hardened, verify_data_dir,
+    install_media_panic_hook, register_active_dict, restore_from_snapshot,
+    scoped_local_object_handler, train_dict_hardened, verify_data_dir,
 };
 use enola::shapes::parse_file_hash_hex;
 use kernel::{
@@ -455,7 +455,7 @@ fn run_tier(args: &TierArgs) -> Result<()> {
         None => NodeConfig::default(),
     };
     let active_dict = cfg.active_chat2_dict_id()?;
-    let (codecs, _) = build_codecs(Some(&args.data), cfg.node.still_quality, active_dict)?;
+    let (codecs, dict_store) = build_codecs(Some(&args.data), cfg.node.still_quality, active_dict)?;
     let codecs = Arc::new(codecs);
     let store = Arc::new(
         Store::open(
@@ -478,6 +478,16 @@ fn run_tier(args: &TierArgs) -> Result<()> {
     let rt = tokio::runtime::Handle::current();
     if let Some(dist) = &distributed {
         store.attach_distributed(Arc::clone(dist), rt.clone());
+        if let Some(ds) = &dict_store {
+            ds.set_fetcher(Arc::new(DistributedDictFetcher::new(
+                Arc::clone(dist),
+                store.manifest_arc(),
+                rt.clone(),
+            )));
+        }
+    }
+    if let Some(dict_id) = active_dict {
+        register_active_dict(&store, &args.data, dict_id, distributed.as_ref(), Some(&rt))?;
     }
     let files = if let Some(dist) = &distributed {
         FileStore::open_distributed(
@@ -1093,6 +1103,9 @@ fn compact_store(data_dir: &Path, config_path: Option<&Path>) -> Result<()> {
         cfg.build_shapes(),
     )
     .with_context(|| format!("failed to open store at {}", data_dir.display()))?;
+    if let Some(dict_id) = active_dict {
+        register_active_dict(&store, data_dir, dict_id, None, None)?;
+    }
     store.compact_all().context("failed to compact store")?;
     let health = kernel::JournalReader::health(&store);
     println!(
@@ -1217,6 +1230,9 @@ async fn run(args: &RunArgs) -> Result<()> {
                     rt.clone(),
                 )));
             }
+        }
+        if let Some(dict_id) = active_dict {
+            register_active_dict(&store, dir, dict_id, distributed.as_ref(), Some(&rt))?;
         }
         let file_store = if let Some(dist) = &distributed {
             FileStore::open_distributed(

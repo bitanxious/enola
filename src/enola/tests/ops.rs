@@ -11,8 +11,8 @@ use enola::config::NodeConfig;
 use enola::maintenance::MaintenanceStats;
 use enola::metrics::{MetricsServerHandle, MetricsSource};
 use enola::ops::{
-    DataDirLock, build_codecs, export_snapshot, restore_from_snapshot, scoped_local_object_handler,
-    train_dict_hardened, verify_data_dir,
+    DataDirLock, build_codecs, export_snapshot, register_active_dict, restore_from_snapshot,
+    scoped_local_object_handler, train_dict_hardened, verify_data_dir,
 };
 use kernel::{
     Capabilities, Config, Event, Files, InstanceName, JournalReader, JournalWriter, Kernel, Kind,
@@ -317,4 +317,101 @@ fn train_dict_hardened_skips_symlink_cycles() {
     assert!(len > 0);
     assert!(out.exists());
     assert_eq!(id, codec::DictId::of(&fs::read(&out).unwrap()));
+}
+
+#[tokio::test]
+async fn active_chat2_dict_registers_verifies_snapshots_and_restores() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let samples = work.path().join("samples.txt");
+    let sample_text = "intelligence dispatch https://example.org/item status=verified channel=ops ";
+    fs::write(&samples, sample_text.repeat(128)).unwrap();
+
+    let tmp_dict = work.path().join("trained.dict");
+    let (dict_id, _, _) = train_dict_hardened(&samples, &tmp_dict, 256).unwrap();
+    let dict_rel = format!("dicts/{}", dict_id.filename());
+    fs::create_dir_all(src_dir.path().join("dicts")).unwrap();
+    fs::copy(&tmp_dict, src_dir.path().join(&dict_rel)).unwrap();
+
+    let (codecs, _) = build_codecs(Some(src_dir.path()), 55, Some(dict_id)).unwrap();
+    let codecs = Arc::new(codecs);
+    let mut cfg = StoreConfig::new(src_dir.path());
+    cfg.text_codec = "chat-2".to_owned();
+    let payloads: Vec<Vec<u8>> = (0..32)
+        .map(|i| format!("{sample_text} event={i} ").repeat(4).into_bytes())
+        .collect();
+    {
+        let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+        register_active_dict(&store, src_dir.path(), dict_id, None, None).unwrap();
+        let gen_after_first = store.manifest().generation().unwrap();
+        register_active_dict(&store, src_dir.path(), dict_id, None, None).unwrap();
+        assert_eq!(store.manifest().generation().unwrap(), gen_after_first);
+
+        let missing_id = codec::DictId([0xaa; 8]);
+        assert!(register_active_dict(&store, src_dir.path(), missing_id, None, None).is_err());
+
+        let node = NodeId::from_public_key(b"chat2-node");
+        let events: Vec<Event> = payloads
+            .iter()
+            .enumerate()
+            .map(|(idx, body)| {
+                let offset = i64::try_from(idx).unwrap() * 1000;
+                Event {
+                    source: InstanceName::try_from("ops").unwrap(),
+                    kind: Kind::try_from("post").unwrap(),
+                    version: 1,
+                    stream: Stream::try_from("feed").unwrap(),
+                    key: None,
+                    at: Timestamp::from_millis(1_700_000_000_000 + offset),
+                    ingested_at: Timestamp::from_millis(1_700_000_000_500 + offset),
+                    origin: Some(Origin {
+                        node,
+                        sequence: Sequence::new(NonZeroU64::new(idx as u64 + 1).unwrap()),
+                    }),
+                    parent: None,
+                    dedup_key: None,
+                    payload: Payload::from(body.as_slice()),
+                }
+            })
+            .collect();
+        store.append(&events).unwrap();
+        store.seal_wal().unwrap();
+        store.compact_all().unwrap();
+    }
+
+    let report = verify_data_dir(src_dir.path()).unwrap();
+    assert!(report.errors.is_empty());
+    assert_eq!(report.dicts_verified, 1);
+    assert!(report.segments_verified >= 1);
+
+    let snap_path = work.path().join("snapshot.json");
+    let snap = export_snapshot(src_dir.path(), &snap_path).unwrap();
+    assert_eq!(snap.dicts.len(), 1);
+    assert_eq!(snap.dicts[0].dict_id, dict_id.0);
+    assert_eq!(snap.dicts[0].rel_path, dict_rel);
+
+    let backend = Arc::new(LocalFsBackend::new(src_dir.path()).unwrap());
+    let restored = restore_from_snapshot(&snap_path, dst_dir.path(), backend, false)
+        .await
+        .unwrap();
+    assert_eq!(restored.dicts_restored, 1);
+    assert_eq!(restored.segments_restored, snap.segments.len());
+
+    let verified_dst = verify_data_dir(dst_dir.path()).unwrap();
+    assert!(verified_dst.errors.is_empty());
+    assert_eq!(verified_dst.dicts_verified, 1);
+
+    let (dst_codecs, _) = build_codecs(Some(dst_dir.path()), 55, None).unwrap();
+    let dst_store = Store::open(
+        StoreConfig::new(dst_dir.path()),
+        Arc::new(dst_codecs),
+        Vec::new(),
+    )
+    .unwrap();
+    let rows = dst_store.query(&Query::default()).unwrap();
+    assert_eq!(rows.len(), payloads.len());
+    for (row, expected) in rows.iter().zip(&payloads) {
+        assert_eq!(row.event.payload.as_ref(), expected.as_slice());
+    }
 }

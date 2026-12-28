@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use bus::NodeSecret;
@@ -12,9 +12,9 @@ use kernel::Codecs;
 use media::Quality;
 use sha2::{Digest, Sha256};
 use store::{
-    CloudflareR2Backend, DiskReadCache, DistributedStorage, FileStore, FileStoreConfig,
+    CloudflareR2Backend, DictMeta, DiskReadCache, DistributedStorage, FileStore, FileStoreConfig,
     LocalFsBackend, LocalObjectHandler, ManifestDb, ManifestSnapshot, ObjectBackend, ObjectKey,
-    REPLICA_BIT_LOCAL, SegmentReader, ShardTableReader, hash_file_path_streaming,
+    REPLICA_BIT_LOCAL, SegmentReader, ShardTableReader, Store, hash_file_path_streaming,
     read_sealed_pack_footer,
 };
 
@@ -208,6 +208,102 @@ pub fn build_codecs(
         .ok_or_else(|| anyhow!("invalid still quality {still_quality}"))?;
     media::register(&mut codecs, quality).context("failed to register close codecs")?;
     Ok((codecs, dict_store))
+}
+
+pub fn register_active_dict(
+    store: &Store,
+    data_dir: &Path,
+    dict_id: DictId,
+    distributed: Option<&Arc<DistributedStorage>>,
+    runtime: Option<&tokio::runtime::Handle>,
+) -> Result<()> {
+    let rel_path = format!("dicts/{}", dict_id.filename());
+    let abs_path = data_dir.join(&rel_path);
+    let existing = store
+        .manifest()
+        .live_dicts()
+        .context("failed to read manifest dicts")?
+        .into_iter()
+        .find(|d| d.dict_id == dict_id.0);
+
+    if !abs_path.exists() {
+        if existing.is_some() {
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "active chat-2 dictionary {dict_id} not found at {}",
+            abs_path.display()
+        ));
+    }
+
+    let (size_bytes, sha256) = hash_file_path_streaming(&abs_path)
+        .with_context(|| format!("failed to hash {}", abs_path.display()))?;
+    if sha256[..8] != dict_id.0 {
+        return Err(anyhow!(
+            "active chat-2 dictionary {dict_id} checksum mismatch at {}",
+            abs_path.display()
+        ));
+    }
+
+    let mut replicas = existing.as_ref().map_or(0, |d| d.replicas) | REPLICA_BIT_LOCAL;
+    let mut needs_commit = existing.as_ref().is_none_or(|d| {
+        d.rel_path != rel_path
+            || d.size_bytes != size_bytes
+            || d.sha256 != sha256
+            || (d.replicas & REPLICA_BIT_LOCAL) == 0
+    });
+
+    if (replicas & !REPLICA_BIT_LOCAL) == 0
+        && let (Some(dist), Some(rt)) = (distributed, runtime)
+    {
+        let remote_mask =
+            replicate_dict_object(dist, rt, &rel_path, &abs_path, size_bytes, sha256)?;
+        let updated = replicas | remote_mask;
+        if updated != replicas {
+            replicas = updated;
+            needs_commit = true;
+        }
+    }
+
+    if needs_commit {
+        let created_at_ms = existing
+            .as_ref()
+            .map_or_else(now_epoch_ms, |d| d.created_at_ms);
+        let meta = DictMeta {
+            dict_id: dict_id.0,
+            rel_path,
+            size_bytes,
+            sha256,
+            replicas,
+            created_at_ms,
+        };
+        store
+            .manifest()
+            .commit_dict(store.writer_epoch(), &meta)
+            .context("failed to register active chat-2 dictionary in manifest")?;
+    }
+    Ok(())
+}
+
+fn replicate_dict_object(
+    dist: &Arc<DistributedStorage>,
+    rt: &tokio::runtime::Handle,
+    rel_path: &str,
+    abs_path: &Path,
+    size_bytes: u64,
+    sha256: [u8; 32],
+) -> Result<u64> {
+    let key =
+        ObjectKey::try_from(rel_path).map_err(|err| anyhow!("invalid dict object key: {err}"))?;
+    let storage = Arc::clone(dist);
+    let path = abs_path.to_path_buf();
+    let report = run_ops_async(rt, async move {
+        storage
+            .put_file_immutable(&key, &path, size_bytes, sha256)
+            .await
+    })?
+    .context("failed to replicate active chat-2 dictionary")?;
+    Ok(report.replica_mask)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -579,6 +675,14 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 fn run_ops_async<F, T>(handle: &tokio::runtime::Handle, fut: F) -> io::Result<T>
