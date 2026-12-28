@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "src/bus",
     "src/codec",
     "src/enola",
     "src/kernel",

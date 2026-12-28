@@ -1,30 +1,73 @@
+use std::collections::HashMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Parser, Subcommand};
+use bus::{
+    BusClient, BusServer, HelloOptions, NodePublicKey, NodeSecret, PeerRole, RelayReceiverConfig,
+    TrustedPeers,
+};
+use clap::{Args, Parser, Subcommand};
 use kernel::{
     Codecs, Config, JournalReader, JournalWriter, Kernel, MemoryFiles, MemoryJournal, MemoryState,
-    NodeId, Registry,
+    NodeId, Payload, Registry,
 };
 use media::Quality;
+use parking_lot::RwLock;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_STILL_QUALITY: u8 = 55;
+const DEFAULT_SOCKET: &str = "enola.sock";
+const DEFAULT_KEY_PATH: &str = "node.key";
 
 #[derive(Debug, Parser)]
 #[command(name = "enola", version)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    action: Action,
+}
+
+#[derive(Debug, Args)]
+struct ConnectArgs {
+    #[arg(long, default_value = DEFAULT_SOCKET)]
+    socket: PathBuf,
+    #[arg(long)]
+    connect: Option<SocketAddr>,
+    #[arg(long)]
+    key: Option<PathBuf>,
+    #[arg(long)]
+    server_key: Option<NodePublicKey>,
 }
 
 #[derive(Debug, Subcommand)]
-enum Command {
+enum Action {
     Run {
         #[arg(short, long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+    },
+    NodeKey {
+        #[arg(long, default_value = DEFAULT_KEY_PATH)]
+        path: PathBuf,
+    },
+    Status {
+        #[command(flatten)]
+        target: ConnectArgs,
+    },
+    Command {
+        #[command(flatten)]
+        target: ConnectArgs,
+        module: String,
+        name: String,
+        #[arg(default_value = "")]
+        payload: String,
     },
     Codecs,
 }
@@ -33,9 +76,22 @@ enum Command {
 async fn main() -> Result<()> {
     init_logging();
     let cli = Cli::parse();
-    match cli.command {
-        Command::Run { config } => run(config.as_deref()).await,
-        Command::Codecs => list_codecs(),
+    match cli.action {
+        Action::Run {
+            config,
+            key,
+            socket,
+            listen,
+        } => run(config.as_deref(), key.as_deref(), socket.as_deref(), listen).await,
+        Action::NodeKey { path } => show_node_key(&path),
+        Action::Status { target } => show_status(&target).await,
+        Action::Command {
+            target,
+            module,
+            name,
+            payload,
+        } => send_command(&target, &module, &name, &payload).await,
+        Action::Codecs => list_codecs(),
     }
 }
 
@@ -66,7 +122,87 @@ fn list_codecs() -> Result<()> {
     Ok(())
 }
 
-async fn run(config_path: Option<&Path>) -> Result<()> {
+fn show_node_key(path: &Path) -> Result<()> {
+    let secret = NodeSecret::load_or_create(path)
+        .with_context(|| format!("failed to load or create {}", path.display()))?;
+    let public_key = secret.public_key().context("failed to derive public key")?;
+    println!("node_id     {}", public_key.node_id());
+    println!("public_key  {public_key}");
+    Ok(())
+}
+
+async fn connect_admin(args: &ConnectArgs) -> Result<BusClient> {
+    if let Some(addr) = args.connect {
+        let key_path = args
+            .key
+            .as_deref()
+            .ok_or_else(|| anyhow!("--key is required with --connect"))?;
+        let server_key = args
+            .server_key
+            .ok_or_else(|| anyhow!("--server-key is required with --connect"))?;
+        let secret = NodeSecret::load_or_create(key_path)
+            .with_context(|| format!("failed to read {}", key_path.display()))?;
+        let hello = HelloOptions {
+            node_id: secret.node_id().context("failed to derive node id")?,
+            role: PeerRole::Admin,
+            instance: None,
+            manifest: None,
+        };
+        return BusClient::connect_mtls(addr, &secret, server_key, hello)
+            .await
+            .context("failed to connect over mtls");
+    }
+    let hello = HelloOptions {
+        node_id: NodeId::from_public_key(b"enola-local-cli"),
+        role: PeerRole::Admin,
+        instance: None,
+        manifest: None,
+    };
+    BusClient::connect_unix(&args.socket, hello)
+        .await
+        .with_context(|| format!("failed to connect to {}", args.socket.display()))
+}
+
+async fn show_status(args: &ConnectArgs) -> Result<()> {
+    let client = connect_admin(args).await?;
+    let status = client.status().await.context("failed to fetch status")?;
+    println!("node     {}", status.node_id);
+    println!("stored   {}", status.writer.stored);
+    if let Some(last) = status.writer.last {
+        println!("last     {last}");
+    }
+    if let Some(lag) = status.writer.last_ingest_lag_ms {
+        println!("lag_ms   {lag}");
+    }
+    for (name, module) in status.modules {
+        println!(
+            "module   {name}  {:?}  restarts={}  dlq={}",
+            module.activity, module.restarts, module.dead_letters
+        );
+    }
+    Ok(())
+}
+
+async fn send_command(args: &ConnectArgs, module: &str, name: &str, payload: &str) -> Result<()> {
+    let client = connect_admin(args).await?;
+    let reply = client
+        .command(module, name, Payload::from(payload.as_bytes()))
+        .await
+        .context("command failed")?;
+    if let Ok(text) = std::str::from_utf8(reply.as_ref()) {
+        println!("{text}");
+    } else {
+        println!("{} bytes", reply.as_ref().len());
+    }
+    Ok(())
+}
+
+async fn run(
+    config_path: Option<&Path>,
+    key_path: Option<&Path>,
+    socket_path: Option<&Path>,
+    listen: Option<SocketAddr>,
+) -> Result<()> {
     let config = match config_path {
         Some(path) => {
             let text = fs::read_to_string(path)
@@ -77,7 +213,13 @@ async fn run(config_path: Option<&Path>) -> Result<()> {
         None => Config::default(),
     };
     let _codecs = build_codecs()?;
-    let node_id = NodeId::from_public_key(b"enola-local-ephemeral");
+    let secret = match key_path {
+        Some(path) => NodeSecret::load_or_create(path)
+            .with_context(|| format!("failed to load {}", path.display()))?,
+        None => NodeSecret::generate().context("failed to generate ephemeral node key")?,
+    };
+    let public_key = secret.public_key().context("failed to derive public key")?;
+    let node_id = public_key.node_id();
     let journal = Arc::new(MemoryJournal::default());
     let writer: Arc<dyn JournalWriter> = Arc::clone(&journal) as Arc<dyn JournalWriter>;
     let reader: Arc<dyn JournalReader> = journal;
@@ -94,8 +236,25 @@ async fn run(config_path: Option<&Path>) -> Result<()> {
     )
     .context("failed to build kernel")?;
     let handle = kernel.start();
-    tracing::info!(%node_id, "enola started");
+
+    let trusted: TrustedPeers = Arc::new(RwLock::new(HashMap::new()));
+    let server = BusServer::new(handle.client(), trusted, RelayReceiverConfig::default());
+    let tls_bind = listen.map(|addr| (addr, &secret));
+    let (bus_handle, bound_addr) = if socket_path.is_some() || tls_bind.is_some() {
+        let (bh, addr) = server
+            .start(socket_path, tls_bind)
+            .await
+            .context("failed to start enobus server")?;
+        (Some(bh), addr)
+    } else {
+        (None, None)
+    };
+
+    tracing::info!(%node_id, %public_key, ?socket_path, ?bound_addr, "enola started");
     wait_for_shutdown().await?;
+    if let Some(bh) = bus_handle {
+        bh.stop().await;
+    }
     handle
         .stop()
         .await

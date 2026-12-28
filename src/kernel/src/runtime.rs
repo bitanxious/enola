@@ -9,9 +9,11 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+use crate::codec::Shape;
 use crate::config::{Config, ConfigError, KernelConfig, Settings};
 use crate::event::{
-    Event, InstanceName, KindVersion, NodeId, Origin, Payload, Sequence, StoredEvent, Timestamp,
+    Event, IngressLane, InstanceName, KindVersion, MAX_PAYLOAD_BYTES, NodeId, Origin, Payload,
+    Sequence, StoredEvent, Timestamp,
 };
 use crate::files::Files;
 use crate::journal::{
@@ -19,9 +21,9 @@ use crate::journal::{
     StorageError, WriterExt,
 };
 use crate::module::{
-    Actor, BatchView, Capabilities, DeliveryMode, Entry, ErrorClass, HandleOutcome, Manifest,
-    ModuleContext, ModuleError, ModuleFailure, Registry, Request, Requests, StartPosition,
-    Subscriber,
+    Actor, BatchView, Capabilities, DeliveryMode, EmitError, Entry, ErrorClass, HandleOutcome,
+    Manifest, ModuleContext, ModuleError, ModuleFailure, Registry, Request, Requests,
+    StartPosition, Subscriber,
 };
 
 const WAITING_REQUESTS: usize = 64;
@@ -473,6 +475,47 @@ impl KernelClient {
 
     pub fn files(&self) -> &Arc<dyn Files> {
         &self.shared.files
+    }
+
+    pub fn state(&self) -> &Arc<dyn State> {
+        &self.shared.state
+    }
+
+    pub fn shapes(&self) -> &[Arc<dyn Shape>] {
+        self.shared.registry.shapes()
+    }
+
+    pub async fn ingest_relayed(
+        &self,
+        events: Vec<Event>,
+        lane: IngressLane,
+    ) -> Result<Option<Sequence>, EmitError> {
+        if events.is_empty() {
+            return Ok(None);
+        }
+        for event in &events {
+            let size = event.payload.as_ref().len();
+            if size > MAX_PAYLOAD_BYTES {
+                return Err(EmitError::TooLarge(size));
+            }
+            if event.origin.is_none() {
+                return Err(EmitError::MissingOrigin);
+            }
+            if event.origin == event.parent {
+                return Err(EmitError::SelfParent);
+            }
+        }
+        let queue = match lane {
+            IngressLane::Live => &self.shared.dynamic_live,
+            IngressLane::Backfill => &self.shared.dynamic_backfill,
+        };
+        let (receipt, stored) = oneshot::channel();
+        queue
+            .send(Pending::Batch { events, receipt })
+            .await
+            .map_err(|_| EmitError::Closed)?;
+        self.shared.ingress_wake.notify_one();
+        stored.await.map(Some).map_err(|_| EmitError::Closed)
     }
 
     pub fn register_dynamic(

@@ -38,6 +38,8 @@ pub enum EmitError {
     TooLarge(usize),
     #[error("event parent cannot equal its own origin")]
     SelfParent,
+    #[error("relayed event is missing its origin stamp")]
+    MissingOrigin,
     #[error("module lacks emit capability")]
     Denied,
     #[error("kernel is no longer accepting events")]
@@ -217,7 +219,8 @@ impl Capabilities {
     pub const WRITE_FILES: Self = Self(1 << 3);
     pub const COMMANDS: Self = Self(1 << 4);
     pub const STATE: Self = Self(1 << 5);
-    pub const ALL: Self = Self(0b0011_1111);
+    pub const RELAY_EMIT: Self = Self(1 << 6);
+    pub const ALL: Self = Self(0b0111_1111);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {

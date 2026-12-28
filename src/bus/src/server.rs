@@ -1,0 +1,1063 @@
+use std::io::{self, Read};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use kernel::{
+    Capabilities, DeliveryMode, DynamicSession, FileHash, HandleOutcome, IngressLane, InstanceName,
+    Interest, KernelClient, Manifest, MediaHint, Query, ReplayOrder, SavedFile, StartPosition,
+    StorageError,
+};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use crate::identity::{NodeSecret, PeerRole, TrustedPeers, server_tls_config};
+use crate::relay::{RelayDeduplicator, RelayReceiverConfig};
+use crate::transport::{
+    Multiplexer, PeerAuth, StreamRx, TlsBusListener, TransportError, UnixBusListener,
+    handshake_and_spawn,
+};
+use crate::wire::{FILE_CHUNK_BYTES, FrameKind, Message};
+
+const INITIAL_CREDITS: u32 = 128;
+const FILE_PIPE_CHUNKS: usize = 8;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ObjectError {
+    #[error("object not found: {0}")]
+    NotFound(String),
+    #[error("object checksum mismatch")]
+    ChecksumMismatch,
+    #[error("object operation failed: {0}")]
+    Failed(String),
+}
+
+#[async_trait]
+pub trait ObjectHandler: Send + Sync + 'static {
+    async fn put(
+        &self,
+        key: String,
+        total_size: u64,
+        sha256: [u8; 32],
+        chunks: mpsc::Receiver<Vec<u8>>,
+    ) -> Result<(), ObjectError>;
+
+    async fn get_range(&self, key: &str, offset: u64, len: u32) -> Result<Vec<u8>, ObjectError>;
+
+    async fn head(&self, key: &str) -> Result<Option<u64>, ObjectError>;
+
+    async fn delete(&self, key: &str) -> Result<bool, ObjectError>;
+}
+
+pub struct BusServer {
+    client: KernelClient,
+    trusted: TrustedPeers,
+    relay: Arc<RelayDeduplicator>,
+    objects: Option<Arc<dyn ObjectHandler>>,
+    cancel: CancellationToken,
+}
+
+pub struct BusServerHandle {
+    cancel: CancellationToken,
+    tasks: JoinSet<()>,
+}
+
+struct SessionState {
+    client: KernelClient,
+    relay: Arc<RelayDeduplicator>,
+    objects: Option<Arc<dyn ObjectHandler>>,
+    role: PeerRole,
+    granted: Capabilities,
+    dynamic: Option<Arc<DynamicSession>>,
+}
+
+struct VerifiedChannelReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    current: Vec<u8>,
+    offset: usize,
+    hasher: Sha256,
+    seen: u64,
+    expected_size: u64,
+    expected_hash: FileHash,
+    finished: bool,
+}
+
+impl BusServer {
+    pub fn new(
+        client: KernelClient,
+        trusted: TrustedPeers,
+        relay_config: RelayReceiverConfig,
+    ) -> Self {
+        Self {
+            client,
+            trusted,
+            relay: Arc::new(RelayDeduplicator::new(relay_config)),
+            objects: None,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_object_handler(mut self, handler: Arc<dyn ObjectHandler>) -> Self {
+        self.objects = Some(handler);
+        self
+    }
+
+    pub async fn start(
+        self,
+        unix_path: Option<&Path>,
+        tls_bind: Option<(SocketAddr, &NodeSecret)>,
+    ) -> Result<(BusServerHandle, Option<SocketAddr>), TransportError> {
+        let mut tasks = JoinSet::new();
+        let shared = Arc::new(self);
+
+        if let Some(path) = unix_path {
+            let listener = UnixBusListener::bind(path)?;
+            let server = Arc::clone(&shared);
+            tasks.spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        res = listener.accept() => res,
+                        () = server.cancel.cancelled() => break,
+                    };
+                    match accepted {
+                        Ok((stream, auth)) => {
+                            let srv = Arc::clone(&server);
+                            tokio::spawn(async move {
+                                srv.serve_connection(stream, auth).await;
+                            });
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "unix bus accept failed");
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut bound_addr = None;
+        if let Some((addr, secret)) = tls_bind {
+            let tls_cfg = server_tls_config(secret, Arc::clone(&shared.trusted))
+                .map_err(|error| TransportError::Io(io::Error::other(error.to_string())))?;
+            let listener = TlsBusListener::bind(addr, tls_cfg).await?;
+            bound_addr = Some(listener.local_addr()?);
+            let server = Arc::clone(&shared);
+            tasks.spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        res = listener.accept() => res,
+                        () = server.cancel.cancelled() => break,
+                    };
+                    match accepted {
+                        Ok((stream, auth)) => {
+                            let srv = Arc::clone(&server);
+                            tokio::spawn(async move {
+                                srv.serve_connection(stream, auth).await;
+                            });
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "mtls bus accept failed");
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok((
+            BusServerHandle {
+                cancel: shared.cancel.clone(),
+                tasks,
+            },
+            bound_addr,
+        ))
+    }
+
+    async fn serve_connection<S>(&self, stream: S, auth: PeerAuth)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let conn_cancel = self.cancel.child_token();
+        let Ok(mut conn) = handshake_and_spawn(stream, true, conn_cancel.clone()).await else {
+            return;
+        };
+        let Some(hello_frame) = conn.control.recv().await else {
+            return;
+        };
+        let Ok(Message::Hello {
+            role: requested_role,
+            instance,
+            manifest,
+            ..
+        }) = Message::decode(&hello_frame)
+        else {
+            send_error(&conn.mux, 0, 400, "expected hello frame").await;
+            return;
+        };
+
+        let (role, granted) = match self.authorize(&auth, requested_role, manifest.as_ref()) {
+            Ok(pair) => pair,
+            Err(message) => {
+                send_error(&conn.mux, 0, 403, &message).await;
+                return;
+            }
+        };
+
+        let dynamic = match register_dynamic_if_requested(
+            &self.client,
+            instance,
+            manifest,
+            granted,
+            conn_cancel.clone(),
+        ) {
+            Ok(session) => session.map(Arc::new),
+            Err(message) => {
+                send_error(&conn.mux, 0, 409, &message).await;
+                return;
+            }
+        };
+
+        let ack = Message::HelloAck {
+            node_id: self.client.node_id(),
+            granted,
+            credits: INITIAL_CREDITS,
+        };
+        if conn.mux.send(0, &ack, false).await.is_err() {
+            return;
+        }
+
+        if let Some(session) = &dynamic
+            && granted.contains(Capabilities::COMMANDS)
+        {
+            spawn_command_forwarder(
+                Arc::clone(session),
+                Arc::clone(&conn.mux),
+                conn_cancel.clone(),
+            );
+        }
+
+        spawn_control_loop(conn.control, Arc::clone(&conn.mux), conn_cancel.clone());
+
+        let state = Arc::new(SessionState {
+            client: self.client.clone(),
+            relay: Arc::clone(&self.relay),
+            objects: self.objects.clone(),
+            role,
+            granted,
+            dynamic,
+        });
+
+        let mut handlers = JoinSet::new();
+        loop {
+            let next = tokio::select! {
+                stream = conn.incoming.recv() => stream,
+                () = conn_cancel.cancelled() => None,
+            };
+            let Some((stream_id, rx)) = next else {
+                break;
+            };
+            let mux = Arc::clone(&conn.mux);
+            let session = Arc::clone(&state);
+            let cancel = conn_cancel.clone();
+            handlers.spawn(async move {
+                handle_stream(stream_id, rx, mux, session, cancel).await;
+            });
+        }
+        conn_cancel.cancel();
+        while handlers.join_next().await.is_some() {}
+    }
+
+    fn authorize(
+        &self,
+        auth: &PeerAuth,
+        requested_role: PeerRole,
+        manifest: Option<&Manifest>,
+    ) -> Result<(PeerRole, Capabilities), String> {
+        match auth {
+            PeerAuth::LocalUnix { .. } => {
+                let caps = match requested_role {
+                    PeerRole::Admin => Capabilities::ALL,
+                    PeerRole::Module => manifest.map_or(Capabilities::NONE, |m| m.capabilities),
+                    role => role.default_capabilities(),
+                };
+                Ok((requested_role, caps))
+            }
+            PeerAuth::RemoteMtls { public_key } => {
+                let trusted = self.trusted.read();
+                let policy = trusted
+                    .get(public_key)
+                    .ok_or_else(|| "peer key is not authorized".to_owned())?;
+                Ok((policy.role, policy.capabilities))
+            }
+        }
+    }
+}
+
+impl BusServerHandle {
+    pub async fn stop(mut self) {
+        self.cancel.cancel();
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+impl Drop for BusServerHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Read for VerifiedChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.finished {
+            return Ok(0);
+        }
+        while self.offset >= self.current.len() {
+            if let Some(chunk) = self.rx.blocking_recv() {
+                self.seen = self.seen.saturating_add(chunk.len() as u64);
+                if self.seen > self.expected_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "uploaded file exceeds declared size",
+                    ));
+                }
+                self.hasher.update(&chunk);
+                self.current = chunk;
+                self.offset = 0;
+            } else {
+                self.finished = true;
+                if self.seen != self.expected_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "uploaded file ended before declared size",
+                    ));
+                }
+                let digest: [u8; 32] = self.hasher.clone().finalize().into();
+                if FileHash::from(digest) != self.expected_hash {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "uploaded file checksum does not match expected hash",
+                    ));
+                }
+                return Ok(0);
+            }
+        }
+        let available = &self.current[self.offset..];
+        let take = available.len().min(buf.len());
+        buf[..take].copy_from_slice(&available[..take]);
+        self.offset += take;
+        Ok(take)
+    }
+}
+
+fn register_dynamic_if_requested(
+    client: &KernelClient,
+    instance: Option<InstanceName>,
+    manifest: Option<Manifest>,
+    granted: Capabilities,
+    cancel: CancellationToken,
+) -> Result<Option<DynamicSession>, String> {
+    let (Some(instance), Some(mut manifest)) = (instance, manifest) else {
+        return Ok(None);
+    };
+    manifest.capabilities =
+        Capabilities::from_bits_truncate(manifest.capabilities.bits() & granted.bits());
+    client
+        .register_dynamic(instance, &manifest, cancel)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+fn spawn_command_forwarder(
+    session: Arc<DynamicSession>,
+    mux: Arc<Multiplexer>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let ctx = session.context().clone();
+        let target = ctx.instance().to_string();
+        loop {
+            let next = tokio::select! {
+                req = ctx.next_request() => req,
+                () = cancel.cancelled() => break,
+            };
+            let Ok(request) = next else {
+                break;
+            };
+            let wire = Message::CommandRequest {
+                target: target.clone(),
+                command: request.command().to_owned(),
+                payload: request.payload().clone(),
+            };
+            match mux.request(&wire).await {
+                Ok(Message::CommandReply { outcome }) => request.answer(outcome),
+                Ok(Message::Error { message, .. }) => request.answer(Err(message)),
+                Ok(_) => request.answer(Err("unexpected reply from external module".to_owned())),
+                Err(_) => {
+                    request.answer(Err("external module disconnected".to_owned()));
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_control_loop(
+    mut control_rx: mpsc::Receiver<crate::wire::Frame>,
+    mux: Arc<Multiplexer>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            let frame = tokio::select! {
+                f = control_rx.recv() => f,
+                () = cancel.cancelled() => None,
+            };
+            let Some(frame) = frame else {
+                break;
+            };
+            if frame.kind == FrameKind::Ping
+                && let Ok(Message::Ping(nonce)) = Message::decode(&frame)
+            {
+                let _ = mux.send(0, &Message::Pong(nonce), false).await;
+            }
+        }
+    });
+}
+
+async fn handle_stream(
+    stream_id: u32,
+    mut rx: StreamRx,
+    mux: Arc<Multiplexer>,
+    session: Arc<SessionState>,
+    cancel: CancellationToken,
+) {
+    let Ok(Some((first, _))) = rx.recv_message().await else {
+        return;
+    };
+    match first {
+        Message::StatusRequest => {
+            if session.role != PeerRole::Admin {
+                send_error(&mux, stream_id, 403, "admin role required").await;
+                return;
+            }
+            let reply = Message::StatusReply(session.client.status());
+            let _ = mux.send(stream_id, &reply, true).await;
+        }
+        Message::CommandRequest {
+            target,
+            command,
+            payload,
+        } => {
+            if session.role != PeerRole::Admin && !session.granted.contains(Capabilities::COMMANDS)
+            {
+                send_error(&mux, stream_id, 403, "commands capability required").await;
+                return;
+            }
+            let outcome = session
+                .client
+                .command(&target, &command, payload)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = mux
+                .send(stream_id, &Message::CommandReply { outcome }, true)
+                .await;
+        }
+        Message::QueryRequest(query) => {
+            handle_query(stream_id, query, &mux, &session).await;
+        }
+        Message::Emit {
+            lane,
+            wait_ack,
+            drafts,
+        } => {
+            handle_emit(stream_id, lane, wait_ack, drafts, &mux, &session).await;
+        }
+        Message::SubscribeRequest {
+            interest,
+            start,
+            order,
+        } => {
+            handle_subscribe(
+                stream_id, rx, interest, start, order, &mux, &session, cancel,
+            )
+            .await;
+        }
+        Message::FileCheck { hashes } => {
+            handle_file_check(stream_id, hashes, &mux, &session).await;
+        }
+        Message::FilePutStart {
+            expected_hash,
+            hint,
+            total_size,
+        } => {
+            handle_file_put(
+                stream_id,
+                rx,
+                expected_hash,
+                hint,
+                total_size,
+                &mux,
+                &session,
+            )
+            .await;
+        }
+        Message::FileGetRequest { hash } => {
+            handle_file_get(stream_id, hash, &mux, &session).await;
+        }
+        Message::RelayBatch { via, lane, events } => {
+            handle_relay(stream_id, &via, lane, events, &mux, &session).await;
+        }
+        Message::ObjectPutStart {
+            key,
+            total_size,
+            sha256,
+        } => {
+            handle_object_put(stream_id, rx, key, total_size, sha256, &mux, &session).await;
+        }
+        Message::ObjectGetRange { key, offset, len } => {
+            handle_object_get(stream_id, &key, offset, len, &mux, &session).await;
+        }
+        Message::ObjectHead { key } => {
+            handle_object_head(stream_id, &key, &mux, &session).await;
+        }
+        Message::ObjectDelete { key } => {
+            handle_object_delete(stream_id, &key, &mux, &session).await;
+        }
+        _ => {
+            send_error(&mux, stream_id, 400, "unexpected request frame").await;
+        }
+    }
+}
+
+async fn handle_relay(
+    stream_id: u32,
+    via: &[kernel::NodeId],
+    lane: IngressLane,
+    events: Vec<kernel::Event>,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    if !session.granted.contains(Capabilities::RELAY_EMIT) {
+        send_error(mux, stream_id, 403, "relay_emit capability required").await;
+        return;
+    }
+    match session
+        .relay
+        .accept_batch(&session.client, via, lane, events)
+        .await
+    {
+        Ok(outcome) => {
+            let reply = Message::RelayAck {
+                accepted: outcome.accepted,
+                deduplicated: outcome.deduplicated,
+                high_water: outcome.high_water,
+            };
+            let _ = mux.send(stream_id, &reply, true).await;
+        }
+        Err(error) => {
+            send_error(mux, stream_id, 422, &error.to_string()).await;
+        }
+    }
+}
+
+async fn handle_query(stream_id: u32, query: Query, mux: &Multiplexer, session: &SessionState) {
+    if !session.granted.contains(Capabilities::READ_JOURNAL) {
+        send_error(mux, stream_id, 403, "read_journal capability required").await;
+        return;
+    }
+    let reader = Arc::clone(session.client.journal());
+    let result = tokio::task::spawn_blocking(move || reader.query(&query)).await;
+    match result {
+        Ok(Ok(events)) => {
+            let _ = mux
+                .send(stream_id, &Message::QueryReply(events), true)
+                .await;
+        }
+        Ok(Err(error)) => {
+            send_error(mux, stream_id, 500, &error.to_string()).await;
+        }
+        Err(_) => {
+            send_error(mux, stream_id, 500, "query task interrupted").await;
+        }
+    }
+}
+
+async fn handle_emit(
+    stream_id: u32,
+    lane: IngressLane,
+    wait_ack: bool,
+    drafts: Vec<kernel::Draft>,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    let Some(dynamic) = &session.dynamic else {
+        send_error(mux, stream_id, 403, "dynamic module session required").await;
+        return;
+    };
+    if !session.granted.contains(Capabilities::EMIT) {
+        send_error(mux, stream_id, 403, "emit capability required").await;
+        return;
+    }
+    let ctx = dynamic.context();
+    let result = if wait_ack {
+        ctx.emit_batch(drafts, lane).await
+    } else {
+        let mut error = None;
+        for draft in drafts {
+            if let Err(err) = ctx.emit_lane(draft, lane).await {
+                error = Some(err);
+                break;
+            }
+        }
+        match error {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
+    };
+    match result {
+        Ok(first_sequence) => {
+            let _ = mux
+                .send(stream_id, &Message::EmitAck { first_sequence }, true)
+                .await;
+        }
+        Err(error) => {
+            send_error(mux, stream_id, 400, &error.to_string()).await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_subscribe(
+    stream_id: u32,
+    mut rx: StreamRx,
+    interest: Interest,
+    start: StartPosition,
+    order: ReplayOrder,
+    mux: &Multiplexer,
+    session: &SessionState,
+    cancel: CancellationToken,
+) {
+    if !session.granted.contains(Capabilities::READ_JOURNAL) {
+        send_error(mux, stream_id, 403, "read_journal capability required").await;
+        return;
+    }
+    let mut head_rx = session.client.newest();
+    let mut position = match start {
+        StartPosition::Earliest => None,
+        StartPosition::Latest => *head_rx.borrow(),
+        StartPosition::After(seq) => Some(seq),
+    };
+    let mut caught_up = false;
+    let limit = std::num::NonZeroUsize::MIN.saturating_add(511);
+
+    while !cancel.is_cancelled() {
+        let head = *head_rx.borrow_and_update();
+        let reader = Arc::clone(session.client.journal());
+        let read_pos = position;
+        let Ok(Ok(page)) =
+            tokio::task::spawn_blocking(move || reader.read_after(read_pos, limit, order)).await
+        else {
+            break;
+        };
+        let Some(last) = page.last().map(|entry| entry.sequence) else {
+            caught_up = true;
+            let changed = tokio::select! {
+                res = head_rx.changed() => res.is_ok(),
+                () = cancel.cancelled() => false,
+            };
+            if !changed {
+                break;
+            }
+            continue;
+        };
+        let mode = if caught_up {
+            DeliveryMode::Live
+        } else {
+            DeliveryMode::Replay
+        };
+        let wanted: Vec<_> = page
+            .into_iter()
+            .filter(|entry| interest_matches(&interest, entry))
+            .collect();
+        if wanted.is_empty() {
+            position = Some(last);
+            continue;
+        }
+        let batch = Message::SubscribeBatch {
+            events: wanted,
+            mode,
+            head: head.unwrap_or(last).max(last),
+        };
+        if mux.send(stream_id, &batch, false).await.is_err() {
+            break;
+        }
+        let ack = tokio::select! {
+            msg = rx.recv_message() => msg,
+            () = cancel.cancelled() => break,
+        };
+        match ack {
+            Ok(Some((Message::SubscribeAck { outcome }, end))) => {
+                match outcome {
+                    HandleOutcome::Ack => position = Some(last),
+                    HandleOutcome::DeadLetter { sequence, .. } => position = Some(sequence),
+                    HandleOutcome::Retry(_) => {}
+                }
+                if end {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+fn interest_matches(interest: &Interest, stored: &kernel::StoredEvent) -> bool {
+    let event = &stored.event;
+    if let Some(source) = &interest.source
+        && &event.source != source
+    {
+        return false;
+    }
+    if let Some(stream) = &interest.stream
+        && &event.stream != stream
+    {
+        return false;
+    }
+    match &interest.kinds {
+        kernel::KindFilter::All => true,
+        kernel::KindFilter::Only(kinds) => kinds
+            .iter()
+            .any(|wanted| wanted.matches(&event.kind, event.version)),
+        _ => false,
+    }
+}
+
+async fn handle_file_check(
+    stream_id: u32,
+    hashes: Vec<FileHash>,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    if !session.granted.contains(Capabilities::WRITE_FILES)
+        && !session.granted.contains(Capabilities::READ_FILES)
+    {
+        send_error(mux, stream_id, 403, "file capability required").await;
+        return;
+    }
+    let files = Arc::clone(session.client.files());
+    let result = tokio::task::spawn_blocking(move || -> Result<Vec<FileHash>, StorageError> {
+        let mut missing = Vec::new();
+        for hash in hashes {
+            if files.exists(&hash)?.is_none() {
+                missing.push(hash);
+            }
+        }
+        Ok(missing)
+    })
+    .await;
+    match result {
+        Ok(Ok(missing)) => {
+            let _ = mux
+                .send(stream_id, &Message::FileMissing { hashes: missing }, true)
+                .await;
+        }
+        Ok(Err(error)) => {
+            send_error(mux, stream_id, 500, &error.to_string()).await;
+        }
+        Err(_) => {
+            send_error(mux, stream_id, 500, "file check interrupted").await;
+        }
+    }
+}
+
+async fn handle_file_put(
+    stream_id: u32,
+    mut rx: StreamRx,
+    expected_hash: FileHash,
+    hint: MediaHint,
+    total_size: u64,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    if !session.granted.contains(Capabilities::WRITE_FILES) {
+        send_error(mux, stream_id, 403, "write_files capability required").await;
+        return;
+    }
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<u8>>(FILE_PIPE_CHUNKS);
+    let files = Arc::clone(session.client.files());
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<SavedFile, StorageError> {
+        let mut reader = VerifiedChannelReader {
+            rx: chunk_rx,
+            current: Vec::new(),
+            offset: 0,
+            hasher: Sha256::new(),
+            seen: 0,
+            expected_size: total_size,
+            expected_hash,
+            finished: false,
+        };
+        files.put_stream(&mut reader, hint)
+    });
+
+    let mut transfer_ok = false;
+    while let Ok(Some((msg, _))) = rx.recv_message().await {
+        match msg {
+            Message::FilePutChunk { data } => {
+                if chunk_tx.send(data).await.is_err() {
+                    break;
+                }
+            }
+            Message::FilePutFinish => {
+                transfer_ok = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    drop(chunk_tx);
+
+    if !transfer_ok {
+        send_error(mux, stream_id, 400, "incomplete file upload").await;
+        return;
+    }
+    match writer_task.await {
+        Ok(Ok(saved)) => {
+            let reply = Message::FilePutAck {
+                hash: saved.hash,
+                packed_size: saved.packed_size,
+                is_new: saved.is_new,
+            };
+            let _ = mux.send(stream_id, &reply, true).await;
+        }
+        Ok(Err(error)) => {
+            send_error(mux, stream_id, 422, &error.to_string()).await;
+        }
+        Err(_) => {
+            send_error(mux, stream_id, 500, "file upload task interrupted").await;
+        }
+    }
+}
+
+async fn handle_file_get(
+    stream_id: u32,
+    hash: FileHash,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    if !session.granted.contains(Capabilities::READ_FILES) {
+        send_error(mux, stream_id, 403, "read_files capability required").await;
+        return;
+    }
+    let files = Arc::clone(session.client.files());
+    let opened = tokio::task::spawn_blocking(move || files.open(&hash)).await;
+    let mut reader = match opened {
+        Ok(Ok(Some(reader))) => reader,
+        Ok(Ok(None)) => {
+            send_error(mux, stream_id, 404, "file not found").await;
+            return;
+        }
+        Ok(Err(error)) => {
+            send_error(mux, stream_id, 500, &error.to_string()).await;
+            return;
+        }
+        Err(_) => {
+            send_error(mux, stream_id, 500, "file open interrupted").await;
+            return;
+        }
+    };
+
+    let meta = reader.meta();
+    if mux
+        .send(stream_id, &Message::FileGetStart { meta }, false)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        let read_step = tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+            let res = reader.read(&mut buf);
+            (reader, buf, res)
+        })
+        .await;
+        let Ok((returned, mut buf, res)) = read_step else {
+            return;
+        };
+        reader = returned;
+        match res {
+            Ok(0) => {
+                let _ = mux.send(stream_id, &Message::FileGetFinish, true).await;
+                return;
+            }
+            Ok(count) => {
+                buf.truncate(count);
+                if mux
+                    .send(stream_id, &Message::FileGetChunk { data: buf }, false)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(error) => {
+                send_error(mux, stream_id, 500, &error.to_string()).await;
+                return;
+            }
+        }
+    }
+}
+
+async fn handle_object_put(
+    stream_id: u32,
+    mut rx: StreamRx,
+    key: String,
+    total_size: u64,
+    sha256: [u8; 32],
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    let Some(handler) = require_object_handler(stream_id, mux, session).await else {
+        return;
+    };
+    let (tx, chunk_rx) = mpsc::channel(FILE_PIPE_CHUNKS);
+    let task = tokio::spawn(async move { handler.put(key, total_size, sha256, chunk_rx).await });
+    let mut finished = false;
+    while let Ok(Some((msg, _))) = rx.recv_message().await {
+        match msg {
+            Message::ObjectPutChunk { data } => {
+                if tx.send(data).await.is_err() {
+                    break;
+                }
+            }
+            Message::ObjectPutFinish => {
+                finished = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    drop(tx);
+    if !finished {
+        send_error(mux, stream_id, 400, "incomplete object upload").await;
+        return;
+    }
+    match task.await {
+        Ok(Ok(())) => {
+            let _ = mux.send(stream_id, &Message::ObjectPutAck, true).await;
+        }
+        Ok(Err(error)) => {
+            send_error(mux, stream_id, 422, &error.to_string()).await;
+        }
+        Err(_) => {
+            send_error(mux, stream_id, 500, "object upload interrupted").await;
+        }
+    }
+}
+
+async fn handle_object_get(
+    stream_id: u32,
+    key: &str,
+    offset: u64,
+    len: u32,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    let Some(handler) = require_object_handler(stream_id, mux, session).await else {
+        return;
+    };
+    match handler.get_range(key, offset, len).await {
+        Ok(bytes) => {
+            let _ = mux
+                .send(stream_id, &Message::ObjectData { bytes }, true)
+                .await;
+        }
+        Err(ObjectError::NotFound(missing)) => {
+            send_error(mux, stream_id, 404, &missing).await;
+        }
+        Err(error) => {
+            send_error(mux, stream_id, 500, &error.to_string()).await;
+        }
+    }
+}
+
+async fn handle_object_head(stream_id: u32, key: &str, mux: &Multiplexer, session: &SessionState) {
+    let Some(handler) = require_object_handler(stream_id, mux, session).await else {
+        return;
+    };
+    match handler.head(key).await {
+        Ok(Some(size)) => {
+            let _ = mux
+                .send(stream_id, &Message::ObjectMeta { exists: true, size }, true)
+                .await;
+        }
+        Ok(None) => {
+            let _ = mux
+                .send(
+                    stream_id,
+                    &Message::ObjectMeta {
+                        exists: false,
+                        size: 0,
+                    },
+                    true,
+                )
+                .await;
+        }
+        Err(error) => {
+            send_error(mux, stream_id, 500, &error.to_string()).await;
+        }
+    }
+}
+
+async fn handle_object_delete(
+    stream_id: u32,
+    key: &str,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    let Some(handler) = require_object_handler(stream_id, mux, session).await else {
+        return;
+    };
+    match handler.delete(key).await {
+        Ok(existed) => {
+            let _ = mux
+                .send(stream_id, &Message::ObjectDeleted { existed }, true)
+                .await;
+        }
+        Err(error) => {
+            send_error(mux, stream_id, 500, &error.to_string()).await;
+        }
+    }
+}
+
+async fn require_object_handler(
+    stream_id: u32,
+    mux: &Multiplexer,
+    session: &SessionState,
+) -> Option<Arc<dyn ObjectHandler>> {
+    if !matches!(session.role, PeerRole::Admin | PeerRole::StoragePeer) {
+        send_error(mux, stream_id, 403, "storage peer role required").await;
+        return None;
+    }
+    let Some(handler) = &session.objects else {
+        send_error(mux, stream_id, 501, "object storage handler not enabled").await;
+        return None;
+    };
+    Some(Arc::clone(handler))
+}
+
+async fn send_error(mux: &Multiplexer, stream_id: u32, code: u16, message: &str) {
+    let _ = mux
+        .send(
+            stream_id,
+            &Message::Error {
+                code,
+                message: message.to_owned(),
+            },
+            true,
+        )
+        .await;
+}

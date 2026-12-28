@@ -8,10 +8,12 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+bus = { path = "../bus" }
 clap = { version = "4", features = ["derive"] }
 codec = { path = "../codec" }
 kernel = { path = "../kernel" }
 media = { path = "../media" }
+parking_lot = "0.12"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
