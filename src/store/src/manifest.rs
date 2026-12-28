@@ -1,0 +1,747 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use kernel::{NodeId, Sequence, Timestamp};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+const SCHEMA_VERSION: i64 = 2;
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS segments (
+        seg_id INTEGER PRIMARY KEY,
+        level INTEGER NOT NULL,
+        bucket INTEGER,
+        path TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 BLOB NOT NULL,
+        event_count INTEGER NOT NULL,
+        min_seq INTEGER NOT NULL,
+        max_seq INTEGER NOT NULL,
+        earliest_at INTEGER NOT NULL,
+        latest_at INTEGER NOT NULL,
+        earliest_ingested_at INTEGER NOT NULL,
+        latest_ingested_at INTEGER NOT NULL,
+        replicas INTEGER NOT NULL DEFAULT 1,
+        filter_blob BLOB NOT NULL DEFAULT X'',
+        live INTEGER NOT NULL DEFAULT 1
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_segments_live_level_bucket
+        ON segments(live, level, bucket, seg_id);
+    CREATE INDEX IF NOT EXISTS idx_segments_live_seq
+        ON segments(live, min_seq, max_seq);
+    CREATE INDEX IF NOT EXISTS idx_segments_live_time
+        ON segments(live, earliest_at, latest_at);
+
+    CREATE TABLE IF NOT EXISTS wal_sealed (
+        wal_id INTEGER PRIMARY KEY,
+        seg_id INTEGER NOT NULL
+    );
+";
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ManifestError {
+    #[error("manifest io failed")]
+    Io(#[from] std::io::Error),
+    #[error("manifest database failed")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("manifest write fenced: active epoch {actual} is newer than writer epoch {writer}")]
+    FencedEpoch { writer: u64, actual: u64 },
+    #[error("lease conflict on partition {partition_id}")]
+    LeaseConflict { partition_id: u16 },
+    #[error("corrupt manifest field: {0}")]
+    Corrupt(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SegmentId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SegmentLevel {
+    L0 = 0,
+    L1 = 1,
+    L2 = 2,
+    L3 = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionSpec {
+    pub partition_id: u16,
+    pub bucket_start: u8,
+    pub bucket_end: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentMeta {
+    pub seg_id: SegmentId,
+    pub level: SegmentLevel,
+    pub bucket: Option<u8>,
+    pub rel_path: String,
+    pub epoch: u64,
+    pub size_bytes: u64,
+    pub sha256: [u8; 32],
+    pub event_count: u64,
+    pub min_seq: Sequence,
+    pub max_seq: Sequence,
+    pub earliest_at: Timestamp,
+    pub latest_at: Timestamp,
+    pub earliest_ingested_at: Timestamp,
+    pub latest_ingested_at: Timestamp,
+    pub replicas: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestSnapshot {
+    pub partition: PartitionSpec,
+    pub epoch: u64,
+    pub generation: u64,
+    pub segments: Vec<SegmentMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionLease {
+    pub partition_id: u16,
+    pub holder: NodeId,
+    pub epoch: u64,
+    pub etag: String,
+}
+
+pub trait LeaseStore: Send + Sync + 'static {
+    fn get(&self, partition_id: u16) -> Result<Option<PartitionLease>, ManifestError>;
+
+    fn acquire_or_promote(
+        &self,
+        partition_id: u16,
+        holder: NodeId,
+        expected_etag: Option<&str>,
+    ) -> Result<PartitionLease, ManifestError>;
+}
+
+#[derive(Default)]
+pub struct MemoryLeaseStore {
+    leases: Mutex<HashMap<u16, PartitionLease>>,
+}
+
+pub struct LeaseTable {
+    slots: Mutex<HashMap<SegmentId, Arc<LeaseSlot>>>,
+}
+
+#[derive(Default)]
+struct LeaseSlot {
+    count: AtomicUsize,
+    retired: AtomicBool,
+    path: Mutex<Option<PathBuf>>,
+}
+
+pub struct SegmentLease {
+    seg_id: SegmentId,
+    slot: Arc<LeaseSlot>,
+    table: Arc<LeaseTable>,
+}
+
+pub struct ManifestDb {
+    conn: Mutex<Connection>,
+    partition: PartitionSpec,
+    next_segment_id: AtomicU64,
+}
+
+impl Default for PartitionSpec {
+    fn default() -> Self {
+        Self {
+            partition_id: 0,
+            bucket_start: 0,
+            bucket_end: u8::MAX,
+        }
+    }
+}
+
+impl PartitionSpec {
+    pub const fn contains_bucket(self, bucket: u8) -> bool {
+        bucket >= self.bucket_start && bucket <= self.bucket_end
+    }
+}
+
+impl SegmentLevel {
+    pub(crate) const fn from_i64(val: i64) -> Option<Self> {
+        match val {
+            0 => Some(Self::L0),
+            1 => Some(Self::L1),
+            2 => Some(Self::L2),
+            3 => Some(Self::L3),
+            _ => None,
+        }
+    }
+}
+
+impl LeaseStore for MemoryLeaseStore {
+    fn get(&self, partition_id: u16) -> Result<Option<PartitionLease>, ManifestError> {
+        Ok(self.leases.lock().get(&partition_id).cloned())
+    }
+
+    fn acquire_or_promote(
+        &self,
+        partition_id: u16,
+        holder: NodeId,
+        expected_etag: Option<&str>,
+    ) -> Result<PartitionLease, ManifestError> {
+        let mut leases = self.leases.lock();
+        match (leases.get(&partition_id), expected_etag) {
+            (None, None) => {
+                let lease = PartitionLease {
+                    partition_id,
+                    holder,
+                    epoch: 1,
+                    etag: "epoch-1".to_owned(),
+                };
+                leases.insert(partition_id, lease.clone());
+                Ok(lease)
+            }
+            (Some(current), Some(expected)) if current.etag == expected => {
+                let next_epoch = current.epoch.saturating_add(1);
+                let lease = PartitionLease {
+                    partition_id,
+                    holder,
+                    epoch: next_epoch,
+                    etag: format!("epoch-{next_epoch}"),
+                };
+                leases.insert(partition_id, lease.clone());
+                Ok(lease)
+            }
+            _ => Err(ManifestError::LeaseConflict { partition_id }),
+        }
+    }
+}
+
+impl LeaseTable {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slots: Mutex::default(),
+        })
+    }
+
+    pub fn acquire(self: &Arc<Self>, seg_id: SegmentId) -> SegmentLease {
+        let slot = {
+            let mut slots = self.slots.lock();
+            let slot = Arc::clone(slots.entry(seg_id).or_default());
+            slot.count.fetch_add(1, Ordering::AcqRel);
+            slot
+        };
+        SegmentLease {
+            seg_id,
+            slot,
+            table: Arc::clone(self),
+        }
+    }
+
+    pub fn retire(&self, seg_id: SegmentId, abs_path: PathBuf) -> bool {
+        let slot = {
+            let slots = self.slots.lock();
+            slots.get(&seg_id).cloned()
+        };
+        let Some(slot) = slot else {
+            let _ = fs::remove_file(abs_path);
+            return true;
+        };
+        *slot.path.lock() = Some(abs_path);
+        slot.retired.store(true, Ordering::Release);
+        if slot.count.load(Ordering::Acquire) == 0 {
+            return self.try_unlink(seg_id, &slot);
+        }
+        false
+    }
+
+    fn try_unlink(&self, seg_id: SegmentId, slot: &LeaseSlot) -> bool {
+        let path = {
+            let mut guard = slot.path.lock();
+            if slot.count.load(Ordering::Acquire) > 0 {
+                return false;
+            }
+            guard.take()
+        };
+        if let Some(path) = path {
+            let _ = fs::remove_file(path);
+            let mut slots = self.slots.lock();
+            if slots
+                .get(&seg_id)
+                .is_some_and(|cur| cur.count.load(Ordering::Acquire) == 0)
+            {
+                slots.remove(&seg_id);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for SegmentLease {
+    fn drop(&mut self) {
+        let prev = self.slot.count.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && self.slot.retired.load(Ordering::Acquire) {
+            self.table.try_unlink(self.seg_id, &self.slot);
+        }
+    }
+}
+
+impl SegmentLease {
+    pub const fn seg_id(&self) -> SegmentId {
+        self.seg_id
+    }
+}
+
+impl ManifestDb {
+    pub fn open(
+        path: &Path,
+        partition: PartitionSpec,
+        initial_epoch: u64,
+    ) -> Result<Self, ManifestError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA synchronous = FULL;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(SCHEMA)?;
+            init_meta(&tx, partition, initial_epoch.max(1))?;
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            tx.commit()?;
+        }
+        let stored_next = get_meta_u64(&conn, "next_segment_id")?;
+        let max_seg: u64 = conn
+            .query_row("SELECT COALESCE(MAX(seg_id), 0) FROM segments", [], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .cast_unsigned();
+        let next_id = stored_next.max(max_seg.saturating_add(1)).max(1);
+        Ok(Self {
+            conn: Mutex::new(conn),
+            partition,
+            next_segment_id: AtomicU64::new(next_id),
+        })
+    }
+
+    pub const fn partition(&self) -> PartitionSpec {
+        self.partition
+    }
+
+    pub fn epoch(&self) -> Result<u64, ManifestError> {
+        let conn = self.conn.lock();
+        get_meta_u64(&conn, "epoch")
+    }
+
+    pub fn generation(&self) -> Result<u64, ManifestError> {
+        let conn = self.conn.lock();
+        get_meta_u64(&conn, "manifest_gen")
+    }
+
+    pub fn set_epoch(&self, next_epoch: u64) -> Result<(), ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_meta_u64(&tx, "epoch")?;
+        if next_epoch < current {
+            return Err(ManifestError::FencedEpoch {
+                writer: next_epoch,
+                actual: current,
+            });
+        }
+        set_meta_u64(&tx, "epoch", next_epoch)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn alloc_segment_id(&self) -> SegmentId {
+        SegmentId(self.next_segment_id.fetch_add(1, Ordering::AcqRel))
+    }
+
+    pub fn sealed_wals(&self) -> Result<HashSet<u64>, ManifestError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("SELECT wal_id FROM wal_sealed")?;
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row?.cast_unsigned());
+        }
+        Ok(set)
+    }
+
+    pub fn prune_sealed_wals(&self, keep_min_wal_id: u64) -> Result<(), ManifestError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM wal_sealed WHERE wal_id < ?1",
+            params![keep_min_wal_id.cast_signed()],
+        )?;
+        Ok(())
+    }
+
+    pub fn commit_sealed_wal(
+        &self,
+        writer_epoch: u64,
+        wal_id: u64,
+        segment: &SegmentMeta,
+        filter_blob: &[u8],
+    ) -> Result<u64, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_epoch(&tx, writer_epoch)?;
+        insert_segment(&tx, segment, filter_blob)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO wal_sealed (wal_id, seg_id) VALUES (?1, ?2)",
+            params![wal_id.cast_signed(), segment.seg_id.0.cast_signed()],
+        )?;
+        let next_id = self
+            .next_segment_id
+            .load(Ordering::Acquire)
+            .max(segment.seg_id.0.saturating_add(1));
+        set_meta_u64(&tx, "next_segment_id", next_id)?;
+        let generation = bump_generation(&tx)?;
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    pub fn commit_compaction(
+        &self,
+        writer_epoch: u64,
+        retire: &[SegmentId],
+        add: &[(&SegmentMeta, &[u8])],
+    ) -> Result<u64, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_epoch(&tx, writer_epoch)?;
+        let mut max_added = 0u64;
+        for &(seg, filter_blob) in add {
+            insert_segment(&tx, seg, filter_blob)?;
+            max_added = max_added.max(seg.seg_id.0);
+        }
+        for &old in retire {
+            tx.execute(
+                "UPDATE segments SET live = 0 WHERE seg_id = ?1",
+                params![old.0.cast_signed()],
+            )?;
+        }
+        let next_id = self
+            .next_segment_id
+            .load(Ordering::Acquire)
+            .max(max_added.saturating_add(1));
+        set_meta_u64(&tx, "next_segment_id", next_id)?;
+        let generation = bump_generation(&tx)?;
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    pub fn purge_retired(&self, seg_ids: &[SegmentId]) -> Result<(), ManifestError> {
+        if seg_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt =
+                tx.prepare_cached("DELETE FROM segments WHERE live = 0 AND seg_id = ?1")?;
+            for &seg_id in seg_ids {
+                stmt.execute(params![seg_id.0.cast_signed()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn live_segments(&self) -> Result<Vec<SegmentMeta>, ManifestError> {
+        Ok(self
+            .live_segments_with_filters()?
+            .into_iter()
+            .map(|(meta, _)| meta)
+            .collect())
+    }
+
+    pub fn live_segments_with_filters(&self) -> Result<Vec<(SegmentMeta, Vec<u8>)>, ManifestError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
+                    min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
+                    latest_ingested_at, replicas, filter_blob
+             FROM segments
+             WHERE live = 1
+             ORDER BY level DESC, bucket ASC, seg_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_segment_with_filter)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn retired_paths(&self) -> Result<Vec<(SegmentId, String)>, ManifestError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("SELECT seg_id, path FROM segments WHERE live = 0")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                SegmentId(row.get::<_, i64>(0)?.cast_unsigned()),
+                row.get::<_, String>(1)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn max_sequence(&self) -> Result<Option<Sequence>, ManifestError> {
+        let conn = self.conn.lock();
+        let max_val: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(max_seq) FROM segments WHERE live = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(max_val.and_then(|v| NonZeroU64::new(v.cast_unsigned()).map(Sequence::new)))
+    }
+
+    pub fn snapshot(&self) -> Result<ManifestSnapshot, ManifestError> {
+        let conn = self.conn.lock();
+        let epoch = get_meta_u64(&conn, "epoch")?;
+        let generation = get_meta_u64(&conn, "manifest_gen")?;
+        drop(conn);
+        let segments = self.live_segments()?;
+        Ok(ManifestSnapshot {
+            partition: self.partition,
+            epoch,
+            generation,
+            segments,
+        })
+    }
+}
+
+fn init_meta(
+    conn: &Connection,
+    partition: PartitionSpec,
+    initial_epoch: u64,
+) -> Result<(), ManifestError> {
+    let defaults = [
+        ("partition_id", partition.partition_id.to_string()),
+        ("bucket_start", partition.bucket_start.to_string()),
+        ("bucket_end", partition.bucket_end.to_string()),
+        ("epoch", initial_epoch.to_string()),
+        ("manifest_gen", "0".to_owned()),
+        ("next_segment_id", "1".to_owned()),
+    ];
+    for (key, value) in defaults {
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+    }
+    Ok(())
+}
+
+fn check_epoch(conn: &Connection, writer_epoch: u64) -> Result<(), ManifestError> {
+    let actual = get_meta_u64(conn, "epoch")?;
+    if writer_epoch < actual {
+        return Err(ManifestError::FencedEpoch {
+            writer: writer_epoch,
+            actual,
+        });
+    }
+    if writer_epoch > actual {
+        set_meta_u64(conn, "epoch", writer_epoch)?;
+    }
+    Ok(())
+}
+
+fn bump_generation(conn: &Connection) -> Result<u64, ManifestError> {
+    let next = get_meta_u64(conn, "manifest_gen")?.saturating_add(1);
+    set_meta_u64(conn, "manifest_gen", next)?;
+    Ok(next)
+}
+
+fn get_meta_u64(conn: &Connection, key: &str) -> Result<u64, ManifestError> {
+    let text: String = conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )?;
+    text.parse::<u64>()
+        .map_err(|_| ManifestError::Corrupt("invalid u64 meta entry"))
+}
+
+fn set_meta_u64(conn: &Connection, key: &str, value: u64) -> Result<(), ManifestError> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value.to_string()],
+    )?;
+    Ok(())
+}
+
+fn insert_segment(
+    conn: &Connection,
+    seg: &SegmentMeta,
+    filter_blob: &[u8],
+) -> Result<(), ManifestError> {
+    conn.execute(
+        "INSERT INTO segments (
+            seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
+            min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
+            latest_ingested_at, replicas, filter_blob, live
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1)",
+        params![
+            seg.seg_id.0.cast_signed(),
+            i64::from(seg.level as u8),
+            seg.bucket.map(i64::from),
+            seg.rel_path,
+            seg.epoch.cast_signed(),
+            seg.size_bytes.cast_signed(),
+            seg.sha256.as_slice(),
+            seg.event_count.cast_signed(),
+            seg.min_seq.get().cast_signed(),
+            seg.max_seq.get().cast_signed(),
+            seg.earliest_at.as_millis(),
+            seg.latest_at.as_millis(),
+            seg.earliest_ingested_at.as_millis(),
+            seg.latest_ingested_at.as_millis(),
+            seg.replicas.cast_signed(),
+            filter_blob,
+        ],
+    )?;
+    Ok(())
+}
+
+fn row_to_segment_with_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SegmentMeta, Vec<u8>)> {
+    let seg_id = SegmentId(row.get::<_, i64>(0)?.cast_unsigned());
+    let level_num = row.get::<_, i64>(1)?;
+    let level = SegmentLevel::from_i64(level_num).ok_or(rusqlite::Error::InvalidQuery)?;
+    let bucket: Option<u8> = row
+        .get::<_, Option<i64>>(2)?
+        .and_then(|v| u8::try_from(v).ok());
+    let rel_path: String = row.get(3)?;
+    let epoch = row.get::<_, i64>(4)?.cast_unsigned();
+    let size_bytes = row.get::<_, i64>(5)?.cast_unsigned();
+    let sha_vec: Vec<u8> = row.get(6)?;
+    let sha256: [u8; 32] = sha_vec
+        .try_into()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let event_count = row.get::<_, i64>(7)?.cast_unsigned();
+    let min_seq = NonZeroU64::new(row.get::<_, i64>(8)?.cast_unsigned())
+        .map(Sequence::new)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let max_seq = NonZeroU64::new(row.get::<_, i64>(9)?.cast_unsigned())
+        .map(Sequence::new)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let earliest_at = Timestamp::from_millis(row.get(10)?);
+    let latest_at = Timestamp::from_millis(row.get(11)?);
+    let earliest_ingested_at = Timestamp::from_millis(row.get(12)?);
+    let latest_ingested_at = Timestamp::from_millis(row.get(13)?);
+    let replicas = row.get::<_, i64>(14)?.cast_unsigned();
+    let filter_blob: Vec<u8> = row.get(15)?;
+    Ok((
+        SegmentMeta {
+            seg_id,
+            level,
+            bucket,
+            rel_path,
+            epoch,
+            size_bytes,
+            sha256,
+            event_count,
+            min_seq,
+            max_seq,
+            earliest_at,
+            latest_at,
+            earliest_ingested_at,
+            latest_ingested_at,
+            replicas,
+        },
+        filter_blob,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_lease_defers_unlink_until_readers_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("00000001.eblk");
+        fs::write(&file, b"data").unwrap();
+        let leases = LeaseTable::new();
+        let first = leases.acquire(SegmentId(1));
+        let second = leases.acquire(SegmentId(1));
+        leases.retire(SegmentId(1), file.clone());
+        assert!(file.exists());
+        drop(first);
+        assert!(file.exists());
+        drop(second);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn lease_store_and_manifest_fence_stale_epochs() {
+        let store = MemoryLeaseStore::default();
+        let primary = NodeId::from_public_key(b"primary");
+        let standby = NodeId::from_public_key(b"standby");
+        let l1 = store.acquire_or_promote(0, primary, None).unwrap();
+        assert_eq!(l1.epoch, 1);
+        assert!(store.acquire_or_promote(0, standby, None).is_err());
+        let l2 = store
+            .acquire_or_promote(0, standby, Some(&l1.etag))
+            .unwrap();
+        assert_eq!(l2.epoch, 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            ManifestDb::open(&dir.path().join("manifest.db"), PartitionSpec::default(), 1).unwrap();
+        db.set_epoch(l2.epoch).unwrap();
+        let meta = SegmentMeta {
+            seg_id: SegmentId(1),
+            level: SegmentLevel::L0,
+            bucket: None,
+            rel_path: "blocks/L0/00000001.eblk".to_owned(),
+            epoch: l1.epoch,
+            size_bytes: 100,
+            sha256: [0; 32],
+            event_count: 1,
+            min_seq: Sequence::FIRST,
+            max_seq: Sequence::FIRST,
+            earliest_at: Timestamp::from_millis(1),
+            latest_at: Timestamp::from_millis(1),
+            earliest_ingested_at: Timestamp::from_millis(2),
+            latest_ingested_at: Timestamp::from_millis(2),
+            replicas: 1,
+        };
+        assert!(matches!(
+            db.commit_sealed_wal(l1.epoch, 1, &meta, &[]),
+            Err(ManifestError::FencedEpoch {
+                writer: 1,
+                actual: 2
+            })
+        ));
+    }
+}

@@ -722,3 +722,108 @@ async fn storage_peer_serves_object_ranges_over_mtls() {
     bus_handle.stop().await;
     storage_node.handle.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn pipelined_relay_stream_delivers_in_order_and_deduplicates_retries() {
+    let hub_secret = NodeSecret::generate().unwrap();
+    let edge_secret = NodeSecret::generate().unwrap();
+    let hub_pub = hub_secret.public_key().unwrap();
+    let edge_pub = edge_secret.public_key().unwrap();
+
+    let hub = start_node(hub_pub.node_id(), Registry::default(), "");
+    let trusted = trust_one(
+        edge_pub,
+        PeerRole::RelayEdge,
+        PeerRole::RelayEdge.default_capabilities(),
+    );
+    let (bus_handle, addr) =
+        BusServer::new(hub.handle.client(), trusted, RelayReceiverConfig::default())
+            .start(None, Some((localhost_any(), &hub_secret)))
+            .await
+            .unwrap();
+    let addr = addr.unwrap();
+
+    let client = BusClient::connect_mtls(
+        addr,
+        &edge_secret,
+        hub_pub,
+        HelloOptions {
+            node_id: edge_pub.node_id(),
+            role: PeerRole::RelayEdge,
+            instance: None,
+            manifest: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut stream = client.open_relay_stream();
+    let mut seq_num = 1u64;
+    let mut first_batch = Vec::new();
+    for batch_idx in 0..8usize {
+        let mut events = Vec::with_capacity(16);
+        for item in 0..16u64 {
+            let mut ev = kernel::Event {
+                source: InstanceName::try_from("collector").unwrap(),
+                kind: Kind::try_from("post").unwrap(),
+                version: 1,
+                stream: Stream::try_from("pipe").unwrap(),
+                key: Some(Key::try_from(format!("p-{batch_idx}-{item}").as_str()).unwrap()),
+                at: Timestamp::from_millis(1_700_000_000_000 + seq_num.cast_signed()),
+                ingested_at: Timestamp::from_millis(1_700_000_000_100 + seq_num.cast_signed()),
+                origin: Some(Origin {
+                    node: edge_pub.node_id(),
+                    sequence: Sequence::new(NonZeroU64::new(seq_num).unwrap()),
+                }),
+                parent: None,
+                dedup_key: Some(DedupKey::of(format!("pipe-{seq_num}").as_bytes())),
+                payload: Payload::from(b"pipelined relay frame".as_slice()),
+            };
+            if batch_idx == 0 && item == 0 {
+                ev.parent = None;
+            }
+            events.push(ev);
+            seq_num += 1;
+        }
+        if batch_idx == 0 {
+            first_batch = events.clone();
+        }
+        stream
+            .send_batch(&[edge_pub.node_id()], IngressLane::Live, &events, false)
+            .await
+            .unwrap();
+    }
+    stream
+        .send_batch(&[edge_pub.node_id()], IngressLane::Live, &first_batch, true)
+        .await
+        .unwrap();
+
+    for batch_idx in 0..8usize {
+        let ack = stream.recv_ack().await.unwrap();
+        assert_eq!((ack.accepted, ack.deduplicated), (16, 0));
+        let expected_hwm = ((batch_idx + 1) * 16) as u64;
+        assert_eq!(
+            ack.high_water,
+            vec![(
+                edge_pub.node_id(),
+                Sequence::new(NonZeroU64::new(expected_hwm).unwrap()),
+            )]
+        );
+    }
+    let dup_ack = stream.recv_ack().await.unwrap();
+    assert_eq!((dup_ack.accepted, dup_ack.deduplicated), (0, 16));
+
+    let stored = hub
+        .journal
+        .read_after(
+            None,
+            NonZeroUsize::new(256).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(stored.len(), 128);
+
+    client.close();
+    bus_handle.stop().await;
+    hub.handle.stop().await.unwrap();
+}

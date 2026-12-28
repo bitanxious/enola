@@ -1,0 +1,908 @@
+use std::hash::{BuildHasher, Hasher};
+
+use kernel::{Origin, StreamId, Timestamp};
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+const QUERY_TERMS_STACK: usize = 64;
+
+pub(crate) const INGESTED_SHIFT_FINE: u32 = 6;
+pub(crate) const INGESTED_SHIFT_COARSE: u32 = 14;
+pub(crate) const INGESTED_BLOOM_MAX_BUCKETS: usize = 512;
+pub(crate) const INGESTED_FINE_TAG: u64 = 0x1111_2222_3333_4444;
+pub(crate) const INGESTED_COARSE_TAG: u64 = 0x5555_6666_7777_8888;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FastBuildHasher;
+
+#[derive(Debug, Default)]
+pub(crate) struct FastHasher(u64);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bloom128([u8; 16]);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bloom256([u8; 32]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bloom2048([u8; 256]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bloom4096([u64; 64]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockBloomProbe {
+    pub word_idx: usize,
+    pub mask: u64,
+    pub hash: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QueryTerms {
+    inline: [u64; QUERY_TERMS_STACK],
+    len: usize,
+    overflow: Option<Vec<u64>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TextMatcher {
+    Ascii {
+        lo: Vec<u8>,
+        hi: Vec<u8>,
+        shift: [u8; 256],
+    },
+    ExactBytes {
+        needle: Vec<u8>,
+        shift: [u8; 256],
+    },
+    UnicodeDual {
+        lower: String,
+        lo: Vec<u8>,
+        hi: Vec<u8>,
+        shift: [u8; 256],
+    },
+    Unicode {
+        lower: String,
+    },
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(FX_K);
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(value)).wrapping_mul(FX_K);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(FX_K);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (value as u64)).wrapping_mul(FX_K);
+    }
+}
+
+impl Default for Bloom2048 {
+    fn default() -> Self {
+        Self([0u8; 256])
+    }
+}
+
+impl Default for Bloom4096 {
+    fn default() -> Self {
+        Self([0u64; 64])
+    }
+}
+
+impl BlockBloomProbe {
+    #[inline]
+    pub fn for_bytes(bytes: &[u8]) -> Self {
+        Self::from_hash(hash_bytes_u64(bytes))
+    }
+
+    #[inline]
+    pub const fn from_hash(hash: u64) -> Self {
+        let word_idx = (hash >> 58) as usize;
+        let mask = (1u64 << (hash & 63))
+            | (1u64 << ((hash >> 6) & 63))
+            | (1u64 << ((hash >> 12) & 63))
+            | (1u64 << ((hash >> 18) & 63))
+            | (1u64 << ((hash >> 24) & 63));
+        Self {
+            word_idx,
+            mask,
+            hash,
+        }
+    }
+}
+
+impl Bloom128 {
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        u128::from_be_bytes(self.0) == 0
+    }
+
+    pub fn insert_bytes(&mut self, bytes: &[u8]) {
+        for bit in probes_masked(bytes, 127) {
+            self.0[bit / 8] |= 1 << (bit % 8);
+        }
+    }
+
+    pub fn insert_i64(&mut self, value: i64) {
+        self.insert_bytes(&value.to_be_bytes());
+    }
+
+    pub fn insert_origin(&mut self, origin: Origin) {
+        self.insert_bytes(&origin_bytes(origin));
+    }
+
+    pub fn might_contain_bytes(&self, bytes: &[u8]) -> bool {
+        probes_masked(bytes, 127)
+            .into_iter()
+            .all(|bit| self.0[bit / 8] & (1 << (bit % 8)) != 0)
+    }
+
+    pub fn might_contain_i64(&self, value: i64) -> bool {
+        self.might_contain_bytes(&value.to_be_bytes())
+    }
+
+    pub fn might_contain_origin(&self, origin: Origin) -> bool {
+        self.might_contain_bytes(&origin_bytes(origin))
+    }
+}
+
+impl Bloom256 {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn insert_i64(&mut self, value: i64) {
+        self.insert_bytes(&value.to_be_bytes());
+    }
+
+    pub fn insert_origin(&mut self, origin: Origin) {
+        self.insert_bytes(&origin_bytes(origin));
+    }
+
+    pub fn might_contain_i64(&self, value: i64) -> bool {
+        self.might_contain_bytes(&value.to_be_bytes())
+    }
+
+    pub fn might_contain_origin(&self, origin: Origin) -> bool {
+        self.might_contain_bytes(&origin_bytes(origin))
+    }
+
+    fn insert_bytes(&mut self, bytes: &[u8]) {
+        for bit in probes_masked(bytes, 255) {
+            self.0[bit / 8] |= 1 << (bit % 8);
+        }
+    }
+
+    fn might_contain_bytes(&self, bytes: &[u8]) -> bool {
+        probes_masked(bytes, 255)
+            .into_iter()
+            .all(|bit| self.0[bit / 8] & (1 << (bit % 8)) != 0)
+    }
+}
+
+impl Bloom2048 {
+    pub const fn from_bytes(bytes: [u8; 256]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 256] {
+        &self.0
+    }
+
+    pub fn insert_u64(&mut self, value: u64) {
+        for bit in bloom2048_bits_u64(value) {
+            self.0[bit / 8] |= 1 << (bit % 8);
+        }
+    }
+
+    pub fn insert_i64(&mut self, value: i64) {
+        self.insert_u64(hash_i64_u64(value));
+    }
+
+    pub fn insert_origin(&mut self, origin: Origin) {
+        self.insert_u64(hash_origin(origin));
+    }
+
+    pub fn might_contain_u64(&self, value: u64) -> bool {
+        bloom2048_bits_u64(value)
+            .into_iter()
+            .all(|bit| self.0[bit / 8] & (1 << (bit % 8)) != 0)
+    }
+
+    pub fn might_contain_i64(&self, value: i64) -> bool {
+        self.might_contain_u64(hash_i64_u64(value))
+    }
+
+    pub fn might_contain_origin(&self, origin: Origin) -> bool {
+        self.might_contain_u64(hash_origin(origin))
+    }
+
+    pub fn might_contain_all(&self, terms: &[u64]) -> bool {
+        terms.iter().all(|&term| self.might_contain_u64(term))
+    }
+
+    #[inline]
+    pub fn bit_is_set(&self, bit: usize) -> bool {
+        self.0[bit / 8] & (1 << (bit % 8)) != 0
+    }
+}
+
+impl Bloom4096 {
+    pub const BYTE_LEN: usize = 512;
+
+    #[inline]
+    pub fn insert_hash(&mut self, hash: u64) {
+        let probe = BlockBloomProbe::from_hash(hash);
+        self.0[probe.word_idx] |= probe.mask;
+    }
+
+    #[inline]
+    pub fn insert_bytes(&mut self, bytes: &[u8]) {
+        self.insert_hash(hash_bytes_u64(bytes));
+    }
+
+    #[inline]
+    pub(crate) const fn matches_probe(&self, probe: BlockBloomProbe) -> bool {
+        (self.0[probe.word_idx] & probe.mask) == probe.mask
+    }
+
+    pub fn insert_bit_u64(&mut self, hash: u64) {
+        for bit in bloom4096_bits_u64(hash) {
+            self.0[bit / 64] |= 1u64 << (bit % 64);
+        }
+    }
+
+    #[inline]
+    pub const fn as_words(&self) -> &[u64; 64] {
+        &self.0
+    }
+
+    #[inline]
+    pub const fn bit_is_set(&self, bit: usize) -> bool {
+        (self.0[bit / 64] & (1u64 << (bit % 64))) != 0
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.reserve(Self::BYTE_LEN);
+        for word in self.0 {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    pub fn decode_slice(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::BYTE_LEN {
+            return None;
+        }
+        let mut words = [0u64; 64];
+        for (idx, chunk) in bytes.chunks_exact(8).enumerate() {
+            words[idx] = u64::from_le_bytes(chunk.try_into().ok()?);
+        }
+        Some(Self(words))
+    }
+}
+
+impl QueryTerms {
+    pub fn from_needle(needle: &str) -> Self {
+        let mut inline = [0u64; QUERY_TERMS_STACK];
+        let mut len = 0usize;
+        let mut overflow: Option<Vec<u64>> = None;
+        let mut push = |term: u64| {
+            if let Some(vec) = overflow.as_mut() {
+                vec.push(term);
+            } else if len < QUERY_TERMS_STACK {
+                inline[len] = term;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(QUERY_TERMS_STACK * 2);
+                vec.extend_from_slice(&inline[..len]);
+                vec.push(term);
+                overflow = Some(vec);
+            }
+        };
+        if needle.is_ascii() {
+            let bytes = needle.as_bytes();
+            if bytes.len() >= 3 {
+                let mut a = bytes[0].to_ascii_lowercase();
+                let mut b = bytes[1].to_ascii_lowercase();
+                for &raw in &bytes[2..] {
+                    let c = raw.to_ascii_lowercase();
+                    push(pack_trigram(char::from(a), char::from(b), char::from(c)));
+                    a = b;
+                    b = c;
+                }
+            }
+        } else {
+            let (mut c0, mut c1) = ('\0', '\0');
+            for (count, ch) in needle.chars().flat_map(char::to_lowercase).enumerate() {
+                match count {
+                    0 => c0 = ch,
+                    1 => c1 = ch,
+                    _ => {
+                        push(pack_trigram(c0, c1, ch));
+                        c0 = c1;
+                        c1 = ch;
+                    }
+                }
+            }
+        }
+        if let Some(vec) = overflow.as_mut() {
+            vec.sort_unstable();
+            vec.dedup();
+            return Self {
+                inline,
+                len: vec.len(),
+                overflow,
+            };
+        }
+        inline[..len].sort_unstable();
+        let dedup_len = dedup_sorted_slice(&mut inline[..len]);
+        Self {
+            inline,
+            len: dedup_len,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u64] {
+        match &self.overflow {
+            Some(vec) => vec.as_slice(),
+            None => &self.inline[..self.len],
+        }
+    }
+}
+
+impl TextMatcher {
+    pub fn new(needle: &str) -> Self {
+        if needle.is_empty() {
+            return Self::ExactBytes {
+                needle: Vec::new(),
+                shift: [1u8; 256],
+            };
+        }
+        if needle.is_ascii() {
+            let lo: Vec<u8> = needle.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            let hi: Vec<u8> = lo.iter().map(u8::to_ascii_uppercase).collect();
+            let shift = build_dual_shift(&lo, &hi);
+            return Self::Ascii { lo, hi, shift };
+        }
+        let lower = needle.to_lowercase();
+        let all_uncased = lower.chars().all(|ch| {
+            !ch.is_ascii()
+                && ch.to_uppercase().count() == 1
+                && ch.to_uppercase().next() == Some(ch)
+                && ch.to_lowercase().count() == 1
+                && ch.to_lowercase().next() == Some(ch)
+        });
+        if all_uncased {
+            let bytes = lower.into_bytes();
+            let shift = build_exact_shift(&bytes);
+            return Self::ExactBytes {
+                needle: bytes,
+                shift,
+            };
+        }
+        if let Some((lo, hi)) = build_unicode_dual(&lower) {
+            let shift = build_dual_shift(&lo, &hi);
+            return Self::UnicodeDual {
+                lower,
+                lo,
+                hi,
+                shift,
+            };
+        }
+        Self::Unicode { lower }
+    }
+
+    pub fn matches_bytes(&self, haystack: &[u8], scratch: &mut String) -> bool {
+        match self {
+            Self::Ascii { lo, hi, shift } => bmh_ascii_ci(haystack, lo, hi, shift),
+            Self::ExactBytes { needle, shift } => bmh_exact(haystack, needle, shift),
+            Self::UnicodeDual {
+                lower,
+                lo,
+                hi,
+                shift,
+            } => bmh_unicode_dual(haystack, lower, lo, hi, shift, scratch),
+            Self::Unicode { lower } => contains_unicode_ci(haystack, lower, scratch),
+        }
+    }
+}
+
+#[inline]
+pub fn quick_text_contains_ci(haystack: &[u8], needle: &str, scratch: &mut String) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() {
+        let nb = needle.as_bytes();
+        if haystack.len() < nb.len() {
+            return false;
+        }
+        let first_lo = nb[0].to_ascii_lowercase();
+        let first_hi = first_lo.to_ascii_uppercase();
+        let rest = &nb[1..];
+        let limit = haystack.len() - nb.len();
+        for i in 0..=limit {
+            let b = haystack[i];
+            if (b == first_lo || b == first_hi)
+                && haystack[i + 1..i + nb.len()].eq_ignore_ascii_case(rest)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(haystack) else {
+        return false;
+    };
+    if text.contains(needle) {
+        return true;
+    }
+    scratch.clear();
+    for ch in text.chars() {
+        for lc in ch.to_lowercase() {
+            scratch.push(lc);
+        }
+    }
+    let lower_needle = needle.to_lowercase();
+    scratch.contains(lower_needle.as_str())
+}
+
+#[inline]
+pub fn stream_bucket_parts(source: &str, stream: &str) -> u8 {
+    let mut h = fnv64(FNV_OFFSET, source.as_bytes());
+    h = fnv64(h, &[0u8]);
+    h = fnv64(h, stream.as_bytes());
+    u8::try_from(splitmix64(h) & 0xff).unwrap_or(0)
+}
+
+#[inline]
+pub fn stream_bucket(stream: &StreamId) -> u8 {
+    stream_bucket_parts(stream.source.as_ref(), stream.stream.as_ref())
+}
+
+#[inline]
+pub(crate) const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+pub(crate) fn hash_bytes_u64(bytes: &[u8]) -> u64 {
+    splitmix64(fnv64(FNV_OFFSET, bytes))
+}
+
+#[inline]
+pub(crate) const fn hash_i64_u64(value: i64) -> u64 {
+    splitmix64(value.cast_unsigned())
+}
+
+#[inline]
+pub(crate) fn hash_origin(origin: Origin) -> u64 {
+    let bytes = origin.node.as_bytes();
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    splitmix64(lo ^ splitmix64(hi) ^ splitmix64(origin.sequence.get()))
+}
+
+#[inline]
+pub(crate) const fn bloom2048_bits_u64(hashed: u64) -> [usize; 3] {
+    [
+        (hashed & 2047) as usize,
+        ((hashed >> 11) & 2047) as usize,
+        ((hashed >> 22) & 2047) as usize,
+    ]
+}
+
+#[inline]
+pub(crate) const fn bloom4096_bits_u64(hashed: u64) -> [usize; 3] {
+    [
+        (hashed & 4095) as usize,
+        ((hashed >> 12) & 4095) as usize,
+        ((hashed >> 24) & 4095) as usize,
+    ]
+}
+
+#[inline]
+pub(crate) const fn ingested_fine_hash(ts: Timestamp) -> u64 {
+    let bucket = ts.as_millis() >> INGESTED_SHIFT_FINE;
+    splitmix64(bucket.cast_unsigned() ^ INGESTED_FINE_TAG)
+}
+
+#[inline]
+pub(crate) const fn ingested_coarse_hash(ts: Timestamp) -> u64 {
+    let bucket = ts.as_millis() >> INGESTED_SHIFT_COARSE;
+    splitmix64(bucket.cast_unsigned() ^ INGESTED_COARSE_TAG)
+}
+
+#[inline]
+pub(crate) fn pack_trigram(a: char, b: char, c: char) -> u64 {
+    let packed = u64::from(a as u32) | (u64::from(b as u32) << 21) | (u64::from(c as u32) << 42);
+    splitmix64(packed)
+}
+
+pub(crate) fn index_trigrams_into(text: &str, out: &mut Vec<u64>) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        if bytes.len() < 3 {
+            return;
+        }
+        out.reserve(bytes.len() - 2);
+        let mut a = bytes[0].to_ascii_lowercase();
+        let mut b = bytes[1].to_ascii_lowercase();
+        for &raw in &bytes[2..] {
+            let c = raw.to_ascii_lowercase();
+            out.push(pack_trigram(char::from(a), char::from(b), char::from(c)));
+            a = b;
+            b = c;
+        }
+        return;
+    }
+    let (mut c0, mut c1) = ('\0', '\0');
+    for (count, ch) in text.chars().flat_map(char::to_lowercase).enumerate() {
+        match count {
+            0 => c0 = ch,
+            1 => c1 = ch,
+            _ => {
+                out.push(pack_trigram(c0, c1, ch));
+                c0 = c1;
+                c1 = ch;
+            }
+        }
+    }
+}
+
+pub fn query_trigrams(needle: &str) -> Vec<u64> {
+    QueryTerms::from_needle(needle).as_slice().to_vec()
+}
+
+pub fn encode_uvarint(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        let low = u8::try_from(value & 0x7f).unwrap_or(0);
+        out.push(low | 0x80);
+        value >>= 7;
+    }
+    out.push(u8::try_from(value).unwrap_or(0));
+}
+
+pub fn decode_uvarint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let &byte = bytes.get(*at)?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+pub const fn zigzag_encode(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)).cast_unsigned()
+}
+
+pub const fn zigzag_decode(value: u64) -> i64 {
+    ((value >> 1).cast_signed()) ^ -((value & 1).cast_signed())
+}
+
+fn dedup_sorted_slice(slice: &mut [u64]) -> usize {
+    if slice.is_empty() {
+        return 0;
+    }
+    let mut write = 1usize;
+    for read in 1..slice.len() {
+        if slice[read] != slice[write - 1] {
+            slice[write] = slice[read];
+            write += 1;
+        }
+    }
+    write
+}
+
+fn origin_bytes(origin: Origin) -> [u8; 24] {
+    let mut buf = [0u8; 24];
+    buf[..16].copy_from_slice(origin.node.as_bytes());
+    buf[16..].copy_from_slice(&origin.sequence.get().to_be_bytes());
+    buf
+}
+
+fn probes_masked(bytes: &[u8], mask: u64) -> [usize; 3] {
+    let h1 = fnv64(FNV_OFFSET, bytes);
+    let h2 = fnv64(h1 ^ 0x9e37_79b9_7f4a_7c15, bytes);
+    [
+        usize::try_from(h1 & mask).unwrap_or(0),
+        usize::try_from(h1.wrapping_add(h2) & mask).unwrap_or(0),
+        usize::try_from(h1.wrapping_add(h2.wrapping_mul(2)) & mask).unwrap_or(0),
+    ]
+}
+
+fn fnv64(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn build_exact_shift(needle: &[u8]) -> [u8; 256] {
+    let nlen = needle.len();
+    let default = u8::try_from(nlen.clamp(1, 255)).unwrap_or(255);
+    let mut shift = [default; 256];
+    if nlen <= 1 {
+        return shift;
+    }
+    let last = nlen - 1;
+    for (p, &b) in needle[..last].iter().enumerate() {
+        let dist = u8::try_from((last - p).min(255)).unwrap_or(255);
+        shift[usize::from(b)] = dist;
+    }
+    shift
+}
+
+fn build_dual_shift(lo: &[u8], hi: &[u8]) -> [u8; 256] {
+    let nlen = lo.len();
+    let default = u8::try_from(nlen.clamp(1, 255)).unwrap_or(255);
+    let mut shift = [default; 256];
+    if nlen <= 1 {
+        return shift;
+    }
+    let last = nlen - 1;
+    for p in 0..last {
+        let dist = u8::try_from((last - p).min(255)).unwrap_or(255);
+        let lo_idx = usize::from(lo[p]);
+        let hi_idx = usize::from(hi[p]);
+        shift[lo_idx] = shift[lo_idx].min(dist);
+        shift[hi_idx] = shift[hi_idx].min(dist);
+    }
+    shift
+}
+
+fn build_unicode_dual(lower: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut lo = Vec::with_capacity(lower.len());
+    let mut hi = Vec::with_capacity(lower.len());
+    let mut lo_buf = [0u8; 4];
+    let mut hi_buf = [0u8; 4];
+    for ch in lower.chars() {
+        let mut upper_iter = ch.to_uppercase();
+        let upper = upper_iter.next()?;
+        if upper_iter.next().is_some() {
+            return None;
+        }
+        let lo_s = ch.encode_utf8(&mut lo_buf).as_bytes();
+        let hi_s = upper.encode_utf8(&mut hi_buf).as_bytes();
+        if lo_s.len() != hi_s.len() {
+            return None;
+        }
+        lo.extend_from_slice(lo_s);
+        hi.extend_from_slice(hi_s);
+    }
+    Some((lo, hi))
+}
+
+fn bmh_exact(haystack: &[u8], needle: &[u8], shift: &[u8; 256]) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let last = nlen - 1;
+    let last_byte = needle[last];
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        let tail = haystack[i + last];
+        if tail == last_byte && haystack[i..i + last] == needle[..last] {
+            return true;
+        }
+        i += usize::from(shift[usize::from(tail)]);
+    }
+    false
+}
+
+fn bmh_ascii_ci(haystack: &[u8], lo: &[u8], hi: &[u8], shift: &[u8; 256]) -> bool {
+    let nlen = lo.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let last = nlen - 1;
+    let last_lo = lo[last];
+    let last_hi = hi[last];
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        let tail = haystack[i + last];
+        if (tail == last_lo || tail == last_hi)
+            && haystack[i..i + last].eq_ignore_ascii_case(&lo[..last])
+        {
+            return true;
+        }
+        i += usize::from(shift[usize::from(tail)]);
+    }
+    false
+}
+
+fn bmh_unicode_dual(
+    haystack: &[u8],
+    lower: &str,
+    lo: &[u8],
+    hi: &[u8],
+    shift: &[u8; 256],
+    scratch: &mut String,
+) -> bool {
+    let nlen = lo.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let last = nlen - 1;
+    let last_lo = lo[last];
+    let last_hi = hi[last];
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        let tail = haystack[i + last];
+        if (tail == last_lo || tail == last_hi)
+            && haystack[i..i + last]
+                .iter()
+                .enumerate()
+                .all(|(j, &b)| b == lo[j] || b == hi[j])
+            && let Ok(candidate) = std::str::from_utf8(&haystack[i..i + nlen])
+        {
+            scratch.clear();
+            for ch in candidate.chars() {
+                for lc in ch.to_lowercase() {
+                    scratch.push(lc);
+                }
+            }
+            if scratch == lower {
+                return true;
+            }
+        }
+        i += usize::from(shift[usize::from(tail)]);
+    }
+    false
+}
+
+fn contains_unicode_ci(haystack: &[u8], lower: &str, scratch: &mut String) -> bool {
+    let Ok(text) = std::str::from_utf8(haystack) else {
+        return false;
+    };
+    scratch.clear();
+    for ch in text.chars() {
+        for lc in ch.to_lowercase() {
+            scratch.push(lc);
+        }
+    }
+    scratch.contains(lower)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::num::NonZeroU64;
+
+    use kernel::{InstanceName, NodeId, Sequence, Stream};
+
+    use super::*;
+
+    #[test]
+    fn bloom_and_trigrams_have_zero_false_negatives() {
+        let mut bloom = Bloom4096::default();
+        bloom.insert_bytes(b"msg-42");
+        assert!(bloom.matches_probe(BlockBloomProbe::for_bytes(b"msg-42")));
+        let mut encoded = Vec::new();
+        bloom.encode_into(&mut encoded);
+        assert_eq!(Bloom4096::decode_slice(&encoded).unwrap(), bloom);
+
+        let mut b2 = Bloom2048::default();
+        b2.insert_i64(99_001);
+        let origin = Origin {
+            node: NodeId::from_public_key(b"n1"),
+            sequence: Sequence::new(NonZeroU64::new(7).unwrap()),
+        };
+        b2.insert_origin(origin);
+        assert!(b2.might_contain_i64(99_001));
+        assert!(b2.might_contain_origin(origin));
+
+        let mut vec = Vec::new();
+        index_trigrams_into("Hello Привет 你好世界 https://t.me/x", &mut vec);
+        let indexed: HashSet<u64> = vec.into_iter().collect();
+        for needle in ["hello", "ell", "привет", "你好世", "t.me/x"] {
+            let terms = QueryTerms::from_needle(needle);
+            assert!(!terms.as_slice().is_empty());
+            assert!(terms.as_slice().iter().all(|term| indexed.contains(term)));
+        }
+
+        let mut scratch = String::new();
+        let sample = "Hello Привет 你好世界 https://t.me/x".as_bytes();
+        for needle in ["HELLO", "привет", "ПРИВЕТ", "Привет", "你好世", "T.ME/X"]
+        {
+            assert!(TextMatcher::new(needle).matches_bytes(sample, &mut scratch));
+            assert!(quick_text_contains_ci(sample, needle, &mut scratch));
+        }
+        assert!(!TextMatcher::new("absent_needle").matches_bytes(sample, &mut scratch));
+        assert!(!TextMatcher::new("я").matches_bytes("\u{046f}".as_bytes(), &mut scratch));
+    }
+
+    #[test]
+    fn varint_and_zigzag_round_trip() {
+        let mut buf = Vec::new();
+        let samples = [
+            0i64,
+            1,
+            -1,
+            127,
+            -128,
+            100_000,
+            -100_000,
+            i64::MAX / 2,
+            i64::MIN / 2,
+        ];
+        for &val in &samples {
+            encode_uvarint(zigzag_encode(val), &mut buf);
+        }
+        let mut at = 0;
+        for &val in &samples {
+            assert_eq!(zigzag_decode(decode_uvarint(&buf, &mut at).unwrap()), val);
+        }
+        assert_eq!(at, buf.len());
+
+        let sid = StreamId {
+            source: InstanceName::try_from("collector").unwrap(),
+            stream: Stream::try_from("room-1").unwrap(),
+        };
+        assert_eq!(stream_bucket(&sid), stream_bucket(&sid));
+    }
+}

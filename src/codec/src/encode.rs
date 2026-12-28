@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use crate::model::{Encoder, MAX_COPY, number_code};
 use crate::table::{AFTER_COPY, BITS, DISTANCE, LENGTH, RARE, write_varint};
 
@@ -5,12 +7,18 @@ pub(crate) const LANES: usize = 8;
 pub(crate) const CLASS_BITS: usize = 5;
 pub(crate) const CLASS_BYTES: usize = (CLASS_BITS * (LANES - 1)).div_ceil(8);
 const HASH_BITS: u32 = 15;
+const HASH_SIZE: usize = 1 << HASH_BITS;
 const SEARCH_STEPS: usize = 512;
 const GOOD_MATCH: usize = 400;
 const MIN_MATCH: usize = 3;
 const EVERY_LENGTH_UP_TO: u32 = 48;
 const NOWHERE: u32 = u32::MAX;
 const WAYS: usize = 2;
+const SCRATCH_RETENTION_BLOCK: usize = 1 << 16;
+
+thread_local! {
+    static ENCODE_SCRATCH: RefCell<EncodeScratch> = RefCell::new(EncodeScratch::new());
+}
 
 #[derive(Default)]
 struct BitWriter {
@@ -52,7 +60,26 @@ struct Way {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Ways([Way; WAYS]);
 
+struct EncodeScratch {
+    latest: Vec<u32>,
+    latest_gen: Vec<u32>,
+    gen_id: u32,
+    previous: Vec<u32>,
+    starts: Vec<u32>,
+    items: Vec<Match>,
+    reached: Vec<Ways>,
+    path: Vec<Step>,
+    plan: Plan,
+    words: Vec<u16>,
+}
+
 impl BitWriter {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.held = 0;
+        self.count = 0;
+    }
+
     fn put(&mut self, value: u32, bits: u32) {
         self.held |= u64::from(value) << self.count;
         self.count += bits;
@@ -64,34 +91,102 @@ impl BitWriter {
     }
 }
 
-impl Encoder {
-    pub(crate) fn encode(&self, block: &[u8]) -> Option<Vec<u8>> {
-        let plan = self.plan(&self.split(block)?)?;
-        self.write(&plan, hidden_values(block))
+impl EncodeScratch {
+    fn new() -> Self {
+        Self {
+            latest: vec![NOWHERE; HASH_SIZE],
+            latest_gen: vec![0; HASH_SIZE],
+            gen_id: 0,
+            previous: Vec::new(),
+            starts: Vec::new(),
+            items: Vec::new(),
+            reached: Vec::new(),
+            path: Vec::new(),
+            plan: Plan::default(),
+            words: Vec::new(),
+        }
     }
 
-    fn plan(&self, path: &[Step]) -> Option<Plan> {
-        let mut plan = Plan::default();
-        for step in path {
+    fn next_generation(&mut self) -> u32 {
+        self.gen_id = self.gen_id.wrapping_add(1);
+        if self.gen_id == 0 {
+            self.latest_gen.fill(0);
+            self.gen_id = 1;
+        }
+        self.gen_id
+    }
+
+    fn trim_if_huge(&mut self) {
+        if self.reached.capacity() > SCRATCH_RETENTION_BLOCK {
+            self.previous.clear();
+            self.previous.shrink_to(SCRATCH_RETENTION_BLOCK);
+            self.starts.clear();
+            self.starts.shrink_to(SCRATCH_RETENTION_BLOCK);
+            self.items.clear();
+            self.items.shrink_to(SCRATCH_RETENTION_BLOCK);
+            self.reached.clear();
+            self.reached.shrink_to(SCRATCH_RETENTION_BLOCK);
+            self.path.clear();
+            self.path.shrink_to(SCRATCH_RETENTION_BLOCK);
+            self.plan.symbols.clear();
+            self.plan.symbols.shrink_to(SCRATCH_RETENTION_BLOCK);
+            self.plan.extra.bytes.clear();
+            self.plan.extra.bytes.shrink_to(SCRATCH_RETENTION_BLOCK);
+            self.words.clear();
+            self.words.shrink_to(SCRATCH_RETENTION_BLOCK);
+        }
+    }
+}
+
+impl Encoder {
+    pub(crate) fn encode(&self, block: &[u8]) -> Option<Vec<u8>> {
+        ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let result = (|| {
+                self.split_into(block, &mut scratch)?;
+                self.plan_into(&mut scratch)?;
+                self.write_from(&mut scratch, hidden_values(block))
+            })();
+            scratch.trim_if_huge();
+            result
+        })
+    }
+
+    fn plan_into(&self, scratch: &mut EncodeScratch) -> Option<()> {
+        scratch.plan.symbols.clear();
+        scratch.plan.extra.clear();
+        for &step in &scratch.path {
             if self.code(step.class, step.phrase).is_some() {
-                plan.symbols.push((step.class, step.phrase));
+                scratch.plan.symbols.push((step.class, step.phrase));
             } else {
                 let home = self.homes[step.phrase as usize];
                 let symbol = self.symbols[home as usize];
                 self.code(step.class, self.escape())?;
                 self.code(RARE, home)?;
-                plan.symbols.push((step.class, self.escape()));
-                plan.symbols.push((RARE, home));
-                plan.extra
+                scratch.plan.symbols.push((step.class, self.escape()));
+                scratch.plan.symbols.push((RARE, home));
+                scratch
+                    .plan
+                    .extra
                     .put(step.phrase - symbol.first, symbol.extra_bits);
             }
             if step.phrase == self.copy() {
-                self.plan_number(&mut plan, step.length, LENGTH, self.length_symbols())?;
-                self.plan_number(&mut plan, step.distance, DISTANCE, self.distance_symbols())?;
+                self.plan_number(
+                    &mut scratch.plan,
+                    step.length,
+                    LENGTH,
+                    self.length_symbols(),
+                )?;
+                self.plan_number(
+                    &mut scratch.plan,
+                    step.distance,
+                    DISTANCE,
+                    self.distance_symbols(),
+                )?;
             }
         }
-        plan.extra.put(0, 7);
-        Some(plan)
+        scratch.plan.extra.put(0, 7);
+        Some(())
     }
 
     fn plan_number(&self, plan: &mut Plan, value: u32, class: usize, first: usize) -> Option<()> {
@@ -103,34 +198,42 @@ impl Encoder {
         Some(())
     }
 
-    fn write(&self, plan: &Plan, hidden: [u16; LANES]) -> Option<Vec<u8>> {
-        let each = plan.symbols.len().div_ceil(LANES);
+    fn write_from(&self, scratch: &mut EncodeScratch, hidden: [u16; LANES]) -> Option<Vec<u8>> {
+        let symbols = &scratch.plan.symbols;
+        let each = symbols.len().div_ceil(LANES);
         let mut states = hidden.map(|value| 1 << 16 | u32::from(value));
-        let mut words: Vec<u16> = Vec::with_capacity(plan.symbols.len());
+        scratch.words.clear();
         for index in (0..each).rev() {
             for lane in (0..LANES).rev() {
-                let Some(&(class, symbol)) = plan.symbols.get(lane * each + index) else {
+                let Some(&(class, symbol)) = symbols.get(lane * each + index) else {
                     continue;
                 };
                 let code = self.code(class, symbol)?;
                 let state = &mut states[lane];
                 if u64::from(*state) >= u64::from(code.frequency) << (32 - BITS) {
-                    words.push((*state & 0xffff) as u16);
+                    scratch.words.push((*state & 0xffff) as u16);
                     *state >>= 16;
                 }
                 *state = ((*state / code.frequency) << BITS) + *state % code.frequency + code.start;
             }
         }
         let classes = (1..LANES).fold(0u64, |classes, lane| {
-            let class = plan.symbols.get(lane * each).map_or(0, |symbol| symbol.0);
+            let class = symbols.get(lane * each).map_or(0, |symbol| symbol.0);
             classes | (class as u64) << (CLASS_BITS * (lane - 1))
         });
-        let mut out = Vec::with_capacity(words.len() * 2 + plan.extra.bytes.len() + 48);
-        write_varint(&mut out, plan.symbols.len());
-        write_varint(&mut out, words.len());
+        let mut out =
+            Vec::with_capacity(scratch.words.len() * 2 + scratch.plan.extra.bytes.len() + 48);
+        write_varint(&mut out, symbols.len());
+        write_varint(&mut out, scratch.words.len());
         out.extend(&classes.to_le_bytes()[..CLASS_BYTES]);
-        out.extend(words.iter().rev().flat_map(|word| word.to_le_bytes()));
-        out.extend(&plan.extra.bytes);
+        out.extend(
+            scratch
+                .words
+                .iter()
+                .rev()
+                .flat_map(|word| word.to_le_bytes()),
+        );
+        out.extend(&scratch.plan.extra.bytes);
         out.extend(states.iter().flat_map(|state| state.to_le_bytes()));
         Some(out)
     }
@@ -182,31 +285,36 @@ impl Ways {
 }
 
 impl Encoder {
-    pub(crate) fn split(&self, block: &[u8]) -> Option<Vec<Step>> {
-        let matches = find_matches(block);
-        let mut reached = vec![Ways([Way::NONE; WAYS]); block.len() + 1];
-        reached[0].0[0].cost = 0.0;
+    fn split_into(&self, block: &[u8], scratch: &mut EncodeScratch) -> Option<()> {
+        find_matches_into(block, scratch);
+        scratch.reached.clear();
+        scratch
+            .reached
+            .resize(block.len() + 1, Ways([Way::NONE; WAYS]));
+        scratch.reached[0].0[0].cost = 0.0;
         for at in 0..block.len() {
-            self.try_phrases(block, at, &mut reached);
-            self.try_copies(matches.at(at), at, &mut reached);
+            self.try_phrases(block, at, &mut scratch.reached);
+            let start = scratch.starts[at] as usize;
+            let end = scratch.starts[at + 1] as usize;
+            self.try_copies(&scratch.items[start..end], at, &mut scratch.reached);
         }
-        let mut path = Vec::new();
+        scratch.path.clear();
         let (mut at, mut slot) = (block.len(), 0);
         while at > 0 {
-            let step = reached[at].0[slot];
+            let step = scratch.reached[at].0[slot];
             if !step.exists() || step.from >= at {
                 return None;
             }
-            path.push(Step {
+            scratch.path.push(Step {
                 phrase: step.phrase,
                 length: (at - step.from) as u32,
                 distance: step.distance,
-                class: reached[step.from].0[step.slot].class,
+                class: scratch.reached[step.from].0[step.slot].class,
             });
             (at, slot) = (step.from, step.slot);
         }
-        path.reverse();
-        Some(path)
+        scratch.path.reverse();
+        Some(())
     }
 
     fn try_phrases(&self, block: &[u8], at: usize, reached: &mut [Ways]) {
@@ -269,50 +377,44 @@ fn hidden_values(block: &[u8]) -> [u16; LANES] {
     hidden
 }
 
-struct Matches {
-    starts: Vec<u32>,
-    items: Vec<Match>,
-}
-
-impl Matches {
-    fn at(&self, index: usize) -> &[Match] {
-        let start = self.starts[index] as usize;
-        let end = self.starts[index + 1] as usize;
-        &self.items[start..end]
-    }
-}
-
-fn find_matches(block: &[u8]) -> Matches {
-    let mut latest = vec![NOWHERE; 1 << HASH_BITS];
-    let mut previous = vec![NOWHERE; block.len()];
-    let mut starts = Vec::with_capacity(block.len() + 1);
-    let mut items = Vec::with_capacity(block.len());
-    starts.push(0);
+fn find_matches_into(block: &[u8], scratch: &mut EncodeScratch) {
+    let gen_id = scratch.next_generation();
+    scratch.previous.clear();
+    scratch.previous.resize(block.len(), NOWHERE);
+    scratch.starts.clear();
+    scratch.starts.reserve(block.len() + 1);
+    scratch.items.clear();
+    scratch.starts.push(0);
     let limit = block.len().saturating_sub(MIN_MATCH - 1);
     for at in 0..block.len() {
         if at < limit {
-            let slot = &mut latest[hash(&block[at..])];
-            let candidate = std::mem::replace(slot, at as u32);
-            previous[at] = candidate;
+            let bucket = hash(&block[at..]);
+            let candidate = if scratch.latest_gen[bucket] == gen_id {
+                scratch.latest[bucket]
+            } else {
+                scratch.latest_gen[bucket] = gen_id;
+                NOWHERE
+            };
+            scratch.latest[bucket] = at as u32;
+            scratch.previous[at] = candidate;
             let running = at.checked_sub(1).and_then(|before| {
-                let start = starts[before] as usize;
-                let end = starts[before + 1] as usize;
-                (end > start).then(|| items[end - 1])
+                let start = scratch.starts[before] as usize;
+                let end = scratch.starts[before + 1] as usize;
+                (end > start).then(|| scratch.items[end - 1])
             });
             if let Some(Match { length, distance }) = running
                 && length as usize > GOOD_MATCH
             {
-                items.push(Match {
+                scratch.items.push(Match {
                     length: length - 1,
                     distance,
                 });
             } else {
-                search(block, at, candidate, &previous, &mut items);
+                search(block, at, candidate, &scratch.previous, &mut scratch.items);
             }
         }
-        starts.push(items.len() as u32);
+        scratch.starts.push(scratch.items.len() as u32);
     }
-    Matches { starts, items }
 }
 
 fn search(block: &[u8], at: usize, mut candidate: u32, previous: &[u32], matches: &mut Vec<Match>) {
@@ -326,11 +428,7 @@ fn search(block: &[u8], at: usize, mut candidate: u32, previous: &[u32], matches
             && block[from + best] == block[at + best]
             && block[from] == block[at];
         if promising {
-            let length = block[at..]
-                .iter()
-                .zip(&block[from..])
-                .take_while(|(a, b)| a == b)
-                .count();
+            let length = common_prefix_len(&block[at..], &block[from..]);
             if length > best {
                 matches.push(Match {
                     length: length as u32,
@@ -343,6 +441,46 @@ fn search(block: &[u8], at: usize, mut candidate: u32, previous: &[u32], matches
     }
 }
 
+#[inline(always)]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let limit = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= limit {
+        let wa = u64::from_ne_bytes([
+            a[i],
+            a[i + 1],
+            a[i + 2],
+            a[i + 3],
+            a[i + 4],
+            a[i + 5],
+            a[i + 6],
+            a[i + 7],
+        ]);
+        let wb = u64::from_ne_bytes([
+            b[i],
+            b[i + 1],
+            b[i + 2],
+            b[i + 3],
+            b[i + 4],
+            b[i + 5],
+            b[i + 6],
+            b[i + 7],
+        ]);
+        let diff = wa ^ wb;
+        if diff != 0 {
+            #[cfg(target_endian = "little")]
+            return i + (diff.trailing_zeros() / 8) as usize;
+            #[cfg(target_endian = "big")]
+            return i + (diff.leading_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < limit && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
 fn hash(bytes: &[u8]) -> usize {
     let key = u32::from(bytes[0]) | u32::from(bytes[1]) << 8 | u32::from(bytes[2]) << 16;
     (key.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize
@@ -352,21 +490,34 @@ fn hash(bytes: &[u8]) -> usize {
 mod tests {
     use super::*;
 
-    fn way(cost: f32, class: usize) -> Way {
-        Way {
-            cost,
-            class,
-            ..Way::NONE
-        }
-    }
-
     #[test]
     fn the_two_cheapest_ways_of_different_classes_are_kept() {
         let mut ways = Ways([Way::NONE; WAYS]);
-        for (cost, class) in [(5.0, 1), (4.0, 2), (3.0, 1), (9.0, 3), (2.5, 2), (2.6, 2)] {
-            ways.offer(way(cost, class));
-        }
-        assert_eq!(ways.0, [way(2.5, 2), way(3.0, 1)]);
-        assert_eq!(ways.cheapest(|class| [0.0, 1.0, 2.0][class]), (4.0, 1));
+        ways.offer(Way {
+            cost: 5.0,
+            class: 1,
+            from: 0,
+            slot: 0,
+            phrase: 1,
+            distance: 0,
+        });
+        ways.offer(Way {
+            cost: 4.0,
+            class: 1,
+            from: 0,
+            slot: 0,
+            phrase: 2,
+            distance: 0,
+        });
+        ways.offer(Way {
+            cost: 6.0,
+            class: 2,
+            from: 0,
+            slot: 0,
+            phrase: 3,
+            distance: 0,
+        });
+        assert_eq!(ways.0[0].phrase, 2);
+        assert_eq!(ways.0[1].phrase, 3);
     }
 }

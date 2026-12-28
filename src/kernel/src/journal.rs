@@ -128,6 +128,63 @@ pub trait JournalReader: Send + Sync + 'static {
     fn streams(&self) -> Result<Vec<StreamId>, StorageError>;
 
     fn health(&self) -> StoreHealth;
+
+    fn visit_latest(
+        &self,
+        stream: &StreamId,
+        before: Option<Cursor>,
+        limit: NonZeroUsize,
+        visit: &mut dyn FnMut(&StoredEvent) -> bool,
+    ) -> Result<(), StorageError> {
+        for entry in self.latest(stream, before, limit)? {
+            if !visit(&entry) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_find(
+        &self,
+        stream: &StreamId,
+        key: &Key,
+        visit: &mut dyn FnMut(&StoredEvent) -> bool,
+    ) -> Result<(), StorageError> {
+        for entry in self.find(stream, key)? {
+            if !visit(&entry) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_query(
+        &self,
+        query: &Query,
+        visit: &mut dyn FnMut(&StoredEvent) -> bool,
+    ) -> Result<(), StorageError> {
+        for entry in self.query(query)? {
+            if !visit(&entry) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_after(
+        &self,
+        position: Option<Sequence>,
+        limit: NonZeroUsize,
+        order: ReplayOrder,
+        visit: &mut dyn FnMut(&StoredEvent) -> bool,
+    ) -> Result<(), StorageError> {
+        for entry in self.read_after(position, limit, order)? {
+            if !visit(&entry) {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub trait State: Send + Sync + 'static {
@@ -136,6 +193,10 @@ pub trait State: Send + Sync + 'static {
     fn list(&self, area: &str, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, StorageError>;
 
     fn write_many(&self, writes: &[(&str, &[Change])]) -> Result<(), StorageError>;
+
+    fn sync(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
 
     fn write(&self, area: &str, changes: &[Change]) -> Result<(), StorageError> {
         self.write_many(&[(area, changes)])
@@ -152,7 +213,7 @@ pub trait State: Send + Sync + 'static {
 
 #[async_trait]
 pub(crate) trait WriterExt {
-    async fn append_batch(&self, events: Arc<[Event]>) -> Result<Sequence, StorageError>;
+    async fn append_batch(&self, events: Arc<Vec<Event>>) -> Result<Sequence, StorageError>;
 }
 
 #[async_trait]
@@ -254,6 +315,7 @@ impl JournalReader for MemoryJournal {
         } else {
             query.limit
         };
+        let needle_lower = query.text.as_deref().map(str::to_lowercase);
         Ok(stored
             .iter()
             .filter(|entry| {
@@ -272,9 +334,9 @@ impl JournalReader for MemoryJournal {
                     && query
                         .parent
                         .is_none_or(|parent| entry.event.parent == Some(parent))
-                    && query.text.as_deref().is_none_or(|needle| {
+                    && needle_lower.as_deref().is_none_or(|needle| {
                         std::str::from_utf8(entry.event.payload.as_ref())
-                            .is_ok_and(|text| text.contains(needle))
+                            .is_ok_and(|text| text.to_lowercase().contains(needle))
                     })
             })
             .take(limit)
@@ -335,7 +397,7 @@ impl State for MemoryState {
 
 #[async_trait]
 impl WriterExt for Arc<dyn JournalWriter> {
-    async fn append_batch(&self, events: Arc<[Event]>) -> Result<Sequence, StorageError> {
+    async fn append_batch(&self, events: Arc<Vec<Event>>) -> Result<Sequence, StorageError> {
         let journal = Self::clone(self);
         blocking("append events", move || journal.append(&events)).await
     }

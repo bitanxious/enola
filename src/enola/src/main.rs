@@ -12,10 +12,11 @@ use bus::{
 use clap::{Args, Parser, Subcommand};
 use kernel::{
     Codecs, Config, JournalReader, JournalWriter, Kernel, MemoryFiles, MemoryJournal, MemoryState,
-    NodeId, Payload, Registry,
+    NodeId, Payload, Registry, State,
 };
 use media::Quality;
 use parking_lot::RwLock;
+use store::{Store, StoreConfig};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_STILL_QUALITY: u8 = 55;
@@ -27,6 +28,13 @@ const DEFAULT_KEY_PATH: &str = "node.key";
 struct Cli {
     #[command(subcommand)]
     action: Action,
+}
+
+struct OpenedStorage {
+    writer: Arc<dyn JournalWriter>,
+    reader: Arc<dyn JournalReader>,
+    state: Arc<dyn State>,
+    wal_hwms: HashMap<NodeId, kernel::Sequence>,
 }
 
 #[derive(Debug, Args)]
@@ -46,12 +54,18 @@ enum Action {
     Run {
         #[arg(short, long)]
         config: Option<PathBuf>,
+        #[arg(short, long)]
+        data: Option<PathBuf>,
         #[arg(long)]
         key: Option<PathBuf>,
         #[arg(long)]
         socket: Option<PathBuf>,
         #[arg(long)]
         listen: Option<SocketAddr>,
+    },
+    Compact {
+        #[arg(short, long)]
+        data: PathBuf,
     },
     NodeKey {
         #[arg(long, default_value = DEFAULT_KEY_PATH)]
@@ -79,10 +93,21 @@ async fn main() -> Result<()> {
     match cli.action {
         Action::Run {
             config,
+            data,
             key,
             socket,
             listen,
-        } => run(config.as_deref(), key.as_deref(), socket.as_deref(), listen).await,
+        } => {
+            run(
+                config.as_deref(),
+                data.as_deref(),
+                key.as_deref(),
+                socket.as_deref(),
+                listen,
+            )
+            .await
+        }
+        Action::Compact { data } => compact_store(&data),
         Action::NodeKey { path } => show_node_key(&path),
         Action::Status { target } => show_status(&target).await,
         Action::Command {
@@ -197,8 +222,24 @@ async fn send_command(args: &ConnectArgs, module: &str, name: &str, payload: &st
     Ok(())
 }
 
+fn compact_store(data_dir: &Path) -> Result<()> {
+    let codecs = Arc::new(build_codecs()?);
+    let store = Store::open(StoreConfig::new(data_dir), codecs, Vec::new())
+        .with_context(|| format!("failed to open store at {}", data_dir.display()))?;
+    store.compact_all().context("failed to compact store")?;
+    let health = store.health();
+    println!(
+        "segments={} unsealed={} generation={}",
+        health.sealed_segments,
+        health.unsealed_events,
+        store.manifest().generation().unwrap_or(0)
+    );
+    Ok(())
+}
+
 async fn run(
     config_path: Option<&Path>,
+    data_dir: Option<&Path>,
     key_path: Option<&Path>,
     socket_path: Option<&Path>,
     listen: Option<SocketAddr>,
@@ -212,7 +253,7 @@ async fn run(
         }
         None => Config::default(),
     };
-    let _codecs = build_codecs()?;
+    let codecs = Arc::new(build_codecs()?);
     let secret = match key_path {
         Some(path) => NodeSecret::load_or_create(path)
             .with_context(|| format!("failed to load {}", path.display()))?,
@@ -220,18 +261,37 @@ async fn run(
     };
     let public_key = secret.public_key().context("failed to derive public key")?;
     let node_id = public_key.node_id();
-    let journal = Arc::new(MemoryJournal::default());
-    let writer: Arc<dyn JournalWriter> = Arc::clone(&journal) as Arc<dyn JournalWriter>;
-    let reader: Arc<dyn JournalReader> = journal;
-    let state = Arc::new(MemoryState::default());
+    let registry = Registry::default();
+    let opened = if let Some(dir) = data_dir {
+        let store = Arc::new(
+            Store::open(StoreConfig::new(dir), codecs, registry.shapes().to_vec())
+                .with_context(|| format!("failed to open store at {}", dir.display()))?,
+        );
+        let wal_hwms = store.wal_origin_hwms();
+        let state = store.state() as Arc<dyn State>;
+        OpenedStorage {
+            writer: Arc::clone(&store) as Arc<dyn JournalWriter>,
+            reader: store as Arc<dyn JournalReader>,
+            state,
+            wal_hwms,
+        }
+    } else {
+        let journal = Arc::new(MemoryJournal::default());
+        OpenedStorage {
+            writer: Arc::clone(&journal) as Arc<dyn JournalWriter>,
+            reader: journal as Arc<dyn JournalReader>,
+            state: Arc::new(MemoryState::default()) as Arc<dyn State>,
+            wal_hwms: HashMap::new(),
+        }
+    };
     let files = Arc::new(MemoryFiles::default());
     let kernel = Kernel::new(
         node_id,
-        Registry::default(),
+        registry,
         config,
-        writer,
-        reader,
-        state,
+        opened.writer,
+        opened.reader,
+        opened.state,
         files,
     )
     .context("failed to build kernel")?;
@@ -239,6 +299,7 @@ async fn run(
 
     let trusted: TrustedPeers = Arc::new(RwLock::new(HashMap::new()));
     let server = BusServer::new(handle.client(), trusted, RelayReceiverConfig::default());
+    server.seed_relay_hwms(opened.wal_hwms);
     let tls_bind = listen.map(|addr| (addr, &secret));
     let (bus_handle, bound_addr) = if socket_path.is_some() || tls_bind.is_some() {
         let (bh, addr) = server

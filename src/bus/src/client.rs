@@ -15,13 +15,13 @@ use tokio_util::sync::CancellationToken;
 use crate::identity::{IdentityError, NodePublicKey, NodeSecret, PeerRole, client_tls_config};
 use crate::relay::{BandwidthPacer, RelayOutcome};
 use crate::transport::{
-    Multiplexer, StreamRx, TransportError, connect_tls, connect_unix, handshake_and_spawn,
+    Incoming, Multiplexer, StreamRx, TransportError, connect_tls, connect_unix, handshake_and_spawn,
 };
 use crate::wire::{FILE_CHUNK_BYTES, FrameKind, Message};
 
 const INITIAL_CREDITS: u32 = 128;
 
-type IncomingStreams = Arc<Mutex<Option<mpsc::Receiver<(u32, StreamRx)>>>>;
+type IncomingStreams = Arc<Mutex<Option<mpsc::Receiver<Incoming>>>>;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -55,6 +55,12 @@ pub struct BusClient {
 }
 
 pub struct RemoteSubscription {
+    mux: Arc<Multiplexer>,
+    stream_id: u32,
+    rx: StreamRx,
+}
+
+pub struct RelayStream {
     mux: Arc<Multiplexer>,
     stream_id: u32,
     rx: StreamRx,
@@ -335,14 +341,28 @@ impl BusClient {
         Err(ClientError::Transport(TransportError::Closed))
     }
 
+    pub fn open_relay_stream(&self) -> RelayStream {
+        let (stream_id, rx) = self.mux.open_stream();
+        RelayStream {
+            mux: Arc::clone(&self.mux),
+            stream_id,
+            rx,
+        }
+    }
+
     pub async fn send_relay_batch(
         &self,
         via: Vec<NodeId>,
         lane: IngressLane,
         events: Vec<Event>,
     ) -> Result<RelayOutcome, ClientError> {
-        let req = Message::RelayBatch { via, lane, events };
-        match self.mux.request(&req).await? {
+        let reply = self
+            .mux
+            .request_with(|stream_id| {
+                Message::encode_relay_events(stream_id, true, &via, lane, &events)
+            })
+            .await?;
+        match reply {
             Message::RelayAck {
                 accepted,
                 deduplicated,
@@ -451,13 +471,24 @@ impl BusClient {
         let mut incoming = self.incoming.lock().take()?;
         let mux = Arc::clone(&self.mux);
         Some(tokio::spawn(async move {
-            while let Some((stream_id, mut rx)) = incoming.recv().await {
-                if let Ok(Some((
-                    Message::CommandRequest {
-                        command, payload, ..
-                    },
-                    _,
-                ))) = rx.recv_message().await
+            while let Some(next) = incoming.recv().await {
+                let (stream_id, msg) = match next {
+                    Incoming::Unary { stream_id, frame } => {
+                        let Ok(decoded) = Message::decode(&frame) else {
+                            continue;
+                        };
+                        (stream_id, decoded)
+                    }
+                    Incoming::Stream { stream_id, mut rx } => {
+                        let Ok(Some((decoded, _))) = rx.recv_message().await else {
+                            continue;
+                        };
+                        (stream_id, decoded)
+                    }
+                };
+                if let Message::CommandRequest {
+                    command, payload, ..
+                } = msg
                 {
                     let outcome = handler(&command, payload);
                     let _ = mux
@@ -466,6 +497,56 @@ impl BusClient {
                 }
             }
         }))
+    }
+}
+
+impl RelayStream {
+    pub async fn send_stored(
+        &self,
+        via: &[NodeId],
+        lane: IngressLane,
+        events: &[StoredEvent],
+        end_stream: bool,
+    ) -> Result<(), ClientError> {
+        let frame = Message::encode_relay_stored(self.stream_id, end_stream, via, lane, events)
+            .map_err(TransportError::Wire)?;
+        self.mux.send_frame(frame).await?;
+        Ok(())
+    }
+
+    pub async fn send_batch(
+        &self,
+        via: &[NodeId],
+        lane: IngressLane,
+        events: &[Event],
+        end_stream: bool,
+    ) -> Result<(), ClientError> {
+        let frame = Message::encode_relay_events(self.stream_id, end_stream, via, lane, events)
+            .map_err(TransportError::Wire)?;
+        self.mux.send_frame(frame).await?;
+        Ok(())
+    }
+
+    pub async fn recv_ack(&mut self) -> Result<RelayOutcome, ClientError> {
+        match self.rx.recv_message().await? {
+            Some((
+                Message::RelayAck {
+                    accepted,
+                    deduplicated,
+                    high_water,
+                },
+                _,
+            )) => Ok(RelayOutcome {
+                accepted,
+                deduplicated,
+                high_water,
+            }),
+            Some((Message::Error { code, message }, _)) => {
+                Err(ClientError::Remote { code, message })
+            }
+            None => Err(ClientError::Transport(TransportError::Closed)),
+            _ => Err(ClientError::UnexpectedReply),
+        }
     }
 }
 

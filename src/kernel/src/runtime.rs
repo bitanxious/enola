@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +30,8 @@ const WAITING_REQUESTS: usize = 64;
 const POSITION_KEY: &str = "sequence";
 const CLOSING_RETRY: Duration = Duration::from_millis(50);
 const SKIPPED_BEFORE_FLUSH: u64 = 4_096;
+const WAL_GROUP_COMMIT_MAX: usize = 8_192;
+const WAL_GROUP_COMMIT_BYTES: usize = 4 << 20;
 const CONSUMER_DRAIN_CAP: Duration = Duration::from_secs(2);
 const DRAIN_POLL: Duration = Duration::from_millis(20);
 const IDLE_AFTER: Duration = Duration::from_secs(1);
@@ -103,9 +105,32 @@ struct Instance {
     first: Built,
 }
 
+struct LiveRingState {
+    chunks: VecDeque<Arc<[StoredEvent]>>,
+    total: usize,
+}
+
 struct LiveRing {
     capacity: usize,
-    events: RwLock<VecDeque<StoredEvent>>,
+    state: RwLock<LiveRingState>,
+}
+
+enum RingPage {
+    Shared {
+        chunk: Arc<[StoredEvent]>,
+        start: usize,
+        end: usize,
+    },
+    Owned(Vec<StoredEvent>),
+}
+
+impl RingPage {
+    fn as_slice(&self) -> &[StoredEvent] {
+        match self {
+            Self::Shared { chunk, start, end } => &chunk[*start..*end],
+            Self::Owned(vec) => vec.as_slice(),
+        }
+    }
 }
 
 struct Shared {
@@ -237,6 +262,7 @@ pub(crate) enum Pending {
 #[derive(Default)]
 struct Batch {
     events: Vec<Event>,
+    bytes: usize,
     receipts: Vec<(u64, oneshot::Sender<Sequence>)>,
     barriers: Vec<oneshot::Sender<()>>,
 }
@@ -262,43 +288,89 @@ impl LiveRing {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            events: RwLock::new(VecDeque::with_capacity(capacity.min(4_096))),
+            state: RwLock::new(LiveRingState {
+                chunks: VecDeque::with_capacity(64),
+                total: 0,
+            }),
         }
     }
 
-    fn push(&self, first: Sequence, events: &[Event]) {
-        let mut ring = self.events.write();
-        for (offset, event) in events.iter().enumerate() {
-            if ring.len() >= self.capacity {
-                ring.pop_front();
+    fn push_chunk(&self, chunk: Arc<[StoredEvent]>) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut state = self.state.write();
+        state.total = state.total.saturating_add(chunk.len());
+        state.chunks.push_back(chunk);
+        while state.chunks.len() > 1 && state.total > self.capacity {
+            if let Some(old) = state.chunks.pop_front() {
+                state.total = state.total.saturating_sub(old.len());
             }
-            ring.push_back(StoredEvent {
-                sequence: first.plus(offset as u64),
-                event: event.clone(),
-            });
         }
     }
 
-    fn read_after(&self, position: Option<Sequence>, limit: usize) -> Option<Vec<StoredEvent>> {
-        let ring = self.events.read();
-        let oldest = ring.front()?.sequence;
-        let newest = ring.back()?.sequence;
+    fn read_after_page(&self, position: Option<Sequence>, limit: usize) -> Option<RingPage> {
+        let state = self.state.read();
+        let oldest = state.chunks.front()?.first()?.sequence;
+        let newest = state.chunks.back()?.last()?.sequence;
         let wanted = position.map_or(Sequence::FIRST, |seq| seq.plus(1));
         if wanted < oldest {
             return None;
         }
         if wanted == newest.plus(1) {
-            return Some(Vec::new());
+            return Some(RingPage::Owned(Vec::new()));
         }
         if wanted > newest {
             return None;
         }
-        let offset = usize::try_from(wanted.get() - oldest.get()).ok()?;
-        if ring.get(offset)?.sequence != wanted {
+        let mut chunk_idx = state
+            .chunks
+            .iter()
+            .position(|chunk| chunk.last().is_some_and(|e| e.sequence >= wanted))?;
+        let first_chunk = state.chunks.get(chunk_idx)?;
+        let start = first_chunk.partition_point(|e| e.sequence < wanted);
+        if first_chunk.get(start)?.sequence != wanted {
             return None;
         }
-        let end = (offset + limit).min(ring.len());
-        Some(ring.range(offset..end).cloned().collect())
+        let take_first = (first_chunk.len() - start).min(limit);
+        if take_first == limit || chunk_idx + 1 == state.chunks.len() {
+            return Some(RingPage::Shared {
+                chunk: Arc::clone(first_chunk),
+                start,
+                end: start + take_first,
+            });
+        }
+        let mut out = Vec::with_capacity(limit.min(state.total));
+        let mut expected = wanted;
+        for stored in &first_chunk[start..start + take_first] {
+            if stored.sequence != expected {
+                return None;
+            }
+            out.push(stored.clone());
+            expected = expected.plus(1);
+        }
+        chunk_idx += 1;
+        while out.len() < limit && chunk_idx < state.chunks.len() {
+            let chunk = &state.chunks[chunk_idx];
+            let need = limit - out.len();
+            for stored in chunk.iter().take(need) {
+                if stored.sequence != expected {
+                    return None;
+                }
+                out.push(stored.clone());
+                expected = expected.plus(1);
+            }
+            chunk_idx += 1;
+        }
+        Some(RingPage::Owned(out))
+    }
+
+    fn read_after(&self, position: Option<Sequence>, limit: usize) -> Option<Vec<StoredEvent>> {
+        self.read_after_page(position, limit)
+            .map(|page| match page {
+                RingPage::Shared { chunk, start, end } => chunk[start..end].to_vec(),
+                RingPage::Owned(vec) => vec,
+            })
     }
 }
 
@@ -485,11 +557,19 @@ impl KernelClient {
         self.shared.registry.shapes()
     }
 
-    pub async fn ingest_relayed(
+    pub fn read_live_ring(
+        &self,
+        position: Option<Sequence>,
+        limit: usize,
+    ) -> Option<Vec<StoredEvent>> {
+        self.shared.ring.read_after(position, limit)
+    }
+
+    pub async fn ingest_relayed_submit(
         &self,
         events: Vec<Event>,
         lane: IngressLane,
-    ) -> Result<Option<Sequence>, EmitError> {
+    ) -> Result<Option<oneshot::Receiver<Sequence>>, EmitError> {
         if events.is_empty() {
             return Ok(None);
         }
@@ -515,6 +595,17 @@ impl KernelClient {
             .await
             .map_err(|_| EmitError::Closed)?;
         self.shared.ingress_wake.notify_one();
+        Ok(Some(stored))
+    }
+
+    pub async fn ingest_relayed(
+        &self,
+        events: Vec<Event>,
+        lane: IngressLane,
+    ) -> Result<Option<Sequence>, EmitError> {
+        let Some(stored) = self.ingest_relayed_submit(events, lane).await? else {
+            return Ok(None);
+        };
         stored.await.map(Some).map_err(|_| EmitError::Closed)
     }
 
@@ -864,15 +955,27 @@ impl Supervisor {
 impl Runner {
     async fn run(mut self, mut subscriber: Box<dyn Subscriber>) -> Result<(), ModuleFailure> {
         let interest = subscriber.interest();
+        let match_all = interest.is_all();
         let order = subscriber.replay_order();
+        let batch_limit = subscriber
+            .preferred_batch_size()
+            .unwrap_or(self.shared.config.batch);
+        let coalesce_cursor = subscriber.coalesce_cursor_commits();
         let mut position = self.load(subscriber.start_position()).await?;
         let mut flushed = position;
-        let mut skipped = 0u64;
+        let mut unflushed = 0u64;
         let mut caught_up = false;
+        let mut filtered_buf: Vec<StoredEvent> = Vec::new();
         while !self.context.cancel.is_cancelled() {
             let head = *self.head.borrow_and_update();
-            let page = self.read_next(position, order).await?;
-            let Some(last) = page.last().map(|stored| stored.sequence) else {
+            let page = self.read_next(position, batch_limit, order).await?;
+            let slice = page.as_slice();
+            let Some(last) = slice.last().map(|stored| stored.sequence) else {
+                if let Some(pending) = position.filter(|_| position != flushed) {
+                    self.commit(pending, Vec::new(), None).await?;
+                    flushed = Some(pending);
+                    unflushed = 0;
+                }
                 if !caught_up {
                     caught_up = true;
                     subscriber.on_caught_up(&self.context).await?;
@@ -888,36 +991,53 @@ impl Runner {
             } else {
                 DeliveryMode::Replay
             };
-            let page_len = page.len() as u64;
-            let wanted: Vec<StoredEvent> = page
-                .into_iter()
-                .filter(|stored| interest.matches(stored))
-                .collect();
+            let page_len = slice.len() as u64;
+            let wanted: &[StoredEvent] = if match_all {
+                slice
+            } else {
+                filtered_buf.clear();
+                for stored in slice {
+                    if interest.matches(stored) {
+                        filtered_buf.push(stored.clone());
+                    }
+                }
+                filtered_buf.as_slice()
+            };
             self.context.clear_staged();
             if wanted.is_empty() {
-                skipped = skipped.saturating_add(page_len);
-                if skipped >= SKIPPED_BEFORE_FLUSH {
+                unflushed = unflushed.saturating_add(page_len);
+                if unflushed >= SKIPPED_BEFORE_FLUSH {
                     self.commit(last, Vec::new(), None).await?;
                     flushed = Some(last);
-                    skipped = 0;
+                    unflushed = 0;
                 }
                 position = Some(last);
             } else {
-                let Some(next_pos) = self
+                let Some((next_pos, committed)) = self
                     .deliver(
                         &mut *subscriber,
-                        &wanted,
+                        wanted,
                         mode,
                         current_head,
                         position,
                         last,
+                        coalesce_cursor,
                     )
                     .await?
                 else {
                     break;
                 };
-                flushed = Some(next_pos);
-                skipped = 0;
+                if committed {
+                    flushed = Some(next_pos);
+                    unflushed = 0;
+                } else {
+                    unflushed = unflushed.saturating_add(page_len);
+                    if unflushed >= SKIPPED_BEFORE_FLUSH {
+                        self.commit(next_pos, Vec::new(), None).await?;
+                        flushed = Some(next_pos);
+                        unflushed = 0;
+                    }
+                }
                 position = Some(next_pos);
             }
             self.report(position);
@@ -942,6 +1062,7 @@ impl Runner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn deliver(
         &self,
         subscriber: &mut dyn Subscriber,
@@ -950,7 +1071,8 @@ impl Runner {
         head: Sequence,
         position: Option<Sequence>,
         last: Sequence,
-    ) -> Result<Option<Sequence>, ModuleFailure> {
+        coalesce_cursor: bool,
+    ) -> Result<Option<(Sequence, bool)>, ModuleFailure> {
         let view = BatchView {
             events: wanted,
             mode,
@@ -964,8 +1086,11 @@ impl Runner {
         match outcome {
             HandleOutcome::Ack => {
                 let staged = self.context.take_staged();
+                if staged.is_empty() && coalesce_cursor {
+                    return Ok(Some((last, false)));
+                }
                 self.commit(last, staged, None).await?;
-                Ok(Some(last))
+                Ok(Some((last, true)))
             }
             HandleOutcome::Retry(reason) => {
                 self.context.clear_staged();
@@ -988,7 +1113,7 @@ impl Runner {
                 self.shared.board.module(&self.context.instance, |status| {
                     status.dead_letters += 1;
                 });
-                Ok(Some(sequence))
+                Ok(Some((sequence, true)))
             }
         }
     }
@@ -996,16 +1121,20 @@ impl Runner {
     async fn read_next(
         &self,
         position: Option<Sequence>,
+        limit: NonZeroUsize,
         order: ReplayOrder,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        let limit = self.shared.config.batch;
-        if let Some(cached) = self.shared.ring.read_after(position, limit.get()) {
+    ) -> Result<RingPage, StorageError> {
+        if let Some(cached) = self.shared.ring.read_after_page(position, limit.get()) {
             return Ok(cached);
         }
         let Ok(_permit) = self.shared.replay_io.acquire().await else {
-            return Ok(Vec::new());
+            return Ok(RingPage::Owned(Vec::new()));
         };
-        self.shared.reader.read_page(position, limit, order).await
+        self.shared
+            .reader
+            .read_page(position, limit, order)
+            .await
+            .map(RingPage::Owned)
     }
 
     async fn load(&self, start: StartPosition) -> Result<Option<Sequence>, ModuleFailure> {
@@ -1099,10 +1228,14 @@ impl Batch {
                 if let Some(receipt) = receipt {
                     self.receipts.push((self.events.len() as u64, receipt));
                 }
+                self.bytes = self.bytes.saturating_add(event.payload.as_ref().len() + 64);
                 self.events.push(event);
             }
             Pending::Batch { events, receipt } => {
                 let offset = self.events.len() as u64;
+                for event in &events {
+                    self.bytes = self.bytes.saturating_add(event.payload.as_ref().len() + 64);
+                }
                 self.events.extend(events);
                 self.receipts.push((offset, receipt));
             }
@@ -1223,12 +1356,19 @@ impl Writer {
 
     async fn fill(&mut self, first: Pending) -> Batch {
         let deadline = Instant::now() + self.shared.config.flush();
+        let max_events = self.shared.config.batch.get().max(WAL_GROUP_COMMIT_MAX);
         let mut batch = Batch::default();
         batch.add(first);
-        while batch.barriers.is_empty() && batch.events.len() < self.shared.config.batch.get() {
+        while batch.barriers.is_empty()
+            && batch.events.len() < max_events
+            && batch.bytes < WAL_GROUP_COMMIT_BYTES
+        {
             if let Some(pending) = self.ingress.try_next() {
                 batch.add(pending);
                 continue;
+            }
+            if !batch.receipts.is_empty() || batch.events.len() >= self.shared.config.batch.get() {
+                break;
             }
             let Ok(Some(pending)) = timeout_at(deadline, self.ingress.recv_any()).await else {
                 break;
@@ -1241,6 +1381,7 @@ impl Writer {
     async fn store(&mut self, batch: Batch) -> bool {
         let Batch {
             mut events,
+            bytes: _,
             receipts,
             barriers,
         } = batch;
@@ -1262,12 +1403,12 @@ impl Writer {
                 });
             }
         }
-        let events: Arc<[Event]> = Arc::from(events);
+        let events: Arc<Vec<Event>> = Arc::new(events);
         let mut failures = 0u32;
         loop {
             match self.journal.append_batch(Arc::clone(&events)).await {
                 Ok(first) => {
-                    self.confirm(first, &events, receipts);
+                    self.confirm(first, events, receipts);
                     release(barriers);
                     return true;
                 }
@@ -1298,13 +1439,35 @@ impl Writer {
     fn confirm(
         &self,
         first: Sequence,
-        events: &[Event],
+        events: Arc<Vec<Event>>,
         receipts: Vec<(u64, oneshot::Sender<Sequence>)>,
     ) {
         let count = events.len() as u64;
         let last = first.plus(count.saturating_sub(1));
         let last_ingest_lag_ms = events.last().map(Event::ingest_lag_ms);
-        self.shared.ring.push(first, events);
+        let chunk: Arc<[StoredEvent]> = match Arc::try_unwrap(events) {
+            Ok(owned) => {
+                let mut stored = Vec::with_capacity(owned.len());
+                for (offset, event) in owned.into_iter().enumerate() {
+                    stored.push(StoredEvent {
+                        sequence: first.plus(offset as u64),
+                        event,
+                    });
+                }
+                Arc::from(stored)
+            }
+            Err(shared) => {
+                let mut stored = Vec::with_capacity(shared.len());
+                for (offset, event) in shared.iter().enumerate() {
+                    stored.push(StoredEvent {
+                        sequence: first.plus(offset as u64),
+                        event: event.clone(),
+                    });
+                }
+                Arc::from(stored)
+            }
+        };
+        self.shared.ring.push_chunk(chunk);
         self.shared.board.writer(|writer| {
             writer.stored += count;
             writer.last = Some(last);

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -196,6 +197,14 @@ pub trait Subscriber: Send + 'static {
         ReplayOrder::StrictSequence
     }
 
+    fn preferred_batch_size(&self) -> Option<NonZeroUsize> {
+        None
+    }
+
+    fn coalesce_cursor_commits(&self) -> bool {
+        false
+    }
+
     async fn handle(
         &mut self,
         batch: BatchView<'_>,
@@ -301,6 +310,10 @@ impl<E: std::error::Error + Send + Sync + 'static> From<E> for ModuleFailure {
 }
 
 impl Interest {
+    pub const fn is_all(&self) -> bool {
+        self.source.is_none() && self.stream.is_none() && matches!(self.kinds, KindFilter::All)
+    }
+
     pub fn kinds(kinds: Vec<KindVersion>) -> Self {
         Self {
             source: None,

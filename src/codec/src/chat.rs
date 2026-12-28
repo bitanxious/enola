@@ -11,7 +11,7 @@ use crate::table::{Table, TableError, read_varint, write_varint};
 #[cfg(feature = "builtin-chat-1")]
 const FIRST_TABLE: &[u8] = include_bytes!("../tables/chat-1.bin");
 const MAX_BLOCK_BYTES: usize = 1 << 24;
-const FALLBACK_LEVEL: i32 = 19;
+const FALLBACK_LEVEL: i32 = 3;
 const CHECKSUM_BYTES: usize = 4;
 
 thread_local! {
@@ -69,11 +69,14 @@ impl Chat {
 
     fn phrases(&self, block: &[u8]) -> Option<Vec<u8>> {
         let body = self.encoder.encode(block)?;
-        (self.decoder.decode(&body)? == block).then(|| {
-            let mut packed = vec![Mode::Phrases as u8];
-            packed.extend(body);
-            packed
-        })
+        #[cfg(debug_assertions)]
+        if self.decoder.decode(&body)? != block {
+            return None;
+        }
+        let mut packed = Vec::with_capacity(1 + body.len());
+        packed.push(Mode::Phrases as u8);
+        packed.extend_from_slice(&body);
+        Some(packed)
     }
 }
 

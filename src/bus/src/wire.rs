@@ -1,6 +1,8 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use kernel::{
     Activity, Capabilities, CodecId, DedupKey, DeliveryMode, Draft, Event, FileHash, FileMeta,
@@ -19,8 +21,16 @@ pub const FLAG_ZSTD: u8 = 0x01;
 pub const FLAG_END: u8 = 0x02;
 
 const ZSTD_MIN_BYTES: usize = 512;
-const ZSTD_LEVEL: i32 = 3;
+const ZSTD_LEVEL: i32 = 1;
 const MAX_ITEMS: usize = 65_536;
+const SLAB_PAYLOAD_MAX: usize = 4_096;
+
+thread_local! {
+    static WIRE_ZSTD_COMP: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+    static WIRE_ZSTD_DECOMP: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -222,6 +232,16 @@ pub enum Message {
 
 struct Writer(Vec<u8>);
 
+pub struct QueryReplyEncoder {
+    writer: Writer,
+    count: u32,
+}
+
+struct PayloadSlab {
+    bytes: Vec<u8>,
+    slots: Vec<(usize, usize, usize)>,
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -305,36 +325,97 @@ impl Frame {
     }
 }
 
+impl QueryReplyEncoder {
+    #[must_use]
+    pub fn new() -> Self {
+        let mut buf = Vec::with_capacity(1_024);
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        Self {
+            writer: Writer(buf),
+            count: 0,
+        }
+    }
+
+    pub fn push(&mut self, stored: &StoredEvent) -> Result<(), WireError> {
+        if (self.count as usize) >= MAX_ITEMS {
+            return Err(WireError::Invalid("list too large"));
+        }
+        self.writer.stored_event(stored)?;
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn finish(mut self, stream_id: u32, end_stream: bool) -> Result<Frame, WireError> {
+        self.writer.0[0..4].copy_from_slice(&self.count.to_be_bytes());
+        finish_frame(
+            stream_id,
+            FrameKind::QueryReply,
+            end_stream,
+            true,
+            self.writer.0,
+        )
+    }
+}
+
+impl Default for QueryReplyEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Message {
     pub fn encode(&self, stream_id: u32, end_stream: bool) -> Result<Frame, WireError> {
         let (kind, compressible, raw) = self.serialize_body()?;
-        let mut flags = if end_stream { FLAG_END } else { 0 };
-        let body = if compressible && raw.len() >= ZSTD_MIN_BYTES {
-            if let Ok(packed) = zstd::bulk::compress(&raw, ZSTD_LEVEL)
-                && packed.len() + 4 < raw.len()
-            {
-                flags |= FLAG_ZSTD;
-                let mut prefixed = Vec::with_capacity(4 + packed.len());
-                let raw_len =
-                    u32::try_from(raw.len()).map_err(|_| WireError::FrameTooLarge(raw.len()))?;
-                prefixed.extend_from_slice(&raw_len.to_be_bytes());
-                prefixed.extend_from_slice(&packed);
-                prefixed
-            } else {
-                raw
-            }
-        } else {
-            raw
-        };
-        if body.len() > MAX_FRAME_BYTES {
-            return Err(WireError::FrameTooLarge(body.len()));
+        finish_frame(stream_id, kind, end_stream, compressible, raw)
+    }
+
+    pub fn encode_relay_stored(
+        stream_id: u32,
+        end_stream: bool,
+        via: &[NodeId],
+        lane: IngressLane,
+        events: &[StoredEvent],
+    ) -> Result<Frame, WireError> {
+        let approx = 9
+            + via.len() * 16
+            + events
+                .iter()
+                .map(|stored| stored.event.payload.as_ref().len() + 96)
+                .sum::<usize>();
+        let mut writer = Writer(Vec::with_capacity(approx.min(MAX_FRAME_BYTES)));
+        writer.u32(checked_len(via.len())?);
+        for node in via {
+            writer.bytes(node.as_bytes());
         }
-        Ok(Frame {
-            stream_id,
-            kind,
-            flags,
-            body,
-        })
+        writer.u8(encode_lane(lane));
+        writer.u32(checked_len(events.len())?);
+        for stored in events {
+            writer.event(&stored.event)?;
+        }
+        finish_frame(stream_id, FrameKind::RelayBatch, end_stream, true, writer.0)
+    }
+
+    pub fn encode_relay_events(
+        stream_id: u32,
+        end_stream: bool,
+        via: &[NodeId],
+        lane: IngressLane,
+        events: &[Event],
+    ) -> Result<Frame, WireError> {
+        let approx = 9
+            + via.len() * 16
+            + events
+                .iter()
+                .map(|event| event.payload.as_ref().len() + 96)
+                .sum::<usize>();
+        let mut writer = Writer(Vec::with_capacity(approx.min(MAX_FRAME_BYTES)));
+        writer.u32(checked_len(via.len())?);
+        for node in via {
+            writer.bytes(node.as_bytes());
+        }
+        writer.u8(encode_lane(lane));
+        writer.list(events, Writer::event)?;
+        finish_frame(stream_id, FrameKind::RelayBatch, end_stream, true, writer.0)
     }
 
     pub fn decode(frame: &Frame) -> Result<Self, WireError> {
@@ -349,8 +430,8 @@ impl Message {
             if raw_len > MAX_FRAME_BYTES {
                 return Err(WireError::FrameTooLarge(raw_len));
             }
-            unpacked = zstd::bulk::decompress(&frame.body[4..], raw_len)
-                .map_err(|_| WireError::Decompress)?;
+            unpacked =
+                decompress_wire_zstd(&frame.body[4..], raw_len).ok_or(WireError::Decompress)?;
             if unpacked.len() != raw_len {
                 return Err(WireError::Decompress);
             }
@@ -366,8 +447,39 @@ impl Message {
         Ok(message)
     }
 
+    fn estimated_body_len(&self) -> usize {
+        match self {
+            Self::RelayBatch { via, events, .. } => {
+                9 + via.len() * 16
+                    + events
+                        .iter()
+                        .map(|event| event.payload.as_ref().len() + 96)
+                        .sum::<usize>()
+            }
+            Self::QueryReply(events) | Self::SubscribeBatch { events, .. } => {
+                16 + events
+                    .iter()
+                    .map(|stored| stored.event.payload.as_ref().len() + 104)
+                    .sum::<usize>()
+            }
+            Self::Emit { drafts, .. } => {
+                8 + drafts
+                    .iter()
+                    .map(|draft| draft.payload.as_ref().len() + 80)
+                    .sum::<usize>()
+            }
+            Self::FilePutChunk { data }
+            | Self::FileGetChunk { data }
+            | Self::ObjectPutChunk { data }
+            | Self::ObjectData { bytes: data } => data.len(),
+            _ => 64,
+        }
+    }
+
     fn serialize_body(&self) -> Result<(FrameKind, bool, Vec<u8>), WireError> {
-        let mut writer = Writer(Vec::new());
+        let mut writer = Writer(Vec::with_capacity(
+            self.estimated_body_len().min(MAX_FRAME_BYTES),
+        ));
         let (kind, compressible) = match self {
             Self::Hello { .. }
             | Self::HelloAck { .. }
@@ -724,7 +836,7 @@ impl Message {
                     .ok_or(WireError::Invalid("unknown peer role"))?,
                 credits: r.u32()?,
                 instance: r
-                    .opt_str()?
+                    .opt_str_slice()?
                     .map(|text| {
                         InstanceName::try_from(text).map_err(|_| WireError::Invalid("instance"))
                     })
@@ -746,7 +858,7 @@ impl Message {
             FrameKind::Emit => Ok(Self::Emit {
                 lane: decode_lane(r.u8()?)?,
                 wait_ack: r.bool()?,
-                drafts: r.list(Reader::draft)?,
+                drafts: r.list_drafts()?,
             }),
             FrameKind::EmitAck => Ok(Self::EmitAck {
                 first_sequence: r.opt_seq()?,
@@ -754,12 +866,12 @@ impl Message {
             FrameKind::CommandRequest => Ok(Self::CommandRequest {
                 target: r.string()?,
                 command: r.string()?,
-                payload: Payload::from(r.blob()?),
+                payload: Payload::from(r.blob_slice()?),
             }),
             FrameKind::CommandReply => {
                 let tag = r.u8()?;
                 let outcome = match tag {
-                    0 => Ok(Payload::from(r.blob()?)),
+                    0 => Ok(Payload::from(r.blob_slice()?)),
                     1 => Err(r.string()?),
                     _ => return Err(WireError::Invalid("command reply tag")),
                 };
@@ -768,7 +880,7 @@ impl Message {
             FrameKind::StatusRequest => Ok(Self::StatusRequest),
             FrameKind::StatusReply => Ok(Self::StatusReply(r.kernel_status()?)),
             FrameKind::QueryRequest => Ok(Self::QueryRequest(r.query()?)),
-            FrameKind::QueryReply => Ok(Self::QueryReply(r.list(Reader::stored_event)?)),
+            FrameKind::QueryReply => Ok(Self::QueryReply(r.list_stored_events()?)),
             FrameKind::SubscribeRequest => Ok(Self::SubscribeRequest {
                 interest: r.interest()?,
                 start: r.start_position()?,
@@ -777,7 +889,7 @@ impl Message {
             FrameKind::SubscribeBatch => Ok(Self::SubscribeBatch {
                 mode: decode_delivery_mode(r.u8()?)?,
                 head: r.seq()?,
-                events: r.list(Reader::stored_event)?,
+                events: r.list_stored_events()?,
             }),
             FrameKind::SubscribeAck => Ok(Self::SubscribeAck {
                 outcome: r.handle_outcome()?,
@@ -831,7 +943,7 @@ impl Message {
                     via.push(NodeId::from(r.array::<16>()?));
                 }
                 let lane = decode_lane(r.u8()?)?;
-                let events = r.list(Reader::event)?;
+                let events = r.list_events()?;
                 Ok(Self::RelayBatch { via, lane, events })
             }
             FrameKind::RelayAck => {
@@ -1210,28 +1322,34 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn blob(&mut self) -> Result<Vec<u8>, WireError> {
+    fn blob_slice(&mut self) -> Result<&'a [u8], WireError> {
         let len = self.u32()? as usize;
         if len > MAX_FRAME_BYTES {
             return Err(WireError::FrameTooLarge(len));
         }
-        Ok(self.take(len)?.to_vec())
+        self.take(len)
+    }
+
+    fn str_slice(&mut self) -> Result<&'a str, WireError> {
+        let len = self.u32()? as usize;
+        let slice = self.take(len)?;
+        std::str::from_utf8(slice).map_err(|_| WireError::Utf8)
+    }
+
+    fn opt_str_slice(&mut self) -> Result<Option<&'a str>, WireError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.str_slice()?)),
+            _ => Err(WireError::Invalid("option tag")),
+        }
     }
 
     fn string(&mut self) -> Result<String, WireError> {
-        let len = self.u32()? as usize;
-        let slice = self.take(len)?;
-        std::str::from_utf8(slice)
-            .map(str::to_owned)
-            .map_err(|_| WireError::Utf8)
+        Ok(self.str_slice()?.to_owned())
     }
 
     fn opt_str(&mut self) -> Result<Option<String>, WireError> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.string()?)),
-            _ => Err(WireError::Invalid("option tag")),
-        }
+        Ok(self.opt_str_slice()?.map(str::to_owned))
     }
 
     fn opt<T>(
@@ -1289,21 +1407,56 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn draft(&mut self) -> Result<Draft, WireError> {
-        let kind = Kind::try_from(self.string()?).map_err(|_| WireError::Invalid("kind"))?;
+    fn list_drafts(&mut self) -> Result<Vec<Draft>, WireError> {
+        let count = self.count()?;
+        let mut out = Vec::with_capacity(count.min(2_048));
+        let mut slab = PayloadSlab::with_capacity(self.remaining(), count);
+        for idx in 0..count {
+            out.push(self.draft_with_slab(idx, &mut slab)?);
+        }
+        slab.finalize(|idx, payload| out[idx].payload = payload)?;
+        Ok(out)
+    }
+
+    fn list_events(&mut self) -> Result<Vec<Event>, WireError> {
+        let count = self.count()?;
+        let mut out = Vec::with_capacity(count.min(2_048));
+        let mut slab = PayloadSlab::with_capacity(self.remaining(), count);
+        for idx in 0..count {
+            out.push(self.event_with_slab(idx, &mut slab)?);
+        }
+        slab.finalize(|idx, payload| out[idx].payload = payload)?;
+        Ok(out)
+    }
+
+    fn list_stored_events(&mut self) -> Result<Vec<StoredEvent>, WireError> {
+        let count = self.count()?;
+        let mut out = Vec::with_capacity(count.min(2_048));
+        let mut slab = PayloadSlab::with_capacity(self.remaining(), count);
+        for idx in 0..count {
+            let sequence = self.seq()?;
+            let event = self.event_with_slab(idx, &mut slab)?;
+            out.push(StoredEvent { sequence, event });
+        }
+        slab.finalize(|idx, payload| out[idx].event.payload = payload)?;
+        Ok(out)
+    }
+
+    fn draft_with_slab(&mut self, idx: usize, slab: &mut PayloadSlab) -> Result<Draft, WireError> {
+        let kind = Kind::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("kind"))?;
         let version = self.u16()?;
         let stream =
-            Stream::try_from(self.string()?.as_str()).map_err(|_| WireError::Invalid("stream"))?;
+            Stream::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("stream"))?;
         let key = self
-            .opt_str()?
-            .map(|text| Key::try_from(text.as_str()).map_err(|_| WireError::Invalid("key")))
+            .opt_str_slice()?
+            .map(|text| Key::try_from(text).map_err(|_| WireError::Invalid("key")))
             .transpose()?;
         let at = Timestamp::from_millis(self.i64()?);
         let ingested_at = self.opt_i64()?.map(Timestamp::from_millis);
         let origin = self.opt_origin()?;
         let parent = self.opt_origin()?;
         let dedup_key = self.opt(|r| Ok(DedupKey::from(r.array::<16>()?)))?;
-        let payload = Payload::from(self.blob()?);
+        let payload = slab.push_or_own(idx, self.blob_slice()?);
         Ok(Draft {
             kind,
             version,
@@ -1318,23 +1471,23 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn event(&mut self) -> Result<Event, WireError> {
+    fn event_with_slab(&mut self, idx: usize, slab: &mut PayloadSlab) -> Result<Event, WireError> {
         let source =
-            InstanceName::try_from(self.string()?).map_err(|_| WireError::Invalid("source"))?;
-        let kind = Kind::try_from(self.string()?).map_err(|_| WireError::Invalid("kind"))?;
+            InstanceName::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("source"))?;
+        let kind = Kind::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("kind"))?;
         let version = self.u16()?;
         let stream =
-            Stream::try_from(self.string()?.as_str()).map_err(|_| WireError::Invalid("stream"))?;
+            Stream::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("stream"))?;
         let key = self
-            .opt_str()?
-            .map(|text| Key::try_from(text.as_str()).map_err(|_| WireError::Invalid("key")))
+            .opt_str_slice()?
+            .map(|text| Key::try_from(text).map_err(|_| WireError::Invalid("key")))
             .transpose()?;
         let at = Timestamp::from_millis(self.i64()?);
         let ingested_at = Timestamp::from_millis(self.i64()?);
         let origin = self.opt_origin()?;
         let parent = self.opt_origin()?;
         let dedup_key = self.opt(|r| Ok(DedupKey::from(r.array::<16>()?)))?;
-        let payload = Payload::from(self.blob()?);
+        let payload = slab.push_or_own(idx, self.blob_slice()?);
         Ok(Event {
             source,
             kind,
@@ -1350,19 +1503,12 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn stored_event(&mut self) -> Result<StoredEvent, WireError> {
-        Ok(StoredEvent {
-            sequence: self.seq()?,
-            event: self.event()?,
-        })
-    }
-
     fn query(&mut self) -> Result<Query, WireError> {
         let stream = self.opt(|r| {
-            let source = InstanceName::try_from(r.string()?)
+            let source = InstanceName::try_from(r.str_slice()?)
                 .map_err(|_| WireError::Invalid("stream source"))?;
-            let stream = Stream::try_from(r.string()?.as_str())
-                .map_err(|_| WireError::Invalid("stream name"))?;
+            let stream =
+                Stream::try_from(r.str_slice()?).map_err(|_| WireError::Invalid("stream name"))?;
             Ok(StreamId { source, stream })
         })?;
         let sender = self.opt_i64()?;
@@ -1388,12 +1534,12 @@ impl<'a> Reader<'a> {
 
     fn interest(&mut self) -> Result<Interest, WireError> {
         let source = self
-            .opt_str()?
+            .opt_str_slice()?
             .map(|text| InstanceName::try_from(text).map_err(|_| WireError::Invalid("source")))
             .transpose()?;
         let stream = self
-            .opt_str()?
-            .map(|text| Stream::try_from(text.as_str()).map_err(|_| WireError::Invalid("stream")))
+            .opt_str_slice()?
+            .map(|text| Stream::try_from(text).map_err(|_| WireError::Invalid("stream")))
             .transpose()?;
         let kinds = match self.u8()? {
             0 => KindFilter::All,
@@ -1454,6 +1600,98 @@ impl<'a> Reader<'a> {
         status.modules = modules;
         Ok(status)
     }
+}
+
+impl PayloadSlab {
+    fn with_capacity(remaining: usize, count: usize) -> Self {
+        let cap = (count.min(2_048) * 64).min(remaining).min(MAX_FRAME_BYTES);
+        Self {
+            bytes: Vec::with_capacity(cap),
+            slots: Vec::with_capacity(count.min(2_048)),
+        }
+    }
+
+    fn push_or_own(&mut self, idx: usize, slice: &[u8]) -> Payload {
+        if slice.len() <= SLAB_PAYLOAD_MAX {
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(slice);
+            self.slots.push((idx, start, slice.len()));
+            Payload::default()
+        } else {
+            Payload::from(slice)
+        }
+    }
+
+    fn finalize(self, mut assign: impl FnMut(usize, Payload)) -> Result<(), WireError> {
+        if self.slots.is_empty() {
+            return Ok(());
+        }
+        let shared: Arc<[u8]> = Arc::from(self.bytes);
+        for (idx, start, len) in self.slots {
+            let payload = Payload::from_shared_slice(Arc::clone(&shared), start, len)
+                .ok_or(WireError::Invalid("payload slice"))?;
+            assign(idx, payload);
+        }
+        Ok(())
+    }
+}
+
+fn finish_frame(
+    stream_id: u32,
+    kind: FrameKind,
+    end_stream: bool,
+    compressible: bool,
+    raw: Vec<u8>,
+) -> Result<Frame, WireError> {
+    let mut flags = if end_stream { FLAG_END } else { 0 };
+    let body = if compressible && raw.len() >= ZSTD_MIN_BYTES {
+        if let Some(packed) = compress_wire_zstd(&raw)
+            && packed.len() + 4 < raw.len()
+        {
+            flags |= FLAG_ZSTD;
+            let mut prefixed = Vec::with_capacity(4 + packed.len());
+            let raw_len =
+                u32::try_from(raw.len()).map_err(|_| WireError::FrameTooLarge(raw.len()))?;
+            prefixed.extend_from_slice(&raw_len.to_be_bytes());
+            prefixed.extend_from_slice(&packed);
+            prefixed
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    if body.len() > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge(body.len()));
+    }
+    Ok(Frame {
+        stream_id,
+        kind,
+        flags,
+        body,
+    })
+}
+
+fn compress_wire_zstd(raw: &[u8]) -> Option<Vec<u8>> {
+    WIRE_ZSTD_COMP.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = zstd::bulk::Compressor::new(ZSTD_LEVEL).ok();
+        }
+        guard.as_mut().and_then(|comp| comp.compress(raw).ok())
+    })
+}
+
+fn decompress_wire_zstd(packed: &[u8], raw_len: usize) -> Option<Vec<u8>> {
+    WIRE_ZSTD_DECOMP.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = zstd::bulk::Decompressor::new().ok();
+        }
+        guard
+            .as_mut()
+            .and_then(|decomp| decomp.decompress(packed, raw_len).ok())
+    })
 }
 
 fn checked_len(len: usize) -> Result<u32, WireError> {

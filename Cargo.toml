@@ -8,6 +8,7 @@ members = [
     "src/media",
     "src/media/mixing",
     "src/media/still",
+    "src/store",
 ]
 exclude = ["src/media/rav1d"]
 

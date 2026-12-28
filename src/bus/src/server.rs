@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -5,25 +6,26 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kernel::{
-    Capabilities, DeliveryMode, DynamicSession, FileHash, HandleOutcome, IngressLane, InstanceName,
-    Interest, KernelClient, Manifest, MediaHint, Query, ReplayOrder, SavedFile, StartPosition,
-    StorageError,
+    Capabilities, DedupKey, DeliveryMode, DynamicSession, Event, FileHash, HandleOutcome,
+    IngressLane, InstanceName, Interest, KernelClient, Manifest, MediaHint, NodeId, Query,
+    ReplayOrder, SavedFile, Sequence, StartPosition, StorageError,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::identity::{NodeSecret, PeerRole, TrustedPeers, server_tls_config};
-use crate::relay::{RelayDeduplicator, RelayReceiverConfig};
+use crate::relay::{DedupWindow, RelayDeduplicator, RelayReceiverConfig};
 use crate::transport::{
-    Multiplexer, PeerAuth, StreamRx, TlsBusListener, TransportError, UnixBusListener,
+    Incoming, Multiplexer, PeerAuth, StreamRx, TlsBusListener, TransportError, UnixBusListener,
     handshake_and_spawn,
 };
-use crate::wire::{FILE_CHUNK_BYTES, FrameKind, Message};
+use crate::wire::{FILE_CHUNK_BYTES, Frame, FrameKind, Message, QueryReplyEncoder};
 
 const INITIAL_CREDITS: u32 = 128;
 const FILE_PIPE_CHUNKS: usize = 8;
+const RELAY_PIPELINE_DEPTH: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -86,6 +88,28 @@ struct VerifiedChannelReader {
     finished: bool,
 }
 
+enum InFlightRelay {
+    Batch {
+        accepted: u64,
+        deduplicated: u64,
+        pending_hwm: Vec<(NodeId, Sequence)>,
+        pending_keys: Vec<DedupKey>,
+        receipt: Option<oneshot::Receiver<Sequence>>,
+        end_stream: bool,
+    },
+    Error {
+        code: u16,
+        message: String,
+    },
+}
+
+struct ReadyRelay {
+    accepted: u64,
+    deduplicated: u64,
+    pending_hwm: Vec<(NodeId, Sequence)>,
+    end_stream: bool,
+}
+
 impl BusServer {
     pub fn new(
         client: KernelClient,
@@ -99,6 +123,10 @@ impl BusServer {
             objects: None,
             cancel: CancellationToken::new(),
         }
+    }
+
+    pub fn seed_relay_hwms(&self, entries: impl IntoIterator<Item = (NodeId, Sequence)>) {
+        self.relay.seed_hwms(entries);
     }
 
     #[must_use]
@@ -253,18 +281,27 @@ impl BusServer {
         let mut handlers = JoinSet::new();
         loop {
             let next = tokio::select! {
-                stream = conn.incoming.recv() => stream,
+                item = conn.incoming.recv() => item,
                 () = conn_cancel.cancelled() => None,
             };
-            let Some((stream_id, rx)) = next else {
+            let Some(item) = next else {
                 break;
             };
             let mux = Arc::clone(&conn.mux);
             let session = Arc::clone(&state);
             let cancel = conn_cancel.clone();
-            handlers.spawn(async move {
-                handle_stream(stream_id, rx, mux, session, cancel).await;
-            });
+            match item {
+                Incoming::Unary { stream_id, frame } => {
+                    handlers.spawn(async move {
+                        handle_unary(stream_id, &frame, &mux, &session).await;
+                    });
+                }
+                Incoming::Stream { stream_id, rx } => {
+                    handlers.spawn(async move {
+                        handle_stream(stream_id, rx, mux, session, cancel).await;
+                    });
+                }
+            }
         }
         conn_cancel.cancel();
         while handlers.join_next().await.is_some() {}
@@ -405,7 +442,7 @@ fn spawn_command_forwarder(
 }
 
 fn spawn_control_loop(
-    mut control_rx: mpsc::Receiver<crate::wire::Frame>,
+    mut control_rx: mpsc::Receiver<Frame>,
     mux: Arc<Multiplexer>,
     cancel: CancellationToken,
 ) {
@@ -427,20 +464,19 @@ fn spawn_control_loop(
     });
 }
 
-async fn handle_stream(
-    stream_id: u32,
-    mut rx: StreamRx,
-    mux: Arc<Multiplexer>,
-    session: Arc<SessionState>,
-    cancel: CancellationToken,
-) {
-    let Ok(Some((first, _))) = rx.recv_message().await else {
+async fn handle_unary(stream_id: u32, frame: &Frame, mux: &Multiplexer, session: &SessionState) {
+    let Ok(msg) = Message::decode(frame) else {
+        send_error(mux, stream_id, 400, "invalid request frame").await;
         return;
     };
-    match first {
+    dispatch_unary(stream_id, msg, mux, session).await;
+}
+
+async fn dispatch_unary(stream_id: u32, msg: Message, mux: &Multiplexer, session: &SessionState) {
+    match msg {
         Message::StatusRequest => {
             if session.role != PeerRole::Admin {
-                send_error(&mux, stream_id, 403, "admin role required").await;
+                send_error(mux, stream_id, 403, "admin role required").await;
                 return;
             }
             let reply = Message::StatusReply(session.client.status());
@@ -453,7 +489,7 @@ async fn handle_stream(
         } => {
             if session.role != PeerRole::Admin && !session.granted.contains(Capabilities::COMMANDS)
             {
-                send_error(&mux, stream_id, 403, "commands capability required").await;
+                send_error(mux, stream_id, 403, "commands capability required").await;
                 return;
             }
             let outcome = session
@@ -466,15 +502,50 @@ async fn handle_stream(
                 .await;
         }
         Message::QueryRequest(query) => {
-            handle_query(stream_id, query, &mux, &session).await;
+            handle_query(stream_id, query, mux, session).await;
         }
         Message::Emit {
             lane,
             wait_ack,
             drafts,
         } => {
-            handle_emit(stream_id, lane, wait_ack, drafts, &mux, &session).await;
+            handle_emit(stream_id, lane, wait_ack, drafts, mux, session).await;
         }
+        Message::FileCheck { hashes } => {
+            handle_file_check(stream_id, hashes, mux, session).await;
+        }
+        Message::FileGetRequest { hash } => {
+            handle_file_get(stream_id, hash, mux, session).await;
+        }
+        Message::RelayBatch { via, lane, events } => {
+            handle_relay_unary(stream_id, &via, lane, events, mux, session).await;
+        }
+        Message::ObjectGetRange { key, offset, len } => {
+            handle_object_get(stream_id, &key, offset, len, mux, session).await;
+        }
+        Message::ObjectHead { key } => {
+            handle_object_head(stream_id, &key, mux, session).await;
+        }
+        Message::ObjectDelete { key } => {
+            handle_object_delete(stream_id, &key, mux, session).await;
+        }
+        _ => {
+            send_error(mux, stream_id, 400, "unexpected request frame").await;
+        }
+    }
+}
+
+async fn handle_stream(
+    stream_id: u32,
+    mut rx: StreamRx,
+    mux: Arc<Multiplexer>,
+    session: Arc<SessionState>,
+    cancel: CancellationToken,
+) {
+    let Ok(Some((first, end))) = rx.recv_message().await else {
+        return;
+    };
+    match first {
         Message::SubscribeRequest {
             interest,
             start,
@@ -484,9 +555,6 @@ async fn handle_stream(
                 stream_id, rx, interest, start, order, &mux, &session, cancel,
             )
             .await;
-        }
-        Message::FileCheck { hashes } => {
-            handle_file_check(stream_id, hashes, &mux, &session).await;
         }
         Message::FilePutStart {
             expected_hash,
@@ -504,12 +572,6 @@ async fn handle_stream(
             )
             .await;
         }
-        Message::FileGetRequest { hash } => {
-            handle_file_get(stream_id, hash, &mux, &session).await;
-        }
-        Message::RelayBatch { via, lane, events } => {
-            handle_relay(stream_id, &via, lane, events, &mux, &session).await;
-        }
         Message::ObjectPutStart {
             key,
             total_size,
@@ -517,26 +579,20 @@ async fn handle_stream(
         } => {
             handle_object_put(stream_id, rx, key, total_size, sha256, &mux, &session).await;
         }
-        Message::ObjectGetRange { key, offset, len } => {
-            handle_object_get(stream_id, &key, offset, len, &mux, &session).await;
+        Message::RelayBatch { via, lane, events } if !end => {
+            handle_relay_stream(stream_id, rx, via, lane, events, mux, session, cancel).await;
         }
-        Message::ObjectHead { key } => {
-            handle_object_head(stream_id, &key, &mux, &session).await;
-        }
-        Message::ObjectDelete { key } => {
-            handle_object_delete(stream_id, &key, &mux, &session).await;
-        }
-        _ => {
-            send_error(&mux, stream_id, 400, "unexpected request frame").await;
+        other => {
+            dispatch_unary(stream_id, other, &mux, &session).await;
         }
     }
 }
 
-async fn handle_relay(
+async fn handle_relay_unary(
     stream_id: u32,
-    via: &[kernel::NodeId],
+    via: &[NodeId],
     lane: IngressLane,
-    events: Vec<kernel::Event>,
+    events: Vec<Event>,
     mux: &Multiplexer,
     session: &SessionState,
 ) {
@@ -563,21 +619,329 @@ async fn handle_relay(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_relay_stream(
+    stream_id: u32,
+    mut rx: StreamRx,
+    first_via: Vec<NodeId>,
+    first_lane: IngressLane,
+    first_events: Vec<Event>,
+    mux: Arc<Multiplexer>,
+    session: Arc<SessionState>,
+    cancel: CancellationToken,
+) {
+    if !session.granted.contains(Capabilities::RELAY_EMIT) {
+        send_error(&mux, stream_id, 403, "relay_emit capability required").await;
+        return;
+    }
+    let (ack_tx, ack_rx) = mpsc::channel::<InFlightRelay>(RELAY_PIPELINE_DEPTH);
+    let ack_mux = Arc::clone(&mux);
+    let ack_session = Arc::clone(&session);
+    let ack_cancel = cancel.clone();
+    let ack_task = tokio::spawn(async move {
+        run_relay_ack_loop(stream_id, ack_rx, ack_mux, ack_session, ack_cancel).await;
+    });
+
+    let mut stream_hwm: HashMap<NodeId, Sequence> = HashMap::new();
+    let mut stream_keys = DedupWindow::new(session.relay.dedup_window_capacity().min(65_536));
+    if !submit_relay_step(
+        &session,
+        &first_via,
+        first_lane,
+        first_events,
+        false,
+        &mut stream_hwm,
+        &mut stream_keys,
+        &ack_tx,
+    )
+    .await
+    {
+        drop(ack_tx);
+        let _ = ack_task.await;
+        return;
+    }
+
+    loop {
+        let next = tokio::select! {
+            msg = rx.recv_message() => msg,
+            () = cancel.cancelled() => break,
+        };
+        let Ok(Some((msg, end))) = next else {
+            break;
+        };
+        let Message::RelayBatch { via, lane, events } = msg else {
+            let _ = ack_tx
+                .send(InFlightRelay::Error {
+                    code: 400,
+                    message: "expected relay batch frame".to_owned(),
+                })
+                .await;
+            break;
+        };
+        let keep_going = submit_relay_step(
+            &session,
+            &via,
+            lane,
+            events,
+            end,
+            &mut stream_hwm,
+            &mut stream_keys,
+            &ack_tx,
+        )
+        .await;
+        if !keep_going || end {
+            break;
+        }
+    }
+
+    drop(ack_tx);
+    let _ = ack_task.await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_relay_step(
+    session: &SessionState,
+    via: &[NodeId],
+    lane: IngressLane,
+    events: Vec<Event>,
+    end_stream: bool,
+    stream_hwm: &mut HashMap<NodeId, Sequence>,
+    stream_keys: &mut DedupWindow,
+    ack_tx: &mpsc::Sender<InFlightRelay>,
+) -> bool {
+    let filtered = match session
+        .relay
+        .prepare_batch(
+            &session.client,
+            via,
+            events,
+            Some(stream_hwm),
+            Some(stream_keys),
+        )
+        .await
+    {
+        Ok(filtered) => filtered,
+        Err(error) => {
+            let _ = ack_tx
+                .send(InFlightRelay::Error {
+                    code: 422,
+                    message: error.to_string(),
+                })
+                .await;
+            return false;
+        }
+    };
+    let receipt = if filtered.accepted_events.is_empty() {
+        None
+    } else {
+        match session
+            .client
+            .ingest_relayed_submit(filtered.accepted_events, lane)
+            .await
+        {
+            Ok(rx) => rx,
+            Err(error) => {
+                let _ = ack_tx
+                    .send(InFlightRelay::Error {
+                        code: 422,
+                        message: error.to_string(),
+                    })
+                    .await;
+                return false;
+            }
+        }
+    };
+    ack_tx
+        .send(InFlightRelay::Batch {
+            accepted: filtered.accepted,
+            deduplicated: filtered.deduplicated,
+            pending_hwm: filtered.pending_hwm,
+            pending_keys: filtered.pending_keys,
+            receipt,
+            end_stream,
+        })
+        .await
+        .is_ok()
+}
+
+fn drain_ready_relays(
+    ack_rx: &mut mpsc::Receiver<InFlightRelay>,
+    peeked: &mut Option<InFlightRelay>,
+    ready: &mut Vec<ReadyRelay>,
+    merged_hwm: &mut Vec<(NodeId, Sequence)>,
+    merged_keys: &mut Vec<DedupKey>,
+) -> Option<(u16, String)> {
+    while let Ok(next) = ack_rx.try_recv() {
+        match next {
+            InFlightRelay::Error { code, message } => return Some((code, message)),
+            InFlightRelay::Batch {
+                accepted,
+                deduplicated,
+                pending_hwm,
+                pending_keys,
+                mut receipt,
+                end_stream,
+            } => {
+                if let Some(rx) = receipt.as_mut() {
+                    match rx.try_recv() {
+                        Ok(_) => {}
+                        Err(oneshot::error::TryRecvError::Empty) => {
+                            *peeked = Some(InFlightRelay::Batch {
+                                accepted,
+                                deduplicated,
+                                pending_hwm,
+                                pending_keys,
+                                receipt,
+                                end_stream,
+                            });
+                            return None;
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            return Some((500, "hub journal closed during relay".to_owned()));
+                        }
+                    }
+                }
+                merged_hwm.extend_from_slice(&pending_hwm);
+                merged_keys.extend_from_slice(&pending_keys);
+                ready.push(ReadyRelay {
+                    accepted,
+                    deduplicated,
+                    pending_hwm,
+                    end_stream,
+                });
+            }
+        }
+    }
+    None
+}
+
+async fn run_relay_ack_loop(
+    stream_id: u32,
+    mut ack_rx: mpsc::Receiver<InFlightRelay>,
+    mux: Arc<Multiplexer>,
+    session: Arc<SessionState>,
+    cancel: CancellationToken,
+) {
+    let mut peeked: Option<InFlightRelay> = None;
+    let mut ready: Vec<ReadyRelay> = Vec::with_capacity(RELAY_PIPELINE_DEPTH);
+    let mut merged_hwm: Vec<(NodeId, Sequence)> = Vec::new();
+    let mut merged_keys: Vec<DedupKey> = Vec::new();
+
+    loop {
+        let first = if let Some(item) = peeked.take() {
+            item
+        } else {
+            let next = tokio::select! {
+                item = ack_rx.recv() => item,
+                () = cancel.cancelled() => None,
+            };
+            let Some(item) = next else {
+                break;
+            };
+            item
+        };
+
+        ready.clear();
+        merged_hwm.clear();
+        merged_keys.clear();
+
+        match first {
+            InFlightRelay::Error { code, message } => {
+                send_error(&mux, stream_id, code, &message).await;
+                return;
+            }
+            InFlightRelay::Batch {
+                accepted,
+                deduplicated,
+                pending_hwm,
+                pending_keys,
+                receipt,
+                end_stream,
+            } => {
+                if let Some(rx) = receipt
+                    && rx.await.is_err()
+                {
+                    send_error(&mux, stream_id, 500, "hub journal closed during relay").await;
+                    return;
+                }
+                merged_hwm.extend_from_slice(&pending_hwm);
+                merged_keys.extend_from_slice(&pending_keys);
+                ready.push(ReadyRelay {
+                    accepted,
+                    deduplicated,
+                    pending_hwm,
+                    end_stream,
+                });
+            }
+        }
+
+        let trailing_error = drain_ready_relays(
+            &mut ack_rx,
+            &mut peeked,
+            &mut ready,
+            &mut merged_hwm,
+            &mut merged_keys,
+        );
+
+        if let Err(error) = session
+            .relay
+            .commit_hwms_batch(&session.client, &merged_hwm, &merged_keys)
+            .await
+        {
+            send_error(&mux, stream_id, 500, &error.to_string()).await;
+            return;
+        }
+
+        for item in &ready {
+            let reply = Message::RelayAck {
+                accepted: item.accepted,
+                deduplicated: item.deduplicated,
+                high_water: item.pending_hwm.clone(),
+            };
+            if mux.send(stream_id, &reply, item.end_stream).await.is_err() {
+                return;
+            }
+        }
+
+        if let Some((code, message)) = trailing_error {
+            send_error(&mux, stream_id, code, &message).await;
+            return;
+        }
+    }
+}
+
 async fn handle_query(stream_id: u32, query: Query, mux: &Multiplexer, session: &SessionState) {
     if !session.granted.contains(Capabilities::READ_JOURNAL) {
         send_error(mux, stream_id, 403, "read_journal capability required").await;
         return;
     }
     let reader = Arc::clone(session.client.journal());
-    let result = tokio::task::spawn_blocking(move || reader.query(&query)).await;
-    match result {
-        Ok(Ok(events)) => {
-            let _ = mux
-                .send(stream_id, &Message::QueryReply(events), true)
-                .await;
+    let result = tokio::task::spawn_blocking(move || -> Result<Frame, String> {
+        let mut encoder = QueryReplyEncoder::new();
+        let mut wire_err = None;
+        reader
+            .visit_query(&query, &mut |stored| {
+                if let Err(err) = encoder.push(stored) {
+                    wire_err = Some(err);
+                    return false;
+                }
+                true
+            })
+            .map_err(|error| error.to_string())?;
+        if let Some(err) = wire_err {
+            return Err(err.to_string());
         }
-        Ok(Err(error)) => {
-            send_error(mux, stream_id, 500, &error.to_string()).await;
+        encoder
+            .finish(stream_id, true)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    match result {
+        Ok(Ok(frame)) => {
+            let _ = mux.send_frame(frame).await;
+        }
+        Ok(Err(message)) => {
+            send_error(mux, stream_id, 500, &message).await;
         }
         Err(_) => {
             send_error(mux, stream_id, 500, "query task interrupted").await;
@@ -655,12 +1019,20 @@ async fn handle_subscribe(
 
     while !cancel.is_cancelled() {
         let head = *head_rx.borrow_and_update();
-        let reader = Arc::clone(session.client.journal());
-        let read_pos = position;
-        let Ok(Ok(page)) =
-            tokio::task::spawn_blocking(move || reader.read_after(read_pos, limit, order)).await
-        else {
-            break;
+        let page = if (caught_up || order == ReplayOrder::StrictSequence)
+            && let Some(ring_page) = session.client.read_live_ring(position, limit.get())
+        {
+            ring_page
+        } else {
+            let reader = Arc::clone(session.client.journal());
+            let read_pos = position;
+            let Ok(Ok(page)) =
+                tokio::task::spawn_blocking(move || reader.read_after(read_pos, limit, order))
+                    .await
+            else {
+                break;
+            };
+            page
         };
         let Some(last) = page.last().map(|entry| entry.sequence) else {
             caught_up = true;
@@ -678,10 +1050,13 @@ async fn handle_subscribe(
         } else {
             DeliveryMode::Replay
         };
-        let wanted: Vec<_> = page
-            .into_iter()
-            .filter(|entry| interest_matches(&interest, entry))
-            .collect();
+        let wanted: Vec<_> = if interest.is_all() {
+            page
+        } else {
+            page.into_iter()
+                .filter(|entry| interest_matches(&interest, entry))
+                .collect()
+        };
         if wanted.is_empty() {
             position = Some(last);
             continue;

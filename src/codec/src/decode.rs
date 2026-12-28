@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::hint::select_unpredictable;
 
 use crate::encode::{CLASS_BITS, CLASS_BYTES, LANES};
@@ -11,8 +12,11 @@ const MAX_SYMBOLS_PER_BYTE: usize = 64;
 const MAX_BYTES_PER_SYMBOL: usize = 65_536;
 const MAX_BLOCK_BYTES: usize = 1 << 24;
 const WORDS_PER_ROUND: usize = LANES * 2;
+const SCRATCH_RETENTION_CAP: usize = 1 << 18;
 
-type Line = [u32; LANES];
+thread_local! {
+    static DECODE_SYMBOLS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
 
 struct Lanes<'a> {
     decoder: &'a Decoder,
@@ -24,11 +28,10 @@ struct Lanes<'a> {
 }
 
 struct Values<'a> {
-    lines: &'a [Line],
+    symbols: &'a [u32],
     packed: &'a [u8],
     bit: usize,
-    lane: usize,
-    line: usize,
+    pos: usize,
     left: usize,
 }
 
@@ -85,37 +88,39 @@ impl<'a> Lanes<'a> {
         Some(((entry >> 32) as u32, low))
     }
 
-    fn run(&mut self, count: usize) -> Option<Vec<Line>> {
+    fn run_into(&mut self, count: usize, buf: &mut Vec<u32>) -> Option<()> {
         let each = count.div_ceil(LANES);
-        let mut lines = vec![[0; LANES]; each];
+        let total = each.checked_mul(LANES)?;
+        buf.clear();
+        buf.resize(total, 0);
         let full = count.saturating_sub(each * (LANES - 1));
-        let (whole, rest) = lines.split_at_mut(full);
-        for line in whole {
+        for index in 0..full {
             let window: [u8; WORDS_PER_ROUND] = *self.packed.get(self.at..)?.first_chunk()?;
             let mut used = 0;
-            for (lane, symbol) in line.iter_mut().enumerate() {
+            for lane in 0..LANES {
                 let refill = [
                     window[used % WORDS_PER_ROUND],
                     window[(used + 1) % WORDS_PER_ROUND],
                 ];
                 let (value, low) = self.step(lane, refill)?;
-                *symbol = value;
+                buf[lane * each + index] = value;
                 used += usize::from(low) * 2;
             }
             self.at += used;
         }
-        for (index, line) in (full..).zip(rest) {
-            for (lane, symbol) in line.iter_mut().enumerate() {
-                if lane * each + index >= count {
+        for index in full..each {
+            for lane in 0..LANES {
+                let target = lane * each + index;
+                if target >= count {
                     break;
                 }
                 let refill = *self.packed.get(self.at..)?.first_chunk()?;
                 let (value, low) = self.step(lane, refill)?;
-                *symbol = value;
+                buf[target] = value;
                 self.at += usize::from(low) * 2;
             }
         }
-        (self.at == self.end).then_some(lines)
+        (self.at == self.end).then_some(())
     }
 
     fn hidden(&self, count: usize) -> Option<Hidden> {
@@ -137,12 +142,8 @@ impl Values<'_> {
     #[inline(always)]
     fn next(&mut self) -> Option<usize> {
         self.left = self.left.checked_sub(1)?;
-        let symbol = self.lines.get(self.line)?[self.lane % LANES];
-        self.line += 1;
-        if self.line == self.lines.len() {
-            self.line = 0;
-            self.lane += 1;
-        }
+        let symbol = *self.symbols.get(self.pos)?;
+        self.pos += 1;
         let bits = symbol & 15;
         let bytes = self.packed.get(self.bit >> 3..)?.first_chunk()?;
         let window = u64::from_le_bytes(*bytes) >> (self.bit & 7);
@@ -155,18 +156,27 @@ impl Values<'_> {
 impl Decoder {
     pub(crate) fn decode(&self, packed: &[u8]) -> Option<Vec<u8>> {
         let (mut lanes, count) = Lanes::start(self, packed)?;
-        let symbols = lanes.run(count)?;
-        let hidden = lanes.hidden(count)?;
-        let values = Values {
-            lines: &symbols,
-            packed,
-            bit: lanes.end * 8,
-            lane: 0,
-            line: 0,
-            left: count,
-        };
-        let block = self.assemble(values, hidden.size)?;
-        (crc32c::crc32c(&block) == hidden.checksum).then_some(block)
+        DECODE_SYMBOLS.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let result = (|| {
+                lanes.run_into(count, &mut buf)?;
+                let hidden = lanes.hidden(count)?;
+                let values = Values {
+                    symbols: &buf[..count],
+                    packed,
+                    bit: lanes.end * 8,
+                    pos: 0,
+                    left: count,
+                };
+                let block = self.assemble(values, hidden.size)?;
+                (crc32c::crc32c(&block) == hidden.checksum).then_some(block)
+            })();
+            if buf.capacity() > SCRATCH_RETENTION_CAP {
+                buf.clear();
+                buf.shrink_to(SCRATCH_RETENTION_CAP);
+            }
+            result
+        })
     }
 
     fn assemble(&self, mut values: Values<'_>, size: usize) -> Option<Vec<u8>> {
@@ -198,17 +208,17 @@ impl Decoder {
 }
 
 #[inline(always)]
-fn copy_back(out: &mut [u8], to: usize, length: usize, distance: usize) -> Option<()> {
-    let from = to - distance;
-    if length <= PHRASE_BYTES && distance >= PHRASE_BYTES {
-        let chunk: [u8; PHRASE_BYTES] = *out.get(from..)?.first_chunk()?;
-        *out.get_mut(to..)?.first_chunk_mut()? = chunk;
-    } else if distance >= length {
-        out.copy_within(from..from + length, to);
-    } else {
-        for offset in 0..length {
-            out[to + offset] = out[from + offset];
-        }
+fn copy_back(out: &mut [u8], at: usize, length: usize, distance: usize) -> Option<()> {
+    let source = at.checked_sub(distance)?;
+    if distance >= length {
+        out.copy_within(source..source + length, at);
+        return Some(());
+    }
+    let mut done = 0;
+    while done < length {
+        let take = (length - done).min(distance + done);
+        out.copy_within(source..source + take, at + done);
+        done += take;
     }
     Some(())
 }

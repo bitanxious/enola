@@ -1,7 +1,9 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::fmt;
-use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::num::{NonZeroU8, NonZeroU64};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 const MAX_NAME_BYTES: usize = 64;
 const MAX_LABEL_BYTES: usize = 256;
+const INLINE_STR_CAP: usize = 22;
 
 pub const MAX_PAYLOAD_BYTES: usize = 4 << 20;
 
@@ -26,17 +29,116 @@ pub struct LabelError {
     length: usize,
 }
 
+#[derive(Clone)]
+enum SmallStr {
+    Inline {
+        len: NonZeroU8,
+        bytes: [u8; INLINE_STR_CAP],
+    },
+    Heap(Arc<str>),
+}
+
+impl SmallStr {
+    fn from_nonempty(text: &str) -> Self {
+        if let Ok(len_u8) = u8::try_from(text.len())
+            && text.len() <= INLINE_STR_CAP
+            && let Some(len) = NonZeroU8::new(len_u8)
+        {
+            let mut bytes = [0u8; INLINE_STR_CAP];
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+            return Self::Inline { len, bytes };
+        }
+        Self::Heap(Arc::from(text))
+    }
+
+    fn from_i64(value: i64) -> Self {
+        let mut rev = [0u8; INLINE_STR_CAP];
+        let mut pos = 0usize;
+        let negative = value < 0;
+        let mut mag = value.unsigned_abs();
+        loop {
+            rev[pos] = b'0' + u8::try_from(mag % 10).unwrap_or(0);
+            pos += 1;
+            mag /= 10;
+            if mag == 0 {
+                break;
+            }
+        }
+        if negative {
+            rev[pos] = b'-';
+            pos += 1;
+        }
+        let mut bytes = [0u8; INLINE_STR_CAP];
+        for i in 0..pos {
+            bytes[i] = rev[pos - 1 - i];
+        }
+        let len = u8::try_from(pos)
+            .ok()
+            .and_then(NonZeroU8::new)
+            .unwrap_or(NonZeroU8::MIN);
+        Self::Inline { len, bytes }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, bytes } => {
+                std::str::from_utf8(&bytes[..usize::from(len.get())]).unwrap_or("")
+            }
+            Self::Heap(arc) => arc.as_ref(),
+        }
+    }
+}
+
+impl PartialEq for SmallStr {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SmallStr {}
+
+impl PartialOrd for SmallStr {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SmallStr {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for SmallStr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl fmt::Debug for SmallStr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), formatter)
+    }
+}
+
+impl fmt::Display for SmallStr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 macro_rules! label_type {
     ($name:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(Arc<str>);
+        pub struct $name(SmallStr);
 
         impl TryFrom<&str> for $name {
             type Error = LabelError;
 
             fn try_from(label: &str) -> Result<Self, LabelError> {
                 if (1..=MAX_LABEL_BYTES).contains(&label.len()) {
-                    return Ok(Self(Arc::from(label)));
+                    return Ok(Self(SmallStr::from_nonempty(label)));
                 }
                 Err(LabelError {
                     length: label.len(),
@@ -46,19 +148,19 @@ macro_rules! label_type {
 
         impl From<i64> for $name {
             fn from(number: i64) -> Self {
-                Self(Arc::from(number.to_string()))
+                Self(SmallStr::from_i64(number))
             }
         }
 
         impl AsRef<str> for $name {
             fn as_ref(&self) -> &str {
-                &self.0
+                self.0.as_str()
             }
         }
 
         impl fmt::Display for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(&self.0)
+                formatter.write_str(self.0.as_str())
             }
         }
     };
@@ -68,14 +170,14 @@ macro_rules! name_type {
     ($name:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
         #[serde(try_from = "String")]
-        pub struct $name(Arc<str>);
+        pub struct $name(SmallStr);
 
         impl TryFrom<&str> for $name {
             type Error = NameError;
 
             fn try_from(name: &str) -> Result<Self, NameError> {
                 check_name(name)?;
-                Ok(Self(Arc::from(name)))
+                Ok(Self(SmallStr::from_nonempty(name)))
             }
         }
 
@@ -89,13 +191,13 @@ macro_rules! name_type {
 
         impl AsRef<str> for $name {
             fn as_ref(&self) -> &str {
-                &self.0
+                self.0.as_str()
             }
         }
 
         impl fmt::Display for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(&self.0)
+                formatter.write_str(self.0.as_str())
             }
         }
     };
@@ -138,8 +240,18 @@ pub struct Cursor {
     pub sequence: Sequence,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Payload(Arc<[u8]>);
+#[derive(Clone)]
+enum PayloadRepr {
+    Owned(Arc<[u8]>),
+    Slice {
+        buf: Arc<[u8]>,
+        start: u32,
+        len: u32,
+    },
+}
+
+#[derive(Clone)]
+pub struct Payload(PayloadRepr);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KindVersion {
@@ -331,6 +443,12 @@ impl StreamId {
     }
 }
 
+impl fmt::Display for StreamId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.source, self.stream)
+    }
+}
+
 impl KindVersion {
     pub const fn static_new(kind: &'static str, version: u16) -> Self {
         Self {
@@ -351,21 +469,81 @@ impl KindVersion {
     }
 }
 
+impl Payload {
+    pub fn from_shared_slice(buf: Arc<[u8]>, start: usize, len: usize) -> Option<Self> {
+        let end = start.checked_add(len)?;
+        if end > buf.len() {
+            return None;
+        }
+        let start = u32::try_from(start).ok()?;
+        let len = u32::try_from(len).ok()?;
+        Some(Self(PayloadRepr::Slice { buf, start, len }))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            PayloadRepr::Owned(buf) => buf.as_ref(),
+            PayloadRepr::Slice { buf, start, len } => {
+                let s = *start as usize;
+                let e = s + (*len as usize);
+                buf.get(s..e).unwrap_or(&[])
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for Payload {
+    fn default() -> Self {
+        static EMPTY: OnceLock<Arc<[u8]>> = OnceLock::new();
+        let buf = EMPTY.get_or_init(|| Arc::from(&[][..]));
+        Self(PayloadRepr::Owned(Arc::clone(buf)))
+    }
+}
+
+impl fmt::Debug for Payload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), formatter)
+    }
+}
+
+impl PartialEq for Payload {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Payload {}
+
 impl From<Vec<u8>> for Payload {
     fn from(bytes: Vec<u8>) -> Self {
-        Self(Arc::from(bytes))
+        Self(PayloadRepr::Owned(Arc::from(bytes)))
     }
 }
 
 impl From<&[u8]> for Payload {
     fn from(bytes: &[u8]) -> Self {
-        Self(Arc::from(bytes))
+        Self(PayloadRepr::Owned(Arc::from(bytes)))
+    }
+}
+
+impl From<Arc<[u8]>> for Payload {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self(PayloadRepr::Owned(bytes))
     }
 }
 
 impl AsRef<[u8]> for Payload {
     fn as_ref(&self) -> &[u8] {
-        &self.0
+        self.as_slice()
     }
 }
 
@@ -406,11 +584,22 @@ mod tests {
 
     #[test]
     fn names_and_labels_validate_bounds() {
+        assert_eq!(std::mem::size_of::<Key>(), 24);
+        assert_eq!(std::mem::size_of::<Option<Key>>(), 24);
+        assert_eq!(std::mem::size_of::<Payload>(), 24);
         assert!(InstanceName::try_from("node_1.a-b").is_ok());
         assert!(InstanceName::try_from("").is_err());
         assert!(InstanceName::try_from("Bad/Name").is_err());
         assert!(Stream::try_from("general").is_ok());
         assert!(Stream::try_from("").is_err());
+        assert_eq!(Key::from(i64::MIN).as_ref(), i64::MIN.to_string());
+        assert_eq!(Key::from(0i64).as_ref(), "0");
+        assert_eq!(Key::from(42i64).as_ref(), "42");
+        let long = "a".repeat(64);
+        assert_eq!(Stream::try_from(long.as_str()).unwrap().as_ref(), long);
+        let slab: Arc<[u8]> = Arc::from(b"hello world".as_slice());
+        let slice = Payload::from_shared_slice(slab, 6, 5).unwrap();
+        assert_eq!(slice.as_ref(), b"world");
         let id = NodeId::from_public_key(b"public-key");
         assert_eq!(id.to_string().len(), 32);
     }

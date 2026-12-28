@@ -11,7 +11,7 @@ use rustls::{ClientConfig, ServerConfig};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
@@ -23,6 +23,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_QUEUE: usize = 256;
 const STREAM_QUEUE: usize = 64;
 const INCOMING_STREAMS: usize = 128;
+const COALESCE_MAX_BYTES: usize = 64 << 10;
+const WRITE_BUF_CAP_MAX: usize = 256 << 10;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -49,15 +51,32 @@ pub enum PeerAuth {
     RemoteMtls { public_key: NodePublicKey },
 }
 
+enum PendingRx {
+    Unary(oneshot::Sender<Frame>),
+    Stream(mpsc::Sender<Frame>),
+}
+
+pub enum Incoming {
+    Unary { stream_id: u32, frame: Frame },
+    Stream { stream_id: u32, rx: StreamRx },
+}
+
 pub struct StreamRx {
     stream_id: u32,
     rx: mpsc::Receiver<Frame>,
-    pending: Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>>,
+    pending: Arc<Mutex<HashMap<u32, PendingRx>>>,
+    is_local_open: bool,
+}
+
+struct UnaryGuard<'a> {
+    stream_id: u32,
+    pending: &'a Mutex<HashMap<u32, PendingRx>>,
+    armed: bool,
 }
 
 pub struct Multiplexer {
     writer: mpsc::Sender<Frame>,
-    pending: Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>>,
+    pending: Arc<Mutex<HashMap<u32, PendingRx>>>,
     next_stream_id: AtomicU32,
     closed: watch::Receiver<bool>,
     cancel: CancellationToken,
@@ -65,7 +84,7 @@ pub struct Multiplexer {
 
 pub struct MultiplexedConnection {
     pub mux: Arc<Multiplexer>,
-    pub incoming: mpsc::Receiver<(u32, StreamRx)>,
+    pub incoming: mpsc::Receiver<Incoming>,
     pub control: mpsc::Receiver<Frame>,
 }
 
@@ -85,11 +104,15 @@ impl StreamRx {
     }
 
     pub async fn recv(&mut self) -> Option<Frame> {
-        self.rx.recv().await
+        let frame = self.rx.recv().await?;
+        if frame.flags & FLAG_END != 0 {
+            self.is_local_open = false;
+        }
+        Some(frame)
     }
 
     pub async fn recv_message(&mut self) -> Result<Option<(Message, bool)>, TransportError> {
-        let Some(frame) = self.rx.recv().await else {
+        let Some(frame) = self.recv().await else {
             return Ok(None);
         };
         let end = frame.flags & FLAG_END != 0;
@@ -100,7 +123,17 @@ impl StreamRx {
 
 impl Drop for StreamRx {
     fn drop(&mut self) {
-        self.pending.lock().remove(&self.stream_id);
+        if self.is_local_open {
+            self.pending.lock().remove(&self.stream_id);
+        }
+    }
+}
+
+impl Drop for UnaryGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pending.lock().remove(&self.stream_id);
+        }
     }
 }
 
@@ -108,11 +141,12 @@ impl Multiplexer {
     pub fn open_stream(&self) -> (u32, StreamRx) {
         let stream_id = self.next_stream_id.fetch_add(2, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(STREAM_QUEUE);
-        self.pending.lock().insert(stream_id, tx);
+        self.pending.lock().insert(stream_id, PendingRx::Stream(tx));
         let receiver = StreamRx {
             stream_id,
             rx,
             pending: Arc::clone(&self.pending),
+            is_local_open: true,
         };
         (stream_id, receiver)
     }
@@ -134,13 +168,28 @@ impl Multiplexer {
         self.send_frame(frame).await
     }
 
-    pub async fn request(&self, message: &Message) -> Result<Message, TransportError> {
-        let (stream_id, mut rx) = self.open_stream();
-        self.send(stream_id, message, true).await?;
-        let Some((reply, _)) = rx.recv_message().await? else {
-            return Err(TransportError::Closed);
+    pub async fn request_with(
+        &self,
+        encode: impl FnOnce(u32) -> Result<Frame, WireError>,
+    ) -> Result<Message, TransportError> {
+        let stream_id = self.next_stream_id.fetch_add(2, Ordering::SeqCst);
+        let frame = encode(stream_id)?;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().insert(stream_id, PendingRx::Unary(tx));
+        let mut guard = UnaryGuard {
+            stream_id,
+            pending: &self.pending,
+            armed: true,
         };
-        Ok(reply)
+        self.send_frame(frame).await?;
+        let reply = rx.await.map_err(|_| TransportError::Closed)?;
+        guard.armed = false;
+        Ok(Message::decode(&reply)?)
+    }
+
+    pub async fn request(&self, message: &Message) -> Result<Message, TransportError> {
+        self.request_with(|stream_id| message.encode(stream_id, true))
+            .await
     }
 
     pub fn is_closed(&self) -> bool {
@@ -254,32 +303,15 @@ where
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
 
-    let (reader, mut writer) = tokio::io::split(stream);
-    let (write_tx, mut write_rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
-    let (incoming_tx, incoming_rx) = mpsc::channel::<(u32, StreamRx)>(INCOMING_STREAMS);
+    let (reader, writer) = tokio::io::split(stream);
+    let (write_tx, write_rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
+    let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(INCOMING_STREAMS);
     let (control_tx, control_rx) = mpsc::channel::<Frame>(STREAM_QUEUE);
-    let pending: Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>> = Arc::default();
+    let pending: Arc<Mutex<HashMap<u32, PendingRx>>> = Arc::default();
     let (closed_tx, closed_rx) = watch::channel(false);
     let conn_cancel = cancel.child_token();
 
-    let writer_cancel = conn_cancel.clone();
-    let writer_closed = closed_tx.clone();
-    tokio::spawn(async move {
-        loop {
-            let next = tokio::select! {
-                frame = write_rx.recv() => frame,
-                () = writer_cancel.cancelled() => None,
-            };
-            let Some(frame) = next else {
-                break;
-            };
-            if write_frame(&mut writer, &frame).await.is_err() {
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-        let _ = writer_closed.send(true);
-    });
+    spawn_writer_task(writer, write_rx, closed_tx.clone(), conn_cancel.clone());
 
     let first_id = if is_server { 2 } else { 1 };
     spawn_reader_task(
@@ -305,11 +337,68 @@ where
     })
 }
 
+fn spawn_writer_task<W>(
+    mut writer: W,
+    mut write_rx: mpsc::Receiver<Frame>,
+    closed_tx: watch::Sender<bool>,
+    cancel: CancellationToken,
+) where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut write_buf = Vec::with_capacity(16 << 10);
+        loop {
+            let next = tokio::select! {
+                frame = write_rx.recv() => frame,
+                () = cancel.cancelled() => None,
+            };
+            let Some(first) = next else {
+                break;
+            };
+            write_buf.clear();
+            if append_frame(&mut write_buf, &first).is_err() {
+                break;
+            }
+            while write_buf.len() < COALESCE_MAX_BYTES {
+                match write_rx.try_recv() {
+                    Ok(frame) => {
+                        if append_frame(&mut write_buf, &frame).is_err() {
+                            write_buf.clear();
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if write_buf.is_empty() {
+                break;
+            }
+            if writer.write_all(&write_buf).await.is_err() || writer.flush().await.is_err() {
+                break;
+            }
+            if write_buf.capacity() > WRITE_BUF_CAP_MAX {
+                write_buf.clear();
+                write_buf.shrink_to(COALESCE_MAX_BYTES);
+            }
+        }
+        let _ = writer.shutdown().await;
+        let _ = closed_tx.send(true);
+    });
+}
+
+fn append_frame(buf: &mut Vec<u8>, frame: &Frame) -> Result<(), WireError> {
+    let header = frame.header()?;
+    buf.reserve(HEADER_BYTES + frame.body.len());
+    buf.extend_from_slice(&header);
+    buf.extend_from_slice(&frame.body);
+    Ok(())
+}
+
 fn spawn_reader_task<R>(
     mut reader: R,
     is_server: bool,
-    pending: Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>>,
-    incoming_tx: mpsc::Sender<(u32, StreamRx)>,
+    pending: Arc<Mutex<HashMap<u32, PendingRx>>>,
+    incoming_tx: mpsc::Sender<Incoming>,
     control_tx: mpsc::Sender<Frame>,
     closed_tx: watch::Sender<bool>,
     cancel: CancellationToken,
@@ -340,35 +429,61 @@ fn spawn_reader_task<R>(
                 stream_id % 2 == 0
             };
             if is_remote {
-                let tx = if let Some(existing) = remote_streams.get(&stream_id) {
-                    existing.clone()
+                if let Some(existing) = remote_streams.get(&stream_id).cloned() {
+                    if end {
+                        remote_streams.remove(&stream_id);
+                    }
+                    if existing.send(frame).await.is_err() {
+                        remote_streams.remove(&stream_id);
+                    }
+                } else if end {
+                    if incoming_tx
+                        .send(Incoming::Unary { stream_id, frame })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 } else {
                     let (stx, srx) = mpsc::channel(STREAM_QUEUE);
                     remote_streams.insert(stream_id, stx.clone());
-                    let handle = StreamRx {
+                    let rx = StreamRx {
                         stream_id,
                         rx: srx,
                         pending: Arc::clone(&pending),
+                        is_local_open: false,
                     };
-                    if incoming_tx.send((stream_id, handle)).await.is_err() {
+                    if incoming_tx
+                        .send(Incoming::Stream { stream_id, rx })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
-                    stx
-                };
-                if end {
-                    remote_streams.remove(&stream_id);
-                }
-                if tx.send(frame).await.is_err() {
-                    remote_streams.remove(&stream_id);
+                    if stx.send(frame).await.is_err() {
+                        remote_streams.remove(&stream_id);
+                    }
                 }
             } else {
-                let tx = if end {
-                    pending.lock().remove(&stream_id)
-                } else {
-                    pending.lock().get(&stream_id).cloned()
+                let entry = {
+                    let mut map = pending.lock();
+                    if end || matches!(map.get(&stream_id), Some(PendingRx::Unary(_))) {
+                        map.remove(&stream_id)
+                    } else {
+                        match map.get(&stream_id) {
+                            Some(PendingRx::Stream(tx)) => Some(PendingRx::Stream(tx.clone())),
+                            _ => None,
+                        }
+                    }
                 };
-                if let Some(tx) = tx {
-                    let _ = tx.send(frame).await;
+                match entry {
+                    Some(PendingRx::Unary(tx)) => {
+                        let _ = tx.send(frame);
+                    }
+                    Some(PendingRx::Stream(tx)) => {
+                        let _ = tx.send(frame).await;
+                    }
+                    None => {}
                 }
             }
         }
@@ -388,19 +503,6 @@ async fn exchange_magic<S: AsyncRead + AsyncWrite + Unpin>(
     if &magic != BUS_MAGIC {
         return Err(TransportError::BadMagic);
     }
-    Ok(())
-}
-
-async fn write_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    frame: &Frame,
-) -> Result<(), TransportError> {
-    let header = frame.header()?;
-    writer.write_all(&header).await?;
-    if !frame.body.is_empty() {
-        writer.write_all(&frame.body).await?;
-    }
-    writer.flush().await?;
     Ok(())
 }
 
