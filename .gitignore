@@ -1,7 +1,38 @@
-/target
-/data
-/corpora
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local Enola H. runtime data and storage files
+/data/
+*.eblk
+*.pack
+*.pack.active
+*.pack.tmp
+*.pack.repl.tmp
+*.wal
+*.idx
+*.bloom
+*.dict
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.lock
+!Cargo.lock
+
+# Secrets and local environment overrides
 .env
-*.session
-sessions.txt
+.env.*
+*.key
+*.pem
+enola.local.toml
+
+# Editor and OS files
 .DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
