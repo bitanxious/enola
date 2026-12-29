@@ -718,19 +718,79 @@ pub(crate) const fn ingested_coarse_hash(ts: Timestamp) -> u64 {
 }
 
 #[inline]
+pub(crate) fn pack_unigram(a: char) -> u64 {
+    let packed = (1u64 << 63) | u64::from(a as u32);
+    splitmix64(packed)
+}
+
+#[inline]
+pub(crate) fn pack_bigram(a: char, b: char) -> u64 {
+    let packed = (1u64 << 63) | (1u64 << 62) | u64::from(a as u32) | (u64::from(b as u32) << 21);
+    splitmix64(packed)
+}
+
+#[inline]
 pub(crate) fn pack_trigram(a: char, b: char, c: char) -> u64 {
     let packed = u64::from(a as u32) | (u64::from(b as u32) << 21) | (u64::from(c as u32) << 42);
     splitmix64(packed)
 }
 
-pub(crate) fn for_each_unicode_trigram(text: &str, mut emit: impl FnMut(u64)) {
-    let (mut c0, mut c1) = ('\0', '\0');
-    for (count, ch) in text
+pub(crate) fn short_query_term(needle: &str) -> Option<u64> {
+    if needle.is_empty() {
+        return None;
+    }
+    if needle.is_ascii() {
+        let bytes = needle.as_bytes();
+        return match bytes.len() {
+            1 => Some(pack_unigram(char::from(bytes[0].to_ascii_lowercase()))),
+            2 => Some(pack_bigram(
+                char::from(bytes[0].to_ascii_lowercase()),
+                char::from(bytes[1].to_ascii_lowercase()),
+            )),
+            _ => None,
+        };
+    }
+    let mut folded = needle
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(fold_lower_char);
+    let c0 = folded.next()?;
+    let Some(c1) = folded.next() else {
+        return Some(pack_unigram(c0));
+    };
+    if folded.next().is_some() {
+        return None;
+    }
+    Some(pack_bigram(c0, c1))
+}
+
+pub(crate) fn ascii_query_mask(needle: &str) -> Option<[u64; 2]> {
+    if needle.is_empty() || !needle.is_ascii() {
+        return None;
+    }
+    let mut mask = [0u64; 2];
+    for &raw in needle.as_bytes() {
+        let b = raw.to_ascii_lowercase();
+        mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+    }
+    Some(mask)
+}
+
+pub(crate) fn for_each_folded_char(text: &str, mut emit: impl FnMut(char)) {
+    for ch in text
         .chars()
         .flat_map(char::to_lowercase)
         .map(fold_lower_char)
-        .enumerate()
     {
+        emit(ch);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn for_each_unicode_trigram(text: &str, mut emit: impl FnMut(u64)) {
+    let (mut c0, mut c1) = ('\0', '\0');
+    let mut count = 0usize;
+    for_each_folded_char(text, |ch| {
         match count {
             0 => c0 = ch,
             1 => c1 = ch,
@@ -740,7 +800,8 @@ pub(crate) fn for_each_unicode_trigram(text: &str, mut emit: impl FnMut(u64)) {
                 c1 = ch;
             }
         }
-    }
+        count += 1;
+    });
 }
 
 #[cfg(test)]
@@ -1321,5 +1382,38 @@ mod tests {
         bad_oversized[8] = 18;
         bad_oversized[9..13].copy_from_slice(&(1u32 << 25).to_le_bytes());
         assert!(Fuse8::decode_slice(&bad_oversized).is_none());
+    }
+
+    #[test]
+    fn unigram_bigram_trigram_domains_are_disjoint_and_short_terms_fold_accurately() {
+        let u = pack_unigram('a');
+        let b = pack_bigram('a', '\0');
+        let t = pack_trigram('a', '\0', '\0');
+        assert_ne!(u, b);
+        assert_ne!(u, t);
+        assert_ne!(b, t);
+
+        assert_eq!(short_query_term(""), None);
+        assert_eq!(short_query_term("\n"), Some(pack_unigram('\n')));
+        assert_eq!(short_query_term("A"), Some(pack_unigram('a')));
+        assert_eq!(short_query_term("\\n"), Some(pack_bigram('\\', 'n')));
+        assert_eq!(short_query_term("abc"), None);
+        assert_eq!(short_query_term("ㅤ"), Some(pack_unigram('ㅤ')));
+        assert_eq!(short_query_term("ㅤㅤ"), Some(pack_bigram('ㅤ', 'ㅤ')));
+        assert_eq!(short_query_term("ς"), Some(pack_unigram('σ')));
+        assert_eq!(short_query_term("Σ"), Some(pack_unigram('σ')));
+        assert_eq!(short_query_term("İ"), Some(pack_bigram('i', '\u{0307}')));
+        assert_eq!(short_query_term("İa"), None);
+        assert_eq!(short_query_term("\u{212a}"), Some(pack_unigram('k')));
+
+        let nl_mask = ascii_query_mask("\n").unwrap();
+        assert_eq!(nl_mask, [1u64 << 10, 0]);
+        let mixed_case = ascii_query_mask("A_").unwrap();
+        assert_eq!(
+            mixed_case,
+            [0, (1u64 << (b'a' - 64)) | (1u64 << (b'_' - 64))]
+        );
+        assert!(ascii_query_mask("ㅤ").is_none());
+        assert!(ascii_query_mask("").is_none());
     }
 }

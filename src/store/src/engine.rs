@@ -19,9 +19,9 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use crate::cache::ShardedArcCache;
 use crate::index::{
     BlockBloomProbe, Bloom4096, FastBuildHasher, INGESTED_SHIFT_COARSE, INGESTED_SHIFT_FINE,
-    QueryTerms, TextMatcher, bloom2048_bits_u64, bloom4096_bits_u64, hash_i64_u64, hash_origin,
-    ingested_coarse_hash, ingested_fine_hash, quick_text_contains_ci, splitmix64, stream_bucket,
-    stream_bucket_parts,
+    QueryTerms, TextMatcher, ascii_query_mask, bloom2048_bits_u64, bloom4096_bits_u64,
+    hash_i64_u64, hash_origin, ingested_coarse_hash, ingested_fine_hash, quick_text_contains_ci,
+    short_query_term, splitmix64, stream_bucket, stream_bucket_parts,
 };
 use crate::manifest::{
     LeaseTable, ManifestDb, ManifestError, ManifestSnapshot, PartitionSpec, SegmentId,
@@ -188,6 +188,8 @@ struct SlabPlanes {
     fts_fuse_mask: u64,
     no_fts_mask: u64,
     fts_planes: Option<Box<[u64; 4096]>>,
+    short_text_mask: u64,
+    ascii_planes: Option<Box<[u64; 128]>>,
     sender_bloom_mask: u64,
     sender_fuse_mask: u64,
     no_senders_mask: u64,
@@ -322,6 +324,8 @@ struct HydratedSegmentCache {
 struct QueryPlan<'a> {
     raw_text: Option<&'a str>,
     fts_terms: QueryTerms,
+    short_term: Option<u64>,
+    ascii_chars_mask: Option<[u64; 2]>,
     sender_hash: Option<u64>,
     parent_hash: Option<u64>,
     ingested_probes: IngestedWindowProbes,
@@ -730,6 +734,8 @@ impl SlabPlanes {
         let mut fts_fuse_mask = 0u64;
         let mut no_fts_mask = 0u64;
         let mut fts_planes: Option<Box<[u64; 4096]>> = None;
+        let mut short_text_mask = 0u64;
+        let mut ascii_planes: Option<Box<[u64; 128]>> = None;
 
         let mut sender_bloom_mask = 0u64;
         let mut sender_fuse_mask = 0u64;
@@ -782,14 +788,27 @@ impl SlabPlanes {
                 continue;
             };
 
-            if !filter.has_fts {
+            if filter.has_short_text {
+                short_text_mask |= bit;
+                let planes = ascii_planes.get_or_insert_with(alloc_boxed_u64_array);
+                set_slab_planes_u64(&filter.ascii_chars, planes.as_mut_slice(), bit);
+                if filter.has_fts {
+                    if filter.fts_fuse.is_some() {
+                        fts_fuse_mask |= bit;
+                    } else {
+                        fts_bloom_mask |= bit;
+                        let fts_p = fts_planes.get_or_insert_with(alloc_boxed_u64_array);
+                        set_slab_planes_u64(filter.fts_bloom.as_words(), fts_p.as_mut_slice(), bit);
+                    }
+                }
+            } else if !filter.has_fts {
                 no_fts_mask |= bit;
             } else if filter.fts_fuse.is_some() {
                 fts_fuse_mask |= bit;
             } else {
                 fts_bloom_mask |= bit;
                 let planes = fts_planes.get_or_insert_with(alloc_boxed_u64_array);
-                set_slab_planes_u64(filter.fts_bloom.as_words(), planes, bit);
+                set_slab_planes_u64(filter.fts_bloom.as_words(), planes.as_mut_slice(), bit);
             }
 
             if !filter.has_senders {
@@ -815,7 +834,7 @@ impl SlabPlanes {
 
             if let Some(bloom) = &filter.ingested_bloom {
                 let planes = ingested_planes.get_or_insert_with(alloc_boxed_u64_array);
-                set_slab_planes_u64(bloom.as_words(), planes, bit);
+                set_slab_planes_u64(bloom.as_words(), planes.as_mut_slice(), bit);
                 if !filter.has_ingested_fine {
                     no_ingested_fine_mask |= bit;
                 }
@@ -866,6 +885,8 @@ impl SlabPlanes {
             fts_fuse_mask,
             no_fts_mask,
             fts_planes,
+            short_text_mask,
+            ascii_planes,
             sender_bloom_mask,
             sender_fuse_mask,
             no_senders_mask,
@@ -1073,6 +1094,29 @@ impl SlabPlanes {
         hit
     }
 
+    fn probe_ascii_chars_mask(&self, mask: u64, required: [u64; 2]) -> u64 {
+        let mut indexed = mask & self.short_text_mask;
+        let legacy = mask & !self.short_text_mask;
+        if indexed == 0 {
+            return legacy;
+        }
+        let Some(planes) = &self.ascii_planes else {
+            return mask;
+        };
+        for word_idx in 0..2usize {
+            let mut word = required[word_idx];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                indexed &= planes[(word_idx << 6) | bit];
+                if indexed == 0 {
+                    return legacy;
+                }
+            }
+        }
+        legacy | indexed
+    }
+
     fn select_matching(
         &self,
         query: &Query,
@@ -1137,9 +1181,27 @@ impl SlabPlanes {
         if mask == 0 {
             return;
         }
+        if let Some(req_ascii) = plan.ascii_chars_mask {
+            mask &= self.probe_ascii_chars_mask(mask, req_ascii);
+            if mask == 0 {
+                return;
+            }
+        }
         let fts_terms = plan.fts_terms.as_slice();
         if !fts_terms.is_empty() {
             mask &= self.probe_fts_mask(mask, fts_terms, query);
+            if mask == 0 {
+                return;
+            }
+        } else if let Some(short_term) = plan.short_term {
+            let indexed = mask & self.short_text_mask;
+            let legacy = mask & !self.short_text_mask;
+            let short_hit = if indexed != 0 {
+                self.probe_fts_mask(indexed, &[short_term], query)
+            } else {
+                0
+            };
+            mask = legacy | short_hit;
             if mask == 0 {
                 return;
             }
@@ -1449,7 +1511,7 @@ fn alloc_boxed_u64_array<const N: usize>() -> Box<[u64; N]> {
 }
 
 #[inline]
-fn set_slab_planes_u64(words_src: &[u64; 64], planes: &mut [u64; 4096], bit: u64) {
+fn set_slab_planes_u64(words_src: &[u64], planes: &mut [u64], bit: u64) {
     for (wi, &raw) in words_src.iter().enumerate() {
         let mut word = raw;
         let base_bit = wi * 64;
@@ -1693,11 +1755,19 @@ impl<'a> QueryPlan<'a> {
         let raw_text = query.text.as_deref().filter(|s| !s.is_empty());
         let fts_terms =
             raw_text.map_or_else(|| QueryTerms::from_needle(""), QueryTerms::from_needle);
+        let short_term = if fts_terms.as_slice().is_empty() {
+            raw_text.and_then(short_query_term)
+        } else {
+            None
+        };
+        let ascii_chars_mask = raw_text.and_then(ascii_query_mask);
         let ingested_probes =
             build_ingested_window_probes(query.ingested_since, query.ingested_until);
         Self {
             raw_text,
             fts_terms,
+            short_term,
+            ascii_chars_mask,
             sender_hash: query.sender.map(hash_i64_u64),
             parent_hash: query.parent.map(hash_origin),
             ingested_probes,
@@ -3033,51 +3103,28 @@ impl Store {
             }
         }
 
-        let terms = plan.fts_terms.as_slice();
-        if !terms.is_empty()
-            && let Some(fts_dir) = reader.posting_dir(PostingSectionKind::Fts)?
+        let short_buf;
+        let terms: &[u64] = if !plan.fts_terms.as_slice().is_empty() {
+            plan.fts_terms.as_slice()
+        } else if let Some(short_term) = plan.short_term
+            && reader.has_short_text()
         {
-            let mut uncached: Vec<(usize, u64)> = Vec::new();
-            for &term in terms {
-                let Some(page_idx) = fts_dir.find_page(term) else {
-                    return Ok(SegmentMatchIds::Empty);
-                };
-                let p_u32 = u32::try_from(page_idx).unwrap_or(u32::MAX);
-                let key = (seg.seg_id, PostingSectionKind::Fts as u8, p_u32);
-                let hash = hash_seg_kind_page(seg.seg_id, PostingSectionKind::Fts as u8, p_u32);
-                if let Some(page) = self.read.posting_pages.get(key, hash) {
-                    let Some(entry) = page.lookup_entry(term) else {
+            short_buf = [short_term];
+            &short_buf
+        } else {
+            &[]
+        };
+        if !terms.is_empty() {
+            if let Some(fts_dir) = reader.posting_dir(PostingSectionKind::Fts)? {
+                let mut uncached: Vec<(usize, u64)> = Vec::new();
+                for &term in terms {
+                    let Some(page_idx) = fts_dir.find_page(term) else {
                         return Ok(SegmentMatchIds::Empty);
                     };
-                    if entry.byte_len() == 0 {
-                        return Ok(SegmentMatchIds::Empty);
-                    }
-                    if entry.is_row_level {
-                        row_terms.push((page, entry, TermOrigin::Fts));
-                    } else {
-                        block_terms.push((page, entry));
-                    }
-                } else {
-                    uncached.push((page_idx, term));
-                }
-            }
-            if !uncached.is_empty() {
-                uncached.sort_unstable_by_key(|&(page_idx, _)| page_idx);
-                let mut idx = 0usize;
-                while idx < uncached.len() {
-                    let page_idx = uncached[idx].0;
-                    let Some(page) = self.load_posting_page(
-                        seg.seg_id,
-                        reader,
-                        PostingSectionKind::Fts,
-                        page_idx,
-                    )?
-                    else {
-                        return Ok(SegmentMatchIds::Empty);
-                    };
-                    while idx < uncached.len() && uncached[idx].0 == page_idx {
-                        let term = uncached[idx].1;
-                        idx += 1;
+                    let p_u32 = u32::try_from(page_idx).unwrap_or(u32::MAX);
+                    let key = (seg.seg_id, PostingSectionKind::Fts as u8, p_u32);
+                    let hash = hash_seg_kind_page(seg.seg_id, PostingSectionKind::Fts as u8, p_u32);
+                    if let Some(page) = self.read.posting_pages.get(key, hash) {
                         let Some(entry) = page.lookup_entry(term) else {
                             return Ok(SegmentMatchIds::Empty);
                         };
@@ -3085,12 +3132,47 @@ impl Store {
                             return Ok(SegmentMatchIds::Empty);
                         }
                         if entry.is_row_level {
-                            row_terms.push((Arc::clone(&page), entry, TermOrigin::Fts));
+                            row_terms.push((page, entry, TermOrigin::Fts));
                         } else {
-                            block_terms.push((Arc::clone(&page), entry));
+                            block_terms.push((page, entry));
+                        }
+                    } else {
+                        uncached.push((page_idx, term));
+                    }
+                }
+                if !uncached.is_empty() {
+                    uncached.sort_unstable_by_key(|&(page_idx, _)| page_idx);
+                    let mut idx = 0usize;
+                    while idx < uncached.len() {
+                        let page_idx = uncached[idx].0;
+                        let Some(page) = self.load_posting_page(
+                            seg.seg_id,
+                            reader,
+                            PostingSectionKind::Fts,
+                            page_idx,
+                        )?
+                        else {
+                            return Ok(SegmentMatchIds::Empty);
+                        };
+                        while idx < uncached.len() && uncached[idx].0 == page_idx {
+                            let term = uncached[idx].1;
+                            idx += 1;
+                            let Some(entry) = page.lookup_entry(term) else {
+                                return Ok(SegmentMatchIds::Empty);
+                            };
+                            if entry.byte_len() == 0 {
+                                return Ok(SegmentMatchIds::Empty);
+                            }
+                            if entry.is_row_level {
+                                row_terms.push((Arc::clone(&page), entry, TermOrigin::Fts));
+                            } else {
+                                block_terms.push((Arc::clone(&page), entry));
+                            }
                         }
                     }
                 }
+            } else if reader.has_short_text() {
+                return Ok(SegmentMatchIds::Empty);
             }
         }
 
@@ -6508,6 +6590,8 @@ mod tests {
         legacy_filter.fts_fuse = None;
         legacy_filter.sender_fuse = None;
         legacy_filter.parent_fuse = None;
+        legacy_filter.has_short_text = false;
+        legacy_filter.ascii_chars = [0, 0];
         let stripped = legacy_filter.encode();
         assert_eq!(stripped[0] & 0xc0, 0);
         conn.execute(
@@ -7921,5 +8005,171 @@ mod tests {
             .select_segments(&q, &plan, &mut local_hits, &mut remote_hits);
         assert!(local_hits.is_empty());
         assert!(remote_hits.is_empty());
+    }
+
+    fn text_query(needle: &str) -> Query {
+        Query {
+            text: Some(needle.to_owned()),
+            ..Query::default()
+        }
+    }
+
+    #[test]
+    fn short_text_unigram_bigram_and_ascii_mask_prune_without_opening_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut codecs = Codecs::default();
+        codec::register(&mut codecs).unwrap();
+        let codecs = Arc::new(codecs);
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.block_events = 32;
+        cfg.l0_compaction_trigger = 2;
+        cfg.l1_compaction_trigger = 2;
+        cfg.l2_bucket_compaction_trigger = 2;
+        let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+
+        for seg_idx in 0..8usize {
+            let batch: Vec<_> = (0..40usize)
+                .map(|row| {
+                    let body = format!("alpha beta message {seg_idx} row {row} line\\nnext");
+                    let at = i64::try_from(seg_idx * 100 + row).unwrap();
+                    mk_store_event(
+                        "src",
+                        &format!("ch-{seg_idx}"),
+                        "post",
+                        None,
+                        at,
+                        None,
+                        &body,
+                    )
+                })
+                .collect();
+            store.append(&batch).unwrap();
+            let _ = store.seal_wal().unwrap();
+        }
+
+        let specials = [
+            mk_store_event(
+                "src",
+                "ch-special",
+                "post",
+                None,
+                10_000,
+                None,
+                "hello ㅤ world",
+            ),
+            mk_store_event(
+                "src",
+                "ch-special",
+                "post",
+                None,
+                10_001,
+                None,
+                "pair ㅤㅤ filler",
+            ),
+        ];
+        store.append(&specials).unwrap();
+        let _ = store.seal_wal().unwrap();
+        store.compact_all().unwrap();
+        drop(store);
+
+        let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+        let segs = reopened.manifest.live_segments().unwrap();
+        assert!(segs.len() >= 2);
+
+        let nl_q = text_query("\n");
+        let nl_plan = QueryPlan::build(&nl_q);
+        let mut local_hits = Vec::new();
+        let mut remote_hits = Vec::new();
+        reopened.read.catalog.load().select_segments(
+            &nl_q,
+            &nl_plan,
+            &mut local_hits,
+            &mut remote_hits,
+        );
+        assert!(local_hits.is_empty());
+        assert!(reopened.query(&nl_q).unwrap().is_empty());
+        for seg in &segs {
+            assert!(
+                reopened
+                    .read
+                    .readers
+                    .get(seg.seg_id, hash_seg_id(seg.seg_id))
+                    .is_none()
+            );
+        }
+
+        let bi_q = text_query("ㅤㅤ");
+        let bi_plan = QueryPlan::build(&bi_q);
+        local_hits.clear();
+        reopened.read.catalog.load().select_segments(
+            &bi_q,
+            &bi_plan,
+            &mut local_hits,
+            &mut remote_hits,
+        );
+        assert_eq!(local_hits.len(), 1);
+        assert_eq!(reopened.query(&bi_q).unwrap().len(), 1);
+        assert_eq!(reopened.query(&text_query("ㅤ")).unwrap().len(), 2);
+        assert_eq!(reopened.query(&text_query("\\n")).unwrap().len(), 320);
+        let mixed_h = reopened.query(&text_query("h")).unwrap();
+        assert!(
+            mixed_h
+                .iter()
+                .any(|r| r.event.payload.as_ref() == b"hello \xe3\x85\xa4 world")
+        );
+    }
+
+    #[test]
+    fn short_text_unicode_folding_and_legacy_segment_coexistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut codecs = Codecs::default();
+        codec::register(&mut codecs).unwrap();
+        let codecs = Arc::new(codecs);
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.block_events = 16;
+        let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+
+        let cases = [
+            "dotted İ only",
+            "greek ς end",
+            "cjk 你好 test",
+            "score_under bar",
+            "unit \u{212a} only",
+        ];
+        for (idx, body) in cases.iter().enumerate() {
+            let at = i64::try_from(idx + 1).unwrap();
+            store
+                .append(&[mk_store_event(
+                    "src",
+                    &format!("ch-{idx}"),
+                    "post",
+                    None,
+                    at,
+                    None,
+                    body,
+                )])
+                .unwrap();
+            let _ = store.seal_wal().unwrap();
+        }
+        let segs = store.manifest.live_segments().unwrap();
+        assert_eq!(segs.len(), 5);
+        drop(store);
+
+        let manifest_path = dir.path().join("manifest.db");
+        strip_manifest_segment_filters(&manifest_path, segs[0].seg_id, segs[1].seg_id);
+
+        let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+        let ascii_i = reopened.query(&text_query("i")).unwrap();
+        assert!(
+            !ascii_i
+                .iter()
+                .any(|r| std::str::from_utf8(r.event.payload.as_ref()).unwrap() == "dotted İ only")
+        );
+        assert_eq!(reopened.query(&text_query("İ")).unwrap().len(), 1);
+        assert_eq!(reopened.query(&text_query("σ")).unwrap().len(), 1);
+        assert_eq!(reopened.query(&text_query("你好")).unwrap().len(), 1);
+        assert_eq!(reopened.query(&text_query("_")).unwrap().len(), 1);
+        assert_eq!(reopened.query(&text_query("k")).unwrap().len(), 2);
+        assert_eq!(reopened.query(&text_query("\u{212a}")).unwrap().len(), 3);
     }
 }

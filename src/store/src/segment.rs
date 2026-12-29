@@ -19,9 +19,9 @@ use crate::engine::{WalChunk, WalFrozen};
 use crate::index::{
     BlockBloomProbe, Bloom256, Bloom2048, Bloom4096, FastBuildHasher, Fuse8,
     INGESTED_BLOOM_MAX_BUCKETS, INGESTED_SHIFT_COARSE, INGESTED_SHIFT_FINE, TextMatcher,
-    decode_uvarint, encode_uvarint, for_each_unicode_trigram, hash_bytes_u64, hash_i64_u64,
-    hash_origin, ingested_coarse_hash, ingested_fine_hash, pack_trigram, zigzag_decode,
-    zigzag_encode,
+    decode_uvarint, encode_uvarint, for_each_folded_char, hash_bytes_u64, hash_i64_u64,
+    hash_origin, ingested_coarse_hash, ingested_fine_hash, pack_bigram, pack_trigram, pack_unigram,
+    zigzag_decode, zigzag_encode,
 };
 use crate::pool::{PoolError, segment_pool};
 use crate::postings::{
@@ -84,6 +84,10 @@ const FLAG_FUSE8_EXT: u8 = 1 << 7;
 const FUSE8_SUB_FTS: u8 = 1 << 0;
 const FUSE8_SUB_SENDERS: u8 = 1 << 1;
 const FUSE8_SUB_PARENTS: u8 = 1 << 2;
+const FUSE8_SUB_SHORT_TEXT: u8 = 1 << 3;
+const TRAILER_FLAG_SHORT_TEXT: u32 = 1 << 2;
+const SHORT_TERM_EPOCH_SLOTS: usize = 2_048;
+const SHORT_TERM_EPOCH_MAX_UNIQUE: usize = 1_024;
 const FUSE8_FTS_MIN_KEYS: usize = 900;
 const FUSE8_SENDER_MIN_KEYS: usize = 450;
 const FUSE8_PARENT_MIN_KEYS: usize = 450;
@@ -204,6 +208,17 @@ pub struct SegmentFilter {
     pub fts_fuse: Option<Fuse8>,
     pub sender_fuse: Option<Fuse8>,
     pub parent_fuse: Option<Fuse8>,
+    pub has_short_text: bool,
+    pub ascii_chars: [u64; 2],
+}
+
+#[derive(Default)]
+struct Fuse8Ext {
+    fts_fuse: Option<Fuse8>,
+    sender_fuse: Option<Fuse8>,
+    parent_fuse: Option<Fuse8>,
+    has_short_text: bool,
+    ascii_chars: [u64; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -412,6 +427,7 @@ struct SegmentIndexAcc {
     parent_bloom: Bloom2048,
     used_low_kinds: u64,
     used_high_kinds: HashSet<u16, FastBuildHasher>,
+    ascii_chars: [u64; 2],
     row_bits: u8,
 }
 
@@ -441,6 +457,7 @@ struct BuiltBlock {
     overlays: Vec<(Key, u32, OverlayEntry)>,
     low_kind_mask: u64,
     high_kind_ids: Vec<u16>,
+    ascii_chars: [u64; 2],
 }
 
 struct BlockEncoderScratch {
@@ -455,6 +472,15 @@ struct BlockEncoderScratch {
     trigram_epochs: [u32; 512],
     trigram_epoch: u32,
     row_trigrams: Vec<u64>,
+    ascii_chars: [u64; 2],
+    folded_ascii_uni: [u64; 2],
+    ascii_bigrams: Box<[u64; 256]>,
+    has_ascii_bigrams: bool,
+    short_keys: Box<[u64; SHORT_TERM_EPOCH_SLOTS]>,
+    short_epochs: Box<[u32; SHORT_TERM_EPOCH_SLOTS]>,
+    short_epoch: u32,
+    block_short_terms: Vec<u64>,
+    short_overflowed: bool,
     block_term_counts: HashMap<u64, u16, FastBuildHasher>,
     block_fts_raw: Vec<(u64, u32)>,
     zstd_scratch: Vec<u8>,
@@ -838,6 +864,15 @@ impl BlockEncoderScratch {
             trigram_epochs: [0u32; 512],
             trigram_epoch: 0,
             row_trigrams: Vec::new(),
+            ascii_chars: [0, 0],
+            folded_ascii_uni: [0, 0],
+            ascii_bigrams: Box::new([0u64; 256]),
+            has_ascii_bigrams: false,
+            short_keys: Box::new([0u64; SHORT_TERM_EPOCH_SLOTS]),
+            short_epochs: Box::new([0u32; SHORT_TERM_EPOCH_SLOTS]),
+            short_epoch: 0,
+            block_short_terms: Vec::new(),
+            short_overflowed: false,
             block_term_counts: HashMap::with_hasher(FastBuildHasher),
             block_fts_raw: Vec::new(),
             zstd_scratch: Vec::new(),
@@ -854,6 +889,19 @@ impl BlockEncoderScratch {
         self.spans_norm.clear();
         self.key_counts.clear();
         self.row_trigrams.clear();
+        self.ascii_chars = [0, 0];
+        self.folded_ascii_uni = [0, 0];
+        if self.has_ascii_bigrams {
+            self.ascii_bigrams.fill(0);
+            self.has_ascii_bigrams = false;
+        }
+        self.block_short_terms.clear();
+        self.short_overflowed = false;
+        self.short_epoch = self.short_epoch.wrapping_add(1);
+        if self.short_epoch == 0 {
+            self.short_epochs.fill(0);
+            self.short_epoch = 1;
+        }
         self.block_term_counts.clear();
         self.block_fts_raw.clear();
         self.zstd_scratch.clear();
@@ -867,6 +915,7 @@ impl BlockEncoderScratch {
         trim_vec(&mut self.seq_strides);
         trim_vec(&mut self.spans_norm);
         trim_vec(&mut self.row_trigrams);
+        trim_vec(&mut self.block_short_terms);
         trim_vec(&mut self.block_fts_raw);
         trim_vec(&mut self.zstd_scratch);
         trim_vec(&mut self.frame_buf);
@@ -1308,8 +1357,10 @@ impl SegmentFilter {
     pub fn encode(&self) -> Vec<u8> {
         let has_labels = !matches!(self.kinds, LabelFilter::Unknown)
             || !matches!(self.sources, LabelFilter::Unknown);
-        let has_fuse =
-            self.fts_fuse.is_some() || self.sender_fuse.is_some() || self.parent_fuse.is_some();
+        let has_fuse = self.fts_fuse.is_some()
+            || self.sender_fuse.is_some()
+            || self.parent_fuse.is_some()
+            || self.has_short_text;
         let cap = 1
             + Bloom4096::BYTE_LEN
             + 256 * 2
@@ -1320,7 +1371,8 @@ impl SegmentFilter {
             }
             + self.fts_fuse.as_ref().map_or(0, Fuse8::encoded_len)
             + self.sender_fuse.as_ref().map_or(0, Fuse8::encoded_len)
-            + self.parent_fuse.as_ref().map_or(0, Fuse8::encoded_len);
+            + self.parent_fuse.as_ref().map_or(0, Fuse8::encoded_len)
+            + if self.has_short_text { 16 } else { 0 };
         let mut out = Vec::with_capacity(cap);
         let mut flags = 0u8;
         if self.has_parents {
@@ -1369,6 +1421,9 @@ impl SegmentFilter {
             if self.parent_fuse.is_some() {
                 sub_flags |= FUSE8_SUB_PARENTS;
             }
+            if self.has_short_text {
+                sub_flags |= FUSE8_SUB_SHORT_TEXT;
+            }
             out.push(sub_flags);
             if let Some(fuse) = &self.fts_fuse {
                 fuse.encode_into(&mut out);
@@ -1378,6 +1433,10 @@ impl SegmentFilter {
             }
             if let Some(fuse) = &self.parent_fuse {
                 fuse.encode_into(&mut out);
+            }
+            if self.has_short_text {
+                out.extend_from_slice(&self.ascii_chars[0].to_le_bytes());
+                out.extend_from_slice(&self.ascii_chars[1].to_le_bytes());
             }
         }
         out
@@ -1414,36 +1473,10 @@ impl SegmentFilter {
         } else {
             (LabelFilter::Unknown, LabelFilter::Unknown)
         };
-        let (fts_fuse, sender_fuse, parent_fuse) = if flags & FLAG_FUSE8_EXT != 0 {
-            let &sub_flags = bytes.get(at)?;
-            at += 1;
-            if sub_flags & !(FUSE8_SUB_FTS | FUSE8_SUB_SENDERS | FUSE8_SUB_PARENTS) != 0 {
-                return None;
-            }
-            let fts_fuse = if sub_flags & FUSE8_SUB_FTS != 0 {
-                let (fuse, used) = Fuse8::decode_slice(&bytes[at..])?;
-                at += used;
-                Some(fuse)
-            } else {
-                None
-            };
-            let sender_fuse = if sub_flags & FUSE8_SUB_SENDERS != 0 {
-                let (fuse, used) = Fuse8::decode_slice(&bytes[at..])?;
-                at += used;
-                Some(fuse)
-            } else {
-                None
-            };
-            let parent_fuse = if sub_flags & FUSE8_SUB_PARENTS != 0 {
-                let (fuse, used) = Fuse8::decode_slice(&bytes[at..])?;
-                at += used;
-                Some(fuse)
-            } else {
-                None
-            };
-            (fts_fuse, sender_fuse, parent_fuse)
+        let ext = if flags & FLAG_FUSE8_EXT != 0 {
+            Self::decode_fuse8_ext(bytes, &mut at)?
         } else {
-            (None, None, None)
+            Fuse8Ext::default()
         };
         if at != bytes.len() {
             return None;
@@ -1460,9 +1493,46 @@ impl SegmentFilter {
             ingested_bloom,
             kinds,
             sources,
+            fts_fuse: ext.fts_fuse,
+            sender_fuse: ext.sender_fuse,
+            parent_fuse: ext.parent_fuse,
+            has_short_text: ext.has_short_text,
+            ascii_chars: ext.ascii_chars,
+        })
+    }
+
+    fn decode_fuse8_ext(bytes: &[u8], at: &mut usize) -> Option<Fuse8Ext> {
+        let &sub_flags = bytes.get(*at)?;
+        *at += 1;
+        let allowed = FUSE8_SUB_FTS | FUSE8_SUB_SENDERS | FUSE8_SUB_PARENTS | FUSE8_SUB_SHORT_TEXT;
+        if sub_flags & !allowed != 0 {
+            return None;
+        }
+        let decode_opt = |bit: u8, cursor: &mut usize| -> Option<Option<Fuse8>> {
+            if sub_flags & bit != 0 {
+                let (fuse, used) = Fuse8::decode_slice(&bytes[*cursor..])?;
+                *cursor += used;
+                Some(Some(fuse))
+            } else {
+                Some(None)
+            }
+        };
+        let fts_fuse = decode_opt(FUSE8_SUB_FTS, at)?;
+        let sender_fuse = decode_opt(FUSE8_SUB_SENDERS, at)?;
+        let parent_fuse = decode_opt(FUSE8_SUB_PARENTS, at)?;
+        let (has_short_text, ascii_chars) = if sub_flags & FUSE8_SUB_SHORT_TEXT != 0 {
+            let lo = u64::from_le_bytes(take(bytes, at, 8)?.try_into().ok()?);
+            let hi = u64::from_le_bytes(take(bytes, at, 8)?.try_into().ok()?);
+            (true, [lo, hi])
+        } else {
+            (false, [0, 0])
+        };
+        Some(Fuse8Ext {
             fts_fuse,
             sender_fuse,
             parent_fuse,
+            has_short_text,
+            ascii_chars,
         })
     }
 }
@@ -1605,6 +1675,7 @@ impl SegmentIndexAcc {
             parent_bloom: Bloom2048::default(),
             used_low_kinds: 0,
             used_high_kinds: HashSet::with_hasher(FastBuildHasher),
+            ascii_chars: [0, 0],
             row_bits,
         }
     }
@@ -1637,6 +1708,7 @@ impl SegmentIndexAcc {
         file_offset: u64,
         bounds: &mut SegmentBounds,
         input_kinds_len: usize,
+        input_ascii_chars: [u64; 2],
     ) {
         meta.file_offset = file_offset;
         bounds.event_count += u64::from(meta.event_count);
@@ -1649,6 +1721,8 @@ impl SegmentIndexAcc {
         if meta.has_parents {
             self.has_parents = true;
         }
+        self.ascii_chars[0] |= input_ascii_chars[0];
+        self.ascii_chars[1] |= input_ascii_chars[1];
         if input_kinds_len <= 64 {
             self.used_low_kinds |= meta.kind_mask;
         } else {
@@ -1742,6 +1816,8 @@ impl SegmentIndexAcc {
         for kid in built.high_kind_ids {
             self.used_high_kinds.insert(kid);
         }
+        self.ascii_chars[0] |= built.ascii_chars[0];
+        self.ascii_chars[1] |= built.ascii_chars[1];
         self.fts_bloom.merge_or(&built.fts_bloom);
         self.sender_bloom.merge_or(&built.sender_bloom);
         self.parent_bloom.merge_or(&built.parent_bloom);
@@ -2269,7 +2345,11 @@ fn block_strictly_before(a: &BlockMeta, b: &BlockMeta) -> bool {
 
 #[inline]
 const fn expected_trailer_flags(index: IndexConfig) -> u32 {
-    (if index.fts_enabled { 1 << 0 } else { 0 }) | (if index.sender_enabled { 1 << 1 } else { 0 })
+    (if index.fts_enabled {
+        (1 << 0) | TRAILER_FLAG_SHORT_TEXT
+    } else {
+        0
+    }) | (if index.sender_enabled { 1 << 1 } else { 0 })
 }
 
 fn preunion_compaction_dicts(
@@ -2426,6 +2506,7 @@ fn apply_wave_results(
                         file_offset,
                         bounds,
                         inputs[reader_idx].reader.kinds().len(),
+                        inputs[reader_idx].reader.filter().ascii_chars,
                     );
                     #[cfg(test)]
                     {
@@ -3560,12 +3641,16 @@ fn build_single_block_tl(
         let seq_strides = scratch.seq_strides.clone();
         let overlays = finalize_block_overlays(&mut scratch.key_counts, is_single_block_stream);
 
-        let (fts_row_pairs, fts_heavy_pairs) = finalize_block_fts_pairs(
+        let (fts_row_pairs, mut fts_heavy_pairs) = finalize_block_fts_pairs(
             block_id,
             &scratch.block_fts_raw,
             &scratch.block_term_counts,
             any_heavy_fts,
         );
+        if opts.index.fts_enabled {
+            append_block_short_terms(block_id, scratch, &mut fts_heavy_pairs, &mut fts_bloom);
+        }
+        let ascii_chars = scratch.ascii_chars;
 
         if !scratch.parent_items.is_empty() {
             scratch.cols.col_flags |= RAW_FLAG_HAS_PARENTS;
@@ -3631,6 +3716,7 @@ fn build_single_block_tl(
             overlays,
             low_kind_mask,
             high_kind_ids,
+            ascii_chars,
         })
     })
 }
@@ -3845,34 +3931,221 @@ fn push_trigram_epoch(
     }
 }
 
-fn extract_span_trigrams_epoch(
-    text_slice: &[u8],
-    is_ascii: bool,
-    keys: &mut [u64; 512],
-    epochs: &mut [u32; 512],
+#[inline]
+fn set_ascii_bit(mask: &mut [u64; 2], b: u8) {
+    mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+}
+
+#[inline]
+fn set_ascii_bigram(bigrams: &mut [u64; 256], a: u8, b: u8) {
+    let idx = (usize::from(a) << 7) | usize::from(b);
+    bigrams[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+#[inline]
+fn push_short_epoch(
+    h: u64,
+    keys: &mut [u64; SHORT_TERM_EPOCH_SLOTS],
+    epochs: &mut [u32; SHORT_TERM_EPOCH_SLOTS],
     epoch: u32,
-    row_trigrams: &mut Vec<u64>,
+    out: &mut Vec<u64>,
     overflowed: &mut bool,
 ) {
-    if is_ascii {
-        if text_slice.len() < 3 {
-            return;
-        }
-        let mut a = text_slice[0].to_ascii_lowercase();
-        let mut b = text_slice[1].to_ascii_lowercase();
-        for &raw in &text_slice[2..] {
-            let c = raw.to_ascii_lowercase();
-            let h = pack_trigram(char::from(a), char::from(b), char::from(c));
-            push_trigram_epoch(h, keys, epochs, epoch, row_trigrams, overflowed);
-            a = b;
-            b = c;
-        }
+    if *overflowed {
+        out.push(h);
         return;
     }
-    if let Ok(text_str) = std::str::from_utf8(text_slice) {
-        for_each_unicode_trigram(text_str, |h| {
-            push_trigram_epoch(h, keys, epochs, epoch, row_trigrams, overflowed);
-        });
+    let mask = SHORT_TERM_EPOCH_SLOTS - 1;
+    let mut slot = usize::try_from(h).unwrap_or(0) & mask;
+    loop {
+        if epochs[slot] != epoch {
+            if out.len() < SHORT_TERM_EPOCH_MAX_UNIQUE {
+                keys[slot] = h;
+                epochs[slot] = epoch;
+                out.push(h);
+            } else {
+                *overflowed = true;
+                out.push(h);
+            }
+            return;
+        }
+        if keys[slot] == h {
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn append_block_short_terms(
+    block_id: u32,
+    scratch: &mut BlockEncoderScratch,
+    heavy_pairs: &mut PostingPairsSoa,
+    fts_bloom: &mut Bloom4096,
+) {
+    for word_idx in 0..2usize {
+        let mut word = scratch.folded_ascii_uni[word_idx];
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            let b = u8::try_from((word_idx << 6) | bit).unwrap_or(0);
+            let h = pack_unigram(char::from(b));
+            fts_bloom.insert_bit_u64(h);
+            heavy_pairs.push(h, block_id);
+        }
+    }
+    if scratch.has_ascii_bigrams {
+        for word_idx in 0..256usize {
+            let mut word = scratch.ascii_bigrams[word_idx];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let idx = (word_idx << 6) | bit;
+                let a = u8::try_from(idx >> 7).unwrap_or(0);
+                let b = u8::try_from(idx & 0x7f).unwrap_or(0);
+                let h = pack_bigram(char::from(a), char::from(b));
+                fts_bloom.insert_bit_u64(h);
+                heavy_pairs.push(h, block_id);
+            }
+        }
+    }
+    if !scratch.block_short_terms.is_empty() {
+        if scratch.short_overflowed {
+            scratch.block_short_terms.sort_unstable();
+            scratch.block_short_terms.dedup();
+        }
+        for &h in &scratch.block_short_terms {
+            fts_bloom.insert_bit_u64(h);
+            heavy_pairs.push(h, block_id);
+        }
+    }
+}
+
+#[inline]
+fn record_folded_bigram(scratch: &mut BlockEncoderScratch, short_epoch: u32, a: char, b: char) {
+    if a.is_ascii() && b.is_ascii() {
+        set_ascii_bigram(&mut scratch.ascii_bigrams, a as u8, b as u8);
+        scratch.has_ascii_bigrams = true;
+    } else {
+        push_short_epoch(
+            pack_bigram(a, b),
+            &mut scratch.short_keys,
+            &mut scratch.short_epochs,
+            short_epoch,
+            &mut scratch.block_short_terms,
+            &mut scratch.short_overflowed,
+        );
+    }
+}
+
+fn extract_non_ascii_span_terms_epoch(
+    text_slice: &[u8],
+    scratch: &mut BlockEncoderScratch,
+    epoch: u32,
+    overflowed: &mut bool,
+) {
+    for &raw in text_slice {
+        if raw < 0x80 {
+            set_ascii_bit(&mut scratch.ascii_chars, raw.to_ascii_lowercase());
+        }
+    }
+    let Ok(text_str) = std::str::from_utf8(text_slice) else {
+        let mut prev_ascii: Option<u8> = None;
+        for &raw in text_slice {
+            if raw < 0x80 {
+                let b = raw.to_ascii_lowercase();
+                set_ascii_bit(&mut scratch.folded_ascii_uni, b);
+                if let Some(a) = prev_ascii {
+                    set_ascii_bigram(&mut scratch.ascii_bigrams, a, b);
+                    scratch.has_ascii_bigrams = true;
+                }
+                prev_ascii = Some(b);
+            } else {
+                prev_ascii = None;
+            }
+        }
+        return;
+    };
+    let short_epoch = scratch.short_epoch;
+    let (mut c0, mut c1) = ('\0', '\0');
+    let mut count = 0usize;
+    for_each_folded_char(text_str, |ch| {
+        if ch.is_ascii() {
+            set_ascii_bit(&mut scratch.folded_ascii_uni, ch as u8);
+        } else {
+            push_short_epoch(
+                pack_unigram(ch),
+                &mut scratch.short_keys,
+                &mut scratch.short_epochs,
+                short_epoch,
+                &mut scratch.block_short_terms,
+                &mut scratch.short_overflowed,
+            );
+        }
+        match count {
+            0 => c0 = ch,
+            1 => {
+                record_folded_bigram(scratch, short_epoch, c0, ch);
+                c1 = ch;
+            }
+            _ => {
+                record_folded_bigram(scratch, short_epoch, c1, ch);
+                push_trigram_epoch(
+                    pack_trigram(c0, c1, ch),
+                    &mut scratch.trigram_keys,
+                    &mut scratch.trigram_epochs,
+                    epoch,
+                    &mut scratch.row_trigrams,
+                    overflowed,
+                );
+                c0 = c1;
+                c1 = ch;
+            }
+        }
+        count += 1;
+    });
+}
+
+fn extract_span_terms_epoch(
+    text_slice: &[u8],
+    is_ascii: bool,
+    scratch: &mut BlockEncoderScratch,
+    epoch: u32,
+    overflowed: &mut bool,
+) {
+    if !is_ascii {
+        extract_non_ascii_span_terms_epoch(text_slice, scratch, epoch, overflowed);
+        return;
+    }
+    if text_slice.is_empty() {
+        return;
+    }
+    let mut a = text_slice[0].to_ascii_lowercase();
+    set_ascii_bit(&mut scratch.ascii_chars, a);
+    set_ascii_bit(&mut scratch.folded_ascii_uni, a);
+    if text_slice.len() == 1 {
+        return;
+    }
+    let mut b = text_slice[1].to_ascii_lowercase();
+    set_ascii_bit(&mut scratch.ascii_chars, b);
+    set_ascii_bit(&mut scratch.folded_ascii_uni, b);
+    set_ascii_bigram(&mut scratch.ascii_bigrams, a, b);
+    scratch.has_ascii_bigrams = true;
+    for &raw in &text_slice[2..] {
+        let c = raw.to_ascii_lowercase();
+        set_ascii_bit(&mut scratch.ascii_chars, c);
+        set_ascii_bit(&mut scratch.folded_ascii_uni, c);
+        set_ascii_bigram(&mut scratch.ascii_bigrams, b, c);
+        let h = pack_trigram(char::from(a), char::from(b), char::from(c));
+        push_trigram_epoch(
+            h,
+            &mut scratch.trigram_keys,
+            &mut scratch.trigram_epochs,
+            epoch,
+            &mut scratch.row_trigrams,
+            overflowed,
+        );
+        a = b;
+        b = c;
     }
 }
 
@@ -3939,15 +4212,7 @@ fn record_row_payload_fast(
         let text_slice = &payload[span_start..span_end];
         scratch.cols.text.extend_from_slice(text_slice);
         if opts.index.fts_enabled {
-            extract_span_trigrams_epoch(
-                text_slice,
-                is_ascii,
-                &mut scratch.trigram_keys,
-                &mut scratch.trigram_epochs,
-                epoch,
-                &mut scratch.row_trigrams,
-                &mut overflowed,
-            );
+            extract_span_terms_epoch(text_slice, is_ascii, scratch, epoch, &mut overflowed);
         }
         encode_uvarint((span_start - prev_pos) as u64, &mut scratch.cols.cuts);
         encode_uvarint((span_end - span_start) as u64, &mut scratch.cols.cuts);
@@ -5284,6 +5549,12 @@ fn finish_segment_file(
         fts_fuse: indexes.fts_fuse,
         sender_fuse: indexes.sender_fuse,
         parent_fuse: indexes.parent_fuse,
+        has_short_text: opts.index.fts_enabled,
+        ascii_chars: if opts.index.fts_enabled {
+            acc.ascii_chars
+        } else {
+            [0, 0]
+        },
     };
     let filter_blob = filter.encode();
     let trailer_flags = expected_trailer_flags(opts.index);
@@ -6450,6 +6721,10 @@ impl SegmentReader {
 
     pub const fn filter(&self) -> &SegmentFilter {
         &self.dir.filter
+    }
+
+    pub const fn has_short_text(&self) -> bool {
+        (self.dir.trailer_flags & TRAILER_FLAG_SHORT_TEXT) != 0 && self.dir.filter.has_short_text
     }
 
     #[inline]
@@ -9404,41 +9679,37 @@ mod tests {
             long_overflow.as_str(),
         ];
 
-        let mut keys = [0u64; 512];
-        let mut epochs = [0u32; 512];
-        let mut epoch = 0u32;
-        let mut got = Vec::new();
+        let mut scratch = BlockEncoderScratch::new();
         let mut expected = Vec::new();
 
         for text in cases {
-            got.clear();
+            scratch.clear_for_block();
             expected.clear();
-            epoch = epoch.wrapping_add(1);
-            if epoch == 0 {
-                epochs.fill(0);
-                epoch = 1;
+            scratch.trigram_epoch = scratch.trigram_epoch.wrapping_add(1);
+            if scratch.trigram_epoch == 0 {
+                scratch.trigram_epochs.fill(0);
+                scratch.trigram_epoch = 1;
             }
+            let epoch = scratch.trigram_epoch;
             let mut overflowed = false;
-            extract_span_trigrams_epoch(
+            extract_span_terms_epoch(
                 text.as_bytes(),
                 text.is_ascii(),
-                &mut keys,
-                &mut epochs,
+                &mut scratch,
                 epoch,
-                &mut got,
                 &mut overflowed,
             );
             if overflowed {
-                got.sort_unstable();
-                got.dedup();
+                scratch.row_trigrams.sort_unstable();
+                scratch.row_trigrams.dedup();
             }
             crate::index::index_trigrams_into(text, &mut expected);
             expected.sort_unstable();
             expected.dedup();
 
-            let mut got_sorted = got.clone();
+            let mut got_sorted = scratch.row_trigrams.clone();
             got_sorted.sort_unstable();
-            assert_eq!(got.len(), got_sorted.len());
+            assert_eq!(scratch.row_trigrams.len(), got_sorted.len());
             assert_eq!(got_sorted, expected, "mismatch on len={}", text.len());
         }
     }
@@ -10331,6 +10602,8 @@ mod tests {
             fts_fuse: None,
             sender_fuse: None,
             parent_fuse: None,
+            has_short_text: false,
+            ascii_chars: [0, 0],
         };
         legacy.fts_bloom.insert_bit_u64(12345);
         let legacy_bytes = legacy.encode();
@@ -10378,6 +10651,8 @@ mod tests {
         both.has_ingested_fine = true;
         both.fts_fuse = Some(fuse.clone());
         both.sender_fuse = Some(fuse);
+        both.has_short_text = true;
+        both.ascii_chars = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
         let both_bytes = both.encode();
         let dec_both = SegmentFilter::decode(&both_bytes).unwrap();
         assert_eq!(dec_both.kinds, both.kinds);
@@ -10385,6 +10660,8 @@ mod tests {
         assert_eq!(dec_both.fts_fuse, both.fts_fuse);
         assert_eq!(dec_both.sender_fuse, both.sender_fuse);
         assert!(dec_both.parent_fuse.is_none());
+        assert!(dec_both.has_short_text);
+        assert_eq!(dec_both.ascii_chars, both.ascii_chars);
 
         assert!(SegmentFilter::decode(&both_bytes[..both_bytes.len() - 1]).is_none());
         let mut with_extra = both_bytes.clone();
