@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read as _};
+use std::io::{self, BufRead, BufReader, BufWriter, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use bus::{
-    BusClient, BusServer, HelloOptions, NodePublicKey, NodeSecret, ObjectHandler, PeerRole,
-    RelayReceiverConfig, RelaySender, RelaySenderConfig,
+    BusClient, BusServer, EmitStream, HelloOptions, NodePublicKey, NodeSecret, ObjectHandler,
+    PeerRole, RelayReceiverConfig, RelaySender, RelaySenderConfig,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use enola::api::{
-    ApiServerConfig, ApiServerHandle, IngestDefaults, IngestRecord, ingest_record_to_draft,
+    ApiServerConfig, ApiServerHandle, IngestBatchBuilder, IngestDefaults, IngestRecordRef,
     parse_ingress_lane, parse_media_hint, parse_origin_str, parse_timestamp_str,
-    stored_event_to_json,
+    write_stored_event_json,
 };
 use enola::config::{LogFormat, NodeConfig};
 use enola::maintenance::MaintenanceRunner;
@@ -32,7 +32,7 @@ use kernel::{
     Capabilities, Cursor, Draft, FileHash, Files, InstanceName, JournalReader, JournalWriter,
     Kernel, Key, Kind, MAX_PAYLOAD_BYTES, Manifest, MemoryFiles, MemoryJournal, MemoryState,
     NodeId, Payload, Query, Registry, Sequence, StartPosition, State, StoredEvent, Stream,
-    StreamId, Timestamp,
+    StreamId,
 };
 use sha2::{Digest, Sha256};
 use store::{
@@ -45,7 +45,8 @@ use tracing_subscriber::EnvFilter;
 const DEFAULT_SOCKET: &str = "enola.sock";
 const DEFAULT_KEY_PATH: &str = "node.key";
 const DEFAULT_CLI_TIMEOUT_SECS: u64 = 30;
-const INGEST_BATCH_WIRE_BUDGET: usize = 2 << 20;
+const INGEST_BATCH_WIRE_BUDGET: usize = 4 << 20;
+const CLI_EMIT_PIPELINE_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 enum QueryOutputFormat {
@@ -170,7 +171,7 @@ struct IngestArgs {
     lane: String,
     #[arg(short, long)]
     file: Option<PathBuf>,
-    #[arg(long, default_value_t = 512)]
+    #[arg(long, default_value_t = 4_096)]
     batch_size: usize,
     #[arg(long)]
     plain_text: bool,
@@ -677,35 +678,50 @@ async fn run_ingest(args: &IngestArgs) -> Result<()> {
         version: args.version.max(1),
     };
 
-    let reader: Box<dyn BufRead> = match &args.file {
+    let mut reader: Box<dyn BufRead> = match &args.file {
         Some(path) => {
             let file =
                 File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-            Box::new(BufReader::new(file))
+            Box::new(BufReader::with_capacity(64 << 10, file))
         }
-        None => Box::new(BufReader::new(io::stdin())),
+        None => Box::new(BufReader::with_capacity(64 << 10, io::stdin())),
     };
 
     let op_timeout = Duration::from_secs(args.target.timeout_secs.max(1));
     let client = connect_admin(&args.target).await?;
-
-    let mut batch_source = default_source;
-    let mut batch: Vec<Draft> = Vec::with_capacity(batch_limit);
-    let mut batch_bytes = 0usize;
+    let mut emit_stream = client.open_emit_stream();
+    let mut in_flight: VecDeque<u64> = VecDeque::with_capacity(CLI_EMIT_PIPELINE_DEPTH);
+    let mut builder = IngestBatchBuilder::new(batch_limit);
+    let mut line_buf = Vec::<u8>::with_capacity(4 << 10);
+    let mut line_no = 0usize;
     let mut accepted = 0u64;
     let mut first_seq: Option<u64> = None;
     let mut last_seq: Option<u64> = None;
 
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line_no = idx + 1;
-        let raw_line = line_res.with_context(|| format!("failed reading line {line_no}"))?;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
+    loop {
+        line_buf.clear();
+        let read = reader
+            .read_until(b'\n', &mut line_buf)
+            .with_context(|| format!("failed reading line {}", line_no + 1))?;
+        if read == 0 {
+            break;
+        }
+        line_no += 1;
+        let line_bytes = strip_line_end(&line_buf);
+        if is_blank_ascii_bytes(line_bytes) {
             continue;
         }
-        let (src, draft) = if args.plain_text {
-            let bytes = raw_line.into_bytes();
-            if bytes.len() > MAX_PAYLOAD_BYTES {
+        if args.plain_text {
+            if line_bytes.len() > MAX_PAYLOAD_BYTES {
+                drain_cli_emit_acks(
+                    &mut emit_stream,
+                    op_timeout,
+                    &mut in_flight,
+                    &mut accepted,
+                    &mut first_seq,
+                    &mut last_seq,
+                )
+                .await?;
                 return Err(anyhow!(
                     "line {line_no}: payload exceeds {MAX_PAYLOAD_BYTES} bytes (committed={accepted})"
                 ));
@@ -713,68 +729,122 @@ async fn run_ingest(args: &IngestArgs) -> Result<()> {
             let (Some(st), Some(kd)) = (default_stream.clone(), default_kind.clone()) else {
                 return Err(anyhow!("--plain-text requires --stream and --kind"));
             };
-            (
-                defaults
-                    .source
-                    .clone()
-                    .ok_or_else(|| anyhow!("missing source"))?,
-                Draft {
-                    kind: kd,
-                    version: defaults.version,
-                    stream: st,
-                    key: None,
-                    at: Timestamp::now(),
-                    ingested_at: None,
-                    origin: None,
-                    parent: None,
-                    dedup_key: None,
-                    payload: Payload::from(bytes),
-                },
-            )
+            let est = line_bytes.len().saturating_add(64);
+            if builder.should_flush(&default_source, est, batch_limit, INGEST_BATCH_WIRE_BUDGET)
+                && let Some((src, drafts)) = builder.take_batch()
+            {
+                send_cli_emit_batch(
+                    &mut emit_stream,
+                    src,
+                    lane,
+                    drafts,
+                    false,
+                    op_timeout,
+                    &mut in_flight,
+                    &mut accepted,
+                    &mut first_seq,
+                    &mut last_seq,
+                )
+                .await?;
+            }
+            builder.push_plain_text(default_source.clone(), st, kd, defaults.version, line_bytes);
         } else {
-            let rec: IngestRecord = serde_json::from_str(trimmed)
-                .with_context(|| format!("line {line_no}: invalid json (committed={accepted})"))?;
-            ingest_record_to_draft(rec, &defaults)
-                .map_err(|err| anyhow!("line {line_no}: {err} (committed={accepted})"))?
-        };
-
-        let est = draft.payload.len() + 64;
-        if !batch.is_empty()
-            && (src != batch_source
-                || batch.len() >= batch_limit
-                || batch_bytes.saturating_add(est) > INGEST_BATCH_WIRE_BUDGET)
-        {
-            flush_cli_ingest_batch(
-                &client,
-                batch_source.clone(),
-                lane,
-                std::mem::take(&mut batch),
-                op_timeout,
-                &mut accepted,
-                &mut first_seq,
-                &mut last_seq,
-            )
-            .await?;
-            batch_bytes = 0;
+            let rec: IngestRecordRef<'_> = match serde_json::from_slice(line_bytes) {
+                Ok(rec) => rec,
+                Err(err) => {
+                    drain_cli_emit_acks(
+                        &mut emit_stream,
+                        op_timeout,
+                        &mut in_flight,
+                        &mut accepted,
+                        &mut first_seq,
+                        &mut last_seq,
+                    )
+                    .await?;
+                    return Err(anyhow!(
+                        "line {line_no}: invalid json (committed={accepted}): {err}"
+                    ));
+                }
+            };
+            let prepared = match builder.prepare_record(rec, &defaults) {
+                Ok(item) => item,
+                Err(err) => {
+                    drain_cli_emit_acks(
+                        &mut emit_stream,
+                        op_timeout,
+                        &mut in_flight,
+                        &mut accepted,
+                        &mut first_seq,
+                        &mut last_seq,
+                    )
+                    .await?;
+                    return Err(anyhow!("line {line_no}: {err} (committed={accepted})"));
+                }
+            };
+            if builder.should_flush(
+                prepared.source(),
+                prepared.est_bytes(),
+                batch_limit,
+                INGEST_BATCH_WIRE_BUDGET,
+            ) && let Some((src, drafts)) = builder.take_batch()
+            {
+                send_cli_emit_batch(
+                    &mut emit_stream,
+                    src,
+                    lane,
+                    drafts,
+                    false,
+                    op_timeout,
+                    &mut in_flight,
+                    &mut accepted,
+                    &mut first_seq,
+                    &mut last_seq,
+                )
+                .await?;
+            }
+            builder.push_prepared(prepared);
         }
-        batch_source = src;
-        batch_bytes = batch_bytes.saturating_add(est);
-        batch.push(draft);
     }
 
-    if !batch.is_empty() {
-        flush_cli_ingest_batch(
-            &client,
-            batch_source,
+    if let Some((src, drafts)) = builder.take_batch() {
+        send_cli_emit_batch(
+            &mut emit_stream,
+            src,
             lane,
-            batch,
+            drafts,
+            true,
             op_timeout,
+            &mut in_flight,
+            &mut accepted,
+            &mut first_seq,
+            &mut last_seq,
+        )
+        .await?;
+    } else if !in_flight.is_empty() {
+        send_cli_emit_batch(
+            &mut emit_stream,
+            default_source,
+            lane,
+            Vec::new(),
+            true,
+            op_timeout,
+            &mut in_flight,
             &mut accepted,
             &mut first_seq,
             &mut last_seq,
         )
         .await?;
     }
+
+    drain_cli_emit_acks(
+        &mut emit_stream,
+        op_timeout,
+        &mut in_flight,
+        &mut accepted,
+        &mut first_seq,
+        &mut last_seq,
+    )
+    .await?;
 
     println!(
         "accepted={accepted} first_sequence={} last_sequence={}",
@@ -785,29 +855,83 @@ async fn run_ingest(args: &IngestArgs) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn flush_cli_ingest_batch(
-    client: &BusClient,
+async fn send_cli_emit_batch(
+    stream: &mut EmitStream,
     source: InstanceName,
     lane: kernel::IngressLane,
     batch: Vec<Draft>,
+    end_stream: bool,
     op_timeout: Duration,
+    in_flight: &mut VecDeque<u64>,
     accepted: &mut u64,
     first_seq: &mut Option<u64>,
     last_seq: &mut Option<u64>,
 ) -> Result<()> {
+    while in_flight.len() >= CLI_EMIT_PIPELINE_DEPTH {
+        recv_cli_emit_ack(stream, op_timeout, in_flight, accepted, first_seq, last_seq).await?;
+    }
     let count = batch.len() as u64;
-    let first = timeout(op_timeout, client.emit_as(source, lane, batch, true))
+    timeout(
+        op_timeout,
+        stream.send_as(source, lane, batch, true, end_stream),
+    )
+    .await
+    .map_err(|_| anyhow!("ingest send timed out (committed={})", *accepted))?
+    .with_context(|| format!("ingest send failed (committed={})", *accepted))?;
+    in_flight.push_back(count);
+    Ok(())
+}
+
+async fn recv_cli_emit_ack(
+    stream: &mut EmitStream,
+    op_timeout: Duration,
+    in_flight: &mut VecDeque<u64>,
+    accepted: &mut u64,
+    first_seq: &mut Option<u64>,
+    last_seq: &mut Option<u64>,
+) -> Result<()> {
+    let Some(count) = in_flight.pop_front() else {
+        return Ok(());
+    };
+    let first = timeout(op_timeout, stream.recv_ack())
         .await
-        .map_err(|_| anyhow!("ingest batch timed out (committed={})", *accepted))?
+        .map_err(|_| anyhow!("ingest ack timed out (committed={})", *accepted))?
         .with_context(|| format!("ingest batch failed (committed={})", *accepted))?;
-    *accepted = accepted.saturating_add(count);
-    if let Some(seq) = first {
-        if first_seq.is_none() {
-            *first_seq = Some(seq.get());
+    if count > 0 {
+        *accepted = accepted.saturating_add(count);
+        if let Some(seq) = first {
+            if first_seq.is_none() {
+                *first_seq = Some(seq.get());
+            }
+            *last_seq = Some(seq.plus(count.saturating_sub(1)).get());
         }
-        *last_seq = Some(seq.plus(count.saturating_sub(1)).get());
     }
     Ok(())
+}
+
+async fn drain_cli_emit_acks(
+    stream: &mut EmitStream,
+    op_timeout: Duration,
+    in_flight: &mut VecDeque<u64>,
+    accepted: &mut u64,
+    first_seq: &mut Option<u64>,
+    last_seq: &mut Option<u64>,
+) -> Result<()> {
+    while !in_flight.is_empty() {
+        recv_cli_emit_ack(stream, op_timeout, in_flight, accepted, first_seq, last_seq).await?;
+    }
+    Ok(())
+}
+
+fn strip_line_end(bytes: &[u8]) -> &[u8] {
+    let without_lf = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    without_lf.strip_suffix(b"\r").unwrap_or(without_lf)
+}
+
+fn is_blank_ascii_bytes(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 async fn run_query(args: &QueryArgs) -> Result<()> {
@@ -944,12 +1068,13 @@ async fn run_find(args: &FindArgs) -> Result<()> {
 }
 
 fn print_events(events: &[StoredEvent], format: QueryOutputFormat) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(64 << 10, stdout.lock());
     for stored in events {
         match format {
             QueryOutputFormat::Jsonl => {
-                let row = stored_event_to_json(stored, false, false);
-                let line = serde_json::to_string(&row)?;
-                println!("{line}");
+                write_stored_event_json(&mut out, stored, false, false)?;
+                out.write_all(b"\n")?;
             }
             QueryOutputFormat::Pretty => {
                 let ev = &stored.event;
@@ -957,7 +1082,8 @@ fn print_events(events: &[StoredEvent], format: QueryOutputFormat) -> Result<()>
                     |_| format!("<{} binary bytes>", ev.payload.len()),
                     ToOwned::to_owned,
                 );
-                println!(
+                writeln!(
+                    out,
                     "#{} [{}/{}] {}:v{} at={} key={} {}",
                     stored.sequence.get(),
                     ev.source,
@@ -967,10 +1093,11 @@ fn print_events(events: &[StoredEvent], format: QueryOutputFormat) -> Result<()>
                     ev.at.as_millis(),
                     ev.key.as_ref().map_or("-", AsRef::as_ref),
                     body
-                );
+                )?;
             }
         }
     }
+    out.flush()?;
     Ok(())
 }
 

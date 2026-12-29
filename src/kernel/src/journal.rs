@@ -97,6 +97,10 @@ pub struct StateArea {
 pub trait JournalWriter: Send + Sync + 'static {
     fn append(&self, events: &[Event]) -> Result<Sequence, StorageError>;
 
+    fn append_shared(&self, events: Arc<Vec<Event>>) -> Result<Sequence, StorageError> {
+        self.append(&events)
+    }
+
     fn last(&self) -> Result<Option<Sequence>, StorageError>;
 }
 
@@ -414,7 +418,7 @@ impl State for MemoryState {
 impl WriterExt for Arc<dyn JournalWriter> {
     async fn append_batch(&self, events: Arc<Vec<Event>>) -> Result<Sequence, StorageError> {
         let journal = Self::clone(self);
-        blocking("append events", move || journal.append(&events)).await
+        blocking("append events", move || journal.append_shared(events)).await
     }
 }
 

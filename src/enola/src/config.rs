@@ -141,6 +141,12 @@ pub struct StorageSection {
     pub l0_compaction_trigger: usize,
     pub l1_compaction_trigger: usize,
     pub l2_bucket_compaction_trigger: usize,
+    pub compaction_workers: usize,
+    pub reader_cache_entries: usize,
+    pub block_cache_entries: usize,
+    pub posting_page_cache_entries: usize,
+    pub ingested_page_cache_entries: usize,
+    pub key_filter_cache_entries: usize,
     pub text_codec: String,
     pub pack_target_bytes: u64,
     pub large_blob_threshold: usize,
@@ -266,6 +272,12 @@ impl Default for StorageSection {
             l0_compaction_trigger: 4,
             l1_compaction_trigger: 4,
             l2_bucket_compaction_trigger: 4,
+            compaction_workers: 0,
+            reader_cache_entries: 512,
+            block_cache_entries: 1_024,
+            posting_page_cache_entries: 512,
+            ingested_page_cache_entries: 256,
+            key_filter_cache_entries: 256,
             text_codec: "chat-1".to_owned(),
             pack_target_bytes: DEFAULT_PACK_TARGET_BYTES,
             large_blob_threshold: DEFAULT_LARGE_BLOB_THRESHOLD,
@@ -475,6 +487,12 @@ impl NodeConfig {
         cfg.l0_compaction_trigger = self.storage.l0_compaction_trigger.max(2);
         cfg.l1_compaction_trigger = self.storage.l1_compaction_trigger.max(2);
         cfg.l2_bucket_compaction_trigger = self.storage.l2_bucket_compaction_trigger.max(2);
+        cfg.compaction_workers = self.storage.compaction_workers;
+        cfg.reader_cache_entries = self.storage.reader_cache_entries;
+        cfg.block_cache_entries = self.storage.block_cache_entries;
+        cfg.posting_page_cache_entries = self.storage.posting_page_cache_entries;
+        cfg.ingested_page_cache_entries = self.storage.ingested_page_cache_entries;
+        cfg.key_filter_cache_entries = self.storage.key_filter_cache_entries;
         cfg.text_codec.clone_from(&self.storage.text_codec);
         cfg.hydrated_cache_max_bytes = self.storage.hydrated_cache_max_bytes;
         cfg.initial_epoch = self.node.initial_epoch.max(1);
@@ -758,4 +776,42 @@ fn load_api_token_secret(token: &ApiTokenConfig) -> Result<String> {
         return Ok(raw.trim_end_matches(['\r', '\n']).to_owned());
     }
     Err(anyhow!("api token {:?} has no secret source", token.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_compaction_workers_parses_and_defaults_to_auto() {
+        let default_cfg: NodeConfig = "".parse().unwrap();
+        assert_eq!(default_cfg.storage.compaction_workers, 0);
+        let default_store = default_cfg.to_store_config(Path::new("/tmp/enola-default"));
+        assert_eq!(default_store.compaction_workers, 0);
+        assert_eq!(default_store.reader_cache_entries, 512);
+        assert_eq!(default_store.block_cache_entries, 1_024);
+        assert_eq!(default_store.posting_page_cache_entries, 512);
+        assert_eq!(default_store.ingested_page_cache_entries, 256);
+        assert_eq!(default_store.key_filter_cache_entries, 256);
+
+        let custom_cfg: NodeConfig = "\
+[storage]
+compactionWorkers = 6
+readerCacheEntries = 2048
+blockCacheEntries = 4096
+postingPageCacheEntries = 1024
+ingestedPageCacheEntries = 512
+keyFilterCacheEntries = 512
+"
+        .parse()
+        .unwrap();
+        assert_eq!(custom_cfg.storage.compaction_workers, 6);
+        let custom_store = custom_cfg.to_store_config(Path::new("/tmp/enola-custom"));
+        assert_eq!(custom_store.compaction_workers, 6);
+        assert_eq!(custom_store.reader_cache_entries, 2_048);
+        assert_eq!(custom_store.block_cache_entries, 4_096);
+        assert_eq!(custom_store.posting_page_cache_entries, 1_024);
+        assert_eq!(custom_store.ingested_page_cache_entries, 512);
+        assert_eq!(custom_store.key_filter_cache_entries, 512);
+    }
 }

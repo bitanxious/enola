@@ -3,6 +3,9 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kernel::{
@@ -28,6 +31,8 @@ use crate::postings::zstd_compress_tl;
 use crate::wal::sync_dir;
 
 const DEFAULT_SHARD_COMPACT_TRIGGER: usize = 4;
+const MAX_SHARD_FLUSH_WORKERS: usize = 16;
+const SHARD_TIER_BUCKETS: usize = 32;
 const ZSTD_CODEC: CodecId = CodecId(1);
 const ZSTD_MIN_BYTES: usize = 128;
 const ZSTD_MEDIA_LEVEL: i32 = 1;
@@ -63,6 +68,14 @@ struct ShardState {
     next_gen: u64,
 }
 
+struct ShardIndex {
+    shards: Box<[RwLock<ShardState>; 256]>,
+    compact_locks: Box<[Mutex<()>; 256]>,
+    data_dir: PathBuf,
+    shard_compaction_trigger: usize,
+    queued: [AtomicBool; 256],
+}
+
 struct ActivePackState {
     writer: Option<ActivePackWriter>,
     next_pack_id: u64,
@@ -80,9 +93,11 @@ struct FileStoreInner {
     distributed: Option<DistributedBridge>,
     active: Mutex<ActivePackState>,
     active_entries: RwLock<HashMap<FileHash, BlobLocation>>,
-    shards: Box<[RwLock<ShardState>; 256]>,
-    hot_cache: ShardedArcCache<FileHash, BlobLocation, 64>,
-    open_packs: ShardedArcCache<u64, File, 8>,
+    shard_index: Arc<ShardIndex>,
+    compact_tx: Mutex<Option<Sender<u8>>>,
+    compact_worker: Mutex<Option<JoinHandle<()>>>,
+    hot_cache: ShardedArcCache<FileHash, BlobLocation>,
+    open_packs: ShardedArcCache<u64, File>,
     pack_leases: Arc<PackLeaseTable>,
 }
 
@@ -299,13 +314,20 @@ impl FileStore {
             }
         }
 
-        let shards_vec: Vec<RwLock<ShardState>> = (0..256)
-            .map(|_| RwLock::new(ShardState::default()))
-            .collect();
-        let shards: Box<[RwLock<ShardState>; 256]> = shards_vec
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| io::Error::other("shard array initialization failed"))?;
+        let shard_index =
+            ShardIndex::new(config.data_dir.clone(), config.shard_compaction_trigger)?;
+        let (tx, rx) = mpsc::channel::<u8>();
+        let worker_index = Arc::clone(&shard_index);
+        let compact_worker = thread::Builder::new()
+            .name("file-shard-compact".to_owned())
+            .spawn(move || {
+                while let Ok(shard_idx) = rx.recv() {
+                    worker_index.queued[usize::from(shard_idx)].store(false, Ordering::Release);
+                    let _ = worker_index.compact_shard_if_needed(usize::from(shard_idx));
+                }
+            })
+            .ok();
+        let compact_tx = compact_worker.is_some().then_some(tx);
 
         let store = Self {
             inner: Arc::new(FileStoreInner {
@@ -318,9 +340,11 @@ impl FileStore {
                     next_pack_id: max_pack_id.saturating_add(1).max(1),
                 }),
                 active_entries: RwLock::new(active_entries),
-                shards,
-                hot_cache: ShardedArcCache::new(true),
-                open_packs: ShardedArcCache::new(true),
+                shard_index,
+                compact_tx: Mutex::new(compact_tx),
+                compact_worker: Mutex::new(compact_worker),
+                hot_cache: ShardedArcCache::with_capacity(512),
+                open_packs: ShardedArcCache::with_capacity(64),
                 pack_leases: PackLeaseTable::new(),
             }),
         };
@@ -387,6 +411,10 @@ impl FileStore {
         self.inner.seal_active_pack()
     }
 
+    pub fn compact_shards_sync(&self) -> Result<(), PackError> {
+        self.inner.shard_index.compact_all_sync()
+    }
+
     pub fn evict_local_pack(&self, pack_id: PackId) -> bool {
         self.inner.evict_local_pack(pack_id)
     }
@@ -431,6 +459,217 @@ impl FileStore {
     }
 }
 
+impl ShardIndex {
+    fn new(data_dir: PathBuf, shard_compaction_trigger: usize) -> Result<Arc<Self>, PackError> {
+        let shards_vec: Vec<RwLock<ShardState>> = (0..256)
+            .map(|_| RwLock::new(ShardState::default()))
+            .collect();
+        let shards: Box<[RwLock<ShardState>; 256]> = shards_vec
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| io::Error::other("shard array initialization failed"))?;
+        let locks_vec: Vec<Mutex<()>> = (0..256).map(|_| Mutex::new(())).collect();
+        let compact_locks: Box<[Mutex<()>; 256]> = locks_vec
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| io::Error::other("shard lock array initialization failed"))?;
+        Ok(Arc::new(Self {
+            shards,
+            compact_locks,
+            data_dir,
+            shard_compaction_trigger,
+            queued: std::array::from_fn(|_| AtomicBool::new(false)),
+        }))
+    }
+
+    fn shard_dir(&self, shard_idx: usize) -> PathBuf {
+        self.data_dir.join(format!("files/index/s{shard_idx:02x}"))
+    }
+
+    fn ensure_shard_loaded(&self, shard_idx: usize) -> Result<(), PackError> {
+        if self.shards[shard_idx].read().loaded {
+            return Ok(());
+        }
+        let mut shard = self.shards[shard_idx].write();
+        if shard.loaded {
+            return Ok(());
+        }
+        let dir = self.shard_dir(shard_idx);
+        let mut found: Vec<(u64, PathBuf)> = Vec::new();
+        if dir.exists() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && let Some(gen_id) = parse_idx_gen(name)
+                {
+                    found.push((gen_id, path));
+                }
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut max_gen = 0u64;
+        let mut tables = Vec::with_capacity(found.len());
+        for (gen_id, path) in found {
+            max_gen = max_gen.max(gen_id);
+            tables.push(Arc::new(ShardTableReader::open(path, gen_id)?));
+        }
+        shard.tables = tables;
+        shard.next_gen = max_gen.saturating_add(1).max(1);
+        shard.loaded = true;
+        Ok(())
+    }
+
+    fn lookup(&self, hash: &FileHash) -> Result<Option<BlobLocation>, PackError> {
+        let shard_idx = usize::from(hash.as_bytes()[0]);
+        self.ensure_shard_loaded(shard_idx)?;
+        let shard = self.shards[shard_idx].read();
+        let mut best: Option<BlobLocation> = None;
+        for table in &shard.tables {
+            if let Some(loc) = table.lookup(hash)? {
+                match best {
+                    None => best = Some(loc),
+                    Some(cur) if loc.pack_id > cur.pack_id => best = Some(loc),
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    fn pick_compaction_tier(&self, tables: &[Arc<ShardTableReader>]) -> Option<usize> {
+        let trigger = self.shard_compaction_trigger.max(2);
+        let mut counts = [0usize; SHARD_TIER_BUCKETS];
+        for table in tables {
+            let tier = shard_table_tier(table.entry_count()).min(SHARD_TIER_BUCKETS - 1);
+            counts[tier] += 1;
+        }
+        counts.iter().position(|&count| count >= trigger)
+    }
+
+    fn flush_single_shard(
+        &self,
+        shard_idx: usize,
+        mut batch: Vec<BlobLocation>,
+    ) -> Result<bool, PackError> {
+        self.ensure_shard_loaded(shard_idx)?;
+        let dir = self.shard_dir(shard_idx);
+        let gen_id = {
+            let mut shard = self.shards[shard_idx].write();
+            let id = shard.next_gen;
+            shard.next_gen = shard.next_gen.saturating_add(1);
+            id
+        };
+        let idx_path = dir.join(format!("t{gen_id:016x}.idx"));
+        write_shard_table(&idx_path, &mut batch)?;
+        let reader = match ShardTableReader::open(&idx_path, gen_id) {
+            Ok(reader) => Arc::new(reader),
+            Err(err) => {
+                let _ = fs::remove_file(&idx_path);
+                return Err(err);
+            }
+        };
+        let mut shard = self.shards[shard_idx].write();
+        shard.tables.push(reader);
+        shard.tables.sort_by_key(|t| std::cmp::Reverse(t.gen_id()));
+        Ok(self.pick_compaction_tier(&shard.tables).is_some())
+    }
+
+    fn compact_shard_if_needed(&self, shard_idx: usize) -> Result<bool, PackError> {
+        let _compact_guard = self.compact_locks[shard_idx].lock();
+        self.ensure_shard_loaded(shard_idx)?;
+        let dir = self.shard_dir(shard_idx);
+        let mut compacted_any = false;
+        loop {
+            let (inputs, compact_gen) = {
+                let mut shard = self.shards[shard_idx].write();
+                let Some(tier) = self.pick_compaction_tier(&shard.tables) else {
+                    break;
+                };
+                let inputs: Vec<Arc<ShardTableReader>> = shard
+                    .tables
+                    .iter()
+                    .filter(|t| {
+                        shard_table_tier(t.entry_count()).min(SHARD_TIER_BUCKETS - 1) == tier
+                    })
+                    .cloned()
+                    .collect();
+                let compact_gen = shard.next_gen;
+                shard.next_gen = shard.next_gen.saturating_add(1);
+                (inputs, compact_gen)
+            };
+
+            let mut merged = Vec::new();
+            for table in &inputs {
+                merged.extend(table.read_all_entries()?);
+            }
+            let compact_path = dir.join(format!("t{compact_gen:016x}.idx"));
+            write_shard_table(&compact_path, &mut merged)?;
+            let compact_reader = match ShardTableReader::open(&compact_path, compact_gen) {
+                Ok(reader) => Arc::new(reader),
+                Err(err) => {
+                    let _ = fs::remove_file(&compact_path);
+                    return Err(err);
+                }
+            };
+
+            let input_gens: HashSet<u64> = inputs.iter().map(|t| t.gen_id()).collect();
+            let old_paths: Vec<PathBuf> = {
+                let mut shard = self.shards[shard_idx].write();
+                let present = shard
+                    .tables
+                    .iter()
+                    .filter(|t| input_gens.contains(&t.gen_id()))
+                    .count();
+                if present != input_gens.len() {
+                    drop(shard);
+                    let _ = fs::remove_file(&compact_path);
+                    continue;
+                }
+                let mut removed = Vec::with_capacity(inputs.len());
+                shard.tables.retain(|t| {
+                    if input_gens.contains(&t.gen_id()) {
+                        removed.push(t.path().to_path_buf());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                shard.tables.push(compact_reader);
+                shard.tables.sort_by_key(|t| std::cmp::Reverse(t.gen_id()));
+                removed
+            };
+            for old in old_paths {
+                let _ = fs::remove_file(old);
+            }
+            let _ = sync_dir(&dir);
+            compacted_any = true;
+        }
+        Ok(compacted_any)
+    }
+
+    fn compact_all_sync(&self) -> Result<(), PackError> {
+        for shard_idx in 0..256 {
+            let should_check =
+                self.shards[shard_idx].read().loaded || self.shard_dir(shard_idx).exists();
+            if should_check {
+                let _ = self.compact_shard_if_needed(shard_idx)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FileStoreInner {
+    fn drop(&mut self) {
+        let tx = self.compact_tx.lock().take();
+        drop(tx);
+        if let Some(handle) = self.compact_worker.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl FileStoreInner {
     fn reconcile_manifest_pack(
         &self,
@@ -470,19 +709,7 @@ impl FileStoreInner {
             self.hot_cache.insert(*hash, cache_hash, Arc::new(loc));
             return Ok(Some(loc));
         }
-        let shard_idx = usize::from(hash.as_bytes()[0]);
-        self.ensure_shard_loaded(shard_idx)?;
-        let shard = self.shards[shard_idx].read();
-        let mut best: Option<BlobLocation> = None;
-        for table in &shard.tables {
-            if let Some(loc) = table.lookup(hash)? {
-                match best {
-                    None => best = Some(loc),
-                    Some(cur) if loc.pack_id > cur.pack_id => best = Some(loc),
-                    Some(_) => {}
-                }
-            }
-        }
+        let best = self.shard_index.lookup(hash)?;
         if let Some(loc) = best {
             self.hot_cache.insert(*hash, cache_hash, Arc::new(loc));
         }
@@ -492,15 +719,23 @@ impl FileStoreInner {
     pub fn seal_active_pack(&self) -> Result<Option<SealedPackSummary>, PackError> {
         let (writer, entries_snapshot) = {
             let mut active = self.active.lock();
+            let Some(writer_ref) = active.writer.as_mut() else {
+                return Ok(None);
+            };
+            if writer_ref.entry_count() == 0 {
+                if let Some(empty) = active.writer.take() {
+                    let path = empty.path().to_path_buf();
+                    drop(empty);
+                    let _ = fs::remove_file(path);
+                }
+                return Ok(None);
+            }
+            if self.config.sync_per_blob {
+                writer_ref.sync_data_if_dirty()?;
+            }
             let Some(writer) = active.writer.take() else {
                 return Ok(None);
             };
-            if writer.entry_count() == 0 {
-                let path = writer.path().to_path_buf();
-                drop(writer);
-                let _ = fs::remove_file(path);
-                return Ok(None);
-            }
             let entries = writer.entries().to_vec();
             (writer, entries)
         };
@@ -683,88 +918,107 @@ impl FileStoreInner {
         self.pack_leases.retire(pack_id, sealed_abs)
     }
 
-    fn ensure_shard_loaded(&self, shard_idx: usize) -> Result<(), PackError> {
-        if self.shards[shard_idx].read().loaded {
-            return Ok(());
+    fn enqueue_shard_compaction(&self, shard_idx: u8) {
+        let idx = usize::from(shard_idx);
+        if self.shard_index.queued[idx].swap(true, Ordering::AcqRel) {
+            return;
         }
-        let mut shard = self.shards[shard_idx].write();
-        if shard.loaded {
-            return Ok(());
+        let sent = {
+            let guard = self.compact_tx.lock();
+            guard.as_ref().is_some_and(|tx| tx.send(shard_idx).is_ok())
+        };
+        if !sent {
+            self.shard_index.queued[idx].store(false, Ordering::Release);
         }
-        let dir = self.shard_dir(shard_idx);
-        let mut found: Vec<(u64, PathBuf)> = Vec::new();
-        if dir.exists() {
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && let Some(gen_id) = parse_idx_gen(name)
-                {
-                    found.push((gen_id, path));
-                }
-            }
-        }
-        found.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut max_gen = 0u64;
-        let mut tables = Vec::with_capacity(found.len());
-        for (gen_id, path) in found {
-            max_gen = max_gen.max(gen_id);
-            tables.push(Arc::new(ShardTableReader::open(path, gen_id)?));
-        }
-        shard.tables = tables;
-        shard.next_gen = max_gen.saturating_add(1).max(1);
-        shard.loaded = true;
-        Ok(())
     }
 
     fn flush_entries_to_shards(&self, entries: &[BlobLocation]) -> Result<(), PackError> {
-        let mut by_shard: HashMap<usize, Vec<BlobLocation>> = HashMap::new();
+        let mut buckets: [Vec<BlobLocation>; 256] = std::array::from_fn(|_| Vec::new());
         for &entry in entries {
-            let shard_idx = usize::from(entry.hash.as_bytes()[0]);
-            by_shard.entry(shard_idx).or_default().push(entry);
+            buckets[usize::from(entry.hash.as_bytes()[0])].push(entry);
         }
-        for (shard_idx, mut batch) in by_shard {
-            self.ensure_shard_loaded(shard_idx)?;
-            let dir = self.shard_dir(shard_idx);
-            let mut shard = self.shards[shard_idx].write();
-            let gen_id = shard.next_gen;
-            shard.next_gen = shard.next_gen.saturating_add(1);
-            let idx_path = dir.join(format!("t{gen_id:016x}.idx"));
-            write_shard_table(&idx_path, &mut batch)?;
-            let reader = Arc::new(ShardTableReader::open(&idx_path, gen_id)?);
-            shard.tables.insert(0, reader);
+        let work: Vec<(u8, Vec<BlobLocation>)> = buckets
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, batch)| {
+                (!batch.is_empty())
+                    .then(|| u8::try_from(idx).ok().map(|shard_idx| (shard_idx, batch)))
+                    .flatten()
+            })
+            .collect();
+        if work.is_empty() {
+            return Ok(());
+        }
 
-            if shard.tables.len() >= self.config.shard_compaction_trigger {
-                let mut merged = Vec::new();
-                for table in &shard.tables {
-                    merged.extend(table.read_all_entries()?);
+        let workers = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, MAX_SHARD_FLUSH_WORKERS)
+            .min(work.len());
+        let mut to_compact = Vec::new();
+        if workers <= 1 {
+            for (shard_idx, batch) in work {
+                if self
+                    .shard_index
+                    .flush_single_shard(usize::from(shard_idx), batch)?
+                {
+                    to_compact.push(shard_idx);
                 }
-                let compact_gen = shard.next_gen;
-                shard.next_gen = shard.next_gen.saturating_add(1);
-                let compact_path = dir.join(format!("t{compact_gen:016x}.idx"));
-                write_shard_table(&compact_path, &mut merged)?;
-                let compact_reader = Arc::new(ShardTableReader::open(&compact_path, compact_gen)?);
-                let old_paths: Vec<PathBuf> = shard
-                    .tables
-                    .iter()
-                    .map(|t| t.path().to_path_buf())
-                    .collect();
-                shard.tables = vec![compact_reader];
-                drop(shard);
-                sync_dir(&dir)?;
-                for old in old_paths {
-                    let _ = fs::remove_file(old);
-                }
-                let _ = sync_dir(&dir);
             }
+        } else {
+            let queue = Mutex::new(work);
+            let first_err: Mutex<Option<PackError>> = Mutex::new(None);
+            let compact_list: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+            let shard_index = &self.shard_index;
+            thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            if first_err.lock().is_some() {
+                                break;
+                            }
+                            let next = queue.lock().pop();
+                            let Some((shard_idx, batch)) = next else {
+                                break;
+                            };
+                            match shard_index.flush_single_shard(usize::from(shard_idx), batch) {
+                                Ok(true) => compact_list.lock().push(shard_idx),
+                                Ok(false) => {}
+                                Err(err) => {
+                                    let mut slot = first_err.lock();
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner() {
+                return Err(err);
+            }
+            to_compact = compact_list.into_inner();
+        }
+
+        for shard_idx in to_compact {
+            self.enqueue_shard_compaction(shard_idx);
         }
         Ok(())
     }
 
-    fn shard_dir(&self, shard_idx: usize) -> PathBuf {
-        self.config
-            .data_dir
-            .join(format!("files/index/s{shard_idx:02x}"))
+    fn sync_active_if_dirty(&self, pack_id: PackId) -> Result<(), PackError> {
+        if !self.config.sync_per_blob {
+            return Ok(());
+        }
+        let mut active = self.active.lock();
+        if let Some(writer) = active.writer.as_mut()
+            && writer.pack_id() == pack_id
+            && writer.has_unsynced()
+        {
+            writer.sync_data_if_dirty()?;
+        }
+        Ok(())
     }
 
     fn append_record(
@@ -774,6 +1028,25 @@ impl FileStoreInner {
         codec: CodecId,
         flags: u16,
         packed: &[u8],
+    ) -> Result<BlobLocation, PackError> {
+        self.append_record_with_sync(
+            hash,
+            raw_size,
+            codec,
+            flags,
+            packed,
+            self.config.sync_per_blob,
+        )
+    }
+
+    fn append_record_with_sync(
+        &self,
+        hash: FileHash,
+        raw_size: u64,
+        codec: CodecId,
+        flags: u16,
+        packed: &[u8],
+        sync: bool,
     ) -> Result<BlobLocation, PackError> {
         let should_seal;
         let loc = {
@@ -794,7 +1067,7 @@ impl FileStoreInner {
             let Some(writer) = active.writer.as_mut() else {
                 return Err(PackError::Io(io::Error::other("active pack unavailable")));
             };
-            let loc = writer.append(hash, raw_size, codec, flags, packed)?;
+            let loc = writer.append_with_sync(hash, raw_size, codec, flags, packed, sync)?;
             should_seal = writer.size_bytes() >= self.config.pack_target_bytes;
             self.active_entries.write().insert(hash, loc);
             self.hot_cache
@@ -820,6 +1093,12 @@ impl FileStoreInner {
 
     fn read_packed_bytes(&self, loc: &BlobLocation) -> Result<Vec<u8>, PackError> {
         if loc.packed_size == 0 {
+            if loc.crc32c != 0 {
+                return Err(PackError::Corrupt {
+                    path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
+                    reason: "empty blob crc32c mismatch",
+                });
+            }
             return Ok(Vec::new());
         }
         let _lease = self.pack_leases.acquire(loc.pack_id);
@@ -909,12 +1188,6 @@ impl FileStoreInner {
 
     fn read_and_decode_blob(&self, loc: &BlobLocation) -> Result<Vec<u8>, PackError> {
         let packed = self.read_packed_bytes(loc)?;
-        if crc32c::crc32c(&packed) != loc.crc32c {
-            return Err(PackError::Corrupt {
-                path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
-                reason: "blob checksum mismatch",
-            });
-        }
         if loc.flags & FLAG_CLOSE_COPY != 0 {
             let close = self
                 .codecs
@@ -979,6 +1252,7 @@ impl FileStoreInner {
         if let Some(existing) = self.lookup_location(&hash)?
             && existing.is_exact()
         {
+            self.sync_active_if_dirty(existing.pack_id)?;
             return Ok(SavedFile {
                 hash,
                 packed_size: u64::from(existing.packed_size),
@@ -1045,6 +1319,7 @@ impl FileStoreInner {
         if let Some(existing) = self.lookup_location(&whole_hash)?
             && existing.is_exact()
         {
+            self.sync_active_if_dirty(existing.pack_id)?;
             return Ok(SavedFile {
                 hash: whole_hash,
                 packed_size: u64::from(existing.packed_size),
@@ -1057,7 +1332,14 @@ impl FileStoreInner {
             chunks,
         };
         let encoded = manifest.encode();
-        let loc = self.append_record(whole_hash, total_size, Raw.id(), FLAG_CHUNKED, &encoded)?;
+        let loc = self.append_record_with_sync(
+            whole_hash,
+            total_size,
+            Raw.id(),
+            FLAG_CHUNKED,
+            &encoded,
+            self.config.sync_per_blob,
+        )?;
         Ok(SavedFile {
             hash: whole_hash,
             packed_size: total_packed + u64::from(loc.packed_size),
@@ -1071,6 +1353,7 @@ impl FileStoreInner {
         if let Some(existing) = self.lookup_location(&hash)?
             && existing.is_exact()
         {
+            self.sync_active_if_dirty(existing.pack_id)?;
             return Ok((ChunkRef { hash, raw_len }, u64::from(existing.packed_size)));
         }
         let chunk_hint = match hint {
@@ -1078,8 +1361,14 @@ impl FileStoreInner {
             other => other,
         };
         let (codec, packed) = self.pack_blob_bytes(chunk, chunk_hint);
-        let loc =
-            self.append_record(hash, chunk.len() as u64, codec, FLAG_CHUNK_MEMBER, &packed)?;
+        let loc = self.append_record_with_sync(
+            hash,
+            chunk.len() as u64,
+            codec,
+            FLAG_CHUNK_MEMBER,
+            &packed,
+            false,
+        )?;
         Ok((ChunkRef { hash, raw_len }, u64::from(loc.packed_size)))
     }
 }
@@ -1349,6 +1638,12 @@ fn now_epoch_ms() -> i64 {
     i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
+#[inline]
+const fn shard_table_tier(entry_count: usize) -> usize {
+    let clamped = if entry_count == 0 { 1 } else { entry_count };
+    (clamped.ilog2() / 2) as usize
+}
+
 fn to_storage_err(
     action: &'static str,
     source: impl std::error::Error + Send + Sync + 'static,
@@ -1356,5 +1651,322 @@ fn to_storage_err(
     StorageError::Failed {
         action,
         source: Box::new(source),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_loc(shard: u8, id: u64, pack_id: u64) -> BlobLocation {
+        let mut raw = *FileHash::of(&id.to_be_bytes()).as_bytes();
+        raw[0] = shard;
+        BlobLocation {
+            hash: FileHash::from(raw),
+            pack_id: PackId(pack_id),
+            data_offset: 60 + id * 16,
+            raw_size: 16,
+            packed_size: 16,
+            codec: Raw.id(),
+            flags: 0,
+            crc32c: u32::try_from(id).unwrap(),
+        }
+    }
+
+    #[test]
+    fn size_tiered_compaction_merges_tier0_without_rewriting_tier3_and_keeps_max_pack_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = FileStoreConfig::new(dir.path());
+        cfg.shard_compaction_trigger = 4;
+        cfg.sync_per_blob = false;
+        let store = FileStore::open(cfg, Arc::new(Codecs::default())).unwrap();
+        let shard = 0x3cu8;
+
+        let large_batch: Vec<BlobLocation> = (0..80u64).map(|i| make_loc(shard, i, 1)).collect();
+        let dup_target = large_batch[5].hash;
+        store
+            .inner
+            .shard_index
+            .flush_single_shard(usize::from(shard), large_batch.clone())
+            .unwrap();
+        let tier3_gen = store.inner.shard_index.shards[usize::from(shard)]
+            .read()
+            .tables[0]
+            .gen_id();
+        assert_eq!(shard_table_tier(80), 3);
+
+        for pack_idx in 0..4u64 {
+            let mut small = vec![make_loc(shard, 1_000 + pack_idx, 10 + pack_idx)];
+            if pack_idx == 2 {
+                small.push(BlobLocation {
+                    hash: dup_target,
+                    pack_id: PackId(99),
+                    data_offset: 777,
+                    raw_size: 16,
+                    packed_size: 16,
+                    codec: Raw.id(),
+                    flags: 0,
+                    crc32c: 99,
+                });
+            }
+            let _ = store
+                .inner
+                .shard_index
+                .flush_single_shard(usize::from(shard), small)
+                .unwrap();
+        }
+        store.compact_shards_sync().unwrap();
+
+        let tables = store.inner.shard_index.shards[usize::from(shard)]
+            .read()
+            .tables
+            .clone();
+        assert_eq!(tables.len(), 2);
+        assert!(
+            tables
+                .iter()
+                .any(|t| t.gen_id() == tier3_gen && t.entry_count() == 80)
+        );
+        assert!(
+            tables
+                .iter()
+                .any(|t| t.gen_id() != tier3_gen && t.entry_count() == 5)
+        );
+        for loc in &large_batch {
+            let got = store.lookup_location(&loc.hash).unwrap().unwrap();
+            if loc.hash == dup_target {
+                assert_eq!(got.pack_id, PackId(99));
+                assert_eq!(got.data_offset, 777);
+            } else {
+                assert_eq!(got, *loc);
+            }
+        }
+        for pack_idx in 0..4u64 {
+            let expected = make_loc(shard, 1_000 + pack_idx, 10 + pack_idx);
+            assert_eq!(
+                store.lookup_location(&expected.hash).unwrap(),
+                Some(expected)
+            );
+        }
+
+        for extra_pack in 0..16u64 {
+            let batch = vec![
+                make_loc(shard, 2_000 + extra_pack * 2, 100 + extra_pack),
+                make_loc(shard, 2_000 + extra_pack * 2 + 1, 100 + extra_pack),
+            ];
+            store.inner.flush_entries_to_shards(&batch).unwrap();
+        }
+        store.compact_shards_sync().unwrap();
+        for extra_pack in 0..16u64 {
+            let e0 = make_loc(shard, 2_000 + extra_pack * 2, 100 + extra_pack);
+            let e1 = make_loc(shard, 2_000 + extra_pack * 2 + 1, 100 + extra_pack);
+            assert_eq!(store.lookup_location(&e0.hash).unwrap(), Some(e0));
+            assert_eq!(store.lookup_location(&e1.hash).unwrap(), Some(e1));
+        }
+        drop(store);
+        let reopened = FileStore::open(
+            FileStoreConfig::new(dir.path()),
+            Arc::new(Codecs::default()),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .lookup_location(&dup_target)
+                .unwrap()
+                .unwrap()
+                .pack_id,
+            PackId(99)
+        );
+    }
+
+    #[test]
+    fn coalesced_chunk_sync_dedup_durability_empty_crc_and_reopen_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = FileStoreConfig::new(dir.path());
+        cfg.large_blob_threshold = 8_192;
+        cfg.chunk_size = 4_096;
+        cfg.sync_per_blob = true;
+        let mut codecs = Codecs::default();
+        codecs.add(codec::Zstd::default()).unwrap();
+        let codecs = Arc::new(codecs);
+        let store = FileStore::open(cfg.clone(), Arc::clone(&codecs)).unwrap();
+
+        let empty_saved = store
+            .put_stream(&mut Cursor::new(b""), MediaHint::Raw)
+            .unwrap();
+        let mut empty_out = Vec::new();
+        store
+            .open(&empty_saved.hash)
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut empty_out)
+            .unwrap();
+        assert!(empty_out.is_empty());
+
+        let mut bad_empty = store.lookup_location(&empty_saved.hash).unwrap().unwrap();
+        bad_empty.crc32c = 0xdead_beef;
+        assert!(matches!(
+            store.read_raw_entry(&bad_empty),
+            Err(PackError::Corrupt { .. })
+        ));
+
+        let exact_boundary: Vec<u8> = (0..12_288usize)
+            .map(|i| i.wrapping_mul(31).to_le_bytes()[0])
+            .collect();
+        let saved_boundary = store
+            .put_stream(&mut Cursor::new(&exact_boundary), MediaHint::Raw)
+            .unwrap();
+        assert_eq!(saved_boundary.hash, FileHash::of(&exact_boundary));
+        {
+            let active = store.inner.active.lock();
+            assert!(!active.writer.as_ref().unwrap().has_unsynced());
+        }
+
+        let chunk_payload: Vec<u8> = (0..4_096usize)
+            .map(|i| i.wrapping_mul(17).to_le_bytes()[0])
+            .collect();
+        let (chunk_ref, _) = store
+            .inner
+            .store_chunk(&chunk_payload, MediaHint::Raw)
+            .unwrap();
+        {
+            let active = store.inner.active.lock();
+            assert!(active.writer.as_ref().unwrap().has_unsynced());
+        }
+        let dedup_small = store
+            .put_stream(&mut Cursor::new(&chunk_payload), MediaHint::Raw)
+            .unwrap();
+        assert_eq!(dedup_small.hash, chunk_ref.hash);
+        assert!(!dedup_small.is_new);
+        {
+            let active = store.inner.active.lock();
+            assert!(!active.writer.as_ref().unwrap().has_unsynced());
+        }
+
+        let multi: Vec<u8> = (0..26_000usize)
+            .map(|i| i.wrapping_mul(73).to_le_bytes()[0])
+            .collect();
+        let saved_multi = store
+            .put_stream(&mut Cursor::new(&multi), MediaHint::Auto)
+            .unwrap();
+        assert_eq!(saved_multi.hash, FileHash::of(&multi));
+        {
+            let active = store.inner.active.lock();
+            assert!(!active.writer.as_ref().unwrap().has_unsynced());
+        }
+
+        let summary = store.seal_active_pack().unwrap().unwrap();
+        let sealed_path = dir.path().join(sealed_pack_rel_path(summary.pack_id));
+        let (disk_size, disk_sha) = hash_file_path_streaming(&sealed_path).unwrap();
+        assert_eq!(summary.size_bytes, disk_size);
+        assert_eq!(summary.sha256, disk_sha);
+        drop(store);
+
+        let reopened = FileStore::open(cfg, codecs).unwrap();
+        for (hash, expected) in [
+            (empty_saved.hash, &[][..]),
+            (saved_boundary.hash, exact_boundary.as_slice()),
+            (saved_multi.hash, multi.as_slice()),
+        ] {
+            let mut got = Vec::new();
+            reopened
+                .open(&hash)
+                .unwrap()
+                .unwrap()
+                .read_to_end(&mut got)
+                .unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn seal_active_pack_syncs_dirty_chunks_before_release_and_cross_pack_dedup_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = FileStoreConfig::new(dir.path());
+        cfg.pack_target_bytes = 12_000;
+        cfg.large_blob_threshold = 8_192;
+        cfg.chunk_size = 4_096;
+        cfg.sync_per_blob = true;
+
+        let mut codecs = Codecs::default();
+        codecs.add(codec::Zstd::default()).unwrap();
+        let codecs = Arc::new(codecs);
+
+        let store = FileStore::open(cfg.clone(), Arc::clone(&codecs)).unwrap();
+        let dirty_chunk: Vec<u8> = (0..4_096usize)
+            .map(|i| i.wrapping_mul(41).to_le_bytes()[0])
+            .collect();
+        let (chunk_ref, _) = store
+            .inner
+            .store_chunk(&dirty_chunk, MediaHint::Raw)
+            .unwrap();
+        {
+            let active = store.inner.active.lock();
+            assert!(active.writer.as_ref().unwrap().has_unsynced());
+        }
+        let sealed = store.seal_active_pack().unwrap().unwrap();
+        assert!(store.inner.active.lock().writer.is_none());
+        let sealed_path = dir.path().join(sealed_pack_rel_path(sealed.pack_id));
+        let (disk_len, disk_sha) = hash_file_path_streaming(&sealed_path).unwrap();
+        assert_eq!(sealed.size_bytes, disk_len);
+        assert_eq!(sealed.sha256, disk_sha);
+        assert_eq!(
+            store
+                .lookup_location(&chunk_ref.hash)
+                .unwrap()
+                .unwrap()
+                .pack_id,
+            sealed.pack_id
+        );
+
+        let mut rotated_file = Vec::with_capacity(20_480);
+        for chunk_idx in 0..5usize {
+            for j in 0..4_096usize {
+                let byte = (chunk_idx.wrapping_mul(131) ^ j.wrapping_mul(17)).to_le_bytes()[0];
+                rotated_file.push(byte);
+            }
+        }
+        let saved_first = store
+            .put_stream(&mut Cursor::new(&rotated_file), MediaHint::Raw)
+            .unwrap();
+        assert_eq!(saved_first.hash, FileHash::of(&rotated_file));
+        if let Some(writer) = store.inner.active.lock().writer.as_ref() {
+            assert!(!writer.has_unsynced());
+        }
+
+        let mut shared_file = Vec::with_capacity(16_384);
+        shared_file.extend_from_slice(&dirty_chunk);
+        shared_file.extend_from_slice(&rotated_file[4_096..12_288]);
+        shared_file.extend_from_slice(&rotated_file[16_384..20_480]);
+        let saved_second = store
+            .put_stream(&mut Cursor::new(&shared_file), MediaHint::Raw)
+            .unwrap();
+        assert_eq!(saved_second.hash, FileHash::of(&shared_file));
+        if let Some(writer) = store.inner.active.lock().writer.as_ref() {
+            assert!(!writer.has_unsynced());
+        }
+
+        let dedup_chunk = store
+            .put_stream(&mut Cursor::new(&dirty_chunk), MediaHint::Raw)
+            .unwrap();
+        assert_eq!(dedup_chunk.hash, chunk_ref.hash);
+        assert!(!dedup_chunk.is_new);
+        drop(store);
+
+        let reopened = FileStore::open(cfg, codecs).unwrap();
+        for (hash, expected) in [
+            (saved_first.hash, rotated_file.as_slice()),
+            (saved_second.hash, shared_file.as_slice()),
+            (dedup_chunk.hash, dirty_chunk.as_slice()),
+        ] {
+            let mut got = Vec::new();
+            reopened
+                .open(&hash)
+                .unwrap()
+                .unwrap()
+                .read_to_end(&mut got)
+                .unwrap();
+            assert_eq!(got, expected);
+        }
     }
 }

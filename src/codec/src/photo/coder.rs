@@ -35,7 +35,7 @@ impl Encoder {
         }
     }
 
-    pub(super) fn finish(mut self) -> Vec<u8> {
+    pub(super) fn finish(mut self) -> (Vec<u8>, usize) {
         for bytes in 1..=TAIL_BYTES {
             let mask = u64::MAX.checked_shr(8 * bytes).unwrap_or(0);
             let (sum, carried) = self.low.overflowing_add(mask);
@@ -49,10 +49,12 @@ impl Encoder {
                 break;
             }
         }
+        let mut stripped_zeros = 0usize;
         while self.out.last() == Some(&0) {
             self.out.pop();
+            stripped_zeros += 1;
         }
-        self.out
+        (self.out, stripped_zeros)
     }
 
     fn carry(&mut self) {

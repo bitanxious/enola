@@ -21,6 +21,7 @@ const MAX_JPEG_BYTES: usize = 1 << 26;
 const MAX_TABLE_FILE_BYTES: u64 = 32 << 20;
 const CHECKSUM_BYTES: usize = 4;
 const LEAST_BITS_PER_BLOCK: usize = 1;
+const MAX_STRIPPED_ZEROS: usize = 24;
 const STRIPPED: u8 = 2;
 const MAX_POOL_WORKERS: usize = 16;
 
@@ -270,8 +271,14 @@ impl Codec for Photo2 {
             return Err(CodecError::TooLarge(jpeg.len()));
         }
         let modelled = self.model(jpeg)?.filter(|packed| {
-            let smaller = packed.len() <= jpeg.len() + CHECKSUM_BYTES;
-            smaller && self.decode(packed, jpeg.len()).as_deref() == Ok(jpeg)
+            if packed.len() > jpeg.len() + CHECKSUM_BYTES {
+                return false;
+            }
+            #[cfg(debug_assertions)]
+            if self.decode(packed, jpeg.len()).as_deref() != Ok(jpeg) {
+                return false;
+            }
+            true
         });
         Ok(modelled.unwrap_or_else(|| {
             let mut packed = checksum(jpeg).to_vec();
@@ -304,12 +311,21 @@ impl Codec for Photo2 {
 
 fn model_strips(tables: &Arc<Tables>, jpeg: &[u8], strip_mcu_rows: u8) -> Option<Vec<u8>> {
     let (skeleton, mut headers) = Skeleton::split(jpeg)?;
-    if headers.frame.units.height == 0 {
+    let block_count = headers.frame.block_count();
+    if headers.frame.units.height == 0
+        || block_count == 0
+        || block_count * LEAST_BITS_PER_BLOCK > jpeg.len() * 8
+    {
+        return None;
+    }
+    let skeleton_bytes = skeleton.write(&headers.frame);
+    let mut parsed_slice = skeleton_bytes.as_slice();
+    let parsed = Skeleton::read(&mut parsed_slice)?;
+    if !parsed_slice.is_empty() || parsed != skeleton || parsed.headers().is_none() {
         return None;
     }
     let strip_rows = usize::from(strip_mcu_rows.max(1));
     let strip_bodies = encode_strips_parallel(tables, &mut headers.frame, strip_rows)?;
-    let skeleton_bytes = skeleton.write(&headers.frame);
     let body_total: usize = strip_bodies.iter().map(Vec::len).sum();
     let mut packed = Vec::with_capacity(
         CHECKSUM_BYTES + 2 + skeleton_bytes.len() + strip_bodies.len() * 4 + body_total + 16,
@@ -376,7 +392,11 @@ fn encode_strips_parallel(
         for strip in &mut strips {
             let mut encoder = Encoder::new();
             code_strip(tables, &mut encoder, &meta, strip)?;
-            out.push(encoder.finish());
+            let (body, stripped_zeros) = encoder.finish();
+            if body.is_empty() || stripped_zeros > MAX_STRIPPED_ZEROS {
+                return None;
+            }
+            out.push(body);
         }
         return Some(out);
     }
@@ -403,8 +423,10 @@ fn encode_strips_parallel(
             let mut refs: Vec<&mut [Block]> =
                 owned_strip.iter_mut().map(Vec::as_mut_slice).collect();
             let mut encoder = Encoder::new();
-            let packed =
-                code_strip(&tables, &mut encoder, &meta, &mut refs).map(|()| encoder.finish());
+            let packed = code_strip(&tables, &mut encoder, &meta, &mut refs).and_then(|()| {
+                let (body, stripped_zeros) = encoder.finish();
+                (!body.is_empty() && stripped_zeros <= MAX_STRIPPED_ZEROS).then_some(body)
+            });
             results.lock()[strip_idx] = packed;
             barrier.finish_one();
         }));

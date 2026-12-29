@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::hash::{BuildHasher, Hasher};
 
 use kernel::{Origin, StreamId, Timestamp};
@@ -6,7 +7,12 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 const QUERY_TERMS_STACK: usize = 64;
+const FUSE8_MIN_LOG2: u8 = 4;
+const FUSE8_MAX_LOG2: u8 = 18;
+const FUSE8_MAX_RETRIES: u64 = 64;
+const FUSE8_HEADER_BYTES: usize = 13;
 
+pub(crate) const MAX_FUSE8_BYTES: usize = 16 << 20;
 pub(crate) const INGESTED_SHIFT_FINE: u32 = 6;
 pub(crate) const INGESTED_SHIFT_COARSE: u32 = 14;
 pub(crate) const INGESTED_BLOOM_MAX_BUCKETS: usize = 512;
@@ -30,6 +36,22 @@ pub struct Bloom2048([u8; 256]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bloom4096([u64; 64]);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fuse8 {
+    seed: u64,
+    segment_length_log2: u8,
+    segment_count_length: u32,
+    fingerprints: Box<[u8]>,
+}
+
+struct Fuse8Scratch {
+    t2count: Vec<u8>,
+    t2hash: Vec<u64>,
+    alone: Vec<u32>,
+    reverse_order: Vec<u64>,
+    reverse_h: Vec<u8>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockBloomProbe {
@@ -200,13 +222,13 @@ impl Bloom256 {
         self.might_contain_bytes(&origin_bytes(origin))
     }
 
-    fn insert_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn insert_bytes(&mut self, bytes: &[u8]) {
         for bit in probes_masked(bytes, 255) {
             self.0[bit / 8] |= 1 << (bit % 8);
         }
     }
 
-    fn might_contain_bytes(&self, bytes: &[u8]) -> bool {
+    pub(crate) fn might_contain_bytes(&self, bytes: &[u8]) -> bool {
         probes_masked(bytes, 255)
             .into_iter()
             .all(|bit| self.0[bit / 8] & (1 << (bit % 8)) != 0)
@@ -258,6 +280,12 @@ impl Bloom2048 {
     pub fn bit_is_set(&self, bit: usize) -> bool {
         self.0[bit / 8] & (1 << (bit % 8)) != 0
     }
+
+    pub(crate) fn merge_or(&mut self, other: &Self) {
+        for (dst, &src) in self.0.iter_mut().zip(other.0.iter()) {
+            *dst |= src;
+        }
+    }
 }
 
 impl Bloom4096 {
@@ -295,6 +323,12 @@ impl Bloom4096 {
         (self.0[bit / 64] & (1u64 << (bit % 64))) != 0
     }
 
+    pub(crate) fn merge_or(&mut self, other: &Self) {
+        for (dst, &src) in self.0.iter_mut().zip(other.0.iter()) {
+            *dst |= src;
+        }
+    }
+
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         out.reserve(Self::BYTE_LEN);
         for word in self.0 {
@@ -311,6 +345,130 @@ impl Bloom4096 {
             words[idx] = u64::from_le_bytes(chunk.try_into().ok()?);
         }
         Some(Self(words))
+    }
+}
+
+impl Fuse8 {
+    pub fn build(keys: &[u64]) -> Option<Self> {
+        let unique: Cow<'_, [u64]> = if keys.windows(2).all(|w| w[0] < w[1]) {
+            Cow::Borrowed(keys)
+        } else {
+            let mut deduped = keys.to_vec();
+            deduped.sort_unstable();
+            deduped.dedup();
+            Cow::Owned(deduped)
+        };
+        Self::build_unique(&unique, 0)
+    }
+
+    #[inline]
+    pub fn might_contain(&self, key: u64) -> bool {
+        let seg_len = 1usize << self.segment_length_log2;
+        let seg_mask = seg_len - 1;
+        let h = splitmix64(key.wrapping_add(self.seed));
+        let (h0, h1, h2) = fuse8_slots(h, seg_len, seg_mask, self.segment_count_length);
+        let fp = fuse8_fingerprint(h);
+        (self.fingerprints[h0] ^ self.fingerprints[h1] ^ self.fingerprints[h2]) == fp
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        FUSE8_HEADER_BYTES + self.fingerprints.len()
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.reserve(self.encoded_len());
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.push(self.segment_length_log2);
+        out.extend_from_slice(&self.segment_count_length.to_le_bytes());
+        out.extend_from_slice(&self.fingerprints);
+    }
+
+    pub fn decode_slice(bytes: &[u8]) -> Option<(Self, usize)> {
+        if bytes.len() < FUSE8_HEADER_BYTES {
+            return None;
+        }
+        let seed = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let segment_length_log2 = bytes[8];
+        if !(FUSE8_MIN_LOG2..=FUSE8_MAX_LOG2).contains(&segment_length_log2) {
+            return None;
+        }
+        let segment_count_length = u32::from_le_bytes(bytes[9..13].try_into().ok()?);
+        let seg_len = 1u32 << segment_length_log2;
+        if segment_count_length == 0 || !segment_count_length.is_multiple_of(seg_len) {
+            return None;
+        }
+        let two_seg = seg_len.checked_mul(2)?;
+        let array_len = usize::try_from(segment_count_length.checked_add(two_seg)?).ok()?;
+        if array_len > MAX_FUSE8_BYTES {
+            return None;
+        }
+        let end = FUSE8_HEADER_BYTES.checked_add(array_len)?;
+        let fp_slice = bytes.get(FUSE8_HEADER_BYTES..end)?;
+        Some((
+            Self {
+                seed,
+                segment_length_log2,
+                segment_count_length,
+                fingerprints: fp_slice.to_vec().into_boxed_slice(),
+            },
+            end,
+        ))
+    }
+
+    fn build_unique(keys: &[u64], start_attempt: u64) -> Option<Self> {
+        let n = keys.len();
+        if n == 0 {
+            let log2 = FUSE8_MIN_LOG2;
+            let seg_len = 1u32 << log2;
+            let array_len = (seg_len as usize) * 3;
+            return Some(Self {
+                seed: splitmix64(start_attempt),
+                segment_length_log2: log2,
+                segment_count_length: seg_len,
+                fingerprints: vec![0u8; array_len].into_boxed_slice(),
+            });
+        }
+        let (log2, segment_count_length, array_len) = fuse8_params(n)?;
+        Self::build_with_layout(keys, log2, segment_count_length, array_len, start_attempt)
+    }
+
+    fn build_with_layout(
+        keys: &[u64],
+        log2: u8,
+        segment_count_length: u32,
+        array_len: usize,
+        start_attempt: u64,
+    ) -> Option<Self> {
+        let n = keys.len();
+        let seg_len = 1usize << log2;
+        let seg_mask = seg_len - 1;
+        let mut scratch = Fuse8Scratch {
+            t2count: vec![0u8; array_len],
+            t2hash: vec![0u64; array_len],
+            alone: Vec::with_capacity(array_len),
+            reverse_order: vec![0u64; n],
+            reverse_h: vec![0u8; n],
+        };
+        for offset in 0..FUSE8_MAX_RETRIES {
+            let seed = splitmix64(start_attempt.wrapping_add(offset));
+            if let Some(fingerprints) = fuse8_try_seed(
+                keys,
+                seed,
+                seg_len,
+                seg_mask,
+                segment_count_length,
+                array_len,
+                &mut scratch,
+            ) {
+                return Some(Self {
+                    seed,
+                    segment_length_log2: log2,
+                    segment_count_length,
+                    fingerprints,
+                });
+            }
+        }
+        None
     }
 }
 
@@ -565,6 +723,27 @@ pub(crate) fn pack_trigram(a: char, b: char, c: char) -> u64 {
     splitmix64(packed)
 }
 
+pub(crate) fn for_each_unicode_trigram(text: &str, mut emit: impl FnMut(u64)) {
+    let (mut c0, mut c1) = ('\0', '\0');
+    for (count, ch) in text
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(fold_lower_char)
+        .enumerate()
+    {
+        match count {
+            0 => c0 = ch,
+            1 => c1 = ch,
+            _ => {
+                emit(pack_trigram(c0, c1, ch));
+                c0 = c1;
+                c1 = ch;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn index_trigrams_into(text: &str, out: &mut Vec<u64>) {
     if text.is_ascii() {
         let bytes = text.as_bytes();
@@ -582,23 +761,7 @@ pub(crate) fn index_trigrams_into(text: &str, out: &mut Vec<u64>) {
         }
         return;
     }
-    let (mut c0, mut c1) = ('\0', '\0');
-    for (count, ch) in text
-        .chars()
-        .flat_map(char::to_lowercase)
-        .map(fold_lower_char)
-        .enumerate()
-    {
-        match count {
-            0 => c0 = ch,
-            1 => c1 = ch,
-            _ => {
-                out.push(pack_trigram(c0, c1, ch));
-                c0 = c1;
-                c1 = ch;
-            }
-        }
-    }
+    for_each_unicode_trigram(text, |h| out.push(h));
 }
 
 pub fn query_trigrams(needle: &str) -> Vec<u64> {
@@ -853,6 +1016,135 @@ fn contains_unicode_ci(haystack: &[u8], lower: &str, scratch: &mut String) -> bo
     scratch.contains(lower)
 }
 
+#[inline]
+fn fuse8_fingerprint(h: u64) -> u8 {
+    u8::try_from((h ^ (h >> 32)) & 0xff).unwrap_or(0)
+}
+
+#[inline]
+fn fuse8_slots(
+    h: u64,
+    seg_len: usize,
+    seg_mask: usize,
+    segment_count_length: u32,
+) -> (usize, usize, usize) {
+    let seg_mask_u64 = seg_mask as u64;
+    let h0 = usize::try_from((u128::from(h) * u128::from(segment_count_length)) >> 64).unwrap_or(0);
+    let h1 = (h0 + seg_len) ^ usize::try_from((h >> 18) & seg_mask_u64).unwrap_or(0);
+    let h2 = (h0 + 2 * seg_len) ^ usize::try_from(h & seg_mask_u64).unwrap_or(0);
+    (h0, h1, h2)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn fuse8_params(n: usize) -> Option<(u8, u32, usize)> {
+    if n == 0 || n > MAX_FUSE8_BYTES {
+        return None;
+    }
+    let n_u32 = u32::try_from(n).ok()?;
+    let n_f = f64::from(n_u32);
+    let raw_log2 = (n_f.ln() / 3.33_f64.ln() + 2.25).floor();
+    let log2 = (raw_log2 as u32).clamp(u32::from(FUSE8_MIN_LOG2), u32::from(FUSE8_MAX_LOG2));
+    let log2_u8 = u8::try_from(log2).ok()?;
+    let seg_len = 1usize << log2_u8;
+    let size_factor = if n <= 2 {
+        3.0
+    } else {
+        (0.875 + 0.25 * (1_000_000.0_f64.ln() / n_f.ln()).max(1.0)).max(1.125)
+    };
+    let capacity = (n_f * size_factor).ceil() as usize;
+    let total_segments = capacity.div_ceil(seg_len).max(3);
+    let segment_count = total_segments - 2;
+    let segment_count_length = u32::try_from(segment_count.checked_mul(seg_len)?).ok()?;
+    let array_len = total_segments.checked_mul(seg_len)?;
+    if array_len > MAX_FUSE8_BYTES {
+        return None;
+    }
+    Some((log2_u8, segment_count_length, array_len))
+}
+
+fn fuse8_try_seed(
+    keys: &[u64],
+    seed: u64,
+    seg_len: usize,
+    seg_mask: usize,
+    segment_count_length: u32,
+    array_len: usize,
+    scratch: &mut Fuse8Scratch,
+) -> Option<Box<[u8]>> {
+    scratch.t2count.fill(0);
+    scratch.t2hash.fill(0);
+    for &key in keys {
+        let h = splitmix64(key.wrapping_add(seed));
+        let (h0, h1, h2) = fuse8_slots(h, seg_len, seg_mask, segment_count_length);
+        if scratch.t2count[h0] == u8::MAX
+            || scratch.t2count[h1] == u8::MAX
+            || scratch.t2count[h2] == u8::MAX
+        {
+            return None;
+        }
+        scratch.t2count[h0] += 1;
+        scratch.t2hash[h0] ^= h;
+        scratch.t2count[h1] += 1;
+        scratch.t2hash[h1] ^= h;
+        scratch.t2count[h2] += 1;
+        scratch.t2hash[h2] ^= h;
+    }
+
+    scratch.alone.clear();
+    for (idx, &count) in scratch.t2count.iter().enumerate() {
+        if count == 1 {
+            scratch.alone.push(u32::try_from(idx).unwrap_or(u32::MAX));
+        }
+    }
+
+    let mut stack_size = 0usize;
+    while let Some(slot_u32) = scratch.alone.pop() {
+        let slot = slot_u32 as usize;
+        if scratch.t2count[slot] != 1 {
+            continue;
+        }
+        let h = scratch.t2hash[slot];
+        let (h0, h1, h2) = fuse8_slots(h, seg_len, seg_mask, segment_count_length);
+        let found = if slot == h0 {
+            0u8
+        } else if slot == h1 {
+            1u8
+        } else {
+            2u8
+        };
+        scratch.reverse_order[stack_size] = h;
+        scratch.reverse_h[stack_size] = found;
+        stack_size += 1;
+
+        for target in [h0, h1, h2] {
+            scratch.t2count[target] -= 1;
+            scratch.t2hash[target] ^= h;
+            if scratch.t2count[target] == 1 {
+                scratch
+                    .alone
+                    .push(u32::try_from(target).unwrap_or(u32::MAX));
+            }
+        }
+    }
+
+    if stack_size != keys.len() {
+        return None;
+    }
+
+    let mut fingerprints = vec![0u8; array_len];
+    for idx in (0..stack_size).rev() {
+        let h = scratch.reverse_order[idx];
+        let (h0, h1, h2) = fuse8_slots(h, seg_len, seg_mask, segment_count_length);
+        let fp = fuse8_fingerprint(h);
+        match scratch.reverse_h[idx] {
+            0 => fingerprints[h0] = fp ^ fingerprints[h1] ^ fingerprints[h2],
+            1 => fingerprints[h1] = fp ^ fingerprints[h0] ^ fingerprints[h2],
+            _ => fingerprints[h2] = fp ^ fingerprints[h0] ^ fingerprints[h1],
+        }
+    }
+    Some(fingerprints.into_boxed_slice())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -929,5 +1221,105 @@ mod tests {
             stream: Stream::try_from("room-1").unwrap(),
         };
         assert_eq!(stream_bucket(&sid), stream_bucket(&sid));
+    }
+
+    #[test]
+    fn fuse8_empty_single_small_large_and_duplicates_have_zero_false_negatives() {
+        let empty = Fuse8::build(&[]).unwrap();
+        let mut enc_empty = Vec::new();
+        empty.encode_into(&mut enc_empty);
+        let (dec_empty, used_empty) = Fuse8::decode_slice(&enc_empty).unwrap();
+        assert_eq!(used_empty, enc_empty.len());
+        assert_eq!(dec_empty, empty);
+
+        for n in [1usize, 4, 50, 500, 1_000, 10_000, 50_000, 100_000] {
+            let keys: Vec<u64> = (0..n as u64).map(|i| splitmix64(i ^ 0xfeed_face)).collect();
+            let filter = Fuse8::build(&keys).unwrap();
+            for &key in &keys {
+                assert!(filter.might_contain(key));
+            }
+            let mut encoded = Vec::new();
+            filter.encode_into(&mut encoded);
+            let (decoded, used) = Fuse8::decode_slice(&encoded).unwrap();
+            assert_eq!(used, encoded.len());
+            assert_eq!(decoded, filter);
+        }
+
+        let dup_keys = vec![42u64, 7, 42, 99, 7, 1, 99, 99, 42];
+        let dup_filter = Fuse8::build(&dup_keys).unwrap();
+        for key in [1u64, 7, 42, 99] {
+            assert!(dup_filter.might_contain(key));
+        }
+    }
+
+    #[test]
+    fn fuse8_fpr_is_near_one_over_256() {
+        let n = 50_000usize;
+        let keys: Vec<u64> = (0..n as u64).map(|i| splitmix64(i + 1)).collect();
+        let filter = Fuse8::build(&keys).unwrap();
+        for &k in &keys {
+            assert!(filter.might_contain(k));
+        }
+        let probes = 100_000u64;
+        let mut false_positives = 0usize;
+        for i in 0..probes {
+            let absent = splitmix64(0x9000_0000_0000_0000 ^ i);
+            if filter.might_contain(absent) {
+                false_positives += 1;
+            }
+        }
+        assert!(
+            (250..=550).contains(&false_positives),
+            "unexpected Fuse8 false positives: {false_positives} / {probes}"
+        );
+    }
+
+    #[test]
+    fn fuse8_seed_retry_and_corruption_rejection() {
+        let mut retried_filter = None;
+        for start in 0..64u64 {
+            let keys: Vec<u64> = (0..40u64)
+                .map(|i| splitmix64(i.wrapping_add(start.wrapping_mul(100))))
+                .collect();
+            if let Some(f) = Fuse8::build_with_layout(&keys, 4, 16, 48, 0)
+                && f.seed != splitmix64(0)
+            {
+                for &k in &keys {
+                    assert!(f.might_contain(k));
+                }
+                retried_filter = Some(f);
+                break;
+            }
+        }
+        let tight = retried_filter.expect("expected at least one tight layout to exercise retry");
+
+        let impossible_keys: Vec<u64> = (0..49u64).map(splitmix64).collect();
+        assert!(Fuse8::build_with_layout(&impossible_keys, 4, 16, 48, 0).is_none());
+
+        let mut encoded = Vec::new();
+        tight.encode_into(&mut encoded);
+        assert!(Fuse8::decode_slice(&encoded[..encoded.len() - 1]).is_none());
+        assert!(Fuse8::decode_slice(&encoded[..12]).is_none());
+
+        let mut bad_log2_lo = encoded.clone();
+        bad_log2_lo[8] = 3;
+        assert!(Fuse8::decode_slice(&bad_log2_lo).is_none());
+
+        let mut bad_log2_hi = encoded.clone();
+        bad_log2_hi[8] = 19;
+        assert!(Fuse8::decode_slice(&bad_log2_hi).is_none());
+
+        let mut bad_zero_len = encoded.clone();
+        bad_zero_len[9..13].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Fuse8::decode_slice(&bad_zero_len).is_none());
+
+        let mut bad_misaligned = encoded.clone();
+        bad_misaligned[9..13].copy_from_slice(&17u32.to_le_bytes());
+        assert!(Fuse8::decode_slice(&bad_misaligned).is_none());
+
+        let mut bad_oversized = encoded.clone();
+        bad_oversized[8] = 18;
+        bad_oversized[9..13].copy_from_slice(&(1u32 << 25).to_le_bytes());
+        assert!(Fuse8::decode_slice(&bad_oversized).is_none());
     }
 }

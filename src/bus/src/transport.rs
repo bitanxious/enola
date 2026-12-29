@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rustls::{ClientConfig, ServerConfig};
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
@@ -25,8 +26,10 @@ const WRITE_QUEUE: usize = 256;
 const STREAM_QUEUE: usize = 64;
 const INCOMING_STREAMS: usize = 128;
 const MAX_REMOTE_STREAMS: usize = 128;
-const COALESCE_MAX_BYTES: usize = 64 << 10;
-const WRITE_BUF_CAP_MAX: usize = 256 << 10;
+const MAX_CLOSED_REMOTE_STREAMS: usize = 4_096;
+const READ_BUF_BYTES: usize = 64 << 10;
+const MAX_VECTORED_FRAMES: usize = 32;
+const MAX_VECTORED_BYTES: usize = 256 << 10;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -63,9 +66,16 @@ pub enum Incoming {
     Stream { stream_id: u32, rx: StreamRx },
 }
 
+#[derive(Default)]
+struct RemoteStreams {
+    open: HashMap<u32, mpsc::Sender<Frame>>,
+    closed: HashSet<u32>,
+    closed_order: VecDeque<u32>,
+}
+
 enum StreamCleanup {
     Local(Arc<Mutex<HashMap<u32, PendingRx>>>),
-    Remote(Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>>),
+    Remote(Arc<Mutex<RemoteStreams>>),
 }
 
 pub struct StreamRx {
@@ -86,6 +96,7 @@ pub struct Multiplexer {
     pending: Arc<Mutex<HashMap<u32, PendingRx>>>,
     next_stream_id: AtomicU32,
     is_server: bool,
+    compress_frames: bool,
     authed: Arc<AtomicBool>,
     closed: watch::Receiver<bool>,
     cancel: CancellationToken,
@@ -105,6 +116,38 @@ pub struct UnixBusListener {
 pub struct TlsBusListener {
     listener: TcpListener,
     acceptor: TlsAcceptor,
+}
+
+impl RemoteStreams {
+    fn mark_closed(&mut self, stream_id: u32) {
+        self.open.remove(&stream_id);
+        if self.closed.insert(stream_id) {
+            self.closed_order.push_back(stream_id);
+            while self.closed_order.len() > MAX_CLOSED_REMOTE_STREAMS {
+                if let Some(evicted) = self.closed_order.pop_front() {
+                    self.closed.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn finish_closed(&mut self, stream_id: u32) {
+        if self.closed.remove(&stream_id)
+            && let Some(pos) = self.closed_order.iter().position(|&id| id == stream_id)
+        {
+            self.closed_order.remove(pos);
+        }
+    }
+
+    fn is_closed(&self, stream_id: u32) -> bool {
+        self.closed.contains(&stream_id)
+    }
+
+    fn clear(&mut self) {
+        self.open.clear();
+        self.closed.clear();
+        self.closed_order.clear();
+    }
 }
 
 impl StreamRx {
@@ -140,7 +183,7 @@ impl Drop for StreamRx {
                 pending.lock().remove(&self.stream_id);
             }
             StreamCleanup::Remote(remote) => {
-                remote.lock().remove(&self.stream_id);
+                remote.lock().mark_closed(self.stream_id);
             }
         }
     }
@@ -155,6 +198,10 @@ impl Drop for UnaryGuard<'_> {
 }
 
 impl Multiplexer {
+    pub const fn compress_frames(&self) -> bool {
+        self.compress_frames
+    }
+
     pub fn mark_authenticated(&self) {
         self.authed.store(true, Ordering::Release);
     }
@@ -203,7 +250,7 @@ impl Multiplexer {
         message: &Message,
         end_stream: bool,
     ) -> Result<(), TransportError> {
-        let frame = message.encode(stream_id, end_stream)?;
+        let frame = message.encode_with_compression(stream_id, end_stream, self.compress_frames)?;
         self.send_frame(frame).await
     }
 
@@ -234,7 +281,8 @@ impl Multiplexer {
     }
 
     pub async fn request(&self, message: &Message) -> Result<Message, TransportError> {
-        self.request_with(|stream_id| message.encode(stream_id, true))
+        let compress = self.compress_frames;
+        self.request_with(|stream_id| message.encode_with_compression(stream_id, true, compress))
             .await
     }
 
@@ -366,6 +414,7 @@ pub async fn connect_tls(
 pub async fn handshake_and_spawn<S>(
     mut stream: S,
     is_server: bool,
+    compress_frames: bool,
     cancel: CancellationToken,
 ) -> Result<MultiplexedConnection, TransportError>
 where
@@ -376,6 +425,7 @@ where
         .map_err(|_| TransportError::HandshakeTimeout)??;
 
     let (reader, writer) = tokio::io::split(stream);
+    let reader = BufReader::with_capacity(READ_BUF_BYTES, reader);
     let (write_tx, write_rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
     let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(INCOMING_STREAMS);
     let (control_tx, control_rx) = mpsc::channel::<Frame>(STREAM_QUEUE);
@@ -402,6 +452,7 @@ where
         pending,
         next_stream_id: AtomicU32::new(first_id),
         is_server,
+        compress_frames,
         authed,
         closed: closed_rx,
         cancel: conn_cancel,
@@ -422,7 +473,8 @@ fn spawn_writer_task<W>(
     W: AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut write_buf = Vec::with_capacity(16 << 10);
+        let mut frames = Vec::with_capacity(MAX_VECTORED_FRAMES);
+        let mut headers = [[0u8; HEADER_BYTES]; MAX_VECTORED_FRAMES];
         loop {
             let next = tokio::select! {
                 frame = write_rx.recv() => frame,
@@ -431,38 +483,40 @@ fn spawn_writer_task<W>(
             let Some(first) = next else {
                 break;
             };
-            write_buf.clear();
-            if append_frame(&mut write_buf, &first).is_err() {
-                break;
-            }
-            while write_buf.len() < COALESCE_MAX_BYTES {
+            frames.clear();
+            let mut batch_bytes = HEADER_BYTES.saturating_add(first.body.len());
+            frames.push(first);
+            while frames.len() < MAX_VECTORED_FRAMES && batch_bytes < MAX_VECTORED_BYTES {
                 match write_rx.try_recv() {
                     Ok(frame) => {
-                        if append_frame(&mut write_buf, &frame).is_err() {
-                            write_buf.clear();
-                            break;
-                        }
+                        batch_bytes = batch_bytes
+                            .saturating_add(HEADER_BYTES)
+                            .saturating_add(frame.body.len());
+                        frames.push(frame);
                     }
                     Err(_) => break,
                 }
             }
-            if write_buf.is_empty() {
+            let mut header_ok = true;
+            for (slot, frame) in headers.iter_mut().zip(frames.iter()) {
+                if let Ok(hdr) = frame.header() {
+                    *slot = hdr;
+                } else {
+                    header_ok = false;
+                    break;
+                }
+            }
+            if !header_ok {
                 break;
             }
-            let write_io = async {
-                writer.write_all(&write_buf).await?;
-                writer.flush().await
-            };
+            let write_io = write_frames_vectored(&mut writer, &headers[..frames.len()], &frames);
             let write_ok = tokio::select! {
                 res = timeout(WRITE_TIMEOUT, write_io) => matches!(res, Ok(Ok(()))),
                 () = cancel.cancelled() => false,
             };
+            frames.clear();
             if !write_ok {
                 break;
-            }
-            if write_buf.capacity() > WRITE_BUF_CAP_MAX {
-                write_buf.clear();
-                write_buf.shrink_to(COALESCE_MAX_BYTES);
             }
         }
         cancel.cancel();
@@ -471,12 +525,52 @@ fn spawn_writer_task<W>(
     });
 }
 
-fn append_frame(buf: &mut Vec<u8>, frame: &Frame) -> Result<(), WireError> {
-    let header = frame.header()?;
-    buf.reserve(HEADER_BYTES + frame.body.len());
-    buf.extend_from_slice(&header);
-    buf.extend_from_slice(&frame.body);
-    Ok(())
+async fn write_frames_vectored<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    headers: &[[u8; HEADER_BYTES]],
+    frames: &[Frame],
+) -> std::io::Result<()> {
+    let mut parts: [&[u8]; MAX_VECTORED_FRAMES * 2] = [&[]; MAX_VECTORED_FRAMES * 2];
+    let mut count = 0usize;
+    for (hdr, frame) in headers.iter().zip(frames.iter()) {
+        parts[count] = hdr.as_slice();
+        count += 1;
+        if !frame.body.is_empty() {
+            parts[count] = &frame.body;
+            count += 1;
+        }
+    }
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    let mut iov = [IoSlice::new(&[]); MAX_VECTORED_FRAMES * 2];
+    while idx < count {
+        iov[0] = IoSlice::new(&parts[idx][off..]);
+        let mut iov_len = 1usize;
+        for part in &parts[idx + 1..count] {
+            iov[iov_len] = IoSlice::new(part);
+            iov_len += 1;
+        }
+        let written = writer.write_vectored(&iov[..iov_len]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write vectored bus frames",
+            ));
+        }
+        let mut adv = written;
+        while idx < count && adv > 0 {
+            let rem = parts[idx].len() - off;
+            if adv < rem {
+                off += adv;
+                adv = 0;
+            } else {
+                adv -= rem;
+                idx += 1;
+                off = 0;
+            }
+        }
+    }
+    writer.flush().await
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -493,7 +587,7 @@ fn spawn_reader_task<R>(
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let remote_streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>> = Arc::default();
+        let remote_streams: Arc<Mutex<RemoteStreams>> = Arc::default();
         loop {
             let frame = tokio::select! {
                 read = read_frame(&mut reader) => read,
@@ -523,21 +617,34 @@ fn spawn_reader_task<R>(
                 stream_id % 2 == 0
             };
             if is_remote {
-                let existing = {
+                let (was_closed, existing) = {
                     let mut map = remote_streams.lock();
-                    if end {
-                        map.remove(&stream_id)
+                    if map.is_closed(stream_id) {
+                        if end {
+                            map.finish_closed(stream_id);
+                        }
+                        (true, None)
+                    } else if end {
+                        (false, map.open.remove(&stream_id))
                     } else {
-                        map.get(&stream_id).cloned()
+                        (false, map.open.get(&stream_id).cloned())
                     }
                 };
+                if was_closed {
+                    continue;
+                }
                 if let Some(tx) = existing {
                     let sent = tokio::select! {
                         res = tx.send(frame) => res.is_ok(),
                         () = cancel.cancelled() => false,
                     };
                     if !sent {
-                        remote_streams.lock().remove(&stream_id);
+                        let mut map = remote_streams.lock();
+                        if end {
+                            map.finish_closed(stream_id);
+                        } else {
+                            map.mark_closed(stream_id);
+                        }
                     }
                 } else if end {
                     let sent = tokio::select! {
@@ -551,10 +658,10 @@ fn spawn_reader_task<R>(
                     let (stx, srx) = mpsc::channel(STREAM_QUEUE);
                     {
                         let mut map = remote_streams.lock();
-                        if map.len() >= MAX_REMOTE_STREAMS {
+                        if map.open.len() >= MAX_REMOTE_STREAMS {
                             break;
                         }
-                        map.insert(stream_id, stx.clone());
+                        map.open.insert(stream_id, stx.clone());
                     }
                     let rx = StreamRx {
                         stream_id,
@@ -567,7 +674,7 @@ fn spawn_reader_task<R>(
                         () = cancel.cancelled() => false,
                     };
                     if !dispatched {
-                        remote_streams.lock().remove(&stream_id);
+                        remote_streams.lock().open.remove(&stream_id);
                         break;
                     }
                     let sent = tokio::select! {
@@ -575,7 +682,7 @@ fn spawn_reader_task<R>(
                         () = cancel.cancelled() => false,
                     };
                     if !sent {
-                        remote_streams.lock().remove(&stream_id);
+                        remote_streams.lock().mark_closed(stream_id);
                     }
                 }
             } else {
@@ -636,6 +743,165 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, Trans
         stream_id,
         kind,
         flags,
-        body,
+        body: Arc::from(body),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+    use crate::wire::FrameKind;
+
+    struct ShortWriter {
+        out: Vec<u8>,
+        max_per_call: usize,
+        zero_after: Option<usize>,
+    }
+
+    impl AsyncWrite for ShortWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if let Some(limit) = self.zero_after
+                && self.out.len() >= limit
+            {
+                return Poll::Ready(Ok(0));
+            }
+            let take = buf.len().min(self.max_per_call);
+            self.out.extend_from_slice(&buf[..take]);
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            if let Some(limit) = self.zero_after
+                && self.out.len() >= limit
+            {
+                return Poll::Ready(Ok(0));
+            }
+            let mut left = self.max_per_call;
+            let mut written = 0usize;
+            for slice in bufs {
+                if left == 0 {
+                    break;
+                }
+                let take = slice.len().min(left);
+                self.out.extend_from_slice(&slice[..take]);
+                written += take;
+                left -= take;
+            }
+            Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct TrickleReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_per_read: usize,
+    }
+
+    impl AsyncRead for TrickleReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let rem = self.data.len().saturating_sub(self.pos);
+            let take = rem.min(self.max_per_read).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn vectored_frame_writes_handle_short_writes_and_trickle_reads() {
+        let frames: Vec<Frame> = (0..MAX_VECTORED_FRAMES)
+            .map(|i| Frame {
+                stream_id: u32::try_from(i * 2 + 1).unwrap(),
+                kind: FrameKind::Ping,
+                flags: if i % 2 == 0 { FLAG_END } else { 0 },
+                body: if i % 5 == 0 {
+                    Arc::from([])
+                } else {
+                    Arc::from(vec![u8::try_from(i).unwrap(); 13 + i * 7])
+                },
+            })
+            .collect();
+        let headers: Vec<[u8; HEADER_BYTES]> = frames.iter().map(|f| f.header().unwrap()).collect();
+
+        for step in [1usize, 3, 7, 17, 64] {
+            let mut writer = ShortWriter {
+                out: Vec::new(),
+                max_per_call: step,
+                zero_after: None,
+            };
+            write_frames_vectored(&mut writer, &headers, &frames)
+                .await
+                .unwrap();
+
+            let mut reader = BufReader::with_capacity(
+                64,
+                TrickleReader {
+                    data: writer.out,
+                    pos: 0,
+                    max_per_read: step,
+                },
+            );
+            for expected in &frames {
+                let got = read_frame(&mut reader).await.unwrap();
+                assert_eq!(&got, expected);
+            }
+        }
+
+        let mut broken = ShortWriter {
+            out: Vec::new(),
+            max_per_call: 8,
+            zero_after: Some(12),
+        };
+        let err = write_frames_vectored(&mut broken, &headers[..2], &frames[..2])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn remote_streams_tombstone_is_bounded_and_clears_on_end() {
+        let mut streams = RemoteStreams::default();
+        streams.mark_closed(1);
+        assert!(streams.is_closed(1));
+        streams.finish_closed(1);
+        assert!(!streams.is_closed(1));
+
+        for id in 1..=(u32::try_from(MAX_CLOSED_REMOTE_STREAMS).unwrap() + 10) {
+            streams.mark_closed(id * 2 + 1);
+        }
+        assert_eq!(streams.closed.len(), MAX_CLOSED_REMOTE_STREAMS);
+        assert_eq!(streams.closed_order.len(), MAX_CLOSED_REMOTE_STREAMS);
+        assert!(!streams.is_closed(3));
+        assert!(
+            streams.is_closed((u32::try_from(MAX_CLOSED_REMOTE_STREAMS).unwrap() + 10) * 2 + 1)
+        );
+    }
 }

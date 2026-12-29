@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bus::{
-    BusClient, BusServer, ClientError, HelloOptions, NodePublicKey, NodeSecret, ObjectError,
-    ObjectHandler, PeerPolicy, PeerRole, RelayEndpoint, RelayReceiverConfig, RelaySender,
-    RelaySenderConfig, SpoolTracker, TrustedPeers,
+    BusClient, BusServer, ClientError, FLAG_ZSTD, HelloOptions, Message, NodePublicKey, NodeSecret,
+    ObjectError, ObjectHandler, PeerPolicy, PeerRole, QueryReplyEncoder, RelayEndpoint,
+    RelayReceiverConfig, RelaySender, RelaySenderConfig, SpoolTracker, TrustedPeers,
 };
 use kernel::{
     Activity, Capabilities, Config, DedupKey, Draft, Extracted, FileHash, Files, HandleOutcome,
@@ -1094,6 +1095,917 @@ async fn emit_as_multi_frame_query_streams_latest_find_and_streaming_file_get() 
 
     c1.close();
     c2.close();
+    bus_handle.stop().await;
+    hub.handle.stop().await.unwrap();
+}
+
+struct CountingNonMediaShape {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Shape for CountingNonMediaShape {
+    fn kind(&self) -> KindVersion {
+        KindVersion::static_new("post", 1)
+    }
+
+    fn has_file_hash_fields(&self) -> bool {
+        false
+    }
+
+    fn extract(&self, _payload: &[u8], _out: &mut Extracted) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn unix_skips_zstd_mtls_compresses_and_vectored_burst_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("enola-c4.sock");
+    let hub_secret = NodeSecret::generate().unwrap();
+    let admin_secret = NodeSecret::generate().unwrap();
+    let hub_pub = hub_secret.public_key().unwrap();
+    let admin_pub = admin_secret.public_key().unwrap();
+
+    let hub = start_node(hub_pub.node_id(), Registry::default(), "");
+    let trusted = trust_one(admin_pub, PeerRole::Admin, Capabilities::ALL);
+    let (bus_handle, addr) =
+        BusServer::new(hub.handle.client(), trusted, RelayReceiverConfig::default())
+            .start(Some(&sock), Some((localhost_any(), &hub_secret)))
+            .await
+            .unwrap();
+    let addr = addr.unwrap();
+
+    let unix_client = BusClient::connect_unix(
+        &sock,
+        HelloOptions {
+            node_id: NodeId::from_public_key(b"unix-admin"),
+            role: PeerRole::Admin,
+            instance: None,
+            manifest: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!unix_client.compress_frames());
+
+    let mtls_client = BusClient::connect_mtls(
+        addr,
+        &admin_secret,
+        hub_pub,
+        HelloOptions {
+            node_id: admin_pub.node_id(),
+            role: PeerRole::Admin,
+            instance: None,
+            manifest: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(mtls_client.compress_frames());
+
+    let src = InstanceName::try_from("burst").unwrap();
+    let repeated = "compressible vectored burst payload ".repeat(64);
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for idx in 0..48u32 {
+        let client = if idx % 2 == 0 {
+            unix_client.clone()
+        } else {
+            mtls_client.clone()
+        };
+        let src_c = src.clone();
+        let body = format!("{repeated}:{idx}");
+        tasks.spawn(async move {
+            let mut draft = post_draft(&body, None, None);
+            draft.key = Some(Key::try_from(format!("b-{idx}").as_str()).unwrap());
+            client
+                .emit_as(src_c, IngressLane::Live, vec![draft], true)
+                .await
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        assert!(res.unwrap().unwrap().is_some());
+    }
+
+    let unix_rows = unix_client.query(Query::default()).await.unwrap();
+    let mtls_rows = mtls_client.query(Query::default()).await.unwrap();
+    assert_eq!(unix_rows.len(), 48);
+    assert_eq!(mtls_rows, unix_rows);
+
+    let mut raw_enc = QueryReplyEncoder::with_compression(false);
+    let mut zstd_enc = QueryReplyEncoder::with_compression(true);
+    for row in &unix_rows {
+        raw_enc.push(row).unwrap();
+        zstd_enc.push(row).unwrap();
+    }
+    let raw_frame = raw_enc.finish(1, true).unwrap();
+    let zstd_frame = zstd_enc.finish(1, true).unwrap();
+    assert_eq!(raw_frame.flags & FLAG_ZSTD, 0);
+    assert_ne!(zstd_frame.flags & FLAG_ZSTD, 0);
+    assert_eq!(
+        Message::decode(&raw_frame).unwrap(),
+        Message::decode(&zstd_frame).unwrap()
+    );
+
+    unix_client.close();
+    mtls_client.close();
+    bus_handle.stop().await;
+    hub.handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn pipelined_emit_stream_preserves_order_lanes_dynamic_manifest_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("enola-emit-pipe.sock");
+    let hub_node = NodeSecret::generate().unwrap().node_id().unwrap();
+    let hub = start_node(hub_node, Registry::default(), "");
+    let (bus_handle, _) = BusServer::new(
+        hub.handle.client(),
+        Arc::default(),
+        RelayReceiverConfig::default(),
+    )
+    .start(Some(&sock), None)
+    .await
+    .unwrap();
+
+    let admin = BusClient::connect_unix(
+        &sock,
+        HelloOptions {
+            node_id: NodeId::from_public_key(b"emit-admin"),
+            role: PeerRole::Admin,
+            instance: None,
+            manifest: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let src = InstanceName::try_from("pipe_src").unwrap();
+    let mut stream = admin.open_emit_stream();
+    let mut expected_batches = Vec::new();
+    for batch_idx in 0..20usize {
+        let lane = if batch_idx % 2 == 0 {
+            IngressLane::Live
+        } else {
+            IngressLane::Backfill
+        };
+        let mut drafts = Vec::with_capacity(8);
+        for item in 0..8usize {
+            let mut d = post_draft(&format!("batch-{batch_idx}-item-{item}"), None, None);
+            d.key = Some(Key::try_from(format!("p-{batch_idx}-{item}").as_str()).unwrap());
+            drafts.push(d);
+        }
+        let end = batch_idx + 1 == 20;
+        stream
+            .send_as(src.clone(), lane, drafts, true, end)
+            .await
+            .unwrap();
+        expected_batches.push((batch_idx, lane, 8u64));
+    }
+
+    let mut prev_live = 0u64;
+    let mut prev_backfill = 0u64;
+    let mut acked_ranges = Vec::with_capacity(20);
+    for (batch_idx, lane, count) in expected_batches {
+        let first = stream.recv_ack().await.unwrap().unwrap().get();
+        match lane {
+            IngressLane::Live => {
+                assert!(first > prev_live);
+                prev_live = first + count - 1;
+            }
+            IngressLane::Backfill => {
+                assert!(first > prev_backfill);
+                prev_backfill = first + count - 1;
+            }
+        }
+        acked_ranges.push((batch_idx, first, count));
+    }
+    let stored = hub
+        .journal
+        .read_after(
+            None,
+            NonZeroUsize::new(256).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(stored.len(), 160);
+    for (batch_idx, first, count) in acked_ranges {
+        for item in 0..count {
+            let seq_idx = usize::try_from(first + item - 1).unwrap();
+            assert_eq!(
+                stored[seq_idx].event.payload.as_ref(),
+                format!("batch-{batch_idx}-item-{item}").as_bytes()
+            );
+        }
+    }
+
+    let mut same_lane = admin.open_emit_stream();
+    for batch_idx in 0..12usize {
+        let drafts: Vec<Draft> = (0..4usize)
+            .map(|item| post_draft(&format!("mono-{batch_idx}-{item}"), None, None))
+            .collect();
+        same_lane
+            .send_as(
+                src.clone(),
+                IngressLane::Live,
+                drafts,
+                true,
+                batch_idx + 1 == 12,
+            )
+            .await
+            .unwrap();
+    }
+    let mut mono_prev = 160u64;
+    for _ in 0..12usize {
+        let first = same_lane.recv_ack().await.unwrap().unwrap().get();
+        assert_eq!(first, mono_prev + 1);
+        mono_prev = first + 3;
+    }
+    assert_eq!(mono_prev, 208);
+
+    let manifest = Manifest::static_new(
+        "dyn_pipe",
+        "1.0.0",
+        Capabilities::EMIT,
+        POST_KINDS,
+        ECHO_COMMANDS,
+    );
+    let dyn_client = BusClient::connect_unix(
+        &sock,
+        HelloOptions {
+            node_id: NodeId::from_public_key(b"dyn-pipe-client"),
+            role: PeerRole::Module,
+            instance: Some(InstanceName::try_from("dyn_pipe").unwrap()),
+            manifest: Some(manifest),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut dyn_stream = dyn_client.open_emit_stream();
+    dyn_stream
+        .send(
+            IngressLane::Live,
+            vec![post_draft("dyn-acked", None, None)],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    dyn_stream
+        .send(
+            IngressLane::Live,
+            vec![post_draft("dyn-unacked", None, None)],
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    dyn_stream
+        .send_as(
+            InstanceName::try_from("wrong_instance").unwrap(),
+            IngressLane::Live,
+            vec![post_draft("bad-src", None, None)],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert!(dyn_stream.recv_ack().await.unwrap().is_some());
+    assert!(dyn_stream.recv_ack().await.unwrap().is_none());
+    assert!(matches!(
+        dyn_stream.recv_ack().await,
+        Err(ClientError::Remote { code: 403, .. })
+    ));
+
+    let mut bad_kind_stream = dyn_client.open_emit_stream();
+    let mut undeclared = post_draft("bad-kind", None, None);
+    undeclared.kind = Kind::try_from("other_kind").unwrap();
+    bad_kind_stream
+        .send(IngressLane::Live, vec![undeclared], true, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        bad_kind_stream.recv_ack().await,
+        Err(ClientError::Remote { code: 400, .. })
+    ));
+
+    dyn_client.close();
+    admin.close();
+    bus_handle.stop().await;
+    hub.handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn relay_sender_windowed_pipelining_25k_events_and_media_skip() {
+    let hub_secret = NodeSecret::generate().unwrap();
+    let edge_secret = Arc::new(NodeSecret::generate().unwrap());
+    let hub_pub = hub_secret.public_key().unwrap();
+    let edge_pub = edge_secret.public_key().unwrap();
+
+    let hub_shape_calls = Arc::new(AtomicUsize::new(0));
+    let edge_shape_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut hub_registry = Registry::default();
+    hub_registry.register_shape(CountingNonMediaShape {
+        calls: Arc::clone(&hub_shape_calls),
+    });
+    let hub = start_node(hub_pub.node_id(), hub_registry, "");
+    let trusted = trust_one(
+        edge_pub,
+        PeerRole::RelayEdge,
+        PeerRole::RelayEdge.default_capabilities(),
+    );
+    let (bus_handle, addr) =
+        BusServer::new(hub.handle.client(), trusted, RelayReceiverConfig::default())
+            .start(None, Some((localhost_any(), &hub_secret)))
+            .await
+            .unwrap();
+    let addr = addr.unwrap();
+
+    let spool = Arc::new(SpoolTracker::new(vec!["relay_25k".to_owned()]));
+    let spool_c = Arc::clone(&spool);
+    let edge_secret_c = Arc::clone(&edge_secret);
+    let edge_calls_c = Arc::clone(&edge_shape_calls);
+    let mut edge_registry = Registry::default();
+    edge_registry
+        .subscriber(
+            Manifest::static_new("relay_25k", "1.0.0", Capabilities::READ_FILES, &[], &[]),
+            move |_| {
+                Ok(Box::new(RelaySender::new(RelaySenderConfig {
+                    name: "relay_25k".to_owned(),
+                    endpoints: vec![RelayEndpoint::Mtls {
+                        addr,
+                        server_key: hub_pub,
+                    }],
+                    secret: Arc::clone(&edge_secret_c),
+                    shapes: vec![Arc::new(CountingNonMediaShape {
+                        calls: Arc::clone(&edge_calls_c),
+                    })],
+                    max_bandwidth_bps: None,
+                    spool: Some(Arc::clone(&spool_c)),
+                    start_position: StartPosition::Earliest,
+                })))
+            },
+        )
+        .unwrap();
+
+    let total_events: usize = 25_000;
+    let payload_body = vec![b'x'; 1_024];
+    let edge_id = edge_pub.node_id();
+    let edge_journal = Arc::new(MemoryJournal::default());
+    let mut preloaded = Vec::with_capacity(total_events);
+    for idx in 0..total_events {
+        let seq = Sequence::new(NonZeroU64::new(idx as u64 + 1).unwrap());
+        preloaded.push(kernel::Event {
+            source: InstanceName::try_from("collector").unwrap(),
+            kind: Kind::try_from("post").unwrap(),
+            version: 1,
+            stream: Stream::try_from("bulk").unwrap(),
+            key: None,
+            at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(idx).unwrap()),
+            ingested_at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(idx).unwrap()),
+            origin: Some(Origin {
+                node: edge_id,
+                sequence: seq,
+            }),
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(payload_body.as_slice()),
+        });
+    }
+    edge_journal.append(&preloaded).unwrap();
+
+    let edge_cfg: Config =
+        "[kernel]\nflushMs = 10\nrestartMinMs = 15\nrestartMaxMs = 60\nshutdownMs = 2000\n[modules.relay_25k]\n"
+            .parse()
+            .unwrap();
+    let edge_handle = Kernel::new(
+        edge_id,
+        edge_registry,
+        edge_cfg,
+        Arc::clone(&edge_journal) as Arc<dyn JournalWriter>,
+        Arc::clone(&edge_journal) as Arc<dyn JournalReader>,
+        Arc::new(MemoryState::default()),
+        Arc::new(MemoryFiles::default()),
+    )
+    .unwrap()
+    .start();
+
+    let target_seq = Sequence::new(NonZeroU64::new(total_events as u64).unwrap());
+    timeout(Duration::from_secs(15), async {
+        while spool.min_acked() < Some(target_seq) {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let delivered = hub
+        .journal
+        .read_after(
+            None,
+            NonZeroUsize::new(total_events + 100).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(delivered.len(), total_events);
+    for (idx, stored) in delivered.iter().enumerate() {
+        let expected_seq = Sequence::new(NonZeroU64::new(idx as u64 + 1).unwrap());
+        assert_eq!(
+            stored.event.origin,
+            Some(Origin {
+                node: edge_id,
+                sequence: expected_seq,
+            })
+        );
+    }
+    assert_eq!(edge_shape_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(hub_shape_calls.load(Ordering::Relaxed), 0);
+
+    edge_handle.stop().await.unwrap();
+    bus_handle.stop().await;
+    hub.handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn relay_sender_reconnect_replays_without_duplicates_and_clears_errored_stream() {
+    let hub_secret = NodeSecret::generate().unwrap();
+    let edge_secret = Arc::new(NodeSecret::generate().unwrap());
+    let hub_pub = hub_secret.public_key().unwrap();
+    let edge_pub = edge_secret.public_key().unwrap();
+
+    let hub_journal = Arc::new(MemoryJournal::default());
+    let hub_state = Arc::new(MemoryState::default());
+    let hub_files = Arc::new(MemoryFiles::default());
+    let mut hub_reg1 = Registry::default();
+    hub_reg1.register_shape(FileRefShape);
+    let hub_cfg: Config =
+        "[kernel]\nflushMs = 10\nrestartMinMs = 15\nrestartMaxMs = 60\nshutdownMs = 1000\n"
+            .parse()
+            .unwrap();
+    let hub_k1 = Kernel::new(
+        hub_pub.node_id(),
+        hub_reg1,
+        hub_cfg.clone(),
+        Arc::clone(&hub_journal) as Arc<dyn JournalWriter>,
+        Arc::clone(&hub_journal) as Arc<dyn JournalReader>,
+        Arc::clone(&hub_state) as Arc<dyn kernel::State>,
+        Arc::clone(&hub_files) as Arc<dyn Files>,
+    )
+    .unwrap()
+    .start();
+
+    let trusted = trust_one(
+        edge_pub,
+        PeerRole::RelayEdge,
+        PeerRole::RelayEdge.default_capabilities(),
+    );
+    let (bus1, addr) = BusServer::new(
+        hub_k1.client(),
+        Arc::clone(&trusted),
+        RelayReceiverConfig::default(),
+    )
+    .start(None, Some((localhost_any(), &hub_secret)))
+    .await
+    .unwrap();
+    let addr = addr.unwrap();
+
+    let spool = Arc::new(SpoolTracker::new(vec!["relay_reconn".to_owned()]));
+    let spool_c = Arc::clone(&spool);
+    let edge_secret_c = Arc::clone(&edge_secret);
+    let mut edge_registry = Registry::default();
+    edge_registry
+        .subscriber(
+            Manifest::static_new("relay_reconn", "1.0.0", Capabilities::READ_FILES, &[], &[]),
+            move |_| {
+                Ok(Box::new(RelaySender::new(RelaySenderConfig {
+                    name: "relay_reconn".to_owned(),
+                    endpoints: vec![RelayEndpoint::Mtls {
+                        addr,
+                        server_key: hub_pub,
+                    }],
+                    secret: Arc::clone(&edge_secret_c),
+                    shapes: Vec::new(),
+                    max_bandwidth_bps: None,
+                    spool: Some(Arc::clone(&spool_c)),
+                    start_position: StartPosition::Earliest,
+                })))
+            },
+        )
+        .unwrap();
+
+    let edge = start_node(
+        edge_pub.node_id(),
+        edge_registry,
+        "[modules.relay_reconn]\n",
+    );
+    let src = edge
+        .handle
+        .client()
+        .register_dynamic(
+            InstanceName::try_from("collector").unwrap(),
+            &Manifest::static_new("collector", "1.0.0", Capabilities::EMIT, POST_KINDS, &[]),
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+    let first_wave: Vec<Draft> = (0..100)
+        .map(|i| post_draft(&format!("wave1-{i}"), None, None))
+        .collect();
+    let seq1 = src
+        .context()
+        .emit_batch(first_wave, IngressLane::Live)
+        .await
+        .unwrap()
+        .unwrap();
+    let seq1_end = seq1.plus(99);
+    timeout(Duration::from_secs(5), async {
+        while spool.min_acked() < Some(seq1_end) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let missing_blob = b"late-arriving-media-blob";
+    let missing_hash = FileHash::of(missing_blob);
+    let err_wave = vec![
+        post_draft(&format!("file:{missing_hash}"), None, None),
+        post_draft("after-missing-media", None, None),
+    ];
+    let err_seq_first = src
+        .context()
+        .emit_batch(err_wave, IngressLane::Live)
+        .await
+        .unwrap()
+        .unwrap();
+    let err_seq_end = err_seq_first.plus(1);
+    sleep(Duration::from_millis(150)).await;
+    assert!(spool.min_acked() < Some(err_seq_end));
+
+    hub_files.put_bytes(missing_blob, MediaHint::Raw).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while spool.min_acked() < Some(err_seq_end) {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    bus1.stop().await;
+    hub_k1.stop().await.unwrap();
+
+    let second_wave: Vec<Draft> = (0..150)
+        .map(|i| post_draft(&format!("wave2-{i}"), None, None))
+        .collect();
+    let seq2 = src
+        .context()
+        .emit_batch(second_wave, IngressLane::Live)
+        .await
+        .unwrap()
+        .unwrap();
+    let seq2_end = seq2.plus(149);
+    sleep(Duration::from_millis(100)).await;
+
+    let mut hub_reg2 = Registry::default();
+    hub_reg2.register_shape(FileRefShape);
+    let hub_k2 = Kernel::new(
+        hub_pub.node_id(),
+        hub_reg2,
+        hub_cfg,
+        Arc::clone(&hub_journal) as Arc<dyn JournalWriter>,
+        Arc::clone(&hub_journal) as Arc<dyn JournalReader>,
+        Arc::clone(&hub_state) as Arc<dyn kernel::State>,
+        Arc::clone(&hub_files) as Arc<dyn Files>,
+    )
+    .unwrap()
+    .start();
+    let (bus2, _) = BusServer::new(hub_k2.client(), trusted, RelayReceiverConfig::default())
+        .start(None, Some((addr, &hub_secret)))
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(8), async {
+        while spool.min_acked() < Some(seq2_end) {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let all = hub_journal
+        .read_after(
+            None,
+            NonZeroUsize::new(500).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(all.len(), 252);
+    for (idx, stored) in all.iter().enumerate() {
+        assert_eq!(
+            stored.event.origin.unwrap().sequence,
+            Sequence::new(NonZeroU64::new(idx as u64 + 1).unwrap())
+        );
+    }
+
+    drop(src);
+    edge.handle.stop().await.unwrap();
+    bus2.stop().await;
+    hub_k2.stop().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn trailing_pipelined_frames_after_stream_error_are_discarded_not_resurrected() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("tombstone.sock");
+    let hub_secret = NodeSecret::generate().unwrap();
+    let edge_secret = NodeSecret::generate().unwrap();
+    let hub_pub = hub_secret.public_key().unwrap();
+    let edge_pub = edge_secret.public_key().unwrap();
+
+    let mut hub_registry = Registry::default();
+    hub_registry.register_shape(FileRefShape);
+    let hub = start_node(hub_pub.node_id(), hub_registry, "");
+    let trusted = trust_one(
+        edge_pub,
+        PeerRole::RelayEdge,
+        PeerRole::RelayEdge.default_capabilities(),
+    );
+    let (bus_handle, addr) =
+        BusServer::new(hub.handle.client(), trusted, RelayReceiverConfig::default())
+            .start(Some(&sock), Some((localhost_any(), &hub_secret)))
+            .await
+            .unwrap();
+    let addr = addr.unwrap();
+
+    let edge_id = edge_pub.node_id();
+    let edge_client = BusClient::connect_mtls(
+        addr,
+        &edge_secret,
+        hub_pub,
+        HelloOptions {
+            node_id: edge_id,
+            role: PeerRole::RelayEdge,
+            instance: None,
+            manifest: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let make_relayed = |seq_n: u64, payload: &str| kernel::Event {
+        source: InstanceName::try_from("collector").unwrap(),
+        kind: Kind::try_from("post").unwrap(),
+        version: 1,
+        stream: Stream::try_from("room").unwrap(),
+        key: None,
+        at: Timestamp::from_millis(1_700_000_000_000 + seq_n.cast_signed()),
+        ingested_at: Timestamp::from_millis(1_700_000_000_100 + seq_n.cast_signed()),
+        origin: Some(Origin {
+            node: edge_id,
+            sequence: Sequence::new(NonZeroU64::new(seq_n).unwrap()),
+        }),
+        parent: None,
+        dedup_key: None,
+        payload: Payload::from(payload.as_bytes()),
+    };
+
+    let missing_hash = FileHash::of(b"never-uploaded-media");
+    let mut rstream = edge_client.open_relay_stream();
+    rstream
+        .send_batch(
+            &[edge_id],
+            IngressLane::Live,
+            &[make_relayed(1, "ok-1")],
+            false,
+        )
+        .await
+        .unwrap();
+    rstream
+        .send_batch(
+            &[edge_id],
+            IngressLane::Live,
+            &[make_relayed(2, &format!("file:{missing_hash}"))],
+            false,
+        )
+        .await
+        .unwrap();
+    rstream
+        .send_batch(
+            &[edge_id],
+            IngressLane::Live,
+            &[make_relayed(3, "trailing-should-drop-mid")],
+            false,
+        )
+        .await
+        .unwrap();
+    rstream
+        .send_batch(
+            &[edge_id],
+            IngressLane::Live,
+            &[make_relayed(4, "trailing-should-drop-end")],
+            true,
+        )
+        .await
+        .unwrap();
+
+    let ack1 = rstream.recv_ack().await.unwrap();
+    assert_eq!((ack1.accepted, ack1.deduplicated), (1, 0));
+    assert!(matches!(
+        rstream.recv_ack().await,
+        Err(ClientError::Remote { code: 422, .. })
+    ));
+    drop(rstream);
+
+    let mut rstream_post = edge_client.open_relay_stream();
+    rstream_post
+        .send_batch(
+            &[edge_id],
+            IngressLane::Live,
+            &[make_relayed(2, &format!("file:{missing_hash}"))],
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rstream_post.recv_ack().await,
+        Err(ClientError::Remote { code: 422, .. })
+    ));
+    rstream_post
+        .send_batch(
+            &[edge_id],
+            IngressLane::Live,
+            &[make_relayed(5, "post-error-mid")],
+            false,
+        )
+        .await
+        .unwrap();
+    rstream_post
+        .send_batch(
+            &[edge_id],
+            IngressLane::Live,
+            &[make_relayed(6, "post-error-end")],
+            true,
+        )
+        .await
+        .unwrap();
+    drop(rstream_post);
+
+    let sync_outcome = edge_client
+        .send_relay_batch(
+            vec![edge_id],
+            IngressLane::Live,
+            vec![make_relayed(3, "fresh-3")],
+        )
+        .await
+        .unwrap();
+    assert_eq!((sync_outcome.accepted, sync_outcome.deduplicated), (1, 0));
+
+    let relay_rows = hub
+        .journal
+        .read_after(
+            None,
+            NonZeroUsize::new(32).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(relay_rows.len(), 2);
+    assert_eq!(relay_rows[0].event.payload.as_ref(), b"ok-1");
+    assert_eq!(relay_rows[1].event.payload.as_ref(), b"fresh-3");
+
+    let manifest = Manifest::static_new(
+        "tombstone_mod",
+        "1.0.0",
+        Capabilities::EMIT,
+        POST_KINDS,
+        ECHO_COMMANDS,
+    );
+    let mod_client = BusClient::connect_unix(
+        &sock,
+        HelloOptions {
+            node_id: NodeId::from_public_key(b"tombstone-mod"),
+            role: PeerRole::Module,
+            instance: Some(InstanceName::try_from("tombstone_mod").unwrap()),
+            manifest: Some(manifest),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut bad_draft = post_draft("bad-undeclared", None, None);
+    bad_draft.kind = Kind::try_from("undeclared_kind").unwrap();
+
+    let mut estream = mod_client.open_emit_stream();
+    estream
+        .send(
+            IngressLane::Live,
+            vec![post_draft("emit-ok-1", None, None)],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    estream
+        .send(IngressLane::Live, vec![bad_draft], true, false)
+        .await
+        .unwrap();
+    estream
+        .send(
+            IngressLane::Live,
+            vec![post_draft("emit-trailing-mid", None, None)],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    estream
+        .send(
+            IngressLane::Live,
+            vec![post_draft("emit-trailing-end", None, None)],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert!(estream.recv_ack().await.unwrap().is_some());
+    assert!(matches!(
+        estream.recv_ack().await,
+        Err(ClientError::Remote { code: 400, .. })
+    ));
+    drop(estream);
+
+    let mut bad_draft2 = post_draft("bad-undeclared-2", None, None);
+    bad_draft2.kind = Kind::try_from("undeclared_kind").unwrap();
+    let mut estream_post = mod_client.open_emit_stream();
+    estream_post
+        .send(IngressLane::Live, vec![bad_draft2], true, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        estream_post.recv_ack().await,
+        Err(ClientError::Remote { code: 400, .. })
+    ));
+    estream_post
+        .send(
+            IngressLane::Live,
+            vec![post_draft("emit-post-error-mid", None, None)],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    estream_post
+        .send(
+            IngressLane::Live,
+            vec![post_draft("emit-post-error-end", None, None)],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    drop(estream_post);
+
+    let sync_seq = mod_client
+        .emit(
+            IngressLane::Live,
+            vec![post_draft("emit-sync-after", None, None)],
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(sync_seq.is_some());
+
+    let all_rows = hub
+        .journal
+        .read_after(
+            None,
+            NonZeroUsize::new(32).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    let payloads: Vec<&[u8]> = all_rows
+        .iter()
+        .map(|row| row.event.payload.as_ref())
+        .collect();
+    assert_eq!(
+        payloads,
+        vec![
+            b"ok-1".as_slice(),
+            b"fresh-3".as_slice(),
+            b"emit-ok-1".as_slice(),
+            b"emit-sync-after".as_slice(),
+        ]
+    );
+
+    mod_client.close();
+    edge_client.close();
     bus_handle.stop().await;
     hub.handle.stop().await.unwrap();
 }

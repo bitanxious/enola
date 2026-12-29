@@ -34,6 +34,7 @@ use crate::wire::{
 const INITIAL_CREDITS: u32 = 128;
 const FILE_PIPE_CHUNKS: usize = 8;
 const RELAY_PIPELINE_DEPTH: usize = 8;
+const EMIT_PIPELINE_DEPTH: usize = 8;
 const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 const MAX_CONCURRENT_CONNECTIONS: usize = 1_024;
 const MAX_CONCURRENT_HANDLERS_PER_CONN: usize = 64;
@@ -151,6 +152,18 @@ struct ReadyRelay {
     deduplicated: u64,
     pending_hwm: Vec<(NodeId, Sequence)>,
     end_stream: bool,
+}
+
+enum InFlightEmit {
+    Ack {
+        receipt: Option<oneshot::Receiver<Sequence>>,
+        wait_ack: bool,
+        end_stream: bool,
+    },
+    Error {
+        code: u16,
+        message: String,
+    },
 }
 
 impl Drop for ActiveSessionGuard {
@@ -337,7 +350,10 @@ impl BusServer {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let conn_cancel = self.cancel.child_token();
-        let Ok(mut conn) = handshake_and_spawn(stream, true, conn_cancel.clone()).await else {
+        let compress_frames = matches!(auth, PeerAuth::RemoteMtls { .. });
+        let Ok(mut conn) =
+            handshake_and_spawn(stream, true, compress_frames, conn_cancel.clone()).await
+        else {
             return;
         };
         let hello_recv = tokio::select! {
@@ -789,8 +805,14 @@ async fn handle_stream(
         session.conn_cancel.cancel();
         return;
     }
-    let Ok(Some((first, end))) = rx.recv_message().await else {
-        return;
+    let (first, end) = match rx.recv_message().await {
+        Ok(Some(pair)) => pair,
+        Err(TransportError::Wire(_)) => {
+            drop(rx);
+            send_error(&mux, stream_id, 400, "invalid request frame").await;
+            return;
+        }
+        Ok(None) | Err(_) => return,
     };
     match first {
         Message::SubscribeRequest {
@@ -832,6 +854,17 @@ async fn handle_stream(
         }
         Message::RelayBatch { via, lane, events } if !end => {
             handle_relay_stream(stream_id, rx, via, lane, events, mux, session, cancel).await;
+        }
+        Message::Emit {
+            source,
+            lane,
+            wait_ack,
+            drafts,
+        } if !end => {
+            handle_emit_stream(
+                stream_id, rx, source, lane, wait_ack, drafts, mux, session, cancel,
+            )
+            .await;
         }
         other => {
             dispatch_unary(stream_id, other, &mux, &session).await;
@@ -919,6 +952,7 @@ async fn handle_relay_stream(
     cancel: CancellationToken,
 ) {
     if !session.granted.contains(Capabilities::RELAY_EMIT) {
+        drop(rx);
         send_error(&mux, stream_id, 403, "relay_emit capability required").await;
         return;
     }
@@ -944,6 +978,7 @@ async fn handle_relay_stream(
     )
     .await
     {
+        drop(rx);
         drop(ack_tx);
         let _ = ack_task.await;
         return;
@@ -954,8 +989,18 @@ async fn handle_relay_stream(
             msg = rx.recv_message() => msg,
             () = cancel.cancelled() => break,
         };
-        let Ok(Some((msg, end))) = next else {
-            break;
+        let (msg, end) = match next {
+            Ok(Some(pair)) => pair,
+            Err(TransportError::Wire(_)) => {
+                let _ = ack_tx
+                    .send(InFlightRelay::Error {
+                        code: 400,
+                        message: "invalid relay frame".to_owned(),
+                    })
+                    .await;
+                break;
+            }
+            Ok(None) | Err(_) => break,
         };
         if !session.is_still_trusted() {
             let _ = ack_tx
@@ -991,6 +1036,7 @@ async fn handle_relay_stream(
         }
     }
 
+    drop(rx);
     drop(ack_tx);
     let _ = ack_task.await;
 }
@@ -1298,9 +1344,10 @@ async fn handle_query(stream_id: u32, mut query: Query, mux: &Multiplexer, sessi
         query.limit = MAX_BUS_QUERY_LIMIT;
     }
     let reader = Arc::clone(session.client.journal());
+    let compress = mux.compress_frames();
     let (tx, rx) = mpsc::channel(QUERY_STREAM_BUFFER);
     let worker = tokio::task::spawn_blocking(move || {
-        let mut encoder = QueryReplyEncoder::new();
+        let mut encoder = QueryReplyEncoder::with_compression(compress);
         let mut err_slot = None;
         let visit_res = reader.visit_query(&query, &mut |stored| {
             push_query_row(stream_id, stored, &mut encoder, &tx, &mut err_slot)
@@ -1348,9 +1395,10 @@ async fn handle_latest(
         return;
     };
     let reader = Arc::clone(session.client.journal());
+    let compress = mux.compress_frames();
     let (tx, rx) = mpsc::channel(QUERY_STREAM_BUFFER);
     let worker = tokio::task::spawn_blocking(move || {
-        let mut encoder = QueryReplyEncoder::new();
+        let mut encoder = QueryReplyEncoder::with_compression(compress);
         let mut err_slot = None;
         let visit_res = reader.visit_latest(&stream, before, limit_nz, &mut |stored| {
             push_query_row(stream_id, stored, &mut encoder, &tx, &mut err_slot)
@@ -1372,9 +1420,10 @@ async fn handle_find(
         return;
     }
     let reader = Arc::clone(session.client.journal());
+    let compress = mux.compress_frames();
     let (tx, rx) = mpsc::channel(QUERY_STREAM_BUFFER);
     let worker = tokio::task::spawn_blocking(move || {
-        let mut encoder = QueryReplyEncoder::new();
+        let mut encoder = QueryReplyEncoder::with_compression(compress);
         let mut err_slot = None;
         let visit_res = reader.visit_find(&stream, &key, &mut |stored| {
             push_query_row(stream_id, stored, &mut encoder, &tx, &mut err_slot)
@@ -1488,6 +1537,239 @@ async fn handle_emit(
         }
         Err(error) => {
             send_error(mux, stream_id, 400, &error.to_string()).await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_emit_stream(
+    stream_id: u32,
+    mut rx: StreamRx,
+    first_source: Option<InstanceName>,
+    first_lane: IngressLane,
+    first_wait_ack: bool,
+    first_drafts: Vec<kernel::Draft>,
+    mux: Arc<Multiplexer>,
+    session: Arc<SessionState>,
+    cancel: CancellationToken,
+) {
+    if !session.granted.contains(Capabilities::EMIT) {
+        drop(rx);
+        send_error(&mux, stream_id, 403, "emit capability required").await;
+        return;
+    }
+    let (ack_tx, ack_rx) = mpsc::channel::<InFlightEmit>(EMIT_PIPELINE_DEPTH);
+    let ack_mux = Arc::clone(&mux);
+    let ack_cancel = cancel.clone();
+    let ack_task = tokio::spawn(async move {
+        run_emit_ack_loop(stream_id, ack_rx, ack_mux, ack_cancel).await;
+    });
+
+    if !submit_emit_step(
+        &session,
+        first_source,
+        first_lane,
+        first_wait_ack,
+        first_drafts,
+        false,
+        &ack_tx,
+    )
+    .await
+    {
+        drop(rx);
+        drop(ack_tx);
+        let _ = ack_task.await;
+        return;
+    }
+
+    loop {
+        let next = tokio::select! {
+            msg = rx.recv_message() => msg,
+            () = cancel.cancelled() => break,
+        };
+        let (msg, end) = match next {
+            Ok(Some(pair)) => pair,
+            Err(TransportError::Wire(_)) => {
+                let _ = ack_tx
+                    .send(InFlightEmit::Error {
+                        code: 400,
+                        message: "invalid emit frame".to_owned(),
+                    })
+                    .await;
+                break;
+            }
+            Ok(None) | Err(_) => break,
+        };
+        if !session.is_still_trusted() {
+            let _ = ack_tx
+                .send(InFlightEmit::Error {
+                    code: 403,
+                    message: "peer trust revoked".to_owned(),
+                })
+                .await;
+            break;
+        }
+        let Message::Emit {
+            source,
+            lane,
+            wait_ack,
+            drafts,
+        } = msg
+        else {
+            let _ = ack_tx
+                .send(InFlightEmit::Error {
+                    code: 400,
+                    message: "expected emit frame".to_owned(),
+                })
+                .await;
+            break;
+        };
+        let keep_going =
+            submit_emit_step(&session, source, lane, wait_ack, drafts, end, &ack_tx).await;
+        if !keep_going || end {
+            break;
+        }
+    }
+
+    drop(rx);
+    drop(ack_tx);
+    let _ = ack_task.await;
+}
+
+async fn submit_emit_step(
+    session: &SessionState,
+    source: Option<InstanceName>,
+    lane: IngressLane,
+    wait_ack: bool,
+    mut drafts: Vec<kernel::Draft>,
+    end_stream: bool,
+    ack_tx: &mpsc::Sender<InFlightEmit>,
+) -> bool {
+    if let Some(dynamic) = &session.dynamic {
+        if let Some(ref requested) = source
+            && requested != dynamic.context().instance()
+        {
+            let _ = ack_tx
+                .send(InFlightEmit::Error {
+                    code: 403,
+                    message: "emit source must match registered module instance".to_owned(),
+                })
+                .await;
+            return false;
+        }
+        if session.peer_node_id.is_some() {
+            for draft in &mut drafts {
+                draft.origin = None;
+            }
+        }
+        let ctx = dynamic.context();
+        let submitted = if wait_ack {
+            ctx.emit_batch_submit(drafts, lane).await
+        } else {
+            ctx.emit_many_unacked(drafts, lane).await.map(|()| None)
+        };
+        return match submitted {
+            Ok(receipt) => ack_tx
+                .send(InFlightEmit::Ack {
+                    receipt,
+                    wait_ack,
+                    end_stream,
+                })
+                .await
+                .is_ok(),
+            Err(error) => {
+                let _ = ack_tx
+                    .send(InFlightEmit::Error {
+                        code: 400,
+                        message: error.to_string(),
+                    })
+                    .await;
+                false
+            }
+        };
+    }
+    if !matches!(session.role, PeerRole::Admin | PeerRole::Module) {
+        let _ = ack_tx
+            .send(InFlightEmit::Error {
+                code: 403,
+                message: "admin or module role required".to_owned(),
+            })
+            .await;
+        return false;
+    }
+    let Some(src) = source else {
+        let _ = ack_tx
+            .send(InFlightEmit::Error {
+                code: 400,
+                message: "source instance required when not registered as dynamic module"
+                    .to_owned(),
+            })
+            .await;
+        return false;
+    };
+    match session.client.ingest_drafts_submit(src, drafts, lane).await {
+        Ok(receipt) => ack_tx
+            .send(InFlightEmit::Ack {
+                receipt,
+                wait_ack,
+                end_stream,
+            })
+            .await
+            .is_ok(),
+        Err(error) => {
+            let _ = ack_tx
+                .send(InFlightEmit::Error {
+                    code: 400,
+                    message: error.to_string(),
+                })
+                .await;
+            false
+        }
+    }
+}
+
+async fn run_emit_ack_loop(
+    stream_id: u32,
+    mut ack_rx: mpsc::Receiver<InFlightEmit>,
+    mux: Arc<Multiplexer>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let next = tokio::select! {
+            item = ack_rx.recv() => item,
+            () = cancel.cancelled() => None,
+        };
+        let Some(item) = next else {
+            break;
+        };
+        match item {
+            InFlightEmit::Error { code, message } => {
+                send_error(&mux, stream_id, code, &message).await;
+                return;
+            }
+            InFlightEmit::Ack {
+                receipt,
+                wait_ack,
+                end_stream,
+            } => {
+                let first_sequence = if let Some(rx) = receipt {
+                    if let Ok(seq) = rx.await {
+                        wait_ack.then_some(seq)
+                    } else {
+                        send_error(&mux, stream_id, 500, "journal closed during emit").await;
+                        return;
+                    }
+                } else {
+                    None
+                };
+                if mux
+                    .send(stream_id, &Message::EmitAck { first_sequence }, end_stream)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }
     }
 }

@@ -6,7 +6,7 @@ mod transport;
 mod wire;
 
 pub use client::{
-    BusClient, ClientError, HelloOptions, RelayStream, RemoteBatch, RemoteSubscription,
+    BusClient, ClientError, EmitStream, HelloOptions, RelayStream, RemoteBatch, RemoteSubscription,
 };
 pub use identity::{
     IdentityError, NodePublicKey, NodeSecret, PeerPolicy, PeerRole, TrustedPeers,

@@ -41,7 +41,7 @@ struct Matrix {
 }
 
 struct Head {
-    weights: Vec<i16>,
+    weights: Vec<i8>,
     scales: Vec<i32>,
     biases: Vec<i32>,
     cues: Matrix,
@@ -257,12 +257,7 @@ impl Network {
                 let row = &self.common_inputs[from..from + CHUNK];
                 codec_simd::sat_add_i16_slices(&mut common, row);
             }
-            for at in 0..CHUNK {
-                let common = i32::from(common[at]) << COMMON_SHIFT;
-                out[at] = (out[at] << shift)
-                    .wrapping_add(common)
-                    .wrapping_add(history[at]);
-            }
+            codec_simd::combine_common_history(out, &common, history, shift, COMMON_SHIFT);
         }
     }
 
@@ -368,9 +363,7 @@ impl Network {
         let known = &self.branches[branch].known;
         let row = known.weights.chunks_exact(self.hidden).nth(count)?;
         let shift = HOLD_BITS - known.bits;
-        for (value, &step) in state.hidden.iter_mut().zip(row) {
-            *value = value.wrapping_add(i32::from(step) << shift);
-        }
+        codec_simd::add_shifted_i16_slices(&mut state.hidden, row, shift);
         Some(())
     }
 
@@ -390,10 +383,14 @@ impl Network {
         let rows = &self.updates.weights[from..from + 2 * self.hidden];
         let (values, sizes) = rows.split_at(self.hidden);
         let (size, shift) = (i32::from(size_of(scaled)), FINEST - self.updates.bits);
-        for ((sum, &one), &other) in state.hidden.iter_mut().zip(values).zip(sizes) {
-            let step = i32::from(one) * scaled + i32::from(other) * size;
-            *sum = sum.wrapping_add(step << shift);
-        }
+        codec_simd::add_weighted_pair_shifted_i16(
+            &mut state.hidden,
+            values,
+            scaled,
+            sizes,
+            size,
+            shift,
+        );
     }
 
     pub(super) fn guess(
@@ -432,7 +429,7 @@ impl Head {
         cues: &[i16; CUES],
     ) -> [i32; OUTPUTS] {
         let mut inner = [0; WIDTH];
-        add_live::<PARTS>(&mut inner, &state.active, &state.live, &self.weights);
+        codec_simd::add_live_i8(&mut inner, &state.active, &state.live, &self.weights);
         for (value, &scale) in inner.iter_mut().zip(&self.scales) {
             *value = ((i64::from(*value) * i64::from(scale)) >> 8) as i32;
         }
@@ -478,16 +475,7 @@ impl State {
         if self.fresh {
             return;
         }
-        for (to, &from) in self.active.iter_mut().zip(&self.hidden) {
-            *to = (from.wrapping_add(1 << 13) >> 14).clamp(0, 255) as u8;
-        }
-        self.live.resize(self.active.len(), 0);
-        let mut count = 0;
-        for (at, &value) in self.active.iter().enumerate() {
-            self.live[count.min(at)] = at as u16;
-            count += usize::from(value != 0);
-        }
-        self.live.truncate(count);
+        codec_simd::refresh_active_live(&self.hidden, &mut self.active, &mut self.live);
         self.fresh = true;
     }
 }
@@ -569,13 +557,10 @@ fn read_heads(
         scales.push(cursor.number()?.cast_signed());
     }
     let weights = cursor.take(POSITIONS * hidden * width)?;
-    let weights: Vec<i16> = weights
-        .iter()
-        .map(|&byte| i16::from(byte.cast_signed()))
-        .collect();
+    let weights: Vec<i8> = weights.iter().map(|&byte| byte.cast_signed()).collect();
     if weights
         .iter()
-        .any(|weight| weight.unsigned_abs() > LARGEST_WEIGHT)
+        .any(|weight| u16::from(weight.unsigned_abs()) > LARGEST_WEIGHT)
     {
         return Err(TableError::Invalid("head weight"));
     }
@@ -690,38 +675,23 @@ fn add(sums: &mut [i32], steps: &[i32]) {
 #[inline(always)]
 fn add_rows<const PARTS: usize>(
     out: &mut [i32],
-    mut rows: impl Iterator<Item = (usize, i16)>,
+    rows: impl Iterator<Item = (usize, i16)>,
     weights: &[i16],
 ) {
     let width = PARTS * 8;
-    let mut sums = [0i32; 64];
-    let sums = &mut sums[..width];
-    while let Some((from, one)) = rows.next() {
-        let (after, other) = rows.next().unwrap_or((from, 0));
-        let first = &weights[from..from + width];
-        let second = &weights[after..after + width];
-        codec_simd::add_row_pair_i16(sums, first, one, second, other);
+    let target = &mut out[..width];
+    target.fill(0);
+    let mut batch = [(0usize, 0i16); 64];
+    let mut count = 0usize;
+    for entry in rows {
+        batch[count] = entry;
+        count += 1;
+        if count == batch.len() {
+            codec_simd::add_rows_i16(target, &batch, weights);
+            count = 0;
+        }
     }
-    out.copy_from_slice(sums);
-}
-
-fn add_live<const PARTS: usize>(out: &mut [i32], active: &[u8], live: &[u16], weights: &[i16]) {
-    let width = PARTS * 8;
-    let mut sums = [0i32; 64];
-    let sums = &mut sums[..width];
-    for group in live.chunks(4) {
-        let input = |at: usize| {
-            let place = group.get(at).copied().map(usize::from);
-            let from = place.unwrap_or(0) * width;
-            let value = place.map_or(0, |place| i16::from(active[place]));
-            (&weights[from..from + width], value)
-        };
-        let [first, second, third, fourth] = [input(0), input(1), input(2), input(3)];
-        codec_simd::add_live_quad_i16(
-            sums,
-            [first.0, second.0, third.0, fourth.0],
-            [first.1, second.1, third.1, fourth.1],
-        );
+    if count > 0 {
+        codec_simd::add_rows_i16(target, &batch[..count], weights);
     }
-    out.copy_from_slice(sums);
 }

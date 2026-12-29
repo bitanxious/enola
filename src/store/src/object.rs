@@ -175,7 +175,7 @@ struct CachedOpenFile {
 
 struct LocalFsInner {
     root: PathBuf,
-    open_files: ShardedArcCache<u64, CachedOpenFile, 8>,
+    open_files: ShardedArcCache<u64, CachedOpenFile>,
     io_lock: Mutex<()>,
     next_tmp: AtomicU64,
 }
@@ -581,7 +581,7 @@ impl LocalFsBackend {
             name: "local-fs".to_owned(),
             inner: Arc::new(LocalFsInner {
                 root,
-                open_files: ShardedArcCache::new(true),
+                open_files: ShardedArcCache::with_capacity(64),
                 io_lock: Mutex::new(()),
                 next_tmp: AtomicU64::new(1),
             }),
@@ -2721,5 +2721,59 @@ mod tests {
         let missing_zero = b"5\r\nhello\r\n";
         let mut eof_reader = BufReader::new(&missing_zero[..]);
         assert!(read_chunked_body(&mut eof_reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn local_fs_open_files_clock_cache_resists_cold_scan_and_invalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFsBackend::new(dir.path()).unwrap();
+        assert_eq!(backend.inner.open_files.capacity(), 64);
+
+        let mut hot_keys = Vec::new();
+        for idx in 0..32u32 {
+            let key = ObjectKey::try_from(format!("hot/obj-{idx:03}.bin")).unwrap();
+            let data = format!("hot-payload-{idx:03}").into_bytes();
+            let sha: [u8; 32] = Sha256::digest(&data).into();
+            backend.put(&key, &data, sha).await.unwrap();
+            assert_eq!(backend.get_range_sync(&key, 0, 64).unwrap(), data);
+            assert_eq!(backend.get_range_sync(&key, 0, 64).unwrap(), data);
+            hot_keys.push((key, data));
+        }
+
+        let mut cold_keys = Vec::new();
+        for idx in 0..240u32 {
+            let key = ObjectKey::try_from(format!("cold/scan-{idx:03}.bin")).unwrap();
+            let data = format!("cold-payload-{idx:03}").into_bytes();
+            let sha: [u8; 32] = Sha256::digest(&data).into();
+            backend.put(&key, &data, sha).await.unwrap();
+            assert_eq!(backend.get_range_sync(&key, 0, 64).unwrap(), data);
+            cold_keys.push(key);
+        }
+
+        let hot_cached = hot_keys
+            .iter()
+            .filter(|(k, _)| {
+                let h = hash_bytes_u64(k.as_str().as_bytes());
+                backend
+                    .inner
+                    .open_files
+                    .get(h, h)
+                    .is_some_and(|e| e.key == k.as_str())
+            })
+            .count();
+        assert!(
+            hot_cached >= 24,
+            "expected hot open_files to survive cold scan via CLOCK+Ghost, got {hot_cached}/32"
+        );
+
+        let (first_key, _) = &hot_keys[0];
+        let updated = b"updated-hot-payload-000".to_vec();
+        let updated_sha: [u8; 32] = Sha256::digest(&updated).into();
+        backend.put(first_key, &updated, updated_sha).await.unwrap();
+        assert_eq!(backend.get_range_sync(first_key, 0, 64).unwrap(), updated);
+
+        assert!(backend.delete_sync(first_key).unwrap());
+        assert!(backend.get_range_sync(first_key, 0, 64).is_err());
+        assert_eq!(cold_keys.len(), 240);
     }
 }

@@ -89,6 +89,8 @@ pub struct ActivePackWriter {
     cursor: u64,
     entries: Vec<BlobLocation>,
     sync_per_blob: bool,
+    hasher: Sha256,
+    has_unsynced: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +204,8 @@ impl ActivePackWriter {
         {
             sync_dir(parent)?;
         }
+        let mut hasher = Sha256::new();
+        hasher.update(header);
         Ok(Self {
             pack_id,
             path,
@@ -209,6 +213,8 @@ impl ActivePackWriter {
             cursor: PACK_HEADER_BYTES as u64,
             entries: Vec::new(),
             sync_per_blob,
+            hasher,
+            has_unsynced: false,
         })
     }
 
@@ -242,6 +248,8 @@ impl ActivePackWriter {
             });
         }
 
+        let mut hasher = Sha256::new();
+        hasher.update(header);
         let mut entries = Vec::new();
         let mut pos = PACK_HEADER_BYTES as u64;
         let mut rec_hdr = [0u8; PACK_RECORD_HEADER_BYTES];
@@ -271,41 +279,28 @@ impl ActivePackWriter {
                     reason: "record header checksum mismatch",
                 });
             }
-            let raw_hash: [u8; 32] = rec_hdr[0..32].try_into().unwrap_or([0; 32]);
-            let raw_size = u64::from_be_bytes(rec_hdr[32..40].try_into().unwrap_or([0; 8]));
-            let packed_size =
-                u32::from_be_bytes([rec_hdr[40], rec_hdr[41], rec_hdr[42], rec_hdr[43]]);
-            let codec = CodecId(u16::from_be_bytes([rec_hdr[44], rec_hdr[45]]));
-            let flags = u16::from_be_bytes([rec_hdr[46], rec_hdr[47]]);
-            let data_crc = u32::from_be_bytes([rec_hdr[48], rec_hdr[49], rec_hdr[50], rec_hdr[51]]);
-
-            let data_offset = pos + PACK_RECORD_HEADER_BYTES as u64;
-            let next_pos = data_offset + u64::from(packed_size);
+            let loc = decode_record_header(&rec_hdr, pack_id, pos);
+            let next_pos = loc.data_offset + u64::from(loc.packed_size);
             if next_pos > file_len {
                 file.set_len(pos)?;
                 file.sync_all()?;
                 break;
             }
-            body.resize(packed_size as usize, 0);
-            if packed_size > 0 {
+            body.resize(loc.packed_size as usize, 0);
+            if loc.packed_size > 0 {
                 file.read_exact(&mut body)?;
             }
-            if crc32c::crc32c(&body) != data_crc {
+            if crc32c::crc32c(&body) != loc.crc32c {
                 return Err(PackError::Corrupt {
                     path,
                     reason: "record body checksum mismatch",
                 });
             }
-            entries.push(BlobLocation {
-                hash: FileHash::from(raw_hash),
-                pack_id,
-                data_offset,
-                raw_size,
-                packed_size,
-                codec,
-                flags,
-                crc32c: data_crc,
-            });
+            hasher.update(rec_hdr);
+            if !body.is_empty() {
+                hasher.update(&body);
+            }
+            entries.push(loc);
             pos = next_pos;
         }
         file.seek(SeekFrom::Start(pos))?;
@@ -316,6 +311,8 @@ impl ActivePackWriter {
             cursor: pos,
             entries,
             sync_per_blob,
+            hasher,
+            has_unsynced: false,
         })
     }
 
@@ -339,6 +336,18 @@ impl ActivePackWriter {
         &self.entries
     }
 
+    pub const fn has_unsynced(&self) -> bool {
+        self.has_unsynced
+    }
+
+    pub fn sync_data_if_dirty(&mut self) -> Result<(), PackError> {
+        if self.has_unsynced {
+            self.file.sync_data()?;
+            self.has_unsynced = false;
+        }
+        Ok(())
+    }
+
     pub fn append(
         &mut self,
         hash: FileHash,
@@ -346,6 +355,25 @@ impl ActivePackWriter {
         codec: CodecId,
         flags: u16,
         packed_bytes: &[u8],
+    ) -> Result<BlobLocation, PackError> {
+        self.append_with_sync(
+            hash,
+            raw_size,
+            codec,
+            flags,
+            packed_bytes,
+            self.sync_per_blob,
+        )
+    }
+
+    pub fn append_with_sync(
+        &mut self,
+        hash: FileHash,
+        raw_size: u64,
+        codec: CodecId,
+        flags: u16,
+        packed_bytes: &[u8],
+        sync: bool,
     ) -> Result<BlobLocation, PackError> {
         let packed_size = u32::try_from(packed_bytes.len())
             .map_err(|_| PackError::TooLarge(packed_bytes.len()))?;
@@ -365,7 +393,7 @@ impl ActivePackWriter {
             if !packed_bytes.is_empty() {
                 self.file.write_all(packed_bytes)?;
             }
-            if self.sync_per_blob {
+            if sync {
                 self.file.sync_data()?;
             }
             Ok(())
@@ -376,6 +404,11 @@ impl ActivePackWriter {
             let _ = self.file.sync_all();
             return Err(PackError::Io(err));
         }
+        self.hasher.update(rec_hdr);
+        if !packed_bytes.is_empty() {
+            self.hasher.update(packed_bytes);
+        }
+        self.has_unsynced = !sync;
         let data_offset = self.cursor + PACK_RECORD_HEADER_BYTES as u64;
         self.cursor = data_offset + u64::from(packed_size);
         let loc = BlobLocation {
@@ -416,9 +449,12 @@ impl ActivePackWriter {
         self.file.write_all(&footer)?;
         self.file.write_all(&trailer)?;
         self.file.sync_all()?;
+        self.has_unsynced = false;
         self.cursor = footer_offset + footer.len() as u64 + PACK_TRAILER_BYTES as u64;
 
-        let sha256 = hash_file_streaming(&mut self.file)?;
+        self.hasher.update(&footer);
+        self.hasher.update(trailer);
+        let sha256: [u8; 32] = self.hasher.finalize().into();
         let summary = SealedPackSummary {
             pack_id: self.pack_id,
             entry_count,
@@ -916,6 +952,29 @@ fn binary_search_idx_slice(slice: &[u8], target: &[u8; 32]) -> Option<BlobLocati
     None
 }
 
+fn decode_record_header(
+    rec_hdr: &[u8; PACK_RECORD_HEADER_BYTES],
+    pack_id: PackId,
+    pos: u64,
+) -> BlobLocation {
+    let raw_hash: [u8; 32] = rec_hdr[0..32].try_into().unwrap_or([0; 32]);
+    let raw_size = u64::from_be_bytes(rec_hdr[32..40].try_into().unwrap_or([0; 8]));
+    let packed_size = u32::from_be_bytes([rec_hdr[40], rec_hdr[41], rec_hdr[42], rec_hdr[43]]);
+    let codec = CodecId(u16::from_be_bytes([rec_hdr[44], rec_hdr[45]]));
+    let flags = u16::from_be_bytes([rec_hdr[46], rec_hdr[47]]);
+    let crc32c = u32::from_be_bytes([rec_hdr[48], rec_hdr[49], rec_hdr[50], rec_hdr[51]]);
+    BlobLocation {
+        hash: FileHash::from(raw_hash),
+        pack_id,
+        data_offset: pos + PACK_RECORD_HEADER_BYTES as u64,
+        raw_size,
+        packed_size,
+        codec,
+        flags,
+        crc32c,
+    }
+}
+
 fn is_sealed_footer_at(file: &File, file_len: u64, pos: u64) -> Result<bool, io::Error> {
     if file_len < PACK_TRAILER_BYTES as u64 {
         return Ok(false);
@@ -1055,5 +1114,90 @@ mod tests {
         };
         let encoded = manifest.encode();
         assert_eq!(ChunkManifest::decode(&encoded), Some(manifest));
+    }
+
+    #[test]
+    fn incremental_pack_sha256_matches_streaming_hash_across_fresh_rollback_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let fresh_path = dir.path().join("p000000000000000a.pack");
+        let mut fresh = ActivePackWriter::create(&fresh_path, PackId(10), true).unwrap();
+        assert!(!fresh.has_unsynced());
+        fresh
+            .append_with_sync(FileHash::of(b""), 0, CodecId(0), 0, b"", false)
+            .unwrap();
+        assert!(fresh.has_unsynced());
+        fresh.sync_data_if_dirty().unwrap();
+        assert!(!fresh.has_unsynced());
+        let big = vec![0x5au8; 131_072];
+        fresh
+            .append_with_sync(
+                FileHash::of(&big),
+                big.len() as u64,
+                CodecId(0),
+                FLAG_CHUNK_MEMBER,
+                &big,
+                false,
+            )
+            .unwrap();
+        assert!(fresh.has_unsynced());
+        fresh
+            .append_with_sync(FileHash::of(b"tail"), 4, CodecId(0), 0, b"tail", true)
+            .unwrap();
+        assert!(!fresh.has_unsynced());
+        let (summary_fresh, _) = fresh.seal().unwrap();
+        let (disk_len, disk_sha) = hash_file_path_streaming(&fresh_path).unwrap();
+        assert_eq!(summary_fresh.size_bytes, disk_len);
+        assert_eq!(summary_fresh.sha256, disk_sha);
+
+        let rollback_path = dir.path().join("p000000000000000b.pack");
+        let mut rb = ActivePackWriter::create(&rollback_path, PackId(11), false).unwrap();
+        rb.append(FileHash::of(b"before"), 6, CodecId(0), 0, b"before")
+            .unwrap();
+        let saved_rw = rb.file.try_clone().unwrap();
+        rb.file = File::open(&rollback_path).unwrap();
+        assert!(
+            rb.append(FileHash::of(b"must-fail"), 9, CodecId(0), 0, b"must-fail")
+                .is_err()
+        );
+        rb.file = saved_rw;
+        rb.file.seek(SeekFrom::Start(rb.cursor)).unwrap();
+        rb.append(FileHash::of(b"after"), 5, CodecId(0), 0, b"after")
+            .unwrap();
+        let (summary_rb, entries_rb) = rb.seal().unwrap();
+        assert_eq!(entries_rb.len(), 2);
+        let (rb_len, rb_sha) = hash_file_path_streaming(&rollback_path).unwrap();
+        assert_eq!(summary_rb.size_bytes, rb_len);
+        assert_eq!(summary_rb.sha256, rb_sha);
+
+        let recover_path = dir.path().join("p000000000000000c.pack");
+        let mut rec = ActivePackWriter::create(&recover_path, PackId(12), false).unwrap();
+        rec.append(FileHash::of(b"r1"), 2, CodecId(0), 0, b"r1")
+            .unwrap();
+        rec.append(FileHash::of(b""), 0, CodecId(0), 0, b"")
+            .unwrap();
+        rec.append(FileHash::of(b"r3-more"), 7, CodecId(0), 0, b"r3-more")
+            .unwrap();
+        drop(rec);
+        let mut raw = fs::read(&recover_path).unwrap();
+        raw.extend_from_slice(&[0u8; 60]);
+        fs::write(&recover_path, &raw).unwrap();
+        let mut recovered =
+            ActivePackWriter::open_recover(&recover_path, PackId(12), true).unwrap();
+        assert_eq!(recovered.entry_count(), 3);
+        recovered
+            .append(
+                FileHash::of(b"r4-post-crash"),
+                13,
+                CodecId(0),
+                0,
+                b"r4-post-crash",
+            )
+            .unwrap();
+        let (summary_rec, entries_rec) = recovered.seal().unwrap();
+        assert_eq!(entries_rec.len(), 4);
+        let (rec_len, rec_sha) = hash_file_path_streaming(&recover_path).unwrap();
+        assert_eq!(summary_rec.size_bytes, rec_len);
+        assert_eq!(summary_rec.sha256, rec_sha);
     }
 }

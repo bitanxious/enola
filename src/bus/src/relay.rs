@@ -22,7 +22,10 @@ use crate::wire::{MAX_BATCH_WIRE_BUDGET, estimate_event_wire_bytes};
 
 const RELAY_HWM_AREA: &str = "relay_hwm";
 const DEFAULT_DEDUP_WINDOW: usize = 100_000;
-const RELAY_PREFERRED_BATCH: usize = 2_048;
+const RELAY_PREFERRED_BATCH: usize = 16_384;
+const RELAY_SENDER_WINDOW: usize = 8;
+const RELAY_PIPELINE_CHUNK_BYTES: usize = 2 << 20;
+const FILE_CHECK_CHUNK_SIZE: usize = 4_096;
 const RELAY_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RELAY_BACKOFF_MIN: Duration = Duration::from_millis(250);
 const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -643,9 +646,13 @@ impl RelaySender {
         let hashes = collect_file_hashes(&self.config.shapes, batch.events);
         let client = self.connect(ctx.node_id()).await?;
         if !hashes.is_empty() {
-            let missing = timeout(RELAY_RPC_TIMEOUT, client.file_check(&hashes))
-                .await
-                .map_err(|_| timeout_client_err())??;
+            let mut missing = Vec::new();
+            for hash_chunk in hashes.chunks(FILE_CHECK_CHUNK_SIZE) {
+                let chunk_missing = timeout(RELAY_RPC_TIMEOUT, client.file_check(hash_chunk))
+                    .await
+                    .map_err(|_| timeout_client_err())??;
+                missing.extend(chunk_missing);
+            }
             for hash in missing {
                 let reader = ctx
                     .open_file(hash)
@@ -680,7 +687,18 @@ impl RelaySender {
             DeliveryMode::Replay => IngressLane::Backfill,
         };
         let chunks = split_stored_by_wire_budget(batch.events);
+        let mut in_flight: VecDeque<u64> = VecDeque::with_capacity(RELAY_SENDER_WINDOW);
         for chunk in chunks {
+            if in_flight.len() >= RELAY_SENDER_WINDOW {
+                let expected = in_flight.pop_front().unwrap_or(0);
+                let stream = self.stream.as_mut().ok_or(ClientError::Transport(
+                    crate::transport::TransportError::Closed,
+                ))?;
+                let ack = recv_relay_ack(stream, ctx).await?;
+                if ack.accepted.saturating_add(ack.deduplicated) != expected {
+                    return Err(ClientError::UnexpectedReply);
+                }
+            }
             let approx_bytes: usize = chunk
                 .iter()
                 .map(|stored| estimate_event_wire_bytes(&stored.event))
@@ -693,16 +711,15 @@ impl RelaySender {
             let stream = self
                 .stream
                 .get_or_insert_with(|| client.open_relay_stream());
-            timeout(
-                RELAY_RPC_TIMEOUT,
-                stream.send_stored(&[ctx.node_id()], lane, chunk, false),
-            )
-            .await
-            .map_err(|_| timeout_client_err())??;
-            let ack = timeout(RELAY_RPC_TIMEOUT, stream.recv_ack())
-                .await
-                .map_err(|_| timeout_client_err())??;
-            if ack.accepted.saturating_add(ack.deduplicated) != chunk.len() as u64 {
+            send_relay_chunk(stream, &[ctx.node_id()], lane, chunk, ctx).await?;
+            in_flight.push_back(chunk.len() as u64);
+        }
+        while let Some(expected) = in_flight.pop_front() {
+            let stream = self.stream.as_mut().ok_or(ClientError::Transport(
+                crate::transport::TransportError::Closed,
+            ))?;
+            let ack = recv_relay_ack(stream, ctx).await?;
+            if ack.accepted.saturating_add(ack.deduplicated) != expected {
                 return Err(ClientError::UnexpectedReply);
             }
         }
@@ -749,6 +766,7 @@ impl Subscriber for RelaySender {
                         return Ok(HandleOutcome::Ack);
                     }
                     Err(error) => {
+                        self.stream = None;
                         if matches!(
                             error,
                             ClientError::Remote {
@@ -764,7 +782,6 @@ impl Subscriber for RelaySender {
                             %error,
                             "relay batch failed"
                         );
-                        self.stream = None;
                         if let Some(old) = self.client.take() {
                             old.close();
                         }
@@ -806,13 +823,45 @@ fn timeout_client_err() -> ClientError {
     )))
 }
 
+async fn send_relay_chunk(
+    stream: &RelayStream,
+    via: &[NodeId],
+    lane: IngressLane,
+    chunk: &[StoredEvent],
+    ctx: &ModuleContext,
+) -> Result<(), ClientError> {
+    tokio::select! {
+        res = timeout(RELAY_RPC_TIMEOUT, stream.send_stored(via, lane, chunk, false)) => {
+            res.map_err(|_| timeout_client_err())?
+        }
+        () = ctx.stopped() => Err(ClientError::Transport(
+            crate::transport::TransportError::Closed,
+        )),
+    }
+}
+
+async fn recv_relay_ack(
+    stream: &mut RelayStream,
+    ctx: &ModuleContext,
+) -> Result<RelayOutcome, ClientError> {
+    tokio::select! {
+        res = timeout(RELAY_RPC_TIMEOUT, stream.recv_ack()) => {
+            res.map_err(|_| timeout_client_err())?
+        }
+        () = ctx.stopped() => Err(ClientError::Transport(
+            crate::transport::TransportError::Closed,
+        )),
+    }
+}
+
 fn split_stored_by_wire_budget(events: &[StoredEvent]) -> Vec<&[StoredEvent]> {
+    let budget = RELAY_PIPELINE_CHUNK_BYTES.min(MAX_BATCH_WIRE_BUDGET);
     let mut chunks = Vec::new();
     let mut start = 0usize;
     let mut acc = 64usize;
     for (idx, stored) in events.iter().enumerate() {
         let est = estimate_event_wire_bytes(&stored.event);
-        if idx > start && acc.saturating_add(est) > MAX_BATCH_WIRE_BUDGET {
+        if idx > start && acc.saturating_add(est) > budget {
             chunks.push(&events[start..idx]);
             start = idx;
             acc = 64;
@@ -854,7 +903,7 @@ fn collect_origin_nodes(events: &[Event], local: NodeId) -> Result<OriginNodes, 
 }
 
 fn collect_file_hashes(shapes: &[Arc<dyn Shape>], events: &[StoredEvent]) -> Vec<FileHash> {
-    if shapes.is_empty() {
+    if !shapes.iter().any(|shape| shape.has_file_hash_fields()) {
         return Vec::new();
     }
     let mut hashes = Vec::new();
@@ -863,7 +912,7 @@ fn collect_file_hashes(shapes: &[Arc<dyn Shape>], events: &[StoredEvent]) -> Vec
     for stored in events {
         let event = &stored.event;
         for shape in shapes {
-            if shape.kind().matches(&event.kind, event.version) {
+            if shape.has_file_hash_fields() && shape.kind().matches(&event.kind, event.version) {
                 extracted.clear();
                 shape.extract(event.payload.as_ref(), &mut extracted);
                 for &hash in &extracted.file_hashes {
@@ -880,7 +929,7 @@ fn collect_file_hashes(shapes: &[Arc<dyn Shape>], events: &[StoredEvent]) -> Vec
 
 async fn verify_media_present(client: &KernelClient, events: &[Event]) -> Result<(), RelayError> {
     let shapes = client.shapes();
-    if shapes.is_empty() {
+    if !shapes.iter().any(|shape| shape.has_file_hash_fields()) {
         return Ok(());
     }
     let mut hashes = Vec::new();
@@ -888,7 +937,7 @@ async fn verify_media_present(client: &KernelClient, events: &[Event]) -> Result
     let mut extracted = Extracted::default();
     for event in events {
         for shape in shapes {
-            if shape.kind().matches(&event.kind, event.version) {
+            if shape.has_file_hash_fields() && shape.kind().matches(&event.kind, event.version) {
                 extracted.clear();
                 shape.extract(event.payload.as_ref(), &mut extracted);
                 for &hash in &extracted.file_hashes {

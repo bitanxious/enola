@@ -6,6 +6,7 @@ mod manifest;
 mod object;
 mod pack;
 mod placement;
+mod pool;
 mod postings;
 mod segment;
 mod state;
@@ -15,7 +16,8 @@ mod wal;
 pub use engine::{Store, StoreConfig, StoreError};
 pub use files::{FileStore, FileStoreConfig, PackLease, PackLeaseTable, sealed_pack_rel_path};
 pub use index::{
-    Bloom128, Bloom256, Bloom2048, Bloom4096, query_trigrams, stream_bucket, stream_bucket_parts,
+    Bloom128, Bloom256, Bloom2048, Bloom4096, Fuse8, query_trigrams, stream_bucket,
+    stream_bucket_parts,
 };
 pub use manifest::{
     DictMeta, LeaseStore, LeaseTable, ManifestDb, ManifestError, ManifestSnapshot,
@@ -38,8 +40,8 @@ pub use placement::{
     REPLICA_BIT_LOCAL, REPLICA_BIT_R2, ReplicationReport, ScrubReport, select_rendezvous_peers,
 };
 pub use segment::{
-    BlockMeta, ColumnKind, IndexConfig, OverlayEntry, SEGMENT_MAGIC, SegmentError, SegmentFilter,
-    SegmentReader, SegmentSummary, SegmentWriteOptions, write_segment,
+    BlockMeta, ColumnKind, IndexConfig, LabelFilter, OverlayEntry, SEGMENT_MAGIC, SegmentError,
+    SegmentFilter, SegmentReader, SegmentSummary, SegmentWriteOptions, write_segment,
 };
 pub use state::StateDb;
 pub use tiering::{

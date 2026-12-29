@@ -921,3 +921,939 @@ fn query_kind_prunes_blocks_via_kind_mask_without_missing_mixed_blocks() {
         .unwrap();
     assert!(none.is_empty());
 }
+
+#[test]
+fn streaming_l1_to_l2_and_rolling_l3_cap_preserve_all_events_and_freeze_full_l3() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = codecs_with_chat();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 2_048;
+    cfg.block_events = 16;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+    cfg.l3_target_bytes = 1;
+    let store = Store::open(cfg, Arc::clone(&codecs), Vec::new()).unwrap();
+
+    let src = InstanceName::try_from("ops").unwrap();
+    let kind = Kind::try_from("post").unwrap();
+    let stream_a = Stream::try_from("alpha-room").unwrap();
+    let stream_b = Stream::try_from("beta-room").unwrap();
+
+    let mut total = 0usize;
+    for wave in 0..16i64 {
+        let mut batch = Vec::new();
+        for i in 0..24i64 {
+            let sid = if i % 2 == 0 { &stream_a } else { &stream_b };
+            let idx = wave * 24 + i;
+            batch.push(Event {
+                source: src.clone(),
+                kind: kind.clone(),
+                version: 1,
+                stream: sid.clone(),
+                key: Some(Key::try_from(format!("k-{idx}").as_str()).unwrap()),
+                at: Timestamp::from_millis(1_700_000_000_000 + idx * 100),
+                ingested_at: Timestamp::from_millis(1_700_000_000_500 + idx * 100),
+                origin: None,
+                parent: None,
+                dedup_key: None,
+                payload: Payload::from(
+                    format!("rolling l3 payload wave={wave} idx={idx}").into_bytes(),
+                ),
+            });
+        }
+        store.append(&batch).unwrap();
+        total += batch.len();
+        store.seal_wal().unwrap();
+        while store.compact_step().unwrap() {}
+    }
+
+    let live = store.manifest().live_segments().unwrap();
+    let l3_segs: Vec<_> = live
+        .iter()
+        .filter(|s| s.level == SegmentLevel::L3)
+        .collect();
+    let bucket_a = stream_bucket(&StreamId {
+        source: src.clone(),
+        stream: stream_a.clone(),
+    });
+    let l3_in_a = l3_segs
+        .iter()
+        .filter(|s| s.bucket == Some(bucket_a))
+        .count();
+    assert!(
+        l3_in_a >= 2,
+        "expected rolling L3 segments in bucket {bucket_a}, got {l3_in_a}"
+    );
+
+    let all = store.query(&Query::default()).unwrap();
+    assert_eq!(all.len(), total);
+    let found = store
+        .find(
+            &StreamId {
+                source: src.clone(),
+                stream: stream_a.clone(),
+            },
+            &Key::try_from("k-0").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    let found_last = store
+        .find(
+            &StreamId {
+                source: src,
+                stream: stream_a,
+            },
+            &Key::try_from("k-382").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(found_last.len(), 1);
+}
+
+fn assert_strict_payloads_match(
+    store: &Store,
+    expected_map: &std::collections::HashMap<u64, String>,
+) {
+    let total = expected_map.len();
+    let rows = store
+        .read_after(
+            None,
+            NonZeroUsize::new(total + 16).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), total);
+    for stored in &rows {
+        let payload = std::str::from_utf8(stored.event.payload.as_ref()).unwrap();
+        assert_eq!(
+            expected_map.get(&stored.sequence.get()).map(String::as_str),
+            Some(payload)
+        );
+    }
+}
+
+#[test]
+fn concurrent_32_thread_group_commit_append_and_append_shared_across_wal_rotations() {
+    use std::collections::HashMap;
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = codecs_with_chat();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 4_096;
+    cfg.block_events = 32;
+    let store = Arc::new(Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap());
+
+    let threads = 32usize;
+    let batches_per_thread = 12usize;
+    let events_per_batch = 4usize;
+    let barrier = Arc::new(Barrier::new(threads));
+
+    let mut handles = Vec::with_capacity(threads);
+    for tid in 0..threads {
+        let store_ref = Arc::clone(&store);
+        let barrier_ref = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut local_expected = Vec::with_capacity(batches_per_thread * events_per_batch);
+            barrier_ref.wait();
+            for b in 0..batches_per_thread {
+                let mut batch = Vec::with_capacity(events_per_batch);
+                for j in 0..events_per_batch {
+                    let at = 1_700_000_000_000 + i64::try_from(tid * 10_000 + b * 100 + j).unwrap();
+                    let body = format!("t={tid}|b={b}|j={j}|payload-for-wal-rotation");
+                    batch.push(make_event(
+                        &format!("room-{}", (tid + j) % 6),
+                        Some(&format!("k-{tid}-{b}-{j}")),
+                        at,
+                        at + 10,
+                        &body,
+                    ));
+                }
+                let first = if (tid + b) % 2 == 0 {
+                    store_ref.append_shared(Arc::new(batch.clone())).unwrap()
+                } else {
+                    store_ref.append(&batch).unwrap()
+                };
+                for (offset, ev) in batch.iter().enumerate() {
+                    let seq = first.plus(offset as u64).get();
+                    let payload = std::str::from_utf8(ev.payload.as_ref()).unwrap().to_owned();
+                    local_expected.push((seq, payload));
+                }
+            }
+            local_expected
+        }));
+    }
+
+    let mut expected_map: HashMap<u64, String> = HashMap::new();
+    for handle in handles {
+        for (seq, payload) in handle.join().unwrap() {
+            assert!(expected_map.insert(seq, payload).is_none());
+        }
+    }
+
+    let total = threads * batches_per_thread * events_per_batch;
+    assert_eq!(expected_map.len(), total);
+    for seq in 1..=(total as u64) {
+        assert!(expected_map.contains_key(&seq));
+    }
+    assert_strict_payloads_match(&store, &expected_map);
+
+    let wal_files_before = fs::read_dir(dir.path().join("wal"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("elog"))
+        .count();
+    assert!(wal_files_before >= 2);
+    drop(store);
+
+    let leftover_temps = fs::read_dir(dir.path().join("wal"))
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        })
+        .count();
+    assert_eq!(leftover_temps, 0);
+
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    assert_eq!(
+        JournalReader::last(&reopened).unwrap().unwrap().get(),
+        total as u64
+    );
+    assert_strict_payloads_match(&reopened, &expected_map);
+}
+
+#[test]
+fn standby_orphan_and_torn_wal_tail_recover_cleanly_on_store_reopen() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = codecs_with_chat();
+    let cfg = StoreConfig::new(dir.path());
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+
+    let batch = vec![
+        make_event("alpha", Some("k1"), 1_000, 1_010, "first-committed"),
+        make_event("alpha", Some("k2"), 1_001, 1_011, "second-committed"),
+    ];
+    store.append(&batch).unwrap();
+    drop(store);
+
+    let wal_dir = dir.path().join("wal");
+    let active_wal = wal_dir.join("00000000000000000001.elog");
+    assert!(active_wal.exists());
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(&active_wal)
+        .unwrap();
+    f.write_all(&[0, 0, 1, 0, 0xde, 0xad, 0xbe]).unwrap();
+    drop(f);
+
+    let orphan_standby = wal_dir.join(".standby.00000000000000000002.elog.tmp");
+    fs::write(&orphan_standby, b"ENOLOG\0\x02").unwrap();
+    assert!(orphan_standby.exists());
+
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    assert!(!orphan_standby.exists());
+
+    let rows = reopened
+        .read_after(
+            None,
+            NonZeroUsize::new(16).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].event.payload.as_ref(), b"first-committed");
+    assert_eq!(rows[1].event.payload.as_ref(), b"second-committed");
+}
+
+#[test]
+fn coalesced_l0_batch_seal_with_ten_rotated_wals_and_worker_overrides() {
+    for workers in [1usize, 4, 0] {
+        let dir = tempfile::tempdir().unwrap();
+        let codecs = codecs_with_chat();
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.wal_rotate_bytes = 2_048;
+        cfg.block_events = 16;
+        cfg.compaction_workers = workers;
+        let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+
+        let mut total = 0usize;
+        for round in 0..12i64 {
+            let mut batch = Vec::new();
+            for j in 0..24i64 {
+                let idx = round * 24 + j;
+                batch.push(make_event(
+                    &format!("stream-{}", idx % 5),
+                    Some(&format!("key-{idx}")),
+                    1_700_000_000_000 + idx * 10,
+                    1_700_000_000_050 + idx * 10,
+                    &format!(
+                        "coalesced-seal-round-{round}-row-{j}-padding-xxxxxxxxxxxxxxxxxxxxxxxx"
+                    ),
+                ));
+            }
+            store.append(&batch).unwrap();
+            total += batch.len();
+        }
+
+        let sealed_ids = store.seal_wal().unwrap();
+        assert!(
+            sealed_ids.len() >= 10,
+            "expected >= 10 rotated WALs sealed in one batch, got {}",
+            sealed_ids.len()
+        );
+        let live = store.manifest().live_segments().unwrap();
+        assert_eq!(live.len(), sealed_ids.len());
+        for seg in &live {
+            assert_eq!(seg.level, SegmentLevel::L0);
+            assert!(dir.path().join(&seg.rel_path).exists());
+        }
+        drop(store);
+
+        let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+        let all = reopened.query(&Query::default()).unwrap();
+        assert_eq!(all.len(), total);
+        let replay = reopened
+            .read_after(
+                None,
+                NonZeroUsize::new(total + 16).unwrap(),
+                ReplayOrder::StrictSequence,
+            )
+            .unwrap();
+        assert_eq!(replay.len(), total);
+        assert_eq!(reopened.health().unsealed_events, 0);
+    }
+}
+
+struct CountingCodec {
+    id: kernel::CodecId,
+    name: &'static str,
+    tag: u8,
+    encodes: Arc<std::sync::atomic::AtomicUsize>,
+    decodes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl kernel::Codec for CountingCodec {
+    fn id(&self) -> kernel::CodecId {
+        self.id
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn encode(&self, block: &[u8]) -> Result<Vec<u8>, kernel::CodecError> {
+        self.encodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if block.len() < 32 {
+            return Err(kernel::CodecError::Unsuitable("too short"));
+        }
+        let mut out = Vec::with_capacity(block.len());
+        out.push(self.tag);
+        let mut idx = 0usize;
+        while idx < block.len() {
+            let b = block[idx];
+            let mut run = 1usize;
+            while idx + run < block.len() && block[idx + run] == b && run < 255 {
+                run += 1;
+            }
+            if run >= 4 || b == 0xff {
+                out.push(0xff);
+                out.push(u8::try_from(run).unwrap());
+                out.push(b);
+            } else {
+                for _ in 0..run {
+                    out.push(b);
+                }
+            }
+            idx += run;
+        }
+        Ok(out)
+    }
+
+    fn decode(&self, packed: &[u8], raw_size: usize) -> Result<Vec<u8>, kernel::CodecError> {
+        self.decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (&first, rest) = packed
+            .split_first()
+            .ok_or(kernel::CodecError::Damaged("empty"))?;
+        if first != self.tag {
+            return Err(kernel::CodecError::Damaged("tag mismatch"));
+        }
+        let mut out = Vec::with_capacity(raw_size);
+        let mut at = 0usize;
+        while at < rest.len() {
+            if rest[at] == 0xff {
+                if at + 2 >= rest.len() {
+                    return Err(kernel::CodecError::Damaged("truncated rle"));
+                }
+                let count = usize::from(rest[at + 1]);
+                let byte = rest[at + 2];
+                for _ in 0..count {
+                    out.push(byte);
+                }
+                at += 3;
+            } else {
+                out.push(rest[at]);
+                at += 1;
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn verify_all_live_segments(data_dir: &std::path::Path, store: &Store, codecs: &Arc<Codecs>) {
+    let live = store.manifest().live_segments().unwrap();
+    assert!(!live.is_empty());
+    for seg in &live {
+        let abs = data_dir.join(&seg.rel_path);
+        let (size, sha) = store::hash_file_path_streaming(&abs).unwrap();
+        assert_eq!(size, seg.size_bytes);
+        assert_eq!(sha, seg.sha256);
+        let reader =
+            SegmentReader::open_with_size(&abs, seg.size_bytes, Arc::clone(codecs)).unwrap();
+        let mut decoded_events = 0u64;
+        for meta in reader.all_blocks().unwrap() {
+            let rows = reader.read_block(&meta).unwrap();
+            assert_eq!(rows.len(), meta.event_count as usize);
+            decoded_events += rows.len() as u64;
+        }
+        assert_eq!(decoded_events, seg.event_count);
+    }
+}
+
+fn find_same_bucket_stream(target_bucket: u8) -> String {
+    for candidate in 0..4_096usize {
+        let name = format!("room-sib-{candidate}");
+        let sid = StreamId {
+            source: InstanceName::try_from("collector").unwrap(),
+            stream: Stream::try_from(name.as_str()).unwrap(),
+        };
+        if stream_bucket(&sid) == target_bucket {
+            return name;
+        }
+    }
+    panic!("no same-bucket stream found");
+}
+
+fn assert_l3_queries_intact(store: &Store, parent_origin: Origin) {
+    assert_eq!(
+        store
+            .query(&Query {
+                text: Some("привет".to_owned()),
+                ..Query::default()
+            })
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(
+        store
+            .query(&Query {
+                text: Some("sibling_wave_2_3".to_owned()),
+                ..Query::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .query(&Query {
+                sender: Some(555),
+                ..Query::default()
+            })
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(
+        store
+            .query(&Query {
+                parent: Some(parent_origin),
+                ..Query::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+fn seed_two_l2_segments_in_same_bucket(
+    store: &Store,
+    sibling_stream: &str,
+    parent_origin: Origin,
+) -> usize {
+    let mut total_events = 0usize;
+    for batch in 0..4i64 {
+        let mut evs = Vec::new();
+        for j in 0..8i64 {
+            let at = 1_700_000_000_000 + batch * 10_000 + j * 100;
+            let body = format!(
+                "sender=555|text=alpha_wave_{batch}_{j} Привет 你好 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            );
+            let mut ev = make_event(
+                "room-a",
+                Some(&format!("ka-{batch}-{j}")),
+                at,
+                at + 25,
+                &body,
+            );
+            if batch == 0 && j == 0 {
+                ev.parent = Some(parent_origin);
+            }
+            evs.push(ev);
+        }
+        total_events += evs.len();
+        store.append(&evs).unwrap();
+        store.seal_wal().unwrap();
+        if batch % 2 == 1 {
+            while store.compact_step().unwrap() {}
+        }
+    }
+    assert_eq!(
+        store.manifest().live_segments().unwrap()[0].level,
+        SegmentLevel::L2
+    );
+
+    for batch in 0..4i64 {
+        let mut evs = Vec::new();
+        for j in 0..8i64 {
+            let at = 1_700_000_500_000 + batch * 10_000 + j * 100;
+            let body = format!(
+                "sender=666|text=sibling_wave_{batch}_{j} bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            );
+            evs.push(make_event(
+                sibling_stream,
+                Some(&format!("ks-{batch}-{j}")),
+                at,
+                at + 25,
+                &body,
+            ));
+        }
+        total_events += evs.len();
+        store.append(&evs).unwrap();
+        store.seal_wal().unwrap();
+        if batch == 1 {
+            assert!(store.compact_step().unwrap());
+        } else if batch == 3 {
+            assert!(store.compact_step().unwrap());
+            assert!(store.compact_step().unwrap());
+        }
+    }
+    assert_eq!(store.manifest().live_segments().unwrap().len(), 2);
+    total_events
+}
+
+type CountingCounters = (
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+
+fn build_counting_codecs() -> (Arc<Codecs>, CountingCounters) {
+    use std::sync::atomic::AtomicUsize;
+
+    let enc_v1 = Arc::new(AtomicUsize::new(0));
+    let dec_v1 = Arc::new(AtomicUsize::new(0));
+    let enc_v2 = Arc::new(AtomicUsize::new(0));
+    let dec_v2 = Arc::new(AtomicUsize::new(0));
+    let mut codecs_mut = Codecs::default();
+    codecs_mut
+        .add(CountingCodec {
+            id: kernel::CodecId(41),
+            name: "count-v1",
+            tag: 0xA1,
+            encodes: Arc::clone(&enc_v1),
+            decodes: Arc::clone(&dec_v1),
+        })
+        .unwrap();
+    codecs_mut
+        .add(CountingCodec {
+            id: kernel::CodecId(42),
+            name: "count-v2",
+            tag: 0xA2,
+            encodes: Arc::clone(&enc_v2),
+            decodes: Arc::clone(&dec_v2),
+        })
+        .unwrap();
+    (Arc::new(codecs_mut), (enc_v1, dec_v1, enc_v2, dec_v2))
+}
+
+#[test]
+fn multilevel_l0_to_l3_uses_zero_decode_passthrough_and_falls_back_on_codec_upgrade() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (codecs, (enc_v1, dec_v1, enc_v2, dec_v2)) = build_counting_codecs();
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(StructuredPostShape)];
+
+    let mut cfg = compact_config(dir.path());
+    cfg.block_events = 8;
+    cfg.text_codec = "count-v1".to_owned();
+    cfg.compaction_workers = 4;
+
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), shapes.clone()).unwrap();
+    let parent_origin = Origin {
+        node: NodeId::from_public_key(b"parent-edge"),
+        sequence: Sequence::FIRST,
+    };
+    let target_bucket = stream_bucket(&StreamId {
+        source: InstanceName::try_from("collector").unwrap(),
+        stream: Stream::try_from("room-a").unwrap(),
+    });
+    let sibling_stream = find_same_bucket_stream(target_bucket);
+
+    let mut total_events =
+        seed_two_l2_segments_in_same_bucket(&store, &sibling_stream, parent_origin);
+    assert!(enc_v1.load(Ordering::Relaxed) > 0);
+    enc_v1.store(0, Ordering::Relaxed);
+    dec_v1.store(0, Ordering::Relaxed);
+
+    assert!(store.compact_step().unwrap());
+    let live_l3 = store.manifest().live_segments().unwrap();
+    assert_eq!(live_l3.len(), 1);
+    assert_eq!(live_l3[0].level, SegmentLevel::L3);
+    assert_eq!(dec_v1.load(Ordering::Relaxed), 0);
+    assert_eq!(enc_v1.load(Ordering::Relaxed), 0);
+    verify_all_live_segments(dir.path(), &store, &codecs);
+    assert_l3_queries_intact(&store, parent_origin);
+    drop(store);
+
+    let mut cfg_v2 = cfg;
+    cfg_v2.text_codec = "count-v2".to_owned();
+    let store_v2 = Store::open(cfg_v2, Arc::clone(&codecs), shapes).unwrap();
+    for counter in [&enc_v1, &dec_v1, &enc_v2, &dec_v2] {
+        counter.store(0, Ordering::Relaxed);
+    }
+    for batch in 0..8i64 {
+        let at = 1_700_002_000_000 + batch * 100;
+        let body = format!(
+            "sender=777|text=upgrade_wave_{batch} cccccccccccccccccccccccccccccccccccccccc"
+        );
+        store_v2
+            .append(&[make_event("room-a", Some("ka-0-0"), at, at + 50, &body)])
+            .unwrap();
+        total_events += 1;
+        store_v2.seal_wal().unwrap();
+        if batch % 2 == 1 {
+            while store_v2.compact_step().unwrap() {}
+        }
+    }
+    assert!(dec_v1.load(Ordering::Relaxed) > 0);
+    assert!(enc_v2.load(Ordering::Relaxed) > 0);
+    verify_all_live_segments(dir.path(), &store_v2, &codecs);
+
+    let all_after = store_v2
+        .read_after(
+            None,
+            NonZeroUsize::new(total_events + 32).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(all_after.len(), total_events);
+    let room_a = StreamId {
+        source: InstanceName::try_from("collector").unwrap(),
+        stream: Stream::try_from("room-a").unwrap(),
+    };
+    let edited_key = Key::try_from("ka-0-0").unwrap();
+    assert_eq!(store_v2.find(&room_a, &edited_key).unwrap().len(), 9);
+    let newest = store_v2
+        .newest_of(&room_a, &HashSet::from([edited_key.clone()]))
+        .unwrap();
+    assert!(
+        std::str::from_utf8(newest[&edited_key].event.payload.as_ref())
+            .unwrap()
+            .contains("upgrade_wave_7")
+    );
+}
+
+#[test]
+fn compaction_failure_cleans_up_temp_and_preserves_manifest_on_passthrough_bit_rot() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = codecs_with_chat();
+    let mut cfg = compact_config(dir.path());
+    cfg.block_events = 8;
+    cfg.compaction_workers = 4;
+    let store = Store::open(cfg, Arc::clone(&codecs), Vec::new()).unwrap();
+
+    for wave in 0..2i64 {
+        for batch in 0..4i64 {
+            let mut evs = Vec::new();
+            for j in 0..8i64 {
+                let at = 1_700_000_000_000 + (wave * 100 + batch) * 1_000 + j * 10;
+                evs.push(make_event(
+                    "room-rot",
+                    Some(&format!("k-{wave}-{batch}-{j}")),
+                    at,
+                    at + 10,
+                    "repetitive text payload for bitrot compaction cleanup test",
+                ));
+            }
+            store.append(&evs).unwrap();
+            store.seal_wal().unwrap();
+            if batch == 1 {
+                assert!(store.compact_step().unwrap());
+            } else if batch == 3 {
+                assert!(store.compact_step().unwrap());
+                assert!(store.compact_step().unwrap());
+            }
+        }
+    }
+
+    let l2_segs = store.manifest().live_segments().unwrap();
+    assert_eq!(l2_segs.len(), 2);
+    assert!(l2_segs.iter().all(|s| s.level == SegmentLevel::L2));
+
+    let victim_path = dir.path().join(&l2_segs[0].rel_path);
+    let mut raw = fs::read(&victim_path).unwrap();
+    raw[8 + 220] ^= 0xff;
+    fs::write(&victim_path, raw).unwrap();
+
+    let err = store.compact_step().unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Segment(SegmentError::Corrupt { .. })
+    ));
+
+    let still_live = store.manifest().live_segments().unwrap();
+    assert_eq!(still_live.len(), 2);
+    let l3_dir = dir.path().join("blocks/L3");
+    if l3_dir.exists() {
+        for sub in fs::read_dir(&l3_dir).unwrap() {
+            let sub_path = sub.unwrap().path();
+            if sub_path.is_dir() {
+                assert_eq!(fs::read_dir(&sub_path).unwrap().count(), 0);
+            }
+        }
+    }
+}
+
+struct DualModeCountingChat2 {
+    compact_encodes: Arc<std::sync::atomic::AtomicUsize>,
+    fast_encodes: Arc<std::sync::atomic::AtomicUsize>,
+    decodes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl kernel::Codec for DualModeCountingChat2 {
+    fn id(&self) -> kernel::CodecId {
+        kernel::CodecId(5)
+    }
+
+    fn name(&self) -> &'static str {
+        "chat-2"
+    }
+
+    fn encode(&self, block: &[u8]) -> Result<Vec<u8>, kernel::CodecError> {
+        self.compact_encodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut packed = zstd::bulk::compress(block, 3).unwrap();
+        packed.insert(0, 0x01);
+        Ok(packed)
+    }
+
+    fn encode_fast(&self, block: &[u8]) -> Result<Vec<u8>, kernel::CodecError> {
+        self.fast_encodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut packed = zstd::bulk::compress(block, 1).unwrap();
+        packed.insert(0, 0x02);
+        Ok(packed)
+    }
+
+    fn decode(&self, packed: &[u8], raw_size: usize) -> Result<Vec<u8>, kernel::CodecError> {
+        self.decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (_, body) = packed
+            .split_first()
+            .ok_or(kernel::CodecError::Damaged("empty counting block"))?;
+        zstd::bulk::decompress(body, raw_size).map_err(|_| kernel::CodecError::Damaged("zstd"))
+    }
+}
+
+fn seed_two_extra_l2_segments_for_stream(store: &Store, stream: &str) -> usize {
+    let mut added = 0usize;
+    for wave in 0..2i64 {
+        for batch in 0..4i64 {
+            let mut evs = Vec::new();
+            for j in 0..8i64 {
+                let at = 1_700_002_000_000 + (wave * 10 + batch) * 10_000 + j * 100;
+                let body = format!(
+                    "sender=888|text=third_wave_{wave}_{batch}_{j} dddddddddddddddddddddddddddddddd"
+                );
+                evs.push(make_event(
+                    stream,
+                    Some(&format!("kt-{wave}-{batch}-{j}")),
+                    at,
+                    at + 25,
+                    &body,
+                ));
+            }
+            added += evs.len();
+            store.append(&evs).unwrap();
+            store.seal_wal().unwrap();
+            if batch == 1 {
+                assert!(store.compact_step().unwrap());
+            } else if batch == 3 {
+                assert!(store.compact_step().unwrap());
+                assert!(store.compact_step().unwrap());
+            }
+        }
+    }
+    added
+}
+
+fn segment_block_count(
+    data_dir: &std::path::Path,
+    seg: &store::SegmentMeta,
+    codecs: &Arc<Codecs>,
+) -> usize {
+    SegmentReader::open_with_size(
+        &data_dir.join(&seg.rel_path),
+        seg.size_bytes,
+        Arc::clone(codecs),
+    )
+    .unwrap()
+    .all_blocks()
+    .unwrap()
+    .len()
+}
+
+fn find_distinct_same_bucket_stream(target_bucket: u8, exclude: &str) -> String {
+    (0..8_192usize)
+        .map(|candidate| format!("room-third-{candidate}"))
+        .find(|name| {
+            name != exclude
+                && stream_bucket(&StreamId {
+                    source: InstanceName::try_from("collector").unwrap(),
+                    stream: Stream::try_from(name.as_str()).unwrap(),
+                }) == target_bucket
+        })
+        .unwrap()
+}
+
+fn count_level_blocks(
+    data_dir: &std::path::Path,
+    live: &[store::SegmentMeta],
+    level: SegmentLevel,
+    codecs: &Arc<Codecs>,
+) -> (usize, usize) {
+    let matching: Vec<_> = live.iter().filter(|seg| seg.level == level).collect();
+    let blocks = matching
+        .iter()
+        .map(|seg| segment_block_count(data_dir, seg, codecs))
+        .sum();
+    (matching.len(), blocks)
+}
+
+#[test]
+fn l2_uses_encode_fast_and_l2_to_l3_upgrades_chat2_while_l3_passes_through() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let compact_encodes = Arc::new(AtomicUsize::new(0));
+    let fast_encodes = Arc::new(AtomicUsize::new(0));
+    let decodes = Arc::new(AtomicUsize::new(0));
+
+    let mut codecs_mut = Codecs::default();
+    codecs_mut
+        .add(DualModeCountingChat2 {
+            compact_encodes: Arc::clone(&compact_encodes),
+            fast_encodes: Arc::clone(&fast_encodes),
+            decodes: Arc::clone(&decodes),
+        })
+        .unwrap();
+    let codecs = Arc::new(codecs_mut);
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(StructuredPostShape)];
+
+    let mut cfg = compact_config(dir.path());
+    cfg.block_events = 8;
+    cfg.text_codec = "chat-2".to_owned();
+    cfg.compaction_workers = 4;
+
+    let store = Store::open(cfg, Arc::clone(&codecs), shapes).unwrap();
+    let parent_origin = Origin {
+        node: NodeId::from_public_key(b"c1-upgrade-parent"),
+        sequence: Sequence::FIRST,
+    };
+    let target_bucket = stream_bucket(&StreamId {
+        source: InstanceName::try_from("collector").unwrap(),
+        stream: Stream::try_from("room-a").unwrap(),
+    });
+    let sibling_stream = find_same_bucket_stream(target_bucket);
+
+    let mut total_events =
+        seed_two_l2_segments_in_same_bucket(&store, &sibling_stream, parent_origin);
+    assert!(fast_encodes.load(Ordering::Relaxed) > 0);
+    assert_eq!(compact_encodes.load(Ordering::Relaxed), 0);
+
+    fast_encodes.store(0, Ordering::Relaxed);
+    compact_encodes.store(0, Ordering::Relaxed);
+    decodes.store(0, Ordering::Relaxed);
+
+    assert!(store.compact_step().unwrap());
+    let live_l3 = store.manifest().live_segments().unwrap();
+    assert_eq!(live_l3.len(), 1);
+    assert_eq!(live_l3[0].level, SegmentLevel::L3);
+    assert_eq!(fast_encodes.load(Ordering::Relaxed), 0);
+    assert!(compact_encodes.load(Ordering::Relaxed) > 0);
+    assert!(decodes.load(Ordering::Relaxed) > 0);
+    let initial_l3_blocks = segment_block_count(dir.path(), &live_l3[0], &codecs);
+    assert_eq!(initial_l3_blocks, 8);
+    verify_all_live_segments(dir.path(), &store, &codecs);
+    assert_l3_queries_intact(&store, parent_origin);
+
+    let third_stream = find_distinct_same_bucket_stream(target_bucket, &sibling_stream);
+    total_events += seed_two_extra_l2_segments_for_stream(&store, &third_stream);
+
+    let before_second_l3 = store.manifest().live_segments().unwrap();
+    assert_eq!(
+        count_level_blocks(dir.path(), &before_second_l3, SegmentLevel::L3, &codecs).0,
+        1
+    );
+    let (l2_count, new_l2_blocks) =
+        count_level_blocks(dir.path(), &before_second_l3, SegmentLevel::L2, &codecs);
+    assert_eq!(l2_count, 2);
+    assert_eq!(new_l2_blocks, 8);
+
+    fast_encodes.store(0, Ordering::Relaxed);
+    compact_encodes.store(0, Ordering::Relaxed);
+    decodes.store(0, Ordering::Relaxed);
+
+    assert!(store.compact_step().unwrap());
+    let final_live = store.manifest().live_segments().unwrap();
+    assert_eq!(final_live.len(), 1);
+    assert_eq!(final_live[0].level, SegmentLevel::L3);
+    let final_l3_blocks = segment_block_count(dir.path(), &final_live[0], &codecs);
+    assert_eq!(final_l3_blocks, initial_l3_blocks + new_l2_blocks);
+    assert_eq!(fast_encodes.load(Ordering::Relaxed), 0);
+    assert_eq!(decodes.load(Ordering::Relaxed), new_l2_blocks);
+    assert_eq!(compact_encodes.load(Ordering::Relaxed), new_l2_blocks);
+    assert!(decodes.load(Ordering::Relaxed) < final_l3_blocks);
+
+    verify_all_live_segments(dir.path(), &store, &codecs);
+    assert_l3_queries_intact(&store, parent_origin);
+    assert_eq!(
+        store
+            .query(&Query {
+                text: Some("third_wave_1_3_7".to_owned()),
+                ..Query::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let all = store
+        .read_after(
+            None,
+            NonZeroUsize::new(total_events + 16).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(all.len(), total_events);
+}

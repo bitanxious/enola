@@ -248,14 +248,15 @@ impl<'a> HttpBody<'a> {
         self.drained
     }
 
-    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, BodyError> {
+    pub async fn read_chunk_into(&mut self, buf: &mut Vec<u8>) -> Result<usize, BodyError> {
+        buf.clear();
         if self.drained {
-            return Ok(None);
+            return Ok(0);
         }
         match self.framing {
             BodyFraming::None => {
                 self.drained = true;
-                Ok(None)
+                Ok(0)
             }
             BodyFraming::ContentLength(total) => {
                 if total > self.max_bytes {
@@ -263,15 +264,16 @@ impl<'a> HttpBody<'a> {
                 }
                 if self.remaining_fixed == 0 {
                     self.drained = true;
-                    return Ok(None);
+                    return Ok(0);
                 }
                 let want = usize::try_from(self.remaining_fixed.min(READ_CHUNK_BYTES as u64))
                     .unwrap_or(READ_CHUNK_BYTES);
-                let mut buf = vec![0u8; want];
-                let n = timeout(self.io_timeout, self.reader.read(&mut buf))
+                buf.resize(want, 0);
+                let n = timeout(self.io_timeout, self.reader.read(buf))
                     .await
                     .map_err(|_| BodyError::Timeout)??;
                 if n == 0 {
+                    buf.clear();
                     return Err(BodyError::UnexpectedEof);
                 }
                 buf.truncate(n);
@@ -280,10 +282,16 @@ impl<'a> HttpBody<'a> {
                 if self.remaining_fixed == 0 {
                     self.drained = true;
                 }
-                Ok(Some(buf))
+                Ok(n)
             }
-            BodyFraming::Chunked => self.next_chunked_piece().await,
+            BodyFraming::Chunked => self.read_chunked_piece_into(buf).await,
         }
+    }
+
+    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, BodyError> {
+        let mut buf = Vec::new();
+        let n = self.read_chunk_into(&mut buf).await?;
+        if n == 0 { Ok(None) } else { Ok(Some(buf)) }
     }
 
     pub async fn read_all(&mut self) -> Result<Vec<u8>, BodyError> {
@@ -298,13 +306,14 @@ impl<'a> HttpBody<'a> {
             .unwrap_or(0)
             .min(1 << 20);
         let mut out = Vec::with_capacity(cap);
-        while let Some(chunk) = self.next_chunk().await? {
-            out.extend_from_slice(&chunk);
+        let mut scratch = Vec::new();
+        while self.read_chunk_into(&mut scratch).await? > 0 {
+            out.extend_from_slice(&scratch);
         }
         Ok(out)
     }
 
-    async fn next_chunked_piece(&mut self) -> Result<Option<Vec<u8>>, BodyError> {
+    async fn read_chunked_piece_into(&mut self, buf: &mut Vec<u8>) -> Result<usize, BodyError> {
         if self.chunk_remaining == 0 {
             if self.chunk_expect_crlf {
                 let mut crlf = [0u8; 2];
@@ -332,7 +341,7 @@ impl<'a> HttpBody<'a> {
             if chunk_size == 0 {
                 drain_trailers(self.reader, self.io_timeout).await?;
                 self.drained = true;
-                return Ok(None);
+                return Ok(0);
             }
             let projected = self.total_read.checked_add(chunk_size);
             if projected.is_none_or(|n| n > self.max_bytes) {
@@ -343,17 +352,18 @@ impl<'a> HttpBody<'a> {
         }
         let want = usize::try_from(self.chunk_remaining.min(READ_CHUNK_BYTES as u64))
             .unwrap_or(READ_CHUNK_BYTES);
-        let mut buf = vec![0u8; want];
-        let n = timeout(self.io_timeout, self.reader.read(&mut buf))
+        buf.resize(want, 0);
+        let n = timeout(self.io_timeout, self.reader.read(buf))
             .await
             .map_err(|_| BodyError::Timeout)??;
         if n == 0 {
+            buf.clear();
             return Err(BodyError::UnexpectedEof);
         }
         buf.truncate(n);
         self.chunk_remaining = self.chunk_remaining.saturating_sub(n as u64);
         self.total_read = self.total_read.saturating_add(n as u64);
-        Ok(Some(buf))
+        Ok(n)
     }
 }
 
@@ -482,14 +492,23 @@ impl<'a> HttpWriter<'a> {
         if self.is_head || bytes.is_empty() {
             return Ok(());
         }
-        let prefix = format!("{:x}\r\n", bytes.len());
-        timeout(self.io_timeout, self.writer.write_all(prefix.as_bytes()))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))??;
-        timeout(self.io_timeout, self.writer.write_all(bytes))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))??;
-        timeout(self.io_timeout, self.writer.write_all(b"\r\n"))
+        let mut hdr_buf = [0u8; 20];
+        let hdr = format_chunk_header(bytes.len(), &mut hdr_buf);
+        let total = hdr.len() + bytes.len() + 2;
+        if total <= 4_096 {
+            let mut stack = [0u8; 4_096];
+            stack[..hdr.len()].copy_from_slice(hdr);
+            stack[hdr.len()..hdr.len() + bytes.len()].copy_from_slice(bytes);
+            stack[hdr.len() + bytes.len()..total].copy_from_slice(b"\r\n");
+            return timeout(self.io_timeout, self.writer.write_all(&stack[..total]))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))?;
+        }
+        let mut framed = Vec::with_capacity(total);
+        framed.extend_from_slice(hdr);
+        framed.extend_from_slice(bytes);
+        framed.extend_from_slice(b"\r\n");
+        timeout(self.io_timeout, self.writer.write_all(&framed))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))?
     }
@@ -603,6 +622,26 @@ impl HttpServerHandle {
             while tasks.join_next().await.is_some() {}
         }
     }
+}
+
+pub fn format_chunk_header(mut len: usize, buf: &mut [u8; 20]) -> &[u8] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut pos = 20usize;
+    pos -= 1;
+    buf[pos] = b'\n';
+    pos -= 1;
+    buf[pos] = b'\r';
+    if len == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while len > 0 {
+            pos -= 1;
+            buf[pos] = HEX[len & 0x0f];
+            len >>= 4;
+        }
+    }
+    &buf[pos..]
 }
 
 pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {

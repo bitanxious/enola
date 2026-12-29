@@ -82,6 +82,13 @@ pub struct RelayStream {
     rx: StreamRx,
 }
 
+pub struct EmitStream {
+    mux: Arc<Multiplexer>,
+    _lifetime: Arc<MuxCloseGuard>,
+    stream_id: u32,
+    rx: StreamRx,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteBatch {
     pub events: Vec<StoredEvent>,
@@ -92,7 +99,7 @@ pub struct RemoteBatch {
 impl BusClient {
     pub async fn connect_unix(path: &Path, hello: HelloOptions) -> Result<Self, ClientError> {
         let stream = connect_unix(path).await?;
-        Self::handshake(stream, hello).await
+        Self::handshake(stream, hello, false).await
     }
 
     pub async fn connect_mtls(
@@ -103,15 +110,19 @@ impl BusClient {
     ) -> Result<Self, ClientError> {
         let tls_config = client_tls_config(secret, expected_server)?;
         let stream = connect_tls(addr, tls_config).await?;
-        Self::handshake(stream, hello).await
+        Self::handshake(stream, hello, true).await
     }
 
-    async fn handshake<S>(stream: S, hello: HelloOptions) -> Result<Self, ClientError>
+    async fn handshake<S>(
+        stream: S,
+        hello: HelloOptions,
+        compress_frames: bool,
+    ) -> Result<Self, ClientError>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let cancel = CancellationToken::new();
-        let mut conn = handshake_and_spawn(stream, false, cancel).await?;
+        let mut conn = handshake_and_spawn(stream, false, compress_frames, cancel).await?;
         let hello_msg = Message::Hello {
             node_id: hello.node_id,
             role: hello.role,
@@ -172,6 +183,10 @@ impl BusClient {
 
     pub const fn granted(&self) -> Capabilities {
         self.granted
+    }
+
+    pub fn compress_frames(&self) -> bool {
+        self.mux.compress_frames()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -550,6 +565,16 @@ impl BusClient {
         Err(ClientError::Transport(TransportError::Closed))
     }
 
+    pub fn open_emit_stream(&self) -> EmitStream {
+        let (stream_id, rx) = self.mux.open_stream();
+        EmitStream {
+            mux: Arc::clone(&self.mux),
+            _lifetime: Arc::clone(&self.lifetime),
+            stream_id,
+            rx,
+        }
+    }
+
     pub fn open_relay_stream(&self) -> RelayStream {
         let (stream_id, rx) = self.mux.open_stream();
         RelayStream {
@@ -566,10 +591,13 @@ impl BusClient {
         lane: IngressLane,
         events: Vec<Event>,
     ) -> Result<RelayOutcome, ClientError> {
+        let compress = self.mux.compress_frames();
         let reply = self
             .mux
             .request_with(|stream_id| {
-                Message::encode_relay_events(stream_id, true, &via, lane, &events)
+                Message::encode_relay_events_with_compression(
+                    stream_id, true, &via, lane, &events, compress,
+                )
             })
             .await?;
         match reply {
@@ -787,6 +815,60 @@ impl BusClient {
     }
 }
 
+impl EmitStream {
+    pub async fn send(
+        &self,
+        lane: IngressLane,
+        drafts: Vec<Draft>,
+        wait_ack: bool,
+        end_stream: bool,
+    ) -> Result<(), ClientError> {
+        self.send_impl(None, lane, drafts, wait_ack, end_stream)
+            .await
+    }
+
+    pub async fn send_as(
+        &self,
+        source: InstanceName,
+        lane: IngressLane,
+        drafts: Vec<Draft>,
+        wait_ack: bool,
+        end_stream: bool,
+    ) -> Result<(), ClientError> {
+        self.send_impl(Some(source), lane, drafts, wait_ack, end_stream)
+            .await
+    }
+
+    async fn send_impl(
+        &self,
+        source: Option<InstanceName>,
+        lane: IngressLane,
+        drafts: Vec<Draft>,
+        wait_ack: bool,
+        end_stream: bool,
+    ) -> Result<(), ClientError> {
+        let req = Message::Emit {
+            source,
+            lane,
+            wait_ack,
+            drafts,
+        };
+        self.mux.send(self.stream_id, &req, end_stream).await?;
+        Ok(())
+    }
+
+    pub async fn recv_ack(&mut self) -> Result<Option<Sequence>, ClientError> {
+        match self.rx.recv_message().await? {
+            Some((Message::EmitAck { first_sequence }, _)) => Ok(first_sequence),
+            Some((Message::Error { code, message }, _)) => {
+                Err(ClientError::Remote { code, message })
+            }
+            None => Err(ClientError::Transport(TransportError::Closed)),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+}
+
 impl RelayStream {
     pub async fn send_stored(
         &self,
@@ -795,8 +877,15 @@ impl RelayStream {
         events: &[StoredEvent],
         end_stream: bool,
     ) -> Result<(), ClientError> {
-        let frame = Message::encode_relay_stored(self.stream_id, end_stream, via, lane, events)
-            .map_err(TransportError::Wire)?;
+        let frame = Message::encode_relay_stored_with_compression(
+            self.stream_id,
+            end_stream,
+            via,
+            lane,
+            events,
+            self.mux.compress_frames(),
+        )
+        .map_err(TransportError::Wire)?;
         self.mux.send_frame(frame).await?;
         Ok(())
     }
@@ -808,8 +897,15 @@ impl RelayStream {
         events: &[Event],
         end_stream: bool,
     ) -> Result<(), ClientError> {
-        let frame = Message::encode_relay_events(self.stream_id, end_stream, via, lane, events)
-            .map_err(TransportError::Wire)?;
+        let frame = Message::encode_relay_events_with_compression(
+            self.stream_id,
+            end_stream,
+            via,
+            lane,
+            events,
+            self.mux.compress_frames(),
+        )
+        .map_err(TransportError::Wire)?;
         self.mux.send_frame(frame).await?;
         Ok(())
     }

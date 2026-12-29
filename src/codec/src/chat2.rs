@@ -5,7 +5,7 @@ use kernel::{Codec, CodecError, CodecId};
 use parking_lot::RwLock;
 
 use crate::CHAT_2;
-use crate::chat::{Mode, compress_fallback, decode_plain, encode_plain};
+use crate::chat::{Mode, decode_plain, encode_fallback_plain};
 use crate::decode::copy_back;
 use crate::dict::{DictId, DictStore};
 use crate::encode::{CLASS_BITS, CLASS_BYTES, LANES, TILE_SYMS};
@@ -74,11 +74,15 @@ impl Chat2 {
         *self.active.write() = id;
     }
 
-    fn phrases(&self, block: &[u8]) -> Option<Vec<u8>> {
+    fn phrases(&self, block: &[u8], fast: bool) -> Option<Vec<u8>> {
         let dict_id = *self.active.read();
         let dict_id = dict_id?;
         let compiled = self.dicts.resolve(dict_id).ok()?;
-        let body = compiled.encoder.encode_tiled(block)?;
+        let body = if fast {
+            compiled.encoder.encode_tiled_fast(block)?
+        } else {
+            compiled.encoder.encode_tiled(block)?
+        };
         #[cfg(debug_assertions)]
         if decode_tiled(&compiled.decoder, &body, block.len())? != block {
             return None;
@@ -88,6 +92,21 @@ impl Chat2 {
         packed.extend_from_slice(compiled.id.as_bytes());
         packed.extend_from_slice(&body);
         Some(packed)
+    }
+
+    fn encode_with_mode(&self, block: &[u8], fast: bool) -> Result<Vec<u8>, CodecError> {
+        if block.len() > MAX_BLOCK_BYTES {
+            return Err(CodecError::TooLarge(block.len()));
+        }
+        match self.phrases(block, fast) {
+            Some(packed) if packed.len().saturating_mul(4) <= block.len() => Ok(packed),
+            phrased => {
+                let plain = encode_fallback_plain(block)?;
+                Ok(phrased
+                    .filter(|packed| packed.len() < plain.len())
+                    .unwrap_or(plain))
+            }
+        }
     }
 }
 
@@ -101,19 +120,11 @@ impl Codec for Chat2 {
     }
 
     fn encode(&self, block: &[u8]) -> Result<Vec<u8>, CodecError> {
-        if block.len() > MAX_BLOCK_BYTES {
-            return Err(CodecError::TooLarge(block.len()));
-        }
-        let general = compress_fallback(block)?;
-        let plain = if general.len() < block.len() {
-            encode_plain(Mode::Zstd, block, &general)
-        } else {
-            encode_plain(Mode::Raw, block, block)
-        };
-        Ok(self
-            .phrases(block)
-            .filter(|packed| packed.len() < plain.len())
-            .unwrap_or(plain))
+        self.encode_with_mode(block, false)
+    }
+
+    fn encode_fast(&self, block: &[u8]) -> Result<Vec<u8>, CodecError> {
+        self.encode_with_mode(block, true)
     }
 
     fn decode(&self, packed: &[u8], raw_size: usize) -> Result<Vec<u8>, CodecError> {

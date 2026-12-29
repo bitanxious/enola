@@ -66,8 +66,12 @@ impl Chat {
         self.decoder.memory()
     }
 
-    fn phrases(&self, block: &[u8]) -> Option<Vec<u8>> {
-        let body = self.encoder.encode(block)?;
+    fn phrases(&self, block: &[u8], fast: bool) -> Option<Vec<u8>> {
+        let body = if fast {
+            self.encoder.encode_fast(block)?
+        } else {
+            self.encoder.encode(block)?
+        };
         #[cfg(debug_assertions)]
         if self.decoder.decode(&body, block.len())? != block {
             return None;
@@ -76,6 +80,21 @@ impl Chat {
         packed.push(Mode::Phrases as u8);
         packed.extend_from_slice(&body);
         Some(packed)
+    }
+
+    fn encode_with_mode(&self, block: &[u8], fast: bool) -> Result<Vec<u8>, CodecError> {
+        if block.len() > MAX_BLOCK_BYTES {
+            return Err(CodecError::TooLarge(block.len()));
+        }
+        match self.phrases(block, fast) {
+            Some(packed) if packed.len().saturating_mul(4) <= block.len() => Ok(packed),
+            phrased => {
+                let plain = encode_fallback_plain(block)?;
+                Ok(phrased
+                    .filter(|packed| packed.len() < plain.len())
+                    .unwrap_or(plain))
+            }
+        }
     }
 }
 
@@ -89,19 +108,11 @@ impl Codec for Chat {
     }
 
     fn encode(&self, block: &[u8]) -> Result<Vec<u8>, CodecError> {
-        if block.len() > MAX_BLOCK_BYTES {
-            return Err(CodecError::TooLarge(block.len()));
-        }
-        let general = compress_fallback(block)?;
-        let plain = if general.len() < block.len() {
-            encode_plain(Mode::Zstd, block, &general)
-        } else {
-            encode_plain(Mode::Raw, block, block)
-        };
-        Ok(self
-            .phrases(block)
-            .filter(|packed| packed.len() < plain.len())
-            .unwrap_or(plain))
+        self.encode_with_mode(block, false)
+    }
+
+    fn encode_fast(&self, block: &[u8]) -> Result<Vec<u8>, CodecError> {
+        self.encode_with_mode(block, true)
     }
 
     fn decode(&self, packed: &[u8], raw_size: usize) -> Result<Vec<u8>, CodecError> {
@@ -121,6 +132,15 @@ impl Codec for Chat {
             return Ok(block);
         }
         Err(CodecError::Damaged("size does not match"))
+    }
+}
+
+pub(crate) fn encode_fallback_plain(block: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let general = compress_fallback(block)?;
+    if general.len() < block.len() {
+        Ok(encode_plain(Mode::Zstd, block, &general))
+    } else {
+        Ok(encode_plain(Mode::Raw, block, block))
     }
 }
 

@@ -24,6 +24,8 @@ pub(crate) struct Symbol {
 pub(crate) struct Code {
     pub(crate) start: u32,
     pub(crate) frequency: u32,
+    pub(crate) rcp_mul: u64,
+    pub(crate) rcp_shift: u32,
 }
 
 pub(crate) struct Decoder {
@@ -62,7 +64,27 @@ pub(crate) struct Node {
 pub(crate) struct Trie {
     nodes: Vec<Node>,
     labels: Vec<u8>,
-    roots: Vec<u32>,
+    roots: [u32; 256],
+    roots2: Box<[u32]>,
+}
+
+impl Code {
+    pub(crate) const fn new(start: u32, frequency: u32) -> Self {
+        let (rcp_mul, rcp_shift) = if frequency <= 1 {
+            (1, 0)
+        } else {
+            let shift = 33 + (frequency - 1).ilog2();
+            let denom = frequency as u128;
+            let mul = (1u128 << shift).div_ceil(denom) as u64;
+            (mul, shift)
+        };
+        Self {
+            start,
+            frequency,
+            rcp_mul,
+            rcp_shift,
+        }
+    }
 }
 
 impl Layout {
@@ -190,7 +212,7 @@ impl Encoder {
             let mut start = 0;
             for &Weight { symbol, frequency } in weights {
                 let place = class * encoder.symbols.len() + symbol as usize;
-                encoder.codes[place] = Some(Code { start, frequency });
+                encoder.codes[place] = Some(Code::new(start, frequency));
                 start += frequency;
             }
         }
@@ -264,7 +286,8 @@ impl Trie {
         let mut trie = Self {
             nodes: Vec::new(),
             labels: Vec::new(),
-            roots: vec![0; 256],
+            roots: [0; 256],
+            roots2: vec![0u32; 65_536].into_boxed_slice(),
         };
         let root = trie.push(0);
         let mut waiting = VecDeque::from([(root, 0..order.len(), 0usize)]);
@@ -293,8 +316,16 @@ impl Trie {
         trie
     }
 
+    #[inline(always)]
     pub(crate) fn root(&self, byte: u8) -> Option<Node> {
         let child = self.roots[usize::from(byte)];
+        (child != 0).then(|| self.nodes[child as usize])
+    }
+
+    #[inline(always)]
+    pub(crate) fn root2(&self, first: u8, second: u8) -> Option<Node> {
+        let idx = (usize::from(first) << 8) | usize::from(second);
+        let child = self.roots2.get(idx).copied().unwrap_or(0);
         (child != 0).then(|| self.nodes[child as usize])
     }
 
@@ -322,7 +353,15 @@ impl Trie {
     fn index_roots(&mut self) {
         let root = self.nodes[0];
         for child in root.first..root.first + u32::from(root.count) {
-            self.roots[usize::from(self.labels[child as usize])] = child;
+            let first = usize::from(self.labels[child as usize]);
+            self.roots[first] = child;
+            let node = self.nodes[child as usize];
+            for grandchild in node.first..node.first + u32::from(node.count) {
+                let second = usize::from(self.labels[grandchild as usize]);
+                if let Some(slot) = self.roots2.get_mut((first << 8) | second) {
+                    *slot = grandchild;
+                }
+            }
         }
     }
 }
@@ -411,5 +450,46 @@ mod tests {
         assert_eq!(find("hel"), None);
         assert_eq!(find("hex"), None);
         assert_eq!(find("a"), None);
+        assert_eq!(trie.root2(b'h', b'e').and_then(Node::phrase), Some(0));
+        assert_eq!(trie.root2(b'h', b'x'), None);
+        assert_eq!(trie.root2(b'z', b'o').and_then(Node::phrase), None);
+        assert_eq!(
+            trie.root2(b'z', b'o')
+                .and_then(|n| trie.child(n, b'o'))
+                .and_then(Node::phrase),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn reciprocal_rans_division_is_exact_for_all_frequencies() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        for d in 1..=SLOTS as u32 {
+            let code = Code::new(0, d);
+            let edges = [
+                0,
+                1,
+                d.saturating_sub(1),
+                d,
+                d.saturating_add(1),
+                u32::MAX / 2,
+                u32::MAX - 1,
+                u32::MAX,
+            ];
+            for state in edges {
+                let q = ((u128::from(state) * u128::from(code.rcp_mul)) >> code.rcp_shift) as u32;
+                let rem = state - q * code.frequency;
+                assert_eq!((q, rem), (state / d, state % d));
+            }
+            for _ in 0..1_000 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let state = rng as u32;
+                let q = ((u128::from(state) * u128::from(code.rcp_mul)) >> code.rcp_shift) as u32;
+                let rem = state - q * code.frequency;
+                assert_eq!((q, rem), (state / d, state % d));
+            }
+        }
     }
 }

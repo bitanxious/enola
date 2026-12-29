@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -25,10 +24,12 @@ pub(crate) const MAX_BATCH_WIRE_BUDGET: usize = MAX_FRAME_BYTES - (512 << 10);
 const ZSTD_MIN_BYTES: usize = 512;
 const ZSTD_LEVEL: i32 = 1;
 const MAX_ITEMS: usize = 65_536;
-const SLAB_PAYLOAD_MAX: usize = 4_096;
+const INTERN_CACHE_SLOTS: usize = 8;
 
 thread_local! {
     static WIRE_ZSTD_COMP: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+    static WIRE_ZSTD_DECOMP: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { RefCell::new(None) };
 }
 
@@ -104,7 +105,7 @@ pub struct Frame {
     pub stream_id: u32,
     pub kind: FrameKind,
     pub flags: u8,
-    pub body: Vec<u8>,
+    pub body: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,14 +260,16 @@ struct Writer(Vec<u8>);
 pub struct QueryReplyEncoder {
     writer: Writer,
     count: u32,
+    compress: bool,
 }
 
-struct PayloadSlab {
-    bytes: Vec<u8>,
-    slots: Vec<(usize, usize, usize)>,
+struct InternCache<T, const N: usize> {
+    entries: [Option<T>; N],
+    next: usize,
 }
 
 struct Reader<'a> {
+    backing: &'a Arc<[u8]>,
     bytes: &'a [u8],
     at: usize,
 }
@@ -358,11 +361,17 @@ impl Frame {
 impl QueryReplyEncoder {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_compression(true)
+    }
+
+    #[must_use]
+    pub fn with_compression(compress: bool) -> Self {
         let mut buf = Vec::with_capacity(1_024);
         buf.extend_from_slice(&0u32.to_be_bytes());
         Self {
             writer: Writer(buf),
             count: 0,
+            compress,
         }
     }
 
@@ -390,7 +399,8 @@ impl QueryReplyEncoder {
     }
 
     pub fn take_frame(&mut self, stream_id: u32, end_stream: bool) -> Result<Frame, WireError> {
-        let finished = std::mem::take(self);
+        let compress = self.compress;
+        let finished = std::mem::replace(self, Self::with_compression(compress));
         finished.finish(stream_id, end_stream)
     }
 
@@ -400,7 +410,7 @@ impl QueryReplyEncoder {
             stream_id,
             FrameKind::QueryReply,
             end_stream,
-            true,
+            self.compress,
             self.writer.0,
         )
     }
@@ -414,8 +424,17 @@ impl Default for QueryReplyEncoder {
 
 impl Message {
     pub fn encode(&self, stream_id: u32, end_stream: bool) -> Result<Frame, WireError> {
+        self.encode_with_compression(stream_id, end_stream, true)
+    }
+
+    pub fn encode_with_compression(
+        &self,
+        stream_id: u32,
+        end_stream: bool,
+        compress: bool,
+    ) -> Result<Frame, WireError> {
         let (kind, compressible, raw) = self.serialize_body()?;
-        finish_frame(stream_id, kind, end_stream, compressible, raw)
+        finish_frame(stream_id, kind, end_stream, compress && compressible, raw)
     }
 
     pub fn encode_relay_stored(
@@ -424,6 +443,17 @@ impl Message {
         via: &[NodeId],
         lane: IngressLane,
         events: &[StoredEvent],
+    ) -> Result<Frame, WireError> {
+        Self::encode_relay_stored_with_compression(stream_id, end_stream, via, lane, events, true)
+    }
+
+    pub fn encode_relay_stored_with_compression(
+        stream_id: u32,
+        end_stream: bool,
+        via: &[NodeId],
+        lane: IngressLane,
+        events: &[StoredEvent],
+        compress: bool,
     ) -> Result<Frame, WireError> {
         let approx = 9
             + via.len() * 16
@@ -441,7 +471,13 @@ impl Message {
         for stored in events {
             writer.event(&stored.event)?;
         }
-        finish_frame(stream_id, FrameKind::RelayBatch, end_stream, true, writer.0)
+        finish_frame(
+            stream_id,
+            FrameKind::RelayBatch,
+            end_stream,
+            compress,
+            writer.0,
+        )
     }
 
     pub fn encode_relay_events(
@@ -450,6 +486,17 @@ impl Message {
         via: &[NodeId],
         lane: IngressLane,
         events: &[Event],
+    ) -> Result<Frame, WireError> {
+        Self::encode_relay_events_with_compression(stream_id, end_stream, via, lane, events, true)
+    }
+
+    pub fn encode_relay_events_with_compression(
+        stream_id: u32,
+        end_stream: bool,
+        via: &[NodeId],
+        lane: IngressLane,
+        events: &[Event],
+        compress: bool,
     ) -> Result<Frame, WireError> {
         let approx = 9
             + via.len() * 16
@@ -464,12 +511,17 @@ impl Message {
         }
         writer.u8(encode_lane(lane));
         writer.list(events, Writer::event)?;
-        finish_frame(stream_id, FrameKind::RelayBatch, end_stream, true, writer.0)
+        finish_frame(
+            stream_id,
+            FrameKind::RelayBatch,
+            end_stream,
+            compress,
+            writer.0,
+        )
     }
 
     pub fn decode(frame: &Frame) -> Result<Self, WireError> {
-        let unpacked;
-        let bytes = if frame.flags & FLAG_ZSTD != 0 {
+        let backing: Arc<[u8]> = if frame.flags & FLAG_ZSTD != 0 {
             if matches!(
                 frame.kind,
                 FrameKind::Hello
@@ -490,16 +542,16 @@ impl Message {
             if raw_len > MAX_FRAME_BYTES {
                 return Err(WireError::FrameTooLarge(raw_len));
             }
-            unpacked = decompress_wire_zstd_bounded(&frame.body[4..], raw_len)
+            let unpacked = decompress_wire_zstd_bounded(&frame.body[4..], raw_len)
                 .ok_or(WireError::Decompress)?;
             if unpacked.len() != raw_len {
                 return Err(WireError::Decompress);
             }
-            unpacked.as_slice()
+            Arc::from(unpacked)
         } else {
-            frame.body.as_slice()
+            Arc::clone(&frame.body)
         };
-        let mut reader = Reader::new(bytes);
+        let mut reader = Reader::new(&backing);
         let message = Self::deserialize_body(frame.kind, &mut reader)?;
         if reader.remaining() != 0 {
             return Err(WireError::Invalid("trailing bytes in frame"));
@@ -999,12 +1051,12 @@ impl Message {
             FrameKind::CommandRequest => Ok(Self::CommandRequest {
                 target: r.string()?,
                 command: r.string()?,
-                payload: Payload::from(r.blob_slice()?),
+                payload: r.blob_payload()?,
             }),
             FrameKind::CommandReply => {
                 let tag = r.u8()?;
                 let outcome = match tag {
-                    0 => Ok(Payload::from(r.blob_slice()?)),
+                    0 => Ok(r.blob_payload()?),
                     1 => Err(r.string()?),
                     _ => return Err(WireError::Invalid("command reply tag")),
                 };
@@ -1426,9 +1478,38 @@ impl Writer {
     }
 }
 
+impl<T: AsRef<str> + Clone, const N: usize> InternCache<T, N> {
+    fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| None),
+            next: 0,
+        }
+    }
+
+    fn get_or_parse<'r, E>(
+        &mut self,
+        raw: &'r str,
+        parse: impl FnOnce(&'r str) -> Result<T, E>,
+    ) -> Result<T, E> {
+        for entry in self.entries.iter().flatten() {
+            if entry.as_ref() == raw {
+                return Ok(entry.clone());
+            }
+        }
+        let parsed = parse(raw)?;
+        self.entries[self.next] = Some(parsed.clone());
+        self.next = (self.next + 1) % N;
+        Ok(parsed)
+    }
+}
+
 impl<'a> Reader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
+    fn new(backing: &'a Arc<[u8]>) -> Self {
+        Self {
+            backing,
+            bytes: backing.as_ref(),
+            at: 0,
+        }
     }
 
     const fn remaining(&self) -> usize {
@@ -1514,12 +1595,21 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn blob_slice(&mut self) -> Result<&'a [u8], WireError> {
+    fn blob_payload(&mut self) -> Result<Payload, WireError> {
         let len = self.u32()? as usize;
         if len > MAX_FRAME_BYTES {
             return Err(WireError::FrameTooLarge(len));
         }
-        self.take(len)
+        if self.remaining() < len {
+            return Err(WireError::Truncated);
+        }
+        let start = self.at;
+        self.at += len;
+        if len == 0 {
+            return Ok(Payload::default());
+        }
+        Payload::from_shared_slice(Arc::clone(self.backing), start, len)
+            .ok_or(WireError::Invalid("payload slice"))
     }
 
     fn str_slice(&mut self) -> Result<&'a str, WireError> {
@@ -1602,43 +1692,54 @@ impl<'a> Reader<'a> {
     fn list_drafts(&mut self) -> Result<Vec<Draft>, WireError> {
         let count = self.count()?;
         let mut out = Vec::with_capacity(count.min(2_048));
-        let mut slab = PayloadSlab::with_capacity(self.remaining(), count);
-        for idx in 0..count {
-            out.push(self.draft_with_slab(idx, &mut slab)?);
+        let mut kinds = InternCache::<Kind, INTERN_CACHE_SLOTS>::new();
+        let mut streams = InternCache::<Stream, INTERN_CACHE_SLOTS>::new();
+        for _ in 0..count {
+            out.push(self.draft_cached(&mut kinds, &mut streams)?);
         }
-        slab.finalize(|idx, payload| out[idx].payload = payload)?;
         Ok(out)
     }
 
     fn list_events(&mut self) -> Result<Vec<Event>, WireError> {
         let count = self.count()?;
         let mut out = Vec::with_capacity(count.min(2_048));
-        let mut slab = PayloadSlab::with_capacity(self.remaining(), count);
-        for idx in 0..count {
-            out.push(self.event_with_slab(idx, &mut slab)?);
+        let mut sources = InternCache::<InstanceName, INTERN_CACHE_SLOTS>::new();
+        let mut kinds = InternCache::<Kind, INTERN_CACHE_SLOTS>::new();
+        let mut streams = InternCache::<Stream, INTERN_CACHE_SLOTS>::new();
+        for _ in 0..count {
+            out.push(self.event_cached(&mut sources, &mut kinds, &mut streams)?);
         }
-        slab.finalize(|idx, payload| out[idx].payload = payload)?;
         Ok(out)
     }
 
     fn list_stored_events(&mut self) -> Result<Vec<StoredEvent>, WireError> {
         let count = self.count()?;
         let mut out = Vec::with_capacity(count.min(2_048));
-        let mut slab = PayloadSlab::with_capacity(self.remaining(), count);
-        for idx in 0..count {
+        let mut sources = InternCache::<InstanceName, INTERN_CACHE_SLOTS>::new();
+        let mut kinds = InternCache::<Kind, INTERN_CACHE_SLOTS>::new();
+        let mut streams = InternCache::<Stream, INTERN_CACHE_SLOTS>::new();
+        for _ in 0..count {
             let sequence = self.seq()?;
-            let event = self.event_with_slab(idx, &mut slab)?;
+            let event = self.event_cached(&mut sources, &mut kinds, &mut streams)?;
             out.push(StoredEvent { sequence, event });
         }
-        slab.finalize(|idx, payload| out[idx].event.payload = payload)?;
         Ok(out)
     }
 
-    fn draft_with_slab(&mut self, idx: usize, slab: &mut PayloadSlab) -> Result<Draft, WireError> {
-        let kind = Kind::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("kind"))?;
+    fn draft_cached(
+        &mut self,
+        kinds: &mut InternCache<Kind, INTERN_CACHE_SLOTS>,
+        streams: &mut InternCache<Stream, INTERN_CACHE_SLOTS>,
+    ) -> Result<Draft, WireError> {
+        let kind_raw = self.str_slice()?;
+        let kind = kinds
+            .get_or_parse(kind_raw, Kind::try_from)
+            .map_err(|_| WireError::Invalid("kind"))?;
         let version = self.u16()?;
-        let stream =
-            Stream::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("stream"))?;
+        let stream_raw = self.str_slice()?;
+        let stream = streams
+            .get_or_parse(stream_raw, Stream::try_from)
+            .map_err(|_| WireError::Invalid("stream"))?;
         let key = self
             .opt_str_slice()?
             .map(|text| Key::try_from(text).map_err(|_| WireError::Invalid("key")))
@@ -1648,7 +1749,7 @@ impl<'a> Reader<'a> {
         let origin = self.opt_origin()?;
         let parent = self.opt_origin()?;
         let dedup_key = self.opt(|r| Ok(DedupKey::from(r.array::<16>()?)))?;
-        let payload = slab.push_or_own(idx, self.blob_slice()?);
+        let payload = self.blob_payload()?;
         Ok(Draft {
             kind,
             version,
@@ -1663,13 +1764,25 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn event_with_slab(&mut self, idx: usize, slab: &mut PayloadSlab) -> Result<Event, WireError> {
-        let source =
-            InstanceName::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("source"))?;
-        let kind = Kind::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("kind"))?;
+    fn event_cached(
+        &mut self,
+        sources: &mut InternCache<InstanceName, INTERN_CACHE_SLOTS>,
+        kinds: &mut InternCache<Kind, INTERN_CACHE_SLOTS>,
+        streams: &mut InternCache<Stream, INTERN_CACHE_SLOTS>,
+    ) -> Result<Event, WireError> {
+        let source_raw = self.str_slice()?;
+        let source = sources
+            .get_or_parse(source_raw, InstanceName::try_from)
+            .map_err(|_| WireError::Invalid("source"))?;
+        let kind_raw = self.str_slice()?;
+        let kind = kinds
+            .get_or_parse(kind_raw, Kind::try_from)
+            .map_err(|_| WireError::Invalid("kind"))?;
         let version = self.u16()?;
-        let stream =
-            Stream::try_from(self.str_slice()?).map_err(|_| WireError::Invalid("stream"))?;
+        let stream_raw = self.str_slice()?;
+        let stream = streams
+            .get_or_parse(stream_raw, Stream::try_from)
+            .map_err(|_| WireError::Invalid("stream"))?;
         let key = self
             .opt_str_slice()?
             .map(|text| Key::try_from(text).map_err(|_| WireError::Invalid("key")))
@@ -1679,7 +1792,7 @@ impl<'a> Reader<'a> {
         let origin = self.opt_origin()?;
         let parent = self.opt_origin()?;
         let dedup_key = self.opt(|r| Ok(DedupKey::from(r.array::<16>()?)))?;
-        let payload = slab.push_or_own(idx, self.blob_slice()?);
+        let payload = self.blob_payload()?;
         Ok(Event {
             source,
             kind,
@@ -1804,40 +1917,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-impl PayloadSlab {
-    fn with_capacity(remaining: usize, count: usize) -> Self {
-        let cap = (count.min(2_048) * 64).min(remaining).min(MAX_FRAME_BYTES);
-        Self {
-            bytes: Vec::with_capacity(cap),
-            slots: Vec::with_capacity(count.min(2_048)),
-        }
-    }
-
-    fn push_or_own(&mut self, idx: usize, slice: &[u8]) -> Payload {
-        if slice.len() <= SLAB_PAYLOAD_MAX {
-            let start = self.bytes.len();
-            self.bytes.extend_from_slice(slice);
-            self.slots.push((idx, start, slice.len()));
-            Payload::default()
-        } else {
-            Payload::from(slice)
-        }
-    }
-
-    fn finalize(self, mut assign: impl FnMut(usize, Payload)) -> Result<(), WireError> {
-        if self.slots.is_empty() {
-            return Ok(());
-        }
-        let shared: Arc<[u8]> = Arc::from(self.bytes);
-        for (idx, start, len) in self.slots {
-            let payload = Payload::from_shared_slice(Arc::clone(&shared), start, len)
-                .ok_or(WireError::Invalid("payload slice"))?;
-            assign(idx, payload);
-        }
-        Ok(())
-    }
-}
-
 pub(crate) fn estimate_event_wire_bytes(event: &Event) -> usize {
     128usize
         .saturating_add(event.source.as_ref().len())
@@ -1882,7 +1961,7 @@ fn finish_frame(
         stream_id,
         kind,
         flags,
-        body,
+        body: Arc::from(body),
     })
 }
 
@@ -1896,15 +1975,24 @@ fn compress_wire_zstd(raw: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-fn decompress_wire_zstd_bounded(packed: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    let mut decoder = zstd::stream::read::Decoder::new(packed).ok()?;
-    let limit = (max_bytes as u64).saturating_add(1);
-    let mut out = Vec::with_capacity(max_bytes.min(64 << 10));
-    decoder.by_ref().take(limit).read_to_end(&mut out).ok()?;
-    if out.len() > max_bytes {
+fn decompress_wire_zstd_bounded(packed: &[u8], raw_len: usize) -> Option<Vec<u8>> {
+    if raw_len > MAX_FRAME_BYTES {
         return None;
     }
-    Some(out)
+    match zstd::zstd_safe::get_frame_content_size(packed) {
+        Ok(Some(size)) if size == raw_len as u64 => {}
+        _ => return None,
+    }
+    WIRE_ZSTD_DECOMP.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = zstd::bulk::Decompressor::new().ok();
+        }
+        guard
+            .as_mut()
+            .and_then(|decomp| decomp.decompress(packed, raw_len).ok())
+            .filter(|out| out.len() == raw_len)
+    })
 }
 
 fn checked_len(len: usize) -> Result<u32, WireError> {
@@ -2062,8 +2150,104 @@ mod tests {
             stream_id: 1,
             kind: FrameKind::Hello,
             flags: 0,
-            body: vec![1, 2, 3],
+            body: Arc::from([1u8, 2, 3]),
         };
         assert_eq!(Message::decode(&frame), Err(WireError::Truncated));
+    }
+
+    #[test]
+    fn compression_toggle_and_zstd_bomb_guards_work() {
+        let edge = NodeId::from_public_key(b"edge-zstd");
+        let events: Vec<Event> = (0..16u64)
+            .map(|i| Event {
+                source: InstanceName::try_from("collector").unwrap(),
+                kind: Kind::try_from("msg").unwrap(),
+                version: 1,
+                stream: Stream::try_from("room-1").unwrap(),
+                key: None,
+                at: Timestamp::from_millis(1_700_000_000_000 + i.cast_signed()),
+                ingested_at: Timestamp::from_millis(1_700_000_000_100 + i.cast_signed()),
+                origin: Some(Origin {
+                    node: edge,
+                    sequence: Sequence::FIRST.plus(i),
+                }),
+                parent: None,
+                dedup_key: None,
+                payload: Payload::from(b"highly compressible repeated wire body ".repeat(4)),
+            })
+            .collect();
+        let msg = Message::RelayBatch {
+            via: vec![edge],
+            lane: IngressLane::Live,
+            events,
+        };
+        let raw_frame = msg.encode_with_compression(1, true, false).unwrap();
+        assert_eq!(raw_frame.flags & FLAG_ZSTD, 0);
+        assert_eq!(Message::decode(&raw_frame).unwrap(), msg);
+
+        let zstd_frame = msg.encode_with_compression(1, true, true).unwrap();
+        assert_ne!(zstd_frame.flags & FLAG_ZSTD, 0);
+        assert_eq!(Message::decode(&zstd_frame).unwrap(), msg);
+
+        let mut forged_raw_len = zstd_frame.body.to_vec();
+        forged_raw_len[0..4]
+            .copy_from_slice(&(u32::try_from(MAX_FRAME_BYTES).unwrap()).to_be_bytes());
+        let bomb_frame = Frame {
+            stream_id: 1,
+            kind: FrameKind::RelayBatch,
+            flags: FLAG_ZSTD | FLAG_END,
+            body: Arc::from(forged_raw_len),
+        };
+        assert_eq!(Message::decode(&bomb_frame), Err(WireError::Decompress));
+
+        let mut oversized_hdr = zstd_frame.body.to_vec();
+        oversized_hdr[0..4]
+            .copy_from_slice(&(u32::try_from(MAX_FRAME_BYTES + 1).unwrap()).to_be_bytes());
+        let oversized_frame = Frame {
+            stream_id: 1,
+            kind: FrameKind::RelayBatch,
+            flags: FLAG_ZSTD | FLAG_END,
+            body: Arc::from(oversized_hdr),
+        };
+        assert!(matches!(
+            Message::decode(&oversized_frame),
+            Err(WireError::FrameTooLarge(_))
+        ));
+
+        let truncated_zstd = Frame {
+            stream_id: 1,
+            kind: FrameKind::RelayBatch,
+            flags: FLAG_ZSTD | FLAG_END,
+            body: Arc::from(&zstd_frame.body[..12]),
+        };
+        assert_eq!(Message::decode(&truncated_zstd), Err(WireError::Decompress));
+
+        let compressed_ctrl = Frame {
+            stream_id: 0,
+            kind: FrameKind::Ping,
+            flags: FLAG_ZSTD,
+            body: zstd_frame.body,
+        };
+        assert!(matches!(
+            Message::decode(&compressed_ctrl),
+            Err(WireError::Invalid(_))
+        ));
+
+        let streamed_zstd = zstd::stream::encode_all(b"tiny".as_slice(), 1).unwrap();
+        assert!(matches!(
+            zstd::zstd_safe::get_frame_content_size(&streamed_zstd),
+            Ok(None)
+        ));
+        let mut unknown_size_bomb = Vec::with_capacity(4 + streamed_zstd.len());
+        unknown_size_bomb
+            .extend_from_slice(&(u32::try_from(MAX_FRAME_BYTES).unwrap()).to_be_bytes());
+        unknown_size_bomb.extend_from_slice(&streamed_zstd);
+        let unknown_frame = Frame {
+            stream_id: 1,
+            kind: FrameKind::RelayBatch,
+            flags: FLAG_ZSTD | FLAG_END,
+            body: Arc::from(unknown_size_bomb),
+        };
+        assert_eq!(Message::decode(&unknown_frame), Err(WireError::Decompress));
     }
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
@@ -13,13 +14,13 @@ use kernel::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::config::{ApiSection, ResolvedApiToken};
 use crate::http::{
     BodyError, BoxFuture, HttpBody, HttpHandler, HttpResponse, HttpServerConfig, HttpServerHandle,
-    HttpTlsConfig, HttpWriter, RequestHead, ct_eq_32, sha256_bytes,
+    HttpTlsConfig, HttpWriter, RequestHead, ct_eq_32, format_chunk_header, sha256_bytes,
 };
 use crate::shapes::{parse_dedup_hex, parse_file_hash_hex};
 
@@ -28,9 +29,15 @@ const DEFAULT_LATEST_LIMIT: usize = 50;
 const MAX_HTTP_QUERY_LIMIT: usize = 10_000;
 const MAX_ATOMIC_EVENTS_BYTES: u64 = 16 << 20;
 const MAX_NDJSON_LINE_BYTES: usize = MAX_PAYLOAD_BYTES * 2;
-const NDJSON_BATCH_EVENTS: usize = 512;
-const NDJSON_BATCH_BYTES: usize = 2 << 20;
+const NDJSON_BATCH_EVENTS: usize = 4_096;
+const NDJSON_BATCH_BYTES: usize = 4 << 20;
+const SLAB_PAYLOAD_MAX: usize = 4_096;
+const FIRST_CHUNK_FLUSH_BYTES: usize = 4 << 10;
+const STREAM_CHUNK_FLUSH_BYTES: usize = 64 << 10;
+const CHUNK_PREFIX_RESERVE: usize = 18;
+const QUERY_PIPE_BUFFERS: usize = 4;
 const STREAM_FILE_CHUNK_BYTES: usize = 64 << 10;
+const DOWNLOAD_PIPE_BUFFERS: usize = 4;
 const UPLOAD_PIPE_CHUNKS: usize = 8;
 const UPLOAD_SEM_TIMEOUT: Duration = Duration::from_secs(5);
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -60,65 +67,124 @@ pub struct IngestDefaults {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OriginInput {
-    pub node: String,
+pub struct OriginInputRef<'a> {
+    #[serde(borrow, deserialize_with = "deserialize_cow")]
+    pub node: Cow<'a, str>,
     pub sequence: u64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct IngestRecord {
-    pub source: Option<String>,
-    pub stream: Option<String>,
-    pub kind: Option<String>,
+pub struct IngestRecordRef<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    pub source: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    pub stream: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    pub kind: Option<Cow<'a, str>>,
     pub version: Option<u16>,
-    pub key: Option<String>,
-    pub at: Option<serde_json::Value>,
-    pub parent: Option<OriginInput>,
-    pub dedup_key: Option<String>,
-    pub payload: Option<serde_json::Value>,
-    pub payload_base64: Option<String>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    pub key: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    pub at: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    pub parent: Option<OriginInputRef<'a>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    pub dedup_key: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    pub payload: Option<&'a serde_json::value::RawValue>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    pub payload_base64: Option<Cow<'a, str>>,
+}
+
+struct BorrowedJsonStr<'a>(Cow<'a, str>);
+
+enum PayloadBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+pub struct PreparedDraft<'a> {
+    source: InstanceName,
+    draft: Draft,
+    payload: PayloadBytes<'a>,
+}
+
+pub struct IngestBatchBuilder {
+    cap: usize,
+    source: Option<InstanceName>,
+    drafts: Vec<Draft>,
+    slab: Vec<u8>,
+    slab_slots: Vec<(usize, usize, usize)>,
+    approx_bytes: usize,
+    last_source: Option<InstanceName>,
+    last_stream: Option<Stream>,
+    last_kind: Option<Kind>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HexNode(NodeId);
+
+#[derive(Debug, Clone, Copy)]
+struct HexDedup(DedupKey);
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum PayloadJsonRef<'a> {
+    Raw(&'a serde_json::value::RawValue),
+    Compact(serde_json::Value),
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OriginJsonRef {
+    node: HexNode,
+    sequence: u64,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OriginJson {
-    pub node: String,
-    pub sequence: u64,
+pub struct StoredEventJsonRef<'a> {
+    sequence: u64,
+    source: &'a str,
+    stream: &'a str,
+    kind: &'a str,
+    version: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
+    at: i64,
+    ingested_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<OriginJsonRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<OriginJsonRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dedup_key: Option<HexDedup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_json: Option<PayloadJsonRef<'a>>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StoredEventJson {
-    pub sequence: u64,
-    pub source: String,
-    pub stream: String,
-    pub kind: String,
-    pub version: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    pub at: i64,
-    pub ingested_at: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub origin: Option<OriginJson>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent: Option<OriginJson>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dedup_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload_text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload_base64: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload_json: Option<serde_json::Value>,
+struct StreamJsonRef<'a> {
+    source: &'a str,
+    stream: &'a str,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StreamJson {
-    source: String,
-    stream: String,
+struct StreamsResponseRef<'a> {
+    streams: &'a [StreamJsonRef<'a>],
 }
+
+type InFlightCommit = (
+    usize,
+    tokio::task::JoinHandle<Result<(u64, Option<Sequence>), String>>,
+);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -251,6 +317,339 @@ enum Route {
     NotFound,
 }
 
+impl<'de> Deserialize<'de> for BorrowedJsonStr<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_cow(deserializer).map(Self)
+    }
+}
+
+impl Serialize for HexNode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_hex16(self.0.as_bytes(), serializer)
+    }
+}
+
+impl Serialize for HexDedup {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_hex16(self.0.as_bytes(), serializer)
+    }
+}
+
+impl<'a> StoredEventJsonRef<'a> {
+    pub fn from_event(stored: &'a StoredEvent, always_base64: bool, parse_json: bool) -> Self {
+        let ev = &stored.event;
+        let raw = ev.payload.as_ref();
+        let utf8 = std::str::from_utf8(raw).ok();
+        let payload_base64 = if always_base64 || utf8.is_none() {
+            Some(encode_base64(raw))
+        } else {
+            None
+        };
+        let payload_json = if parse_json {
+            if raw.iter().any(|&b| b == b'\n' || b == b'\r') {
+                serde_json::from_slice::<serde_json::Value>(raw)
+                    .ok()
+                    .map(PayloadJsonRef::Compact)
+            } else {
+                serde_json::from_slice::<&'a serde_json::value::RawValue>(raw)
+                    .ok()
+                    .map(PayloadJsonRef::Raw)
+            }
+        } else {
+            None
+        };
+        Self {
+            sequence: stored.sequence.get(),
+            source: ev.source.as_ref(),
+            stream: ev.stream.as_ref(),
+            kind: ev.kind.as_ref(),
+            version: ev.version,
+            key: ev.key.as_ref().map(AsRef::as_ref),
+            at: ev.at.as_millis(),
+            ingested_at: ev.ingested_at.as_millis(),
+            origin: ev.origin.map(|o| OriginJsonRef {
+                node: HexNode(o.node),
+                sequence: o.sequence.get(),
+            }),
+            parent: ev.parent.map(|p| OriginJsonRef {
+                node: HexNode(p.node),
+                sequence: p.sequence.get(),
+            }),
+            dedup_key: ev.dedup_key.map(HexDedup),
+            payload_text: utf8,
+            payload_base64,
+            payload_json,
+        }
+    }
+}
+
+impl PayloadBytes<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(slice) => slice,
+            Self::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn into_payload(self) -> Payload {
+        match self {
+            Self::Borrowed(slice) => Payload::from(slice),
+            Self::Owned(bytes) => Payload::from(bytes),
+        }
+    }
+}
+
+impl PreparedDraft<'_> {
+    pub const fn source(&self) -> &InstanceName {
+        &self.source
+    }
+
+    pub fn est_bytes(&self) -> usize {
+        self.payload.len().saturating_add(64)
+    }
+
+    fn into_owned(mut self) -> (InstanceName, Draft) {
+        self.draft.payload = self.payload.into_payload();
+        (self.source, self.draft)
+    }
+}
+
+impl IngestBatchBuilder {
+    pub fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            source: None,
+            drafts: Vec::with_capacity(cap),
+            slab: Vec::with_capacity(cap.min(4_096).saturating_mul(64)),
+            slab_slots: Vec::with_capacity(cap),
+            approx_bytes: 0,
+            last_source: None,
+            last_stream: None,
+            last_kind: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.drafts.is_empty()
+    }
+
+    pub fn should_flush(
+        &self,
+        next_source: &InstanceName,
+        next_est_bytes: usize,
+        max_events: usize,
+        max_bytes: usize,
+    ) -> bool {
+        if self.drafts.is_empty() {
+            return false;
+        }
+        let source_changed = self.source.as_ref().is_some_and(|prev| prev != next_source);
+        source_changed
+            || self.drafts.len() >= max_events
+            || self.approx_bytes.saturating_add(next_est_bytes) > max_bytes
+    }
+
+    pub fn prepare_record<'a>(
+        &mut self,
+        record: IngestRecordRef<'a>,
+        defaults: &IngestDefaults,
+    ) -> Result<PreparedDraft<'a>, String> {
+        let source = self.resolve_source(record.source.as_deref(), defaults)?;
+        let stream = self.resolve_stream(record.stream.as_deref(), defaults)?;
+        let kind = self.resolve_kind(record.kind.as_deref(), defaults)?;
+        let version = record.version.unwrap_or_else(|| defaults.version.max(1));
+        let key = record
+            .key
+            .as_deref()
+            .map(|raw| Key::try_from(raw).map_err(|e| e.to_string()))
+            .transpose()?;
+        let at = parse_at_raw(record.at)?;
+        let parent = record
+            .parent
+            .map(|p| {
+                let node = parse_node_id_hex(p.node.as_ref())?;
+                let seq = NonZeroU64::new(p.sequence)
+                    .map(Sequence::new)
+                    .ok_or_else(|| "parent sequence must be >= 1".to_owned())?;
+                Ok::<Origin, String>(Origin {
+                    node,
+                    sequence: seq,
+                })
+            })
+            .transpose()?;
+        let dedup_key = record
+            .dedup_key
+            .as_deref()
+            .map(|raw| {
+                parse_dedup_hex(raw)
+                    .ok_or_else(|| "dedupKey must be 32 lowercase hex characters".to_owned())
+            })
+            .transpose()?;
+        let payload = parse_payload_raw(record.payload, record.payload_base64)?;
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(format!(
+                "payload of {} bytes exceeds limit of {MAX_PAYLOAD_BYTES}",
+                payload.len()
+            ));
+        }
+        Ok(PreparedDraft {
+            source,
+            draft: Draft {
+                kind,
+                version,
+                stream,
+                key,
+                at,
+                ingested_at: None,
+                origin: None,
+                parent,
+                dedup_key,
+                payload: Payload::default(),
+            },
+            payload,
+        })
+    }
+
+    pub fn push_prepared(&mut self, mut prepared: PreparedDraft<'_>) {
+        let idx = self.drafts.len();
+        let est = prepared.est_bytes();
+        let len = prepared.payload.len();
+        if len <= SLAB_PAYLOAD_MAX {
+            if len > 0 {
+                let start = self.slab.len();
+                self.slab.extend_from_slice(prepared.payload.as_slice());
+                self.slab_slots.push((idx, start, len));
+            }
+        } else {
+            prepared.draft.payload = prepared.payload.into_payload();
+        }
+        self.source = Some(prepared.source);
+        self.approx_bytes = self.approx_bytes.saturating_add(est);
+        self.drafts.push(prepared.draft);
+    }
+
+    pub fn push_plain_text(
+        &mut self,
+        source: InstanceName,
+        stream: Stream,
+        kind: Kind,
+        version: u16,
+        bytes: &[u8],
+    ) {
+        let prepared = PreparedDraft {
+            source,
+            draft: Draft {
+                kind,
+                version,
+                stream,
+                key: None,
+                at: Timestamp::now(),
+                ingested_at: None,
+                origin: None,
+                parent: None,
+                dedup_key: None,
+                payload: Payload::default(),
+            },
+            payload: PayloadBytes::Borrowed(bytes),
+        };
+        self.push_prepared(prepared);
+    }
+
+    pub fn take_batch(&mut self) -> Option<(InstanceName, Vec<Draft>)> {
+        if self.drafts.is_empty() {
+            return None;
+        }
+        let source = self.source.take()?;
+        let mut drafts = std::mem::replace(&mut self.drafts, Vec::with_capacity(self.cap));
+        if self.slab_slots.is_empty() {
+            self.slab.clear();
+        } else {
+            let shared: Arc<[u8]> = Arc::from(self.slab.as_slice());
+            for (idx, start, len) in self.slab_slots.drain(..) {
+                if let Some(payload) = Payload::from_shared_slice(Arc::clone(&shared), start, len) {
+                    drafts[idx].payload = payload;
+                } else if let Some(slice) = self.slab.get(start..start.saturating_add(len)) {
+                    drafts[idx].payload = Payload::from(slice);
+                }
+            }
+            self.slab.clear();
+            if self.slab.capacity() > NDJSON_BATCH_BYTES.saturating_mul(2) {
+                self.slab.shrink_to(NDJSON_BATCH_BYTES);
+            }
+        }
+        self.approx_bytes = 0;
+        Some((source, drafts))
+    }
+
+    fn resolve_source(
+        &mut self,
+        raw: Option<&str>,
+        defaults: &IngestDefaults,
+    ) -> Result<InstanceName, String> {
+        let Some(text) = raw else {
+            return defaults
+                .source
+                .clone()
+                .ok_or_else(|| "missing event source".to_owned());
+        };
+        if let Some(cached) = &self.last_source
+            && cached.as_ref() == text
+        {
+            return Ok(cached.clone());
+        }
+        let parsed = InstanceName::try_from(text).map_err(|e| e.to_string())?;
+        self.last_source = Some(parsed.clone());
+        Ok(parsed)
+    }
+
+    fn resolve_stream(
+        &mut self,
+        raw: Option<&str>,
+        defaults: &IngestDefaults,
+    ) -> Result<Stream, String> {
+        let Some(text) = raw else {
+            return defaults
+                .stream
+                .clone()
+                .ok_or_else(|| "missing event stream".to_owned());
+        };
+        if let Some(cached) = &self.last_stream
+            && cached.as_ref() == text
+        {
+            return Ok(cached.clone());
+        }
+        let parsed = Stream::try_from(text).map_err(|e| e.to_string())?;
+        self.last_stream = Some(parsed.clone());
+        Ok(parsed)
+    }
+
+    fn resolve_kind(
+        &mut self,
+        raw: Option<&str>,
+        defaults: &IngestDefaults,
+    ) -> Result<Kind, String> {
+        let Some(text) = raw else {
+            return defaults
+                .kind
+                .clone()
+                .ok_or_else(|| "missing event kind".to_owned());
+        };
+        if let Some(cached) = &self.last_kind
+            && cached.as_ref() == text
+        {
+            return Ok(cached.clone());
+        }
+        let parsed = Kind::try_from(text).map_err(|e| e.to_string())?;
+        self.last_kind = Some(parsed.clone());
+        Ok(parsed)
+    }
+}
+
 impl ApiServerConfig {
     pub fn from_section(
         section: &ApiSection,
@@ -380,7 +779,7 @@ impl ApiHandler {
         };
 
         match route {
-            Route::Healthz => unreachable!(),
+            Route::Healthz => false,
             Route::Status => self.handle_status(&head, token, writer).await,
             Route::Streams => self.handle_streams(&head, token, writer).await,
             Route::Events => match head.method.as_str() {
@@ -527,15 +926,15 @@ impl ApiHandler {
                 .await;
             }
         };
-        let filtered: Vec<StreamJson> = streams
-            .into_iter()
+        let filtered: Vec<StreamJsonRef<'_>> = streams
+            .iter()
             .filter(|sid| token_allows_source(token, &sid.source))
-            .map(|sid| StreamJson {
-                source: sid.source.to_string(),
-                stream: sid.stream.to_string(),
+            .map(|sid| StreamJsonRef {
+                source: sid.source.as_ref(),
+                stream: sid.stream.as_ref(),
             })
             .collect();
-        send_json_ok(writer, &serde_json::json!({ "streams": filtered })).await
+        send_json_ok(writer, &StreamsResponseRef { streams: &filtered }).await
     }
 
     async fn handle_ingest(
@@ -600,23 +999,25 @@ impl ApiHandler {
             Ok(list) => list,
             Err(msg) => return send_json_error(writer, "400 Bad Request", &msg, false).await,
         };
+        let mut builder = IngestBatchBuilder::new(records.len().min(NDJSON_BATCH_EVENTS));
         let mut prepared = Vec::with_capacity(records.len());
         for (idx, rec) in records.into_iter().enumerate() {
-            match ingest_record_to_draft(rec, &defaults) {
-                Ok((src, draft)) => {
-                    if !token_allows_source(token, &src) {
+            match builder.prepare_record(rec, &defaults) {
+                Ok(item) => {
+                    if !token_allows_source(token, &item.source) {
                         return send_json_error(
                             writer,
                             "403 Forbidden",
                             &format!(
-                                "record {}: token is not allowed to write to source {src}",
-                                idx + 1
+                                "record {}: token is not allowed to write to source {}",
+                                idx + 1,
+                                item.source
                             ),
                             false,
                         )
                         .await;
                     }
-                    prepared.push((src, draft));
+                    prepared.push(item.into_owned());
                 }
                 Err(msg) => {
                     return send_json_error(
@@ -644,196 +1045,83 @@ impl ApiHandler {
         body: &mut HttpBody<'_>,
         writer: &mut HttpWriter<'_>,
     ) -> bool {
+        let mut read_buf = Vec::<u8>::with_capacity(64 << 10);
         let mut pending_line = Vec::<u8>::with_capacity(4 << 10);
-        let mut batch_source: Option<InstanceName> = None;
-        let mut batch_drafts: Vec<Draft> = Vec::with_capacity(NDJSON_BATCH_EVENTS);
-        let mut batch_bytes = 0usize;
+        let mut builder = IngestBatchBuilder::new(NDJSON_BATCH_EVENTS);
+        let mut in_flight: Option<InFlightCommit> = None;
         let mut accepted = 0u64;
         let mut first_seq: Option<u64> = None;
         let mut last_seq: Option<u64> = None;
         let mut line_no = 0usize;
+        let mut batch_last_line = 0usize;
 
         loop {
-            let chunk_opt = match body.next_chunk().await {
-                Ok(c) => c,
+            let n = match body.read_chunk_into(&mut read_buf).await {
+                Ok(n) => n,
                 Err(err) => {
-                    if !batch_drafts.is_empty()
-                        && let Some(src) = batch_source.take()
-                        && let Ok(Some(first)) = self
-                            .kernel
-                            .ingest_drafts(src, std::mem::take(&mut batch_drafts), lane)
-                            .await
-                    {
-                        let n = accepted;
-                        let _ = (first, n);
+                    let _ = finish_in_flight(
+                        &mut in_flight,
+                        &mut accepted,
+                        &mut first_seq,
+                        &mut last_seq,
+                    )
+                    .await;
+                    if let Some((src, drafts)) = builder.take_batch() {
+                        let _ = flush_single_run(&self.kernel, src, drafts, lane).await;
                     }
                     return send_body_error(writer, &err).await;
                 }
             };
 
-            let eof = chunk_opt.is_none();
-            if let Some(chunk) = chunk_opt {
-                for &b in &chunk {
-                    if b == b'\n' {
-                        line_no += 1;
-                        let line_bytes = strip_cr(&pending_line);
-                        if !is_blank_ascii(line_bytes) {
-                            let parsed = parse_ndjson_line(line_bytes, defaults, token);
-                            let (src, draft) = match parsed {
-                                Ok(pair) => pair,
-                                Err((status, msg)) => {
-                                    if !batch_drafts.is_empty()
-                                        && let Some(prev_src) = batch_source.take()
-                                        && let Ok(count_and_seq) = flush_single_run(
-                                            &self.kernel,
-                                            prev_src,
-                                            std::mem::take(&mut batch_drafts),
-                                            lane,
-                                        )
-                                        .await
-                                    {
-                                        apply_commit_stats(
-                                            count_and_seq,
-                                            &mut accepted,
-                                            &mut first_seq,
-                                            &mut last_seq,
-                                        );
-                                    }
-                                    return send_partial_error(
-                                        writer, status, msg, line_no, accepted, first_seq, last_seq,
-                                    )
-                                    .await;
-                                }
-                            };
-                            let draft_bytes = draft.payload.len() + 64;
-                            let source_changed =
-                                batch_source.as_ref().is_some_and(|prev| prev != &src);
-                            if !batch_drafts.is_empty()
-                                && (source_changed
-                                    || batch_drafts.len() >= NDJSON_BATCH_EVENTS
-                                    || batch_bytes.saturating_add(draft_bytes) > NDJSON_BATCH_BYTES)
-                            {
-                                let prev_src = batch_source.take().unwrap_or_else(|| src.clone());
-                                match flush_single_run(
-                                    &self.kernel,
-                                    prev_src,
-                                    std::mem::take(&mut batch_drafts),
-                                    lane,
-                                )
-                                .await
-                                {
-                                    Ok(stats) => apply_commit_stats(
-                                        stats,
-                                        &mut accepted,
-                                        &mut first_seq,
-                                        &mut last_seq,
-                                    ),
-                                    Err(msg) => {
-                                        return send_partial_error(
-                                            writer,
-                                            "500 Internal Server Error",
-                                            msg,
-                                            line_no,
-                                            accepted,
-                                            first_seq,
-                                            last_seq,
-                                        )
-                                        .await;
-                                    }
-                                }
-                                batch_bytes = 0;
-                            }
-                            batch_source = Some(src);
-                            batch_bytes = batch_bytes.saturating_add(draft_bytes);
-                            batch_drafts.push(draft);
-                        }
-                        pending_line.clear();
-                    } else {
-                        if pending_line.len() >= MAX_NDJSON_LINE_BYTES {
-                            return send_partial_error(
-                                writer,
-                                "413 Payload Too Large",
-                                "ndjson line exceeds maximum size".to_owned(),
-                                line_no + 1,
-                                accepted,
-                                first_seq,
-                                last_seq,
-                            )
-                            .await;
-                        }
-                        pending_line.push(b);
-                    }
-                }
-            }
-
-            if eof {
+            if n == 0 {
                 let tail = strip_cr(&pending_line);
                 if !is_blank_ascii(tail) {
                     line_no += 1;
-                    let (src, draft) = match parse_ndjson_line(tail, defaults, token) {
-                        Ok(pair) => pair,
-                        Err((status, msg)) => {
-                            if !batch_drafts.is_empty()
-                                && let Some(prev_src) = batch_source.take()
-                                && let Ok(stats) = flush_single_run(
-                                    &self.kernel,
-                                    prev_src,
-                                    std::mem::take(&mut batch_drafts),
-                                    lane,
-                                )
-                                .await
-                            {
-                                apply_commit_stats(
-                                    stats,
-                                    &mut accepted,
-                                    &mut first_seq,
-                                    &mut last_seq,
-                                );
-                            }
-                            return send_partial_error(
-                                writer, status, msg, line_no, accepted, first_seq, last_seq,
-                            )
-                            .await;
-                        }
-                    };
-                    if batch_source.as_ref().is_some_and(|prev| prev != &src)
-                        && let Some(prev_src) = batch_source.take()
+                    if let Some((status, msg, failed_line)) = process_ndjson_line(
+                        &self.kernel,
+                        tail,
+                        line_no,
+                        defaults,
+                        lane,
+                        token,
+                        &mut builder,
+                        &mut in_flight,
+                        &mut batch_last_line,
+                        &mut accepted,
+                        &mut first_seq,
+                        &mut last_seq,
+                    )
+                    .await
                     {
-                        match flush_single_run(
-                            &self.kernel,
-                            prev_src,
-                            std::mem::take(&mut batch_drafts),
-                            lane,
+                        return send_partial_error(
+                            writer,
+                            status,
+                            msg,
+                            failed_line,
+                            accepted,
+                            first_seq,
+                            last_seq,
                         )
-                        .await
-                        {
-                            Ok(stats) => apply_commit_stats(
-                                stats,
-                                &mut accepted,
-                                &mut first_seq,
-                                &mut last_seq,
-                            ),
-                            Err(msg) => {
-                                return send_partial_error(
-                                    writer,
-                                    "500 Internal Server Error",
-                                    msg,
-                                    line_no,
-                                    accepted,
-                                    first_seq,
-                                    last_seq,
-                                )
-                                .await;
-                            }
-                        }
+                        .await;
                     }
-                    batch_source = Some(src);
-                    batch_drafts.push(draft);
                 }
-                if !batch_drafts.is_empty()
-                    && let Some(prev_src) = batch_source.take()
+                if let Err((failed_line, msg)) =
+                    finish_in_flight(&mut in_flight, &mut accepted, &mut first_seq, &mut last_seq)
+                        .await
                 {
-                    match flush_single_run(&self.kernel, prev_src, batch_drafts, lane).await {
+                    return send_partial_error(
+                        writer,
+                        "500 Internal Server Error",
+                        msg,
+                        failed_line,
+                        accepted,
+                        first_seq,
+                        last_seq,
+                    )
+                    .await;
+                }
+                if let Some((src, drafts)) = builder.take_batch() {
+                    match flush_single_run(&self.kernel, src, drafts, lane).await {
                         Ok(stats) => {
                             apply_commit_stats(stats, &mut accepted, &mut first_seq, &mut last_seq);
                         }
@@ -842,7 +1130,7 @@ impl ApiHandler {
                                 writer,
                                 "500 Internal Server Error",
                                 msg,
-                                line_no,
+                                batch_last_line,
                                 accepted,
                                 first_seq,
                                 last_seq,
@@ -852,6 +1140,152 @@ impl ApiHandler {
                     }
                 }
                 break;
+            }
+
+            let mut pos = 0usize;
+            while pos < n {
+                if let Some(rel) = read_buf[pos..n].iter().position(|&b| b == b'\n') {
+                    let seg = &read_buf[pos..pos + rel];
+                    pos += rel + 1;
+                    line_no += 1;
+                    let too_long = if pending_line.is_empty() {
+                        seg.len() > MAX_NDJSON_LINE_BYTES
+                    } else {
+                        pending_line.len().saturating_add(seg.len()) > MAX_NDJSON_LINE_BYTES
+                    };
+                    if too_long {
+                        if let Err((failed_line, msg)) = flush_pending_before_error(
+                            &self.kernel,
+                            lane,
+                            &mut builder,
+                            &mut in_flight,
+                            batch_last_line,
+                            &mut accepted,
+                            &mut first_seq,
+                            &mut last_seq,
+                        )
+                        .await
+                        {
+                            return send_partial_error(
+                                writer,
+                                "500 Internal Server Error",
+                                msg,
+                                failed_line,
+                                accepted,
+                                first_seq,
+                                last_seq,
+                            )
+                            .await;
+                        }
+                        return send_partial_error(
+                            writer,
+                            "413 Payload Too Large",
+                            "ndjson line exceeds maximum size".to_owned(),
+                            line_no,
+                            accepted,
+                            first_seq,
+                            last_seq,
+                        )
+                        .await;
+                    }
+                    let outcome = if pending_line.is_empty() {
+                        let line_bytes = strip_cr(seg);
+                        if is_blank_ascii(line_bytes) {
+                            None
+                        } else {
+                            process_ndjson_line(
+                                &self.kernel,
+                                line_bytes,
+                                line_no,
+                                defaults,
+                                lane,
+                                token,
+                                &mut builder,
+                                &mut in_flight,
+                                &mut batch_last_line,
+                                &mut accepted,
+                                &mut first_seq,
+                                &mut last_seq,
+                            )
+                            .await
+                        }
+                    } else {
+                        pending_line.extend_from_slice(seg);
+                        let line_bytes = strip_cr(&pending_line);
+                        let res = if is_blank_ascii(line_bytes) {
+                            None
+                        } else {
+                            process_ndjson_line(
+                                &self.kernel,
+                                line_bytes,
+                                line_no,
+                                defaults,
+                                lane,
+                                token,
+                                &mut builder,
+                                &mut in_flight,
+                                &mut batch_last_line,
+                                &mut accepted,
+                                &mut first_seq,
+                                &mut last_seq,
+                            )
+                            .await
+                        };
+                        pending_line.clear();
+                        res
+                    };
+                    if let Some((status, msg, failed_line)) = outcome {
+                        return send_partial_error(
+                            writer,
+                            status,
+                            msg,
+                            failed_line,
+                            accepted,
+                            first_seq,
+                            last_seq,
+                        )
+                        .await;
+                    }
+                } else {
+                    let rem = &read_buf[pos..n];
+                    if pending_line.len().saturating_add(rem.len()) > MAX_NDJSON_LINE_BYTES {
+                        if let Err((failed_line, msg)) = flush_pending_before_error(
+                            &self.kernel,
+                            lane,
+                            &mut builder,
+                            &mut in_flight,
+                            batch_last_line,
+                            &mut accepted,
+                            &mut first_seq,
+                            &mut last_seq,
+                        )
+                        .await
+                        {
+                            return send_partial_error(
+                                writer,
+                                "500 Internal Server Error",
+                                msg,
+                                failed_line,
+                                accepted,
+                                first_seq,
+                                last_seq,
+                            )
+                            .await;
+                        }
+                        return send_partial_error(
+                            writer,
+                            "413 Payload Too Large",
+                            "ndjson line exceeds maximum size".to_owned(),
+                            line_no + 1,
+                            accepted,
+                            first_seq,
+                            last_seq,
+                        )
+                        .await;
+                    }
+                    pending_line.extend_from_slice(rem);
+                    break;
+                }
             }
         }
 
@@ -922,22 +1356,22 @@ impl ApiHandler {
             )
             .await;
         }
-        let rows = match tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            reader.visit_query(&query, &mut |stored| {
-                if let Some(ref allowed) = allowed_filter
-                    && !allowed.contains(&stored.event.source)
-                {
-                    return true;
-                }
-                out.push(stored_event_to_json(stored, raw_b64, parse_json));
-                out.len() < target_limit
-            })?;
-            Ok::<Vec<StoredEventJson>, kernel::StorageError>(out)
+        let body = match tokio::task::spawn_blocking(move || {
+            encode_query_json_blocking(
+                reader.as_ref(),
+                &query,
+                allowed_filter.as_deref(),
+                target_limit,
+                raw_b64,
+                parse_json,
+            )
         })
         .await
         {
-            Ok(Ok(rows)) => rows,
+            Ok(Ok(Ok(body))) => body,
+            Ok(Ok(Err(msg))) => {
+                return send_json_error(writer, "500 Internal Server Error", msg, true).await;
+            }
             Ok(Err(err)) => {
                 return send_json_error(
                     writer,
@@ -957,7 +1391,10 @@ impl ApiHandler {
                 .await;
             }
         };
-        send_json_ok(writer, &serde_json::json!({ "events": rows })).await
+        writer
+            .write_response(&HttpResponse::json("200 OK", body), false)
+            .await
+            .is_ok()
     }
 
     async fn handle_latest(
@@ -1002,41 +1439,68 @@ impl ApiHandler {
         };
         let sid = StreamId { source, stream };
         let reader = Arc::clone(self.kernel.journal());
-        let rows =
-            match tokio::task::spawn_blocking(move || reader.latest(&sid, before, limit)).await {
-                Ok(Ok(list)) => list,
-                Ok(Err(err)) => {
-                    return send_json_error(
-                        writer,
-                        "500 Internal Server Error",
-                        &err.to_string(),
-                        true,
-                    )
-                    .await;
+        let body = match tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(4 << 10);
+            out.extend_from_slice(br#"{"events":["#);
+            let mut count = 0usize;
+            let mut last_cursor: Option<CursorJson> = None;
+            let mut ser_err = false;
+            reader.visit_latest(&sid, before, limit, &mut |stored| {
+                if count > 0 {
+                    out.push(b',');
                 }
-                Err(_) => {
-                    return send_json_error(
-                        writer,
-                        "500 Internal Server Error",
-                        "latest task interrupted",
-                        true,
-                    )
-                    .await;
+                if write_stored_event_json(&mut out, stored, raw_b64, parse_json).is_err() {
+                    ser_err = true;
+                    return false;
                 }
-            };
-        let next_cursor = rows.last().map(|stored| CursorJson {
-            at: stored.event.at.as_millis(),
-            sequence: stored.sequence.get(),
-        });
-        let events: Vec<StoredEventJson> = rows
-            .iter()
-            .map(|s| stored_event_to_json(s, raw_b64, parse_json))
-            .collect();
-        send_json_ok(
-            writer,
-            &serde_json::json!({ "events": events, "nextCursor": next_cursor }),
-        )
+                last_cursor = Some(CursorJson {
+                    at: stored.event.at.as_millis(),
+                    sequence: stored.sequence.get(),
+                });
+                count += 1;
+                true
+            })?;
+            if ser_err {
+                return Ok::<Result<Vec<u8>, &'static str>, kernel::StorageError>(Err(
+                    "failed to encode json response",
+                ));
+            }
+            out.extend_from_slice(br#"],"nextCursor":"#);
+            if serde_json::to_writer(&mut out, &last_cursor).is_err() {
+                return Ok(Err("failed to encode json response"));
+            }
+            out.push(b'}');
+            Ok(Ok(out))
+        })
         .await
+        {
+            Ok(Ok(Ok(body))) => body,
+            Ok(Ok(Err(msg))) => {
+                return send_json_error(writer, "500 Internal Server Error", msg, true).await;
+            }
+            Ok(Err(err)) => {
+                return send_json_error(
+                    writer,
+                    "500 Internal Server Error",
+                    &err.to_string(),
+                    true,
+                )
+                .await;
+            }
+            Err(_) => {
+                return send_json_error(
+                    writer,
+                    "500 Internal Server Error",
+                    "latest task interrupted",
+                    true,
+                )
+                .await;
+            }
+        };
+        writer
+            .write_response(&HttpResponse::json("200 OK", body), false)
+            .await
+            .is_ok()
     }
 
     async fn handle_find(
@@ -1083,8 +1547,36 @@ impl ApiHandler {
         let parse_json = query_bool(head, "jsonPayload");
         let sid = StreamId { source, stream };
         let reader = Arc::clone(self.kernel.journal());
-        let rows = match tokio::task::spawn_blocking(move || reader.find(&sid, &key)).await {
-            Ok(Ok(list)) => list,
+        let body = match tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(4 << 10);
+            out.extend_from_slice(br#"{"events":["#);
+            let mut count = 0usize;
+            let mut ser_err = false;
+            reader.visit_find(&sid, &key, &mut |stored| {
+                if count > 0 {
+                    out.push(b',');
+                }
+                if write_stored_event_json(&mut out, stored, raw_b64, parse_json).is_err() {
+                    ser_err = true;
+                    return false;
+                }
+                count += 1;
+                true
+            })?;
+            if ser_err {
+                return Ok::<Result<Vec<u8>, &'static str>, kernel::StorageError>(Err(
+                    "failed to encode json response",
+                ));
+            }
+            out.extend_from_slice(b"]}");
+            Ok(Ok(out))
+        })
+        .await
+        {
+            Ok(Ok(Ok(body))) => body,
+            Ok(Ok(Err(msg))) => {
+                return send_json_error(writer, "500 Internal Server Error", msg, true).await;
+            }
             Ok(Err(err)) => {
                 return send_json_error(
                     writer,
@@ -1104,11 +1596,10 @@ impl ApiHandler {
                 .await;
             }
         };
-        let events: Vec<StoredEventJson> = rows
-            .iter()
-            .map(|s| stored_event_to_json(s, raw_b64, parse_json))
-            .collect();
-        send_json_ok(writer, &serde_json::json!({ "events": events })).await
+        writer
+            .write_response(&HttpResponse::json("200 OK", body), false)
+            .await
+            .is_ok()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1383,139 +1874,134 @@ impl HttpHandler for ApiHandler {
     }
 }
 
-pub fn ingest_record_to_draft(
-    record: IngestRecord,
-    defaults: &IngestDefaults,
-) -> Result<(InstanceName, Draft), String> {
-    let source = match record.source {
-        Some(raw) => InstanceName::try_from(raw.as_str()).map_err(|e| e.to_string())?,
-        None => defaults
-            .source
-            .clone()
-            .ok_or_else(|| "missing event source".to_owned())?,
-    };
-    let stream = match record.stream {
-        Some(raw) => Stream::try_from(raw.as_str()).map_err(|e| e.to_string())?,
-        None => defaults
-            .stream
-            .clone()
-            .ok_or_else(|| "missing event stream".to_owned())?,
-    };
-    let kind = match record.kind {
-        Some(raw) => Kind::try_from(raw.as_str()).map_err(|e| e.to_string())?,
-        None => defaults
-            .kind
-            .clone()
-            .ok_or_else(|| "missing event kind".to_owned())?,
-    };
-    let version = record.version.unwrap_or_else(|| defaults.version.max(1));
-    let key = record
-        .key
-        .map(|raw| Key::try_from(raw.as_str()).map_err(|e| e.to_string()))
-        .transpose()?;
-    let at = match record.at {
-        None => Timestamp::now(),
-        Some(serde_json::Value::Number(num)) => {
-            let ms = num
-                .as_i64()
-                .ok_or_else(|| "timestamp number must be a signed 64-bit integer".to_owned())?;
-            Timestamp::from_millis(ms)
-        }
-        Some(serde_json::Value::String(text)) => parse_timestamp_str(&text)?,
-        Some(_) => return Err("at must be epoch milliseconds or RFC 3339 string".to_owned()),
-    };
-    let parent = record
-        .parent
-        .map(|p| {
-            let node = parse_node_id_hex(&p.node)?;
-            let seq = NonZeroU64::new(p.sequence)
-                .map(Sequence::new)
-                .ok_or_else(|| "parent sequence must be >= 1".to_owned())?;
-            Ok::<Origin, String>(Origin {
-                node,
-                sequence: seq,
-            })
-        })
-        .transpose()?;
-    let dedup_key = record
-        .dedup_key
-        .map(|raw| {
-            parse_dedup_hex(&raw)
-                .ok_or_else(|| "dedupKey must be 32 lowercase hex characters".to_owned())
-        })
-        .transpose()?;
-    let payload_bytes = match (record.payload, record.payload_base64) {
-        (Some(_), Some(_)) => {
-            return Err("payload and payloadBase64 are mutually exclusive".to_owned());
-        }
-        (Some(serde_json::Value::String(text)), None) => text.into_bytes(),
-        (Some(other), None) => serde_json::to_vec(&other).map_err(|e| e.to_string())?,
-        (None, Some(b64)) => decode_base64(&b64).map_err(str::to_owned)?,
-        (None, None) => Vec::new(),
-    };
-    if payload_bytes.len() > MAX_PAYLOAD_BYTES {
-        return Err(format!(
-            "payload of {} bytes exceeds limit of {MAX_PAYLOAD_BYTES}",
-            payload_bytes.len()
-        ));
-    }
-    Ok((
-        source,
-        Draft {
-            kind,
-            version,
-            stream,
-            key,
-            at,
-            ingested_at: None,
-            origin: None,
-            parent,
-            dedup_key,
-            payload: Payload::from(payload_bytes),
-        },
-    ))
-}
-
-pub fn stored_event_to_json(
+pub fn write_stored_event_json<W: io::Write>(
+    writer: W,
     stored: &StoredEvent,
     always_base64: bool,
     parse_json: bool,
-) -> StoredEventJson {
-    let ev = &stored.event;
-    let raw = ev.payload.as_ref();
-    let utf8 = std::str::from_utf8(raw).ok();
-    let payload_text = utf8.map(str::to_owned);
-    let payload_base64 = if always_base64 || utf8.is_none() {
-        Some(encode_base64(raw))
-    } else {
-        None
+) -> serde_json::Result<()> {
+    serde_json::to_writer(
+        writer,
+        &StoredEventJsonRef::from_event(stored, always_base64, parse_json),
+    )
+}
+
+fn serialize_hex16<S: serde::Serializer>(
+    bytes: &[u8; 16],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 32];
+    for (idx, &b) in bytes.iter().enumerate() {
+        buf[idx * 2] = HEX[usize::from(b >> 4)];
+        buf[idx * 2 + 1] = HEX[usize::from(b & 0x0f)];
+    }
+    let text = std::str::from_utf8(&buf).unwrap_or("");
+    serializer.serialize_str(text)
+}
+
+fn deserialize_cow<'de, D>(deserializer: D) -> Result<Cow<'de, str>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CowVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CowVisitor {
+        type Value = Cow<'de, str>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string")
+        }
+
+        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Cow::Borrowed(v))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(v.to_owned()))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(v))
+        }
+    }
+
+    deserializer.deserialize_str(CowVisitor)
+}
+
+fn deserialize_opt_cow<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptCowVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptCowVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional string")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserialize_cow(deserializer).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptCowVisitor)
+}
+
+fn parse_at_raw(raw: Option<&serde_json::value::RawValue>) -> Result<Timestamp, String> {
+    let Some(val) = raw else {
+        return Ok(Timestamp::now());
     };
-    let payload_json = if parse_json {
-        serde_json::from_slice::<serde_json::Value>(raw).ok()
-    } else {
-        None
-    };
-    StoredEventJson {
-        sequence: stored.sequence.get(),
-        source: ev.source.to_string(),
-        stream: ev.stream.to_string(),
-        kind: ev.kind.to_string(),
-        version: ev.version,
-        key: ev.key.as_ref().map(ToString::to_string),
-        at: ev.at.as_millis(),
-        ingested_at: ev.ingested_at.as_millis(),
-        origin: ev.origin.map(|o| OriginJson {
-            node: o.node.to_string(),
-            sequence: o.sequence.get(),
-        }),
-        parent: ev.parent.map(|p| OriginJson {
-            node: p.node.to_string(),
-            sequence: p.sequence.get(),
-        }),
-        dedup_key: ev.dedup_key.map(format_dedup_key),
-        payload_text,
-        payload_base64,
-        payload_json,
+    let s = val.get().trim();
+    if s.starts_with('"') {
+        let BorrowedJsonStr(text) = serde_json::from_str(s).map_err(|e| e.to_string())?;
+        return parse_timestamp_str(text.as_ref());
+    }
+    if s.starts_with('-') || s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let ms = s
+            .parse::<i64>()
+            .map_err(|_| "timestamp number must be a signed 64-bit integer".to_owned())?;
+        return Ok(Timestamp::from_millis(ms));
+    }
+    Err("at must be epoch milliseconds or RFC 3339 string".to_owned())
+}
+
+fn parse_payload_raw<'a>(
+    payload: Option<&'a serde_json::value::RawValue>,
+    payload_base64: Option<Cow<'a, str>>,
+) -> Result<PayloadBytes<'a>, String> {
+    match (payload, payload_base64) {
+        (Some(_), Some(_)) => Err("payload and payloadBase64 are mutually exclusive".to_owned()),
+        (Some(raw), None) => {
+            let text = raw.get();
+            if text.starts_with('"') {
+                let BorrowedJsonStr(decoded) =
+                    serde_json::from_str(text).map_err(|e| e.to_string())?;
+                Ok(match decoded {
+                    Cow::Borrowed(s) => PayloadBytes::Borrowed(s.as_bytes()),
+                    Cow::Owned(s) => PayloadBytes::Owned(s.into_bytes()),
+                })
+            } else {
+                Ok(PayloadBytes::Borrowed(text.as_bytes()))
+            }
+        }
+        (None, Some(b64)) => decode_base64(b64.as_ref())
+            .map(PayloadBytes::Owned)
+            .map_err(str::to_owned),
+        (None, None) => Ok(PayloadBytes::Borrowed(&[])),
     }
 }
 
@@ -1711,7 +2197,7 @@ fn parse_ingest_params(
     ))
 }
 
-fn parse_atomic_records(raw: &[u8], is_ndjson: bool) -> Result<Vec<IngestRecord>, String> {
+fn parse_atomic_records(raw: &[u8], is_ndjson: bool) -> Result<Vec<IngestRecordRef<'_>>, String> {
     if is_ndjson {
         let mut out = Vec::new();
         for (idx, line) in raw.split(|&b| b == b'\n').enumerate() {
@@ -1719,7 +2205,7 @@ fn parse_atomic_records(raw: &[u8], is_ndjson: bool) -> Result<Vec<IngestRecord>
             if is_blank_ascii(trimmed) {
                 continue;
             }
-            let rec: IngestRecord = serde_json::from_slice(trimmed)
+            let rec: IngestRecordRef<'_> = serde_json::from_slice(trimmed)
                 .map_err(|err| format!("line {}: {err}", idx + 1))?;
             out.push(rec);
         }
@@ -1730,29 +2216,129 @@ fn parse_atomic_records(raw: &[u8], is_ndjson: bool) -> Result<Vec<IngestRecord>
         .copied()
         .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
     if first == Some(b'[') {
-        serde_json::from_slice::<Vec<IngestRecord>>(raw).map_err(|e| e.to_string())
+        serde_json::from_slice::<Vec<IngestRecordRef<'_>>>(raw).map_err(|e| e.to_string())
     } else {
-        let one = serde_json::from_slice::<IngestRecord>(raw).map_err(|e| e.to_string())?;
+        let one = serde_json::from_slice::<IngestRecordRef<'_>>(raw).map_err(|e| e.to_string())?;
         Ok(vec![one])
     }
 }
 
-fn parse_ndjson_line(
-    line: &[u8],
-    defaults: &IngestDefaults,
-    token: &ResolvedApiToken,
-) -> Result<(InstanceName, Draft), (&'static str, String)> {
-    let record: IngestRecord =
-        serde_json::from_slice(line).map_err(|err| ("400 Bad Request", err.to_string()))?;
-    let (src, draft) =
-        ingest_record_to_draft(record, defaults).map_err(|err| ("400 Bad Request", err))?;
-    if !token_allows_source(token, &src) {
-        return Err((
-            "403 Forbidden",
-            format!("token is not allowed to write to source {src}"),
-        ));
+async fn finish_in_flight(
+    in_flight: &mut Option<InFlightCommit>,
+    accepted: &mut u64,
+    first_seq: &mut Option<u64>,
+    last_seq: &mut Option<u64>,
+) -> Result<(), (usize, String)> {
+    let Some((failed_line, handle)) = in_flight.take() else {
+        return Ok(());
+    };
+    match handle.await {
+        Ok(Ok(stats)) => {
+            apply_commit_stats(stats, accepted, first_seq, last_seq);
+            Ok(())
+        }
+        Ok(Err(msg)) => Err((failed_line, msg)),
+        Err(_) => Err((failed_line, "ingest commit task interrupted".to_owned())),
     }
-    Ok((src, draft))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_ndjson_line(
+    kernel: &KernelClient,
+    raw_line: &[u8],
+    line_no: usize,
+    defaults: &IngestDefaults,
+    lane: IngressLane,
+    token: &ResolvedApiToken,
+    builder: &mut IngestBatchBuilder,
+    in_flight: &mut Option<InFlightCommit>,
+    batch_last_line: &mut usize,
+    accepted: &mut u64,
+    first_seq: &mut Option<u64>,
+    last_seq: &mut Option<u64>,
+) -> Option<(&'static str, String, usize)> {
+    let parsed = serde_json::from_slice::<IngestRecordRef<'_>>(raw_line)
+        .map_err(|err| ("400 Bad Request", err.to_string()))
+        .and_then(|rec| {
+            builder
+                .prepare_record(rec, defaults)
+                .map_err(|err| ("400 Bad Request", err))
+        })
+        .and_then(|item| {
+            if token_allows_source(token, &item.source) {
+                Ok(item)
+            } else {
+                Err((
+                    "403 Forbidden",
+                    format!("token is not allowed to write to source {}", item.source),
+                ))
+            }
+        });
+    let prepared = match parsed {
+        Ok(item) => item,
+        Err((status, msg)) => {
+            if let Err((prior_line, prior_msg)) = flush_pending_before_error(
+                kernel,
+                lane,
+                builder,
+                in_flight,
+                *batch_last_line,
+                accepted,
+                first_seq,
+                last_seq,
+            )
+            .await
+            {
+                return Some(("500 Internal Server Error", prior_msg, prior_line));
+            }
+            return Some((status, msg, line_no));
+        }
+    };
+
+    if builder.should_flush(
+        &prepared.source,
+        prepared.est_bytes(),
+        NDJSON_BATCH_EVENTS,
+        NDJSON_BATCH_BYTES,
+    ) {
+        if let Err((prior_line, prior_msg)) =
+            finish_in_flight(in_flight, accepted, first_seq, last_seq).await
+        {
+            return Some(("500 Internal Server Error", prior_msg, prior_line));
+        }
+        if let Some((prev_src, drafts)) = builder.take_batch() {
+            let kernel_bg = kernel.clone();
+            let handle =
+                tokio::spawn(
+                    async move { flush_single_run(&kernel_bg, prev_src, drafts, lane).await },
+                );
+            *in_flight = Some((*batch_last_line, handle));
+        }
+    }
+    builder.push_prepared(prepared);
+    *batch_last_line = line_no;
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_pending_before_error(
+    kernel: &KernelClient,
+    lane: IngressLane,
+    builder: &mut IngestBatchBuilder,
+    in_flight: &mut Option<InFlightCommit>,
+    batch_last_line: usize,
+    accepted: &mut u64,
+    first_seq: &mut Option<u64>,
+    last_seq: &mut Option<u64>,
+) -> Result<(), (usize, String)> {
+    finish_in_flight(in_flight, accepted, first_seq, last_seq).await?;
+    if let Some((prev_src, drafts)) = builder.take_batch() {
+        match flush_single_run(kernel, prev_src, drafts, lane).await {
+            Ok(stats) => apply_commit_stats(stats, accepted, first_seq, last_seq),
+            Err(msg) => return Err((batch_last_line, msg)),
+        }
+    }
+    Ok(())
 }
 
 async fn flush_single_run(
@@ -2088,6 +2674,148 @@ fn apply_source_scope(query: &mut Query, token: &ResolvedApiToken) -> Option<Vec
     Some(allowed.clone())
 }
 
+fn encode_query_json_blocking(
+    reader: &dyn kernel::JournalReader,
+    query: &Query,
+    allowed_filter: Option<&[InstanceName]>,
+    target_limit: usize,
+    raw_b64: bool,
+    parse_json: bool,
+) -> Result<Result<Vec<u8>, &'static str>, kernel::StorageError> {
+    let mut out = Vec::with_capacity(4 << 10);
+    out.extend_from_slice(br#"{"events":["#);
+    let mut count = 0usize;
+    let mut ser_err = false;
+    reader.visit_query(query, &mut |stored| {
+        if let Some(allowed) = allowed_filter
+            && !allowed.contains(&stored.event.source)
+        {
+            return true;
+        }
+        if count > 0 {
+            out.push(b',');
+        }
+        if write_stored_event_json(&mut out, stored, raw_b64, parse_json).is_err() {
+            ser_err = true;
+            return false;
+        }
+        count += 1;
+        count < target_limit
+    })?;
+    if ser_err {
+        return Ok(Err("failed to encode json response"));
+    }
+    out.extend_from_slice(b"]}");
+    Ok(Ok(out))
+}
+
+fn take_query_buf(free_rx: &mut mpsc::Receiver<Vec<u8>>, allocated: &mut usize) -> Option<Vec<u8>> {
+    if let Ok(reused) = free_rx.try_recv() {
+        return Some(reused);
+    }
+    if *allocated <= QUERY_PIPE_BUFFERS {
+        *allocated += 1;
+        return Some(Vec::with_capacity(STREAM_CHUNK_FLUSH_BYTES + 4_096));
+    }
+    free_rx.blocking_recv()
+}
+
+fn prepare_query_chunk_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.resize(CHUNK_PREFIX_RESERVE, 0);
+}
+
+fn frame_query_chunk_buf(buf: &mut Vec<u8>) -> Option<usize> {
+    let body_len = buf.len().saturating_sub(CHUNK_PREFIX_RESERVE);
+    if body_len == 0 {
+        return None;
+    }
+    let mut hdr_arr = [0u8; 20];
+    let hdr = format_chunk_header(body_len, &mut hdr_arr);
+    let start = CHUNK_PREFIX_RESERVE - hdr.len();
+    buf[start..CHUNK_PREFIX_RESERVE].copy_from_slice(hdr);
+    buf.extend_from_slice(b"\r\n");
+    Some(start)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pump_ndjson_query_blocking(
+    reader: &dyn kernel::JournalReader,
+    query: &Query,
+    allowed_filter: Option<&[InstanceName]>,
+    target_limit: usize,
+    raw_b64: bool,
+    parse_json: bool,
+    data_tx: &mpsc::Sender<Result<(Vec<u8>, usize), String>>,
+    free_rx: &mut mpsc::Receiver<Vec<u8>>,
+) {
+    let mut allocated = 0usize;
+    let Some(mut cur_buf) = take_query_buf(free_rx, &mut allocated) else {
+        return;
+    };
+    prepare_query_chunk_buf(&mut cur_buf);
+
+    let mut sent = 0usize;
+    let mut sent_first_chunk = false;
+    let mut ser_err: Option<String> = None;
+    let mut closed = false;
+
+    let res = reader.visit_query(query, &mut |stored| {
+        if let Some(allowed) = allowed_filter
+            && !allowed.contains(&stored.event.source)
+        {
+            return true;
+        }
+        if write_stored_event_json(&mut cur_buf, stored, raw_b64, parse_json).is_err() {
+            ser_err = Some("failed to encode json row".to_owned());
+            return false;
+        }
+        cur_buf.push(b'\n');
+        sent += 1;
+        let threshold = if sent_first_chunk {
+            STREAM_CHUNK_FLUSH_BYTES
+        } else {
+            FIRST_CHUNK_FLUSH_BYTES
+        };
+        if cur_buf.len().saturating_sub(CHUNK_PREFIX_RESERVE) >= threshold
+            && let Some(start) = frame_query_chunk_buf(&mut cur_buf)
+        {
+            let full = std::mem::take(&mut cur_buf);
+            if data_tx.blocking_send(Ok((full, start))).is_err() {
+                closed = true;
+                return false;
+            }
+            sent_first_chunk = true;
+            if sent < target_limit {
+                if let Some(next_buf) = take_query_buf(free_rx, &mut allocated) {
+                    cur_buf = next_buf;
+                    prepare_query_chunk_buf(&mut cur_buf);
+                } else {
+                    closed = true;
+                    return false;
+                }
+            }
+        }
+        sent < target_limit
+    });
+
+    if let Err(err) = res {
+        if !closed {
+            let _ = data_tx.blocking_send(Err(err.to_string()));
+        }
+        return;
+    }
+    if let Some(msg) = ser_err {
+        if !closed {
+            let _ = data_tx.blocking_send(Err(msg));
+        }
+        return;
+    }
+    if !closed && let Some(start) = frame_query_chunk_buf(&mut cur_buf) {
+        let _ = data_tx.blocking_send(Ok((cur_buf, start)));
+    }
+}
+
 async fn stream_ndjson_query(
     reader: Arc<dyn kernel::JournalReader>,
     query: Query,
@@ -2097,30 +2825,29 @@ async fn stream_ndjson_query(
     parse_json: bool,
     writer: &mut HttpWriter<'_>,
 ) -> bool {
-    let (tx, mut rx) = mpsc::channel::<Result<Vec<u8>, String>>(16);
+    let (data_tx, mut data_rx) =
+        mpsc::channel::<Result<(Vec<u8>, usize), String>>(QUERY_PIPE_BUFFERS);
+    let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(QUERY_PIPE_BUFFERS + 1);
     let worker = tokio::task::spawn_blocking(move || {
-        let mut sent = 0usize;
-        let res = reader.visit_query(&query, &mut |stored| {
-            if let Some(ref allowed) = allowed_filter
-                && !allowed.contains(&stored.event.source)
-            {
-                return true;
-            }
-            let row = stored_event_to_json(stored, raw_b64, parse_json);
-            let Ok(mut line) = serde_json::to_vec(&row) else {
-                return false;
-            };
-            line.push(b'\n');
-            if tx.blocking_send(Ok(line)).is_err() {
-                return false;
-            }
-            sent += 1;
-            sent < target_limit
-        });
-        if let Err(err) = res {
-            let _ = tx.blocking_send(Err(err.to_string()));
-        }
+        pump_ndjson_query_blocking(
+            reader.as_ref(),
+            &query,
+            allowed_filter.as_deref(),
+            target_limit,
+            raw_b64,
+            parse_json,
+            &data_tx,
+            &mut free_rx,
+        );
     });
+
+    let first = data_rx.recv().await;
+    if let Some(Err(msg)) = first {
+        drop(data_rx);
+        drop(free_tx);
+        let _ = worker.await;
+        return send_json_error(writer, "500 Internal Server Error", &msg, true).await;
+    }
 
     if writer
         .write_stream_headers(
@@ -2133,23 +2860,36 @@ async fn stream_ndjson_query(
         .await
         .is_err()
     {
-        drop(rx);
+        drop(data_rx);
+        drop(free_tx);
         let _ = worker.await;
         return false;
     }
+
     let mut ok = true;
-    while let Some(item) = rx.recv().await {
-        if let Ok(line) = item {
-            if writer.write_chunk(&line).await.is_err() {
-                ok = false;
-                break;
-            }
-        } else {
+    if let Some(Ok((buf, start))) = first {
+        if writer.write_raw(&buf[start..]).await.is_err() {
             ok = false;
-            break;
+        } else {
+            let _ = free_tx.try_send(buf);
+        }
+        if ok {
+            while let Some(item) = data_rx.recv().await {
+                if let Ok((buf, start)) = item {
+                    if writer.write_raw(&buf[start..]).await.is_err() {
+                        ok = false;
+                        break;
+                    }
+                    let _ = free_tx.try_send(buf);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
         }
     }
-    drop(rx);
+    drop(data_rx);
+    drop(free_tx);
     let _ = worker.await;
     if ok {
         return writer.finish_chunked().await.is_ok();
@@ -2157,13 +2897,66 @@ async fn stream_ndjson_query(
     false
 }
 
-async fn stream_file_range(
+fn pump_file_range_blocking(
     mut reader: kernel::FileReader,
+    start: u64,
+    remaining: u64,
+    seek_tx: oneshot::Sender<io::Result<()>>,
+    data_tx: &mpsc::Sender<io::Result<(Vec<u8>, usize)>>,
+    mut free_rx: mpsc::Receiver<Vec<u8>>,
+) {
+    if start > 0
+        && let Err(err) = reader.seek(SeekFrom::Start(start))
+    {
+        let _ = seek_tx.send(Err(err));
+        return;
+    }
+    if seek_tx.send(Ok(())).is_err() {
+        return;
+    }
+    let mut left = remaining;
+    let mut allocated = 0usize;
+    while left > 0 {
+        let mut buf = if let Ok(reused) = free_rx.try_recv() {
+            reused
+        } else if allocated <= DOWNLOAD_PIPE_BUFFERS {
+            allocated += 1;
+            vec![0u8; STREAM_FILE_CHUNK_BYTES]
+        } else if let Some(reused) = free_rx.blocking_recv() {
+            reused
+        } else {
+            return;
+        };
+        let want = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => {
+                let _ = data_tx.blocking_send(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected eof while streaming file",
+                )));
+                return;
+            }
+            Ok(n) => {
+                left = left.saturating_sub(n as u64);
+                if data_tx.blocking_send(Ok((buf, n))).is_err() {
+                    return;
+                }
+            }
+            Err(err) => {
+                let _ = data_tx.blocking_send(Err(err));
+                return;
+            }
+        }
+    }
+}
+
+async fn stream_file_range(
+    reader: kernel::FileReader,
     meta: kernel::FileMeta,
     range: ByteRange,
     writer: &mut HttpWriter<'_>,
 ) -> bool {
-    let (status, start, mut remaining, content_range) = match range {
+    let (status, start, remaining, content_range) = match range {
         ByteRange::Full => ("200 OK", 0u64, meta.raw_size, None),
         ByteRange::Partial { start, end } => (
             "206 Partial Content",
@@ -2172,23 +2965,39 @@ async fn stream_file_range(
             Some(format!("bytes {start}-{end}/{}", meta.raw_size)),
         ),
     };
-    if start > 0 {
-        let seek_res = tokio::task::spawn_blocking(move || {
-            let res = reader.seek(SeekFrom::Start(start));
-            (reader, res)
-        })
-        .await;
-        let Ok((returned, Ok(_))) = seek_res else {
-            return send_json_error(
-                writer,
-                "500 Internal Server Error",
-                "failed to seek file",
-                true,
-            )
-            .await;
-        };
-        reader = returned;
+    if remaining == 0 && start == 0 {
+        let headers = file_headers(&meta, content_range);
+        if writer
+            .write_stream_headers(status, "application/octet-stream", Some(0), &headers, false)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        return writer.flush().await.is_ok();
     }
+
+    let (seek_tx, seek_rx) = oneshot::channel::<io::Result<()>>();
+    let (data_tx, mut data_rx) =
+        mpsc::channel::<io::Result<(Vec<u8>, usize)>>(DOWNLOAD_PIPE_BUFFERS);
+    let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>(DOWNLOAD_PIPE_BUFFERS + 1);
+    let worker = tokio::task::spawn_blocking(move || {
+        pump_file_range_blocking(reader, start, remaining, seek_tx, &data_tx, free_rx);
+    });
+
+    if !matches!(seek_rx.await, Ok(Ok(()))) {
+        drop(data_rx);
+        drop(free_tx);
+        let _ = worker.await;
+        return send_json_error(
+            writer,
+            "500 Internal Server Error",
+            "failed to seek file",
+            true,
+        )
+        .await;
+    }
+
     let headers = file_headers(&meta, content_range);
     if writer
         .write_stream_headers(
@@ -2201,25 +3010,32 @@ async fn stream_file_range(
         .await
         .is_err()
     {
+        drop(data_rx);
+        drop(free_tx);
+        let _ = worker.await;
         return false;
     }
-    while remaining > 0 {
-        let want = usize::try_from(remaining.min(STREAM_FILE_CHUNK_BYTES as u64))
-            .unwrap_or(STREAM_FILE_CHUNK_BYTES);
-        let step = tokio::task::spawn_blocking(move || {
-            let mut buf = vec![0u8; want];
-            let res = reader.read(&mut buf);
-            (reader, buf, res)
-        })
-        .await;
-        let Ok((returned, buf, Ok(n))) = step else {
-            return false;
-        };
-        reader = returned;
-        if n == 0 || writer.write_raw(&buf[..n]).await.is_err() {
-            return false;
+
+    let mut ok = true;
+    let mut sent = 0u64;
+    while let Some(item) = data_rx.recv().await {
+        if let Ok((buf, n)) = item {
+            if writer.write_raw(&buf[..n]).await.is_err() {
+                ok = false;
+                break;
+            }
+            sent = sent.saturating_add(n as u64);
+            let _ = free_tx.try_send(buf);
+        } else {
+            ok = false;
+            break;
         }
-        remaining = remaining.saturating_sub(n as u64);
+    }
+    drop(data_rx);
+    drop(free_tx);
+    let _ = worker.await;
+    if !ok || sent != remaining {
+        return false;
     }
     writer.flush().await.is_ok()
 }
@@ -2236,14 +3052,6 @@ fn parse_node_id_hex(hex: &str) -> Result<NodeId, String> {
         *slot = (hi << 4) | lo;
     }
     Ok(NodeId::from(bytes))
-}
-
-fn format_dedup_key(key: DedupKey) -> String {
-    let mut out = String::with_capacity(32);
-    for b in key.as_bytes() {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
-    }
-    out
 }
 
 fn strip_cr(line: &[u8]) -> &[u8] {
@@ -2413,5 +3221,155 @@ mod tests {
         );
         assert!(parse_timestamp_str("2025-02-29T00:00:00Z").is_err());
         assert!(parse_timestamp_str("2024-02-29T00:00:00Z").is_ok());
+    }
+
+    #[test]
+    fn ingest_record_ref_borrows_zero_copy_and_slab_shares_small_payloads() {
+        let node = NodeId::from_public_key(b"parent-node");
+        let dedup = DedupKey::of(b"dedup-zero-copy");
+        let line = format!(
+            r#"{{"source":"friend","stream":"room","kind":"msg","version":2,"key":"k1","at":1700000000000,"parent":{{"node":"{node}","sequence":7}},"dedupKey":"{dedup}","payload":{{"body":"hello"}}}}"#
+        );
+        let rec: IngestRecordRef<'_> = serde_json::from_slice(line.as_bytes()).unwrap();
+        assert!(matches!(rec.source, Some(Cow::Borrowed("friend"))));
+        assert!(matches!(rec.stream, Some(Cow::Borrowed("room"))));
+        assert!(matches!(rec.kind, Some(Cow::Borrowed("msg"))));
+        assert!(matches!(rec.key, Some(Cow::Borrowed("k1"))));
+        assert!(matches!(rec.dedup_key, Some(Cow::Borrowed(_))));
+        assert!(matches!(
+            rec.parent.as_ref().map(|p| &p.node),
+            Some(Cow::Borrowed(_))
+        ));
+
+        let defaults = IngestDefaults::default();
+        let mut builder = IngestBatchBuilder::new(8);
+        let prepared = builder.prepare_record(rec, &defaults).unwrap();
+        assert!(matches!(
+            prepared.payload,
+            PayloadBytes::Borrowed(b"{\"body\":\"hello\"}")
+        ));
+        builder.push_prepared(prepared);
+
+        let line2 =
+            r#"{"source":"friend","stream":"room","kind":"msg","payload":"plain unescaped"}"#;
+        let rec2: IngestRecordRef<'_> = serde_json::from_slice(line2.as_bytes()).unwrap();
+        let prepared2 = builder.prepare_record(rec2, &defaults).unwrap();
+        assert!(matches!(
+            prepared2.payload,
+            PayloadBytes::Borrowed(b"plain unescaped")
+        ));
+        assert!(!builder.should_flush(&prepared2.source, prepared2.est_bytes(), 8, 1 << 20));
+        builder.push_prepared(prepared2);
+
+        let large_text = "x".repeat(SLAB_PAYLOAD_MAX + 128);
+        let line3 = format!(
+            r#"{{"source":"friend","stream":"room","kind":"msg","payload":"{large_text}"}}"#
+        );
+        let rec3: IngestRecordRef<'_> = serde_json::from_slice(line3.as_bytes()).unwrap();
+        let prepared3 = builder.prepare_record(rec3, &defaults).unwrap();
+        builder.push_prepared(prepared3);
+
+        let other_src = InstanceName::try_from("other").unwrap();
+        assert!(builder.should_flush(&other_src, 64, 8, 1 << 20));
+
+        let (src, drafts) = builder.take_batch().unwrap();
+        assert_eq!(src.as_ref(), "friend");
+        assert_eq!(drafts.len(), 3);
+        assert_eq!(drafts[0].payload.as_ref(), br#"{"body":"hello"}"#);
+        assert_eq!(drafts[1].payload.as_ref(), b"plain unescaped");
+        assert_eq!(drafts[2].payload.as_ref(), large_text.as_bytes());
+    }
+
+    #[test]
+    fn stored_event_json_ref_matches_exact_schema_across_all_payload_modes() {
+        let origin_node = NodeId::from_public_key(b"origin");
+        let parent_node = NodeId::from_public_key(b"parent");
+        let dedup = DedupKey::of(b"dedup-test");
+
+        let make_stored = |payload: Vec<u8>, with_meta: bool| StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(42).unwrap()),
+            event: kernel::Event {
+                source: InstanceName::try_from("friend").unwrap(),
+                kind: Kind::try_from("msg").unwrap(),
+                version: 1,
+                stream: Stream::try_from("chat-1").unwrap(),
+                key: with_meta.then(|| Key::try_from("k-42").unwrap()),
+                at: Timestamp::from_millis(1_700_000_000_000),
+                ingested_at: Timestamp::from_millis(1_700_000_001_000),
+                origin: with_meta.then_some(Origin {
+                    node: origin_node,
+                    sequence: Sequence::FIRST,
+                }),
+                parent: with_meta.then_some(Origin {
+                    node: parent_node,
+                    sequence: Sequence::new(NonZeroU64::new(9).unwrap()),
+                }),
+                dedup_key: with_meta.then_some(dedup),
+                payload: Payload::from(payload),
+            },
+        };
+
+        let json_ev = make_stored(br#"{"msg":"hi","n":3}"#.to_vec(), true);
+        let mut buf = Vec::new();
+        write_stored_event_json(&mut buf, &json_ev, false, true).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(val["sequence"], 42);
+        assert_eq!(val["source"], "friend");
+        assert_eq!(val["stream"], "chat-1");
+        assert_eq!(val["kind"], "msg");
+        assert_eq!(val["version"], 1);
+        assert_eq!(val["key"], "k-42");
+        assert_eq!(val["at"], 1_700_000_000_000i64);
+        assert_eq!(val["ingestedAt"], 1_700_000_001_000i64);
+        assert_eq!(val["origin"]["node"], origin_node.to_string());
+        assert_eq!(val["origin"]["sequence"], 1);
+        assert_eq!(val["parent"]["node"], parent_node.to_string());
+        assert_eq!(val["parent"]["sequence"], 9);
+        assert_eq!(val["dedupKey"], dedup.to_string());
+        assert_eq!(val["payloadText"], r#"{"msg":"hi","n":3}"#);
+        assert!(val.get("payloadBase64").is_none());
+        assert_eq!(val["payloadJson"]["msg"], "hi");
+        assert_eq!(val["payloadJson"]["n"], 3);
+
+        let null_ev = make_stored(b"null".to_vec(), false);
+        buf.clear();
+        write_stored_event_json(&mut buf, &null_ev, true, true).unwrap();
+        let null_val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert!(null_val.get("key").is_none());
+        assert!(null_val.get("origin").is_none());
+        assert!(null_val.get("parent").is_none());
+        assert!(null_val.get("dedupKey").is_none());
+        assert_eq!(null_val["payloadText"], "null");
+        assert_eq!(null_val["payloadBase64"], encode_base64(b"null"));
+        assert!(
+            null_val
+                .get("payloadJson")
+                .is_some_and(serde_json::Value::is_null)
+        );
+
+        let plain_ev = make_stored(b"plain text".to_vec(), false);
+        buf.clear();
+        write_stored_event_json(&mut buf, &plain_ev, false, true).unwrap();
+        let plain_val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(plain_val["payloadText"], "plain text");
+        assert!(plain_val.get("payloadJson").is_none());
+        assert!(plain_val.get("payloadBase64").is_none());
+
+        let bin_ev = make_stored(vec![0xff, 0x00, 0xfe, 0x80], false);
+        buf.clear();
+        write_stored_event_json(&mut buf, &bin_ev, false, true).unwrap();
+        let bin_val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert!(bin_val.get("payloadText").is_none());
+        assert!(bin_val.get("payloadJson").is_none());
+        assert_eq!(
+            bin_val["payloadBase64"],
+            encode_base64(&[0xff, 0x00, 0xfe, 0x80])
+        );
+
+        let mut hdr = [0u8; 20];
+        for len in [0usize, 1, 15, 16, 255, 4_096, 65_536, usize::MAX] {
+            let formatted = format_chunk_header(len, &mut hdr);
+            assert_eq!(formatted, format!("{len:x}\r\n").as_bytes());
+        }
     }
 }

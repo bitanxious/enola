@@ -357,8 +357,11 @@ impl<K: Coder> Plane<'_, K> {
             group: 8 + self.class * 60 + size * 3 + (remaining - 1).min(2),
             nodes: self.class * 512 + at * 8,
         };
-        let value = i32::from(work.source[at]);
-        let value = self.mixer.value(self.coder, &place, mixture, flip, value);
+        let orig = i32::from(work.source[at]);
+        let value = self.mixer.value(self.coder, &place, mixture, flip, orig);
+        if !K::DECODES && value != orig {
+            return None;
+        }
         let error = (value << POINT).wrapping_sub(mean).unsigned_abs() >> 4;
         work.error += error.min(MOST_ERROR);
         work.expected += (spread >> 4).min(MOST_ERROR);
@@ -414,9 +417,12 @@ impl<K: Coder> Plane<'_, K> {
             group: self.class,
             nodes: self.class * 512,
         };
-        let value = i32::from(work.source[0]) - whole;
-        let value = self.mixer.value(self.coder, &place, mixture, flip, value);
-        let value = value + whole;
+        let orig = i32::from(work.source[0]) - whole;
+        let coded = self.mixer.value(self.coder, &place, mixture, flip, orig);
+        if !K::DECODES && coded != orig {
+            return None;
+        }
+        let value = coded + whole;
         work.current[0] = value as i16;
         (value.abs() <= MAX_COEFFICIENT).then_some(())
     }

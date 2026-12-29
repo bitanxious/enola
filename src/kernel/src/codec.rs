@@ -55,6 +55,10 @@ pub trait Codec: Send + Sync + 'static {
 
     fn encode(&self, block: &[u8]) -> Result<Vec<u8>, CodecError>;
 
+    fn encode_fast(&self, block: &[u8]) -> Result<Vec<u8>, CodecError> {
+        self.encode(block)
+    }
+
     fn decode(&self, packed: &[u8], raw_size: usize) -> Result<Vec<u8>, CodecError>;
 }
 
@@ -72,6 +76,10 @@ pub trait Shape: Send + Sync + 'static {
     fn kind(&self) -> KindVersion;
 
     fn extract(&self, payload: &[u8], out: &mut Extracted);
+
+    fn has_file_hash_fields(&self) -> bool {
+        true
+    }
 }
 
 impl Extracted {

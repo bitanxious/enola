@@ -565,12 +565,12 @@ impl KernelClient {
         self.shared.ring.read_after(position, limit)
     }
 
-    pub async fn ingest_drafts(
+    pub async fn ingest_drafts_submit(
         &self,
         source: InstanceName,
         drafts: Vec<Draft>,
         lane: IngressLane,
-    ) -> Result<Option<Sequence>, EmitError> {
+    ) -> Result<Option<oneshot::Receiver<Sequence>>, EmitError> {
         if drafts.is_empty() {
             return Ok(None);
         }
@@ -595,6 +595,18 @@ impl KernelClient {
             .await
             .map_err(|_| EmitError::Closed)?;
         self.shared.ingress_wake.notify_one();
+        Ok(Some(stored))
+    }
+
+    pub async fn ingest_drafts(
+        &self,
+        source: InstanceName,
+        drafts: Vec<Draft>,
+        lane: IngressLane,
+    ) -> Result<Option<Sequence>, EmitError> {
+        let Some(stored) = self.ingest_drafts_submit(source, drafts, lane).await? else {
+            return Ok(None);
+        };
         stored.await.map(Some).map_err(|_| EmitError::Closed)
     }
 

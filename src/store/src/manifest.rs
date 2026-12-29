@@ -732,22 +732,43 @@ impl ManifestDb {
         segment: &SegmentMeta,
         filter_blob: &[u8],
     ) -> Result<u64, ManifestError> {
+        self.commit_sealed_wal_batch(writer_epoch, &[(wal_id, segment, filter_blob)])
+    }
+
+    pub fn commit_sealed_wal_batch(
+        &self,
+        writer_epoch: u64,
+        entries: &[(u64, &SegmentMeta, &[u8])],
+    ) -> Result<u64, ManifestError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_epoch(&tx, writer_epoch)?;
-        tx.execute(
-            "INSERT INTO wal_sealed (wal_id, seg_id) VALUES (?1, ?2)",
-            params![wal_id.cast_signed(), segment.seg_id.0.cast_signed()],
-        )?;
-        insert_segment(&tx, segment, filter_blob)?;
+        if entries.is_empty() {
+            return get_meta_u64(&tx, "manifest_gen");
+        }
         let prev_max = get_meta_u64(&tx, "max_assigned_seq").unwrap_or(0);
-        if segment.max_seq.get() > prev_max {
-            set_meta_u64(&tx, "max_assigned_seq", segment.max_seq.get())?;
+        let mut max_seq_seen = prev_max;
+        let mut max_seg_id = 0u64;
+        {
+            let mut wal_stmt =
+                tx.prepare_cached("INSERT INTO wal_sealed (wal_id, seg_id) VALUES (?1, ?2)")?;
+            for &(wal_id, segment, filter_blob) in entries {
+                wal_stmt.execute(params![
+                    wal_id.cast_signed(),
+                    segment.seg_id.0.cast_signed()
+                ])?;
+                insert_segment(&tx, segment, filter_blob)?;
+                max_seq_seen = max_seq_seen.max(segment.max_seq.get());
+                max_seg_id = max_seg_id.max(segment.seg_id.0);
+            }
+        }
+        if max_seq_seen > prev_max {
+            set_meta_u64(&tx, "max_assigned_seq", max_seq_seen)?;
         }
         let next_id = self
             .next_segment_id
             .load(Ordering::Acquire)
-            .max(segment.seg_id.0.saturating_add(1));
+            .max(max_seg_id.saturating_add(1));
         set_meta_u64(&tx, "next_segment_id", next_id)?;
         let generation = bump_generation(&tx)?;
         tx.commit()?;
@@ -1194,5 +1215,66 @@ mod tests {
                 actual: 2
             })
         ));
+    }
+
+    #[test]
+    fn commit_sealed_wal_batch_is_atomic_on_stale_epoch_and_duplicate_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            ManifestDb::open(&dir.path().join("manifest.db"), PartitionSpec::default(), 1).unwrap();
+        let mk_meta = |id: u64, seq_lo: u64, seq_hi: u64, epoch: u64| SegmentMeta {
+            seg_id: SegmentId(id),
+            level: SegmentLevel::L0,
+            bucket: None,
+            rel_path: format!("blocks/L0/{id:08}.eblk"),
+            epoch,
+            size_bytes: 128,
+            sha256: [u8::try_from(id).unwrap(); 32],
+            event_count: seq_hi - seq_lo + 1,
+            min_seq: Sequence::new(NonZeroU64::new(seq_lo).unwrap()),
+            max_seq: Sequence::new(NonZeroU64::new(seq_hi).unwrap()),
+            earliest_at: Timestamp::from_millis(100),
+            latest_at: Timestamp::from_millis(200),
+            earliest_ingested_at: Timestamp::from_millis(100),
+            latest_ingested_at: Timestamp::from_millis(200),
+            replicas: 1,
+        };
+
+        let m1 = mk_meta(1, 1, 10, 1);
+        let m2 = mk_meta(2, 11, 20, 1);
+        let m3 = mk_meta(3, 21, 30, 1);
+        let g1 = db
+            .commit_sealed_wal_batch(1, &[(1, &m1, b"f1"), (2, &m2, b"f2"), (3, &m3, b"f3")])
+            .unwrap();
+        assert_eq!(db.live_segments().unwrap().len(), 3);
+        assert_eq!(db.sealed_wals().unwrap().len(), 3);
+        assert_eq!(db.max_assigned_sequence().unwrap().unwrap().get(), 30);
+
+        let g_empty = db.commit_sealed_wal_batch(1, &[]).unwrap();
+        assert_eq!(g_empty, g1);
+
+        let m4 = mk_meta(4, 31, 40, 1);
+        let m5_dup_wal = mk_meta(5, 41, 50, 1);
+        assert!(
+            db.commit_sealed_wal_batch(1, &[(4, &m4, b"f4"), (2, &m5_dup_wal, b"f5")])
+                .is_err()
+        );
+        assert_eq!(db.live_segments().unwrap().len(), 3);
+        assert!(!db.sealed_wals().unwrap().contains(&4));
+        assert_eq!(db.max_assigned_sequence().unwrap().unwrap().get(), 30);
+
+        db.set_epoch(2).unwrap();
+        let m6 = mk_meta(6, 51, 60, 1);
+        let m7 = mk_meta(7, 61, 70, 1);
+        assert!(matches!(
+            db.commit_sealed_wal_batch(1, &[(6, &m6, b"f6"), (7, &m7, b"f7")]),
+            Err(ManifestError::FencedEpoch {
+                writer: 1,
+                actual: 2
+            })
+        ));
+        assert_eq!(db.live_segments().unwrap().len(), 3);
+        assert!(!db.sealed_wals().unwrap().contains(&6));
+        assert!(!db.sealed_wals().unwrap().contains(&7));
     }
 }

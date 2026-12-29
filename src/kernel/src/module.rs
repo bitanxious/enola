@@ -450,11 +450,11 @@ impl ModuleContext {
         stored.await.map_err(|_| EmitError::Closed)
     }
 
-    pub async fn emit_batch(
+    pub async fn emit_batch_submit(
         &self,
         drafts: Vec<Draft>,
         lane: IngressLane,
-    ) -> Result<Option<Sequence>, EmitError> {
+    ) -> Result<Option<oneshot::Receiver<Sequence>>, EmitError> {
         if !self.capabilities.contains(Capabilities::EMIT) {
             return Err(EmitError::Denied);
         }
@@ -474,6 +474,17 @@ impl ModuleContext {
             .await
             .map_err(|_| EmitError::Closed)?;
         self.ingress_wake.notify_one();
+        Ok(Some(stored))
+    }
+
+    pub async fn emit_batch(
+        &self,
+        drafts: Vec<Draft>,
+        lane: IngressLane,
+    ) -> Result<Option<Sequence>, EmitError> {
+        let Some(stored) = self.emit_batch_submit(drafts, lane).await? else {
+            return Ok(None);
+        };
         stored.await.map(Some).map_err(|_| EmitError::Closed)
     }
 

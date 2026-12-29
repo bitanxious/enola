@@ -24,6 +24,7 @@ use tables::{TableError, Tables};
 const MAX_JPEG_BYTES: usize = 1 << 26;
 const CHECKSUM_BYTES: usize = 4;
 const LEAST_BITS_PER_BLOCK: usize = 1;
+const MAX_STRIPPED_ZEROS: usize = 24;
 
 #[derive(Default)]
 pub struct Photo {
@@ -81,8 +82,14 @@ impl Codec for Photo {
             return Err(CodecError::TooLarge(jpeg.len()));
         }
         let modelled = self.model(jpeg)?.filter(|packed| {
-            let smaller = packed.len() <= jpeg.len() + CHECKSUM_BYTES;
-            smaller && self.decode(packed, jpeg.len()).as_deref() == Ok(jpeg)
+            if packed.len() > jpeg.len() + CHECKSUM_BYTES {
+                return false;
+            }
+            #[cfg(debug_assertions)]
+            if self.decode(packed, jpeg.len()).as_deref() != Ok(jpeg) {
+                return false;
+            }
+            true
         });
         Ok(modelled.unwrap_or_else(|| {
             let mut packed = checksum(jpeg).to_vec();
@@ -114,11 +121,26 @@ impl Codec for Photo {
 
 fn model(tables: &Tables, jpeg: &[u8]) -> Option<Vec<u8>> {
     let (skeleton, mut headers) = Skeleton::split(jpeg)?;
-    let mut packed = checksum(jpeg).to_vec();
-    packed.extend(skeleton.write(&headers.frame));
+    let block_count = headers.frame.block_count();
+    if block_count == 0 || block_count * LEAST_BITS_PER_BLOCK > jpeg.len() * 8 {
+        return None;
+    }
+    let skeleton_bytes = skeleton.write(&headers.frame);
+    let mut parsed_slice = skeleton_bytes.as_slice();
+    let parsed = Skeleton::read(&mut parsed_slice)?;
+    if !parsed_slice.is_empty() || parsed != skeleton || parsed.headers().is_none() {
+        return None;
+    }
     let mut encoder = Encoder::new();
     code_frame(tables, &mut encoder, &mut headers.frame)?;
-    packed.extend(encoder.finish());
+    let (body, stripped_zeros) = encoder.finish();
+    if body.is_empty() || stripped_zeros > MAX_STRIPPED_ZEROS {
+        return None;
+    }
+    let mut packed = Vec::with_capacity(CHECKSUM_BYTES + skeleton_bytes.len() + body.len());
+    packed.extend_from_slice(&checksum(jpeg));
+    packed.extend_from_slice(&skeleton_bytes);
+    packed.extend_from_slice(&body);
     Some(packed)
 }
 
