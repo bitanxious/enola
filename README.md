@@ -11,7 +11,7 @@
     <img src="https://img.shields.io/badge/core%20unsafe-forbidden-111111?style=flat-square" alt="core unsafe forbidden" />
     <img src="https://img.shields.io/badge/transport-mtls%201.3-111111?style=flat-square" alt="transport mtls 1.3" />
     <img src="https://img.shields.io/badge/storage-enoblk%20v2%20%2B%20enofil%20v2-111111?style=flat-square" alt="storage enoblk v2 and enofil v2" />
-    <img src="https://img.shields.io/badge/tests-132%20passing-111111?style=flat-square" alt="tests 132 passing" />
+    <img src="https://img.shields.io/badge/tests-225%20passing-111111?style=flat-square" alt="tests 225 passing" />
   </p>
   <p align="center">
     <a href="#how-it-works">How It Works</a> |
@@ -75,54 +75,70 @@ Sealed segments and media packs replicate asynchronously (`LocalThenAsync`) or s
 
 ## Benchmarks
 
-All measurements were recorded in `--release` mode on an AMD Ryzen Threadripper 7960X (24 cores / 48 threads, 125 GiB RAM, Ubuntu 24.04 Linux, local NVMe, `rustc 1.94.0`) with full `fsync`, `sync_dir`, and SQLite `FULL` durability enabled. The event dataset consists of 100,000 events across 500 streams (989 cross-edge duplicate pairs folded during compaction, 217 live L2/L3 segments, 10.33 MiB total on disk including all columns and indexes, 6.86 ms cold boot).
+All measurements were recorded in `--release` mode on an AMD Ryzen Threadripper 9960X (24 cores / 48 threads, 125 GiB RAM, Ubuntu 24.04 Linux, local NVMe, `rustc 1.94.0`) with full `fsync`, `sync_dir`, and SQLite `FULL` durability enabled. The standard event dataset consists of 100,000 events across 500 streams (989 cross-edge duplicate pairs folded during compaction, 217 live L2/L3 segments, 9.84 MiB blocks and 11.60 MiB total on disk including all columns and indexes, 3.12 ms cold boot).
 
 ### Query and Lookup Latency
 
 | Operation | Warm (us) | Cold (us) |
 | --- | ---: | ---: |
-| `latest` (50 rows) | 1.03 | 97.94 |
-| `find` (Stream and Key) | 0.16 | 8.47 |
-| Full-Text Search (English) | 82.19 | 157.11 |
-| Full-Text Search (Cyrillic) | 80.63 | 186.97 |
-| Full-Text Search (CJK) | 80.13 | 80.67 |
-| Sender Index (202 hits) | 121.48 | 20,370.00 |
-| Provenance Lookup (`parent`) | 80.56 | 159.38 |
-| Ingested Time Window | 261.77 | 1,330.00 |
-| `FileStore::exists` (10,000 files) | 0.02 | 22.36 |
-| Evicted Blob Read (32 KiB) | 17.24 | 654.68 |
+| `latest` (50 rows) | 3.49 | 117.70 |
+| `find` (Stream and Key) | 0.24 | 13.33 |
+| Full-Text Search (English) | 9.81 | 100.76 |
+| Full-Text Search (Cyrillic) | 10.26 | 127.82 |
+| Full-Text Search (CJK) | 9.66 | 12.23 |
+| Sender Index (202 hits) | 66.77 | 18,980.00 |
+| Provenance Lookup (`parent`) | 7.68 | 62.98 |
+| Ingested Time Window | 15.55 | 494.04 |
+| `FileStore::exists` (10,000 files) | 0.03 | 12.65 |
+| Evicted Blob Read (32 KiB) | 6.86 | 195.26 |
 
-Zero-allocation visitor paths (`visit_latest` for 50 rows and `visit_find` for 1 row) complete in 0.15 us and 0.14 us warm. For evicted blob reads, **Warm** reflects the local NVMe read cache and **Cold** reflects an authenticated remote range fetch over mTLS 1.3.
+Zero-allocation visitor paths (`visit_latest` for 50 rows and `visit_find` for 1 row) complete in 2.40 us and 0.22 us warm. For evicted blob reads, **Warm** reflects the local NVMe read cache and **Cold** reflects an authenticated remote range fetch over mTLS 1.3.
 
 ### Ingest, Replay, and Relay Throughput
 
 | Workload | Events | Duration (ms) | Throughput (events/s) |
 | --- | ---: | ---: | ---: |
-| WAL Append (Fsynced Batches of 500) | 100,000 | 271.15 | 368,797 |
-| Replay (`SegmentOrder`) | 99,012 | 22.82 | 4,338,022 |
-| Replay (`StrictSequence`) | 10,000 | 7.78 | 1,285,491 |
-| Live Edge to Hub Relay (mTLS 1.3) | 5,000 | 53.78 | 92,973 |
-| Pipelined Relay (mTLS 1.3, Depth 8) | 5,000 | 11.81 | 423,336 |
+| WAL Append (Fsynced Batches of 500) | 100,000 | 58.27 | 1,716,055 |
+| Replay (`SegmentOrder`) | 99,012 | 15.05 | 6,576,889 |
+| Replay (`StrictSequence`) | 10,000 | 9.30 | 1,074,943 |
+| Live Edge to Hub Relay (mTLS 1.3) | 5,000 | 10.80 | 462,986 |
+| Pipelined Relay (mTLS 1.3, Depth 8) | 5,000 | 4.02 | 1,245,041 |
 
-For media storage, packing and sealing 10,000 blobs with 256-shard `.idx` and Bloom generation runs at 14,027 blobs/s (2.87 ms cold boot). Streaming a 64 MiB binary asset in 4 MiB chunks sustains 929 MiB/s with random 64 KiB seeks completing in 416.53 us.
+For media storage, packing and sealing 10,000 blobs with 256-shard `.idx` and Bloom generation runs at 141,723 blobs/s (1.40 ms cold boot). Streaming a 64 MiB binary asset in 4 MiB chunks sustains 908 MiB/s with random 64 KiB seeks completing in 386.42 us.
+
+### One-Billion-Event Scale Benchmark
+
+Recorded on the same Threadripper 9960X host across 1,000,000,000 multi-kind events and 4,096 streams with full FTS, sender, key, time, ingested-time, and provenance indexing enabled (8 producers writing fsynced 8,192-event batches). Ingestion and WAL sealing completed in 180.91 s (5,527,549 events/s), with full 2D compaction draining to 1,792 L2/L3 segments in 1,370.35 s end-to-end (729,739 events/s, 27.17 GiB peak RSS). Total on-disk footprint is 29.40 GiB (31.27 B/event versus 86.72 GiB of raw payloads), cold boot in a fresh process takes 109.86 ms (157.0 MiB RSS), and cryptographic `enola verify` validates all 1,792 segments with zero errors in 13 s.
+
+| Operation (1,000,000,000 Events) | Warm (ms) | Cold (ms) |
+| --- | ---: | ---: |
+| `latest` (50 rows) | 0.004 | 0.024 |
+| `find` (Stream and Key) | 0.089 | 0.515 |
+| Ingested Time Window (100 rows) | 0.041 | 0.422 |
+| Kind Filter (`peer_change`, 100 rows) | 0.293 | 0.903 |
+| Provenance Lookup (`parent`, 25 hits) | 2.387 | 9.459 |
+| Full-Text Search (English, 50 hits) | 3.852 | 49.660 |
+| Full-Text Search (Cyrillic, 50 hits) | 26.201 | 34.878 |
 
 ### Compression and Codec Performance
 
-Text benchmarks measure a 1,089,840 B chat corpus across 16 blocks of 512 lines (`chat-2` uses a 16 KiB corpus-trained dictionary built in 21.16 ms).
+Text benchmarks measure a 1,089,840 B chat corpus across 16 blocks of 512 lines (`chat-2` uses a 16 KiB corpus-trained dictionary built in 18.14 ms).
 
 | Codec | Packed Size (B) | Ratio (x) | Encode (MiB/s) | Decode (MiB/s) |
 | --- | ---: | ---: | ---: | ---: |
-| `zstd` | 84,765 | 12.86 | 1,004.9 | 2,875.3 |
-| `chat-1` | 66,493 | 16.39 | 1.8 | 3,055.7 |
-| `chat-2` | 56,004 | 19.46 | 1.8 | 2,972.4 |
+| `zstd` | 84,765 | 12.86 | 1,394.5 | 3,264.6 |
+| `chat-1` | 71,238 | 15.30 | 6.4 | 3,050.8 |
+| `chat-1` (Fast) | 90,768 | 12.01 | 152.7 | 1,953.9 |
+| `chat-2` | 56,548 | 19.27 | 5.7 | 2,904.7 |
+| `chat-2` (Fast) | 61,710 | 17.66 | 123.5 | 2,635.5 |
 
 Lossless JPEG recompression restores bit-exact original files. `photo-2` pairs an audited NEON/AVX2 SIMD kernel (`src/codec/simd`) with 16-MCU-row parallel strips to accelerate high-resolution decoding across multi-strip images while preserving bit-exact output.
 
 | Image | Raw Size (B) | `photo-1` Size (B) | `photo-2` Size (B) | `photo-1` Decode (ms) | `photo-2` Decode (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `portrait.jpg` | 4,598 | 2,780 | 2,785 | 10.25 | 10.70 |
-| `standard.jpg` | 8,958 | 6,284 | 6,289 | 18.53 | 18.41 |
-| `wide.jpg` | 2,625 | 1,748 | 1,753 | 5.81 | 5.79 |
+| `portrait.jpg` | 4,598 | 2,780 | 2,785 | 11.17 | 11.03 |
+| `standard.jpg` | 8,958 | 6,284 | 6,289 | 19.25 | 19.26 |
+| `wide.jpg` | 2,625 | 1,748 | 1,753 | 6.39 | 6.35 |
 
 ## Workspace Layout
 
