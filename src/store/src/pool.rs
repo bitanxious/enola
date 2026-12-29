@@ -46,6 +46,7 @@ pub(crate) struct SegmentWorkerPool {
 }
 
 static GLOBAL_POOL: OnceLock<SegmentWorkerPool> = OnceLock::new();
+static MAX_THREADS_LIMIT: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for RemainingGuard<'_> {
     fn drop(&mut self) {
@@ -201,13 +202,33 @@ impl Drop for SegmentWorkerPool {
     }
 }
 
+pub fn configure_max_threads(limit: usize) {
+    MAX_THREADS_LIMIT.store(limit, Ordering::Release);
+}
+
+pub fn max_threads() -> usize {
+    let hw = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    resolve_max_threads(MAX_THREADS_LIMIT.load(Ordering::Acquire), hw)
+}
+
+pub(crate) fn configured_max_threads() -> Option<usize> {
+    let cap = MAX_THREADS_LIMIT.load(Ordering::Acquire);
+    (cap > 0).then(|| cap.clamp(1, MAX_POOL_WORKERS))
+}
+
+pub(crate) fn effective_threads(default_cap: usize) -> usize {
+    max_threads().min(default_cap.max(1))
+}
+
 pub(crate) fn segment_pool() -> &'static SegmentWorkerPool {
-    GLOBAL_POOL.get_or_init(|| {
-        let threads = thread::available_parallelism()
-            .map(|n| n.get().clamp(1, MAX_POOL_WORKERS))
-            .unwrap_or(1);
-        SegmentWorkerPool::new(threads)
-    })
+    GLOBAL_POOL.get_or_init(|| SegmentWorkerPool::new(max_threads()))
+}
+
+fn resolve_max_threads(configured: usize, hardware: usize) -> usize {
+    let base = if configured > 0 { configured } else { hardware };
+    base.clamp(1, MAX_POOL_WORKERS)
 }
 
 fn worker_loop(shared: &PoolShared) {
@@ -364,5 +385,15 @@ mod tests {
             assert!(round_trips.into_iter().all(|ok| ok));
         }
         drop(pool);
+    }
+
+    #[test]
+    fn resolve_max_threads_clamps_configured_and_auto_bounds() {
+        assert_eq!(resolve_max_threads(0, 12), 12);
+        assert_eq!(resolve_max_threads(0, 128), MAX_POOL_WORKERS);
+        assert_eq!(resolve_max_threads(0, 0), 1);
+        assert_eq!(resolve_max_threads(4, 32), 4);
+        assert_eq!(resolve_max_threads(1, 32), 1);
+        assert_eq!(resolve_max_threads(512, 32), MAX_POOL_WORKERS);
     }
 }

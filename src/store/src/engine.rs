@@ -3719,9 +3719,7 @@ impl Store {
         } else {
             0
         };
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(1);
+        let workers = crate::pool::effective_threads(8);
         if workers > 1
             && hits.len() >= PARALLEL_COLD_SEG_THRESHOLD
             && cold_misses >= PARALLEL_COLD_MISS_THRESHOLD
@@ -4052,9 +4050,7 @@ impl Store {
             return Err(err);
         }
 
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().min(16))
-            .unwrap_or(1);
+        let workers = crate::pool::effective_threads(16);
         let mut out = Vec::with_capacity(limit.min(65_536));
 
         if workers <= 1 || seg_tasks.len() < 2 || total_blocks < 8 {
@@ -5362,11 +5358,10 @@ impl JournalReader for Store {
 
 fn resolve_compaction_workers(configured: usize) -> usize {
     if configured > 0 {
-        return configured.clamp(1, 128);
+        let workers = configured.clamp(1, 128);
+        return crate::pool::configured_max_threads().map_or(workers, |cap| workers.min(cap));
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 64))
-        .unwrap_or(1)
+    crate::pool::max_threads()
 }
 
 fn split_worker_budget(budget: usize, jobs: usize) -> (usize, usize) {

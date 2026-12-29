@@ -9,6 +9,7 @@ socket = "./data/enola.sock"
 # listen = "0.0.0.0:7443"
 metricsListen = "127.0.0.1:9100"
 logFormat = "pretty"
+# maxThreads = 8
 stillQuality = 55
 
 [api]

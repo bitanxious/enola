@@ -3339,9 +3339,7 @@ fn compact_segments_inner(
 }
 
 fn default_inner_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 64))
-        .unwrap_or(1)
+    crate::pool::max_threads()
 }
 
 fn empty_bounds() -> SegmentBounds {

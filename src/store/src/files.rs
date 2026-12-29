@@ -950,10 +950,7 @@ impl FileStoreInner {
             return Ok(());
         }
 
-        let workers = thread::available_parallelism()
-            .map_or(1, usize::from)
-            .clamp(1, MAX_SHARD_FLUSH_WORKERS)
-            .min(work.len());
+        let workers = crate::pool::effective_threads(MAX_SHARD_FLUSH_WORKERS).min(work.len());
         let mut to_compact = Vec::new();
         if workers <= 1 {
             for (shard_idx, batch) in work {

@@ -1,4 +1,5 @@
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,12 @@ pub const STILL_1: CodecId = CodecId(4);
 const MOST_READERS: usize = 2;
 const MAX_MEDIA_BYTES: usize = 1 << 26;
 const LIMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+static MAX_MEDIA_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn configure_max_threads(limit: usize) {
+    MAX_MEDIA_THREADS.store(limit, Ordering::Release);
+}
 
 pub struct StillCodec {
     still: OnceLock<Result<Still, TableError>>,
@@ -63,12 +70,22 @@ impl Drop for Turn<'_> {
 
 impl StillCodec {
     pub fn new(quality: Quality) -> Self {
-        let cores = available_parallelism().map_or(1, usize::from);
+        let cap = MAX_MEDIA_THREADS.load(Ordering::Acquire);
+        let cores = if cap > 0 {
+            cap
+        } else {
+            available_parallelism().map_or(1, usize::from)
+        };
+        let readers = if cap > 0 {
+            MOST_READERS.min(cap).max(1)
+        } else {
+            MOST_READERS
+        };
         Self {
             still: OnceLock::new(),
             quality,
             writers: Limit::new((cores / 2).max(1)),
-            readers: Limit::new(MOST_READERS),
+            readers: Limit::new(readers),
         }
     }
 

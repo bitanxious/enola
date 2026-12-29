@@ -19,7 +19,7 @@ use enola::api::{
     parse_ingress_lane, parse_media_hint, parse_origin_str, parse_timestamp_str,
     write_stored_event_json,
 };
-use enola::config::{LogFormat, NodeConfig};
+use enola::config::{LogFormat, MAX_NODE_THREADS, NodeConfig};
 use enola::maintenance::MaintenanceRunner;
 use enola::metrics::{MetricsServerHandle, MetricsSource};
 use enola::ops::{
@@ -60,6 +60,8 @@ enum QueryOutputFormat {
 struct Cli {
     #[arg(long, value_enum, global = true)]
     log_format: Option<LogFormat>,
+    #[arg(long, global = true)]
+    max_threads: Option<usize>,
     #[command(subcommand)]
     action: Action,
 }
@@ -308,24 +310,55 @@ enum Action {
     Codecs,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     install_media_panic_hook();
     let cli = Cli::parse();
-    let cfg_log_format = if let Action::Run(ref args) = cli.action
-        && let Some(path) = &args.config
-    {
-        NodeConfig::load(path).ok().map(|c| c.node.log_format)
-    } else {
-        None
-    };
+    let cfg_boot = action_config_path(&cli.action).and_then(|path| NodeConfig::load(path).ok());
     let format = cli
         .log_format
-        .or(cfg_log_format)
+        .or_else(|| cfg_boot.as_ref().map(|c| c.node.log_format))
         .unwrap_or(LogFormat::Pretty);
     init_logging(format);
 
-    match cli.action {
+    let max_threads = cli
+        .max_threads
+        .or_else(|| cfg_boot.as_ref().and_then(|c| c.node.max_threads));
+    if let Some(threads) = max_threads {
+        if !(1..=MAX_NODE_THREADS).contains(&threads) {
+            return Err(anyhow!(
+                "max-threads must be between 1 and {MAX_NODE_THREADS}"
+            ));
+        }
+        store::configure_max_threads(threads);
+        codec::configure_max_threads(threads);
+        media::configure_max_threads(threads);
+    }
+
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if let Some(threads) = max_threads {
+        rt_builder
+            .worker_threads(threads)
+            .max_blocking_threads(threads.max(4));
+    }
+    let runtime = rt_builder
+        .build()
+        .context("failed to build async runtime")?;
+    runtime.block_on(dispatch_cli(cli.action))
+}
+
+fn action_config_path(action: &Action) -> Option<&Path> {
+    match action {
+        Action::Run(args) => args.config.as_deref(),
+        Action::Compact { config, .. } => config.as_deref(),
+        Action::Tier(args) => args.config.as_deref(),
+        Action::Restore(args) => args.config.as_deref(),
+        _ => None,
+    }
+}
+
+async fn dispatch_cli(action: Action) -> Result<()> {
+    match action {
         Action::Run(args) => run(&args).await,
         Action::Ingest(args) => run_ingest(&args).await,
         Action::Query(args) => run_query(&args).await,

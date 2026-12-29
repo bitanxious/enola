@@ -613,6 +613,13 @@ textFields = ["title"]
     let example_cfg = NodeConfig::load(&example_path).unwrap();
     assert!(example_cfg.api.is_some());
     assert_eq!(example_cfg.shapes.len(), 1);
+
+    let root_example_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../enola.toml.example");
+    let root_example_cfg = NodeConfig::load(&root_example_path).unwrap();
+    assert!(root_example_cfg.api.is_some());
+    assert_eq!(root_example_cfg.shapes.len(), 1);
+    assert_eq!(root_example_cfg.node.max_threads, None);
 }
 
 #[tokio::test]

@@ -27,7 +27,7 @@ pub use chat2::Chat2;
 pub use dict::{DictFetcher, DictId, DictStore, DictStoreError};
 pub use general::Zstd;
 pub use photo::Photo;
-pub use photo::v2::{DEFAULT_STRIP_MCU_ROWS, Photo2};
+pub use photo::v2::{DEFAULT_STRIP_MCU_ROWS, Photo2, configure_max_threads};
 pub use table::TableError;
 pub use train::{TrainConfig, train_chat_dict};
 

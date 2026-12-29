@@ -39,6 +39,7 @@ pub use placement::{
     DiskReadCache, DistributedStorage, DurabilityMode, PeerTarget, PlacementPolicy,
     REPLICA_BIT_LOCAL, REPLICA_BIT_R2, ReplicationReport, ScrubReport, select_rendezvous_peers,
 };
+pub use pool::{configure_max_threads, max_threads};
 pub use segment::{
     BlockMeta, ColumnKind, IndexConfig, LabelFilter, OverlayEntry, SEGMENT_MAGIC, SegmentError,
     SegmentFilter, SegmentReader, SegmentSummary, SegmentWriteOptions, write_segment,

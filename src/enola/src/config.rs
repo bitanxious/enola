@@ -23,6 +23,8 @@ use store::{
 use crate::http::{HttpTlsConfig, sha256_bytes};
 use crate::shapes::{JsonShape, validate_field_path};
 
+pub const MAX_NODE_THREADS: usize = 256;
+
 const DEFAULT_STILL_QUALITY: u8 = 55;
 const DEFAULT_RPC_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_HEDGE_DELAY_MS: u64 = 50;
@@ -127,6 +129,7 @@ pub struct NodeSection {
     pub listen: Option<SocketAddr>,
     pub metrics_listen: Option<SocketAddr>,
     pub log_format: LogFormat,
+    pub max_threads: Option<usize>,
     pub partition: PartitionSpec,
     pub initial_epoch: u64,
     pub still_quality: u8,
@@ -256,6 +259,7 @@ impl Default for NodeSection {
             listen: None,
             metrics_listen: None,
             log_format: LogFormat::Pretty,
+            max_threads: None,
             partition: PartitionSpec::default(),
             initial_epoch: 1,
             still_quality: DEFAULT_STILL_QUALITY,
@@ -356,6 +360,13 @@ impl NodeConfig {
         }
         if self.node.still_quality == 0 || self.node.still_quality > 100 {
             return Err(anyhow!("stillQuality must be between 1 and 100"));
+        }
+        if let Some(threads) = self.node.max_threads
+            && !(1..=MAX_NODE_THREADS).contains(&threads)
+        {
+            return Err(anyhow!(
+                "node.maxThreads must be between 1 and {MAX_NODE_THREADS}"
+            ));
         }
         if let Some(hex) = &self.node.active_chat2_dict {
             DictId::from_str(hex).map_err(|_| anyhow!("invalid activeChat2Dict hex: {hex}"))?;
@@ -813,5 +824,29 @@ keyFilterCacheEntries = 512
         assert_eq!(custom_store.posting_page_cache_entries, 1_024);
         assert_eq!(custom_store.ingested_page_cache_entries, 512);
         assert_eq!(custom_store.key_filter_cache_entries, 512);
+    }
+
+    #[test]
+    fn node_max_threads_parses_defaults_and_validates_bounds() {
+        let default_cfg: NodeConfig = "".parse().unwrap();
+        assert_eq!(default_cfg.node.max_threads, None);
+
+        let valid_cfg: NodeConfig = "[node]\nmaxThreads = 8\n".parse().unwrap();
+        assert_eq!(valid_cfg.node.max_threads, Some(8));
+
+        let min_cfg: NodeConfig = "[node]\nmaxThreads = 1\n".parse().unwrap();
+        assert_eq!(min_cfg.node.max_threads, Some(1));
+
+        let max_cfg: NodeConfig = format!("[node]\nmaxThreads = {MAX_NODE_THREADS}\n")
+            .parse()
+            .unwrap();
+        assert_eq!(max_cfg.node.max_threads, Some(MAX_NODE_THREADS));
+
+        assert!("[node]\nmaxThreads = 0\n".parse::<NodeConfig>().is_err());
+        assert!(
+            format!("[node]\nmaxThreads = {}\n", MAX_NODE_THREADS + 1)
+                .parse::<NodeConfig>()
+                .is_err()
+        );
     }
 }

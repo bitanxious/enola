@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::available_parallelism;
 
@@ -29,6 +30,11 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 type StripBlocks = Vec<Vec<Block>>;
 
 static STRIP_POOL: OnceLock<StripPool> = OnceLock::new();
+static MAX_PHOTO_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn configure_max_threads(limit: usize) {
+    MAX_PHOTO_THREADS.store(limit, Ordering::Release);
+}
 
 struct PoolState {
     queue: VecDeque<Job>,
@@ -45,9 +51,14 @@ impl StripPool {
     }
 
     fn new() -> Self {
-        let desired = available_parallelism()
-            .map_or(1, usize::from)
-            .clamp(1, MAX_POOL_WORKERS);
+        let cap = MAX_PHOTO_THREADS.load(Ordering::Acquire);
+        let desired = if cap > 0 {
+            cap.clamp(1, MAX_POOL_WORKERS)
+        } else {
+            available_parallelism()
+                .map_or(1, usize::from)
+                .clamp(1, MAX_POOL_WORKERS)
+        };
         let state = Arc::new((
             Mutex::new(PoolState {
                 queue: VecDeque::new(),

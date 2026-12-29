@@ -32,7 +32,7 @@ pub use choice::Judge;
 pub use encoder::{Format, Settings};
 pub use mixing::TableError;
 pub use still::{Effort, EncodeError, Quality};
-pub use stored::{STILL_1, StillCodec, register};
+pub use stored::{STILL_1, StillCodec, configure_max_threads, register};
 
 pub const MOST_PIXELS: usize = 2_560 * 2_560;
 
