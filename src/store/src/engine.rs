@@ -2945,6 +2945,16 @@ impl Store {
         scratch: &mut ScanScratch,
         use_bmh: bool,
     ) -> bool {
+        let prechecked = if let Some(needle) = raw_text
+            && (needle.is_ascii() || std::str::from_utf8(payload).is_ok())
+        {
+            if !matches_text_fast(payload, needle, scratch, use_bmh) {
+                return false;
+            }
+            true
+        } else {
+            false
+        };
         scratch.extracted.clear();
         let mut matched_shape = false;
         for shape in self.shapes.iter() {
@@ -2960,6 +2970,9 @@ impl Store {
             return false;
         }
         if let Some(needle) = raw_text {
+            if !matched_shape && prechecked {
+                return true;
+            }
             return text_matches_extracted(payload, matched_shape, needle, scratch, use_bmh);
         }
         true
@@ -3723,6 +3736,35 @@ impl Store {
             return true;
         }
         let use_bmh = hi - lo > ROW_VERIFY_BMH_THRESHOLD;
+        if let Some(needle) = plan.raw_text
+            && use_bmh
+        {
+            let matcher = scratch.ensure_matcher(needle).clone();
+            if matcher.supports_byte_offset() {
+                let slab = block.payload_slab();
+                let end_byte = block.payload_offset(hi).min(slab.len());
+                let mut row = lo;
+                while row < hi {
+                    let start_byte = block.payload_offset(row);
+                    if start_byte >= end_byte {
+                        break;
+                    }
+                    let Some(rel) = matcher.find_byte_offset(&slab[start_byte..end_byte]) else {
+                        break;
+                    };
+                    let hit_row = block.row_for_payload_offset(row, hi, start_byte + rel);
+                    if self.cached_row_matches(
+                        block, hit_row, query, plan, scratch, true, false, false,
+                    ) && let Some(stored) = block.materialize_row(hit_row)
+                        && !visit(stored)
+                    {
+                        return false;
+                    }
+                    row = hit_row + 1;
+                }
+                return true;
+            }
+        }
         for row in lo..hi {
             if self.cached_row_matches(block, row, query, plan, scratch, use_bmh, false, false)
                 && let Some(stored) = block.materialize_row(row)
@@ -8171,5 +8213,70 @@ mod tests {
         assert_eq!(reopened.query(&text_query("_")).unwrap().len(), 1);
         assert_eq!(reopened.query(&text_query("k")).unwrap().len(), 2);
         assert_eq!(reopened.query(&text_query("\u{212a}")).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn cached_block_slab_bmh_handles_row_boundaries_and_json_key_isolation() {
+        struct BodyOnlyShape;
+        impl Shape for BodyOnlyShape {
+            fn kind(&self) -> kernel::KindVersion {
+                kernel::KindVersion::static_new("msg", 1)
+            }
+            fn extract(&self, payload: &[u8], out: &mut kernel::Extracted) {
+                let Ok(s) = std::str::from_utf8(payload) else {
+                    return;
+                };
+                if let Some(start) = s.find("\"body\":\"") {
+                    let body_start = start + 8;
+                    if let Some(rel_end) = s[body_start..].find('"') {
+                        out.text_spans.push(body_start..body_start + rel_end);
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut codecs = Codecs::default();
+        codec::register(&mut codecs).unwrap();
+        let codecs = Arc::new(codecs);
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.block_events = 64;
+        let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(BodyOnlyShape)];
+        let store = Store::open(cfg, codecs, shapes).unwrap();
+
+        let mut batch = Vec::new();
+        for i in 0..30usize {
+            let body = match i {
+                5 => "ends with so".to_owned(),
+                6 => "ld prefix and real SOLD hit".to_owned(),
+                12 => "only key test without target".to_owned(),
+                18 => "cjk 你好 match".to_owned(),
+                _ => format!("plain row {i}"),
+            };
+            let payload = format!("{{\"sender_id\":{i},\"body\":\"{body}\"}}");
+            batch.push(mk_store_event(
+                "src",
+                "ch-1",
+                "msg",
+                None,
+                i64::try_from(i + 1).unwrap(),
+                None,
+                &payload,
+            ));
+        }
+        store.append(&batch).unwrap();
+        let _ = store.seal_wal().unwrap();
+
+        for _ in 0..3 {
+            let sold = store.query(&text_query("SOLD")).unwrap();
+            assert_eq!(sold.len(), 1);
+            assert!(
+                std::str::from_utf8(sold[0].event.payload.as_ref())
+                    .unwrap()
+                    .contains("real SOLD hit")
+            );
+            assert!(store.query(&text_query("sender_id")).unwrap().is_empty());
+            assert_eq!(store.query(&text_query("你好")).unwrap().len(), 1);
+        }
     }
 }

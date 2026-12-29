@@ -594,8 +594,8 @@ impl TextMatcher {
 
     pub fn matches_bytes(&self, haystack: &[u8], scratch: &mut String) -> bool {
         match self {
-            Self::Ascii { lo, hi, shift } => bmh_ascii_ci(haystack, lo, hi, shift),
-            Self::ExactBytes { needle, shift } => bmh_exact(haystack, needle, shift),
+            Self::Ascii { lo, hi, shift } => find_bmh_ascii_ci(haystack, lo, hi, shift).is_some(),
+            Self::ExactBytes { needle, shift } => find_bmh_exact(haystack, needle, shift).is_some(),
             Self::UnicodeDual {
                 lower,
                 lo,
@@ -603,6 +603,20 @@ impl TextMatcher {
                 shift,
             } => bmh_unicode_dual(haystack, lower, lo, hi, shift, scratch),
             Self::Unicode { lower } => contains_unicode_ci(haystack, lower, scratch),
+        }
+    }
+
+    #[inline]
+    pub const fn supports_byte_offset(&self) -> bool {
+        matches!(self, Self::Ascii { .. } | Self::ExactBytes { .. })
+    }
+
+    #[inline]
+    pub fn find_byte_offset(&self, haystack: &[u8]) -> Option<usize> {
+        match self {
+            Self::Ascii { lo, hi, shift } => find_bmh_ascii_ci(haystack, lo, hi, shift),
+            Self::ExactBytes { needle, shift } => find_bmh_exact(haystack, needle, shift),
+            Self::UnicodeDual { .. } | Self::Unicode { .. } => None,
         }
     }
 }
@@ -981,13 +995,13 @@ fn build_unicode_dual(lower: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((lo, hi))
 }
 
-fn bmh_exact(haystack: &[u8], needle: &[u8], shift: &[u8; 256]) -> bool {
+fn find_bmh_exact(haystack: &[u8], needle: &[u8], shift: &[u8; 256]) -> Option<usize> {
     let nlen = needle.len();
     if nlen == 0 {
-        return true;
+        return Some(0);
     }
     if haystack.len() < nlen {
-        return false;
+        return None;
     }
     let last = nlen - 1;
     let last_byte = needle[last];
@@ -996,20 +1010,20 @@ fn bmh_exact(haystack: &[u8], needle: &[u8], shift: &[u8; 256]) -> bool {
     while i <= limit {
         let tail = haystack[i + last];
         if tail == last_byte && haystack[i..i + last] == needle[..last] {
-            return true;
+            return Some(i);
         }
         i += usize::from(shift[usize::from(tail)]);
     }
-    false
+    None
 }
 
-fn bmh_ascii_ci(haystack: &[u8], lo: &[u8], hi: &[u8], shift: &[u8; 256]) -> bool {
+fn find_bmh_ascii_ci(haystack: &[u8], lo: &[u8], hi: &[u8], shift: &[u8; 256]) -> Option<usize> {
     let nlen = lo.len();
     if nlen == 0 {
-        return true;
+        return Some(0);
     }
     if haystack.len() < nlen {
-        return false;
+        return None;
     }
     let last = nlen - 1;
     let last_lo = lo[last];
@@ -1021,11 +1035,11 @@ fn bmh_ascii_ci(haystack: &[u8], lo: &[u8], hi: &[u8], shift: &[u8; 256]) -> boo
         if (tail == last_lo || tail == last_hi)
             && haystack[i..i + last].eq_ignore_ascii_case(&lo[..last])
         {
-            return true;
+            return Some(i);
         }
         i += usize::from(shift[usize::from(tail)]);
     }
-    false
+    None
 }
 
 fn bmh_unicode_dual(

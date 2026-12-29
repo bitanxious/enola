@@ -5724,6 +5724,23 @@ impl CachedBlock {
         self.payload_slab.get(start..end)
     }
 
+    #[inline]
+    pub(crate) fn payload_slab(&self) -> &[u8] {
+        &self.payload_slab
+    }
+
+    #[inline]
+    pub(crate) fn payload_offset(&self, row: usize) -> usize {
+        self.payload_offsets
+            .get(row)
+            .map_or(self.payload_slab.len(), |&off| off as usize)
+    }
+
+    #[inline]
+    pub(crate) fn row_for_payload_offset(&self, lo: usize, hi: usize, offset: usize) -> usize {
+        lo + self.payload_offsets[lo + 1..=hi].partition_point(|&end| (end as usize) <= offset)
+    }
+
     pub(crate) fn materialize_row(&self, row: usize) -> Option<StoredEvent> {
         let sequence = self.sequence_at(row)?;
         let at = Timestamp::from_millis(*self.times.get(row)?);
