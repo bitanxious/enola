@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use kernel::FileHash;
+use parking_lot::Mutex;
 
 use crate::index::stream_bucket_parts;
 use crate::manifest::{CompactionAddEntry, PackId, SegmentId, SegmentLevel, SegmentMeta};
@@ -15,7 +16,7 @@ use crate::pool::segment_pool;
 use crate::retention::RetentionTimeBasis;
 use crate::segment::{
     BlockReadHint, CompactInput, LazyBlock, OwnedWriteOptions, PassthroughMode, SegmentFilter,
-    SegmentReader, SegmentSummary, compact_segments_streaming,
+    SegmentReader, SegmentSummary, StagedSegment, compact_segments_streaming_staged,
 };
 use crate::wal::sync_dir;
 
@@ -23,8 +24,17 @@ use super::query::fold_duplicates;
 use super::{LocalWriteHandle, StoreError, StoreInner, segment_rel_path};
 
 const MAX_L2_BUCKETS_PER_STEP: usize = 64;
+const MAX_L2_INPUTS_PER_L3: usize = 64;
+const MIN_L2_TO_L3_STEP_BYTES: u64 = 256 << 20;
+const URGENT_L2_BUCKET_SEGMENTS: usize = 32;
 const L3_TIER_COMPACTION_TRIGGER: usize = 4;
 const L3_TIER_BOUNDS: [u64; 3] = [4 << 20, 16 << 20, 64 << 20];
+pub(super) const COMPACTION_MEM_BUDGET_BYTES: u64 = 2 << 30;
+pub(super) const MAX_COMPACTION_OPEN_FDS: usize = 128;
+const MIN_ESTIMATED_JOB_WORKING_SET_BYTES: u64 = 32 << 20;
+const PUBLISH_PIPELINE_CAPACITY: usize = 2;
+pub(super) const MAX_FANOUT_INPUT_SEGMENTS: usize = 96;
+const MAX_DIRECT_L3_WINDOW_BYTES: u64 = 2 << 30;
 
 type BucketEpochKey = (u8, Option<i64>);
 
@@ -37,18 +47,46 @@ struct CompactionCreated {
     inherit_from: Vec<SegmentId>,
 }
 
+enum BucketJobInputs {
+    Opened(Arc<[CompactInput]>),
+    Lazy(Vec<(SegmentMeta, PassthroughMode)>),
+}
+
 struct BucketJob {
     bucket: u8,
     seg_id: SegmentId,
     rel_path: String,
     abs_path: PathBuf,
-    inputs: Arc<[CompactInput]>,
+    inputs: BucketJobInputs,
     inherit_from: Vec<SegmentId>,
 }
 
+struct StagedBucketOutput {
+    bucket: u8,
+    seg_id: SegmentId,
+    rel_path: String,
+    abs_path: PathBuf,
+    inherit_from: Vec<SegmentId>,
+    staged: StagedSegment,
+}
+
+struct PublishOutcome {
+    created: Vec<CompactionCreated>,
+    first_err: Option<StoreError>,
+}
+
+struct BucketRunCtx<'a> {
+    store: &'a Arc<StoreInner>,
+    level: SegmentLevel,
+    epoch: u64,
+    opts: &'a Arc<OwnedWriteOptions>,
+    outer_workers: usize,
+    inner_workers: usize,
+}
+
 impl StoreInner {
-    /// Executes a single L0→L1, L1→L2, L2→L3, or L3→L3 compaction step, returning `true` if work was done.
-    pub(super) fn compact_step(&self) -> Result<bool, StoreError> {
+    /// Executes a single compaction step across L0, L1, L2, and L3, returning `true` if work was done.
+    pub(super) fn compact_step(self: &Arc<Self>) -> Result<bool, StoreError> {
         let local = self.require_local()?;
         let _compact_guard = local.compact_mu.lock();
         let outcome = self.run_compaction_once(local);
@@ -64,13 +102,13 @@ impl StoreInner {
     }
 
     /// Seals all pending WAL data and runs compaction steps until quiescent.
-    pub(super) fn compact_all(&self) -> Result<(), StoreError> {
+    pub(super) fn compact_all(self: &Arc<Self>) -> Result<(), StoreError> {
         let _ = self.seal_wal()?;
         while self.compact_step()? {}
         Ok(())
     }
 
-    fn run_compaction_once(&self, local: &LocalWriteHandle) -> Result<bool, StoreError> {
+    fn run_compaction_once(self: &Arc<Self>, local: &LocalWriteHandle) -> Result<bool, StoreError> {
         let epoch_cfg = local
             .config
             .retention
@@ -88,8 +126,24 @@ impl StoreInner {
             &mut l3_by_group,
         );
 
+        let l0_trigger = local.config.l0_compaction_trigger.max(1);
+        let l1_trigger = local.config.l1_compaction_trigger.max(1);
         let l2_trigger = local.config.l2_bucket_compaction_trigger.max(1);
         let l3_cap = local.config.l3_target_bytes;
+        let l0_direct_l2_threshold = l0_trigger.saturating_mul(l1_trigger).max(8);
+        let l0_direct_l3_threshold = l0_trigger
+            .saturating_mul(l1_trigger)
+            .saturating_mul(l2_trigger)
+            .max(32);
+
+        if l0.len() >= l0_direct_l3_threshold
+            && !has_urgent_l2_backlog(&l2_by_group, l2_trigger, l3_cap)
+        {
+            let window = select_direct_l3_window(&mut l0, &mut l1, l0_direct_l3_threshold);
+            self.compact_fanout_to_buckets(local, &window, SegmentLevel::L3)?;
+            return Ok(true);
+        }
+
         let l2_groups = select_l2_to_l3_groups(l2_by_group, &l3_by_group, l2_trigger, l3_cap);
         if !l2_groups.is_empty() {
             self.compact_l2_buckets_to_l3(local, l2_groups)?;
@@ -102,15 +156,32 @@ impl StoreInner {
             return Ok(true);
         }
 
-        let l1_trigger = local.config.l1_compaction_trigger.max(1);
         if l1.len() >= l1_trigger {
             l1.sort_by_key(|seg| seg.seg_id);
-            l1.truncate(l1_trigger);
-            self.compact_l1_to_l2_buckets(local, &l1)?;
+            l1.truncate(l1_trigger.min(MAX_FANOUT_INPUT_SEGMENTS));
+            self.compact_fanout_to_buckets(local, &l1, SegmentLevel::L2)?;
             return Ok(true);
         }
 
-        let l0_trigger = local.config.l0_compaction_trigger.max(1);
+        if l0.len() >= l0_direct_l3_threshold {
+            let window = select_direct_l3_window(&mut l0, &mut l1, l0_direct_l3_threshold);
+            self.compact_fanout_to_buckets(local, &window, SegmentLevel::L3)?;
+            return Ok(true);
+        }
+
+        if l0.len() >= l0_direct_l2_threshold {
+            l0.sort_by_key(|seg| seg.seg_id);
+            let batch_len = l0.len().min(
+                l0_trigger
+                    .saturating_mul(2)
+                    .saturating_mul(l1_trigger)
+                    .clamp(8, MAX_FANOUT_INPUT_SEGMENTS),
+            );
+            l0.truncate(batch_len);
+            self.compact_fanout_to_buckets(local, &l0, SegmentLevel::L2)?;
+            return Ok(true);
+        }
+
         if l0.len() >= l0_trigger {
             l0.sort_by_key(|seg| seg.seg_id);
             l0.truncate(l0_trigger.saturating_mul(2));
@@ -192,13 +263,17 @@ impl StoreInner {
         }
         let opts = self.owned_write_options_for(local, target_level, true, true);
         let workers = resolve_compaction_workers(local.config.compaction_workers);
-        let summary_opt = compact_segments_streaming(
-            &abs_path,
-            &Arc::from(compact_inputs),
-            &opts,
-            workers,
-            fold_duplicates,
-        )?;
+        let staged_opt = {
+            let compact_inputs: Arc<[CompactInput]> = Arc::from(compact_inputs);
+            compact_segments_streaming_staged(
+                &abs_path,
+                &compact_inputs,
+                &opts,
+                workers,
+                fold_duplicates,
+            )?
+        };
+        let summary_opt = staged_opt.map(StagedSegment::publish).transpose()?;
         let retire_ids: Vec<SegmentId> = inputs.iter().map(|seg| seg.seg_id).collect();
         let explicit_packs = match &summary_opt {
             Some(summary) => {
@@ -261,7 +336,7 @@ impl StoreInner {
     }
 
     fn compact_l2_buckets_to_l3(
-        &self,
+        self: &Arc<Self>,
         local: &LocalWriteHandle,
         groups: Vec<(u8, Vec<SegmentMeta>)>,
     ) -> Result<(), StoreError> {
@@ -270,11 +345,18 @@ impl StoreInner {
         let mut jobs = Vec::with_capacity(groups.len());
         let mut retired = Vec::new();
         let mut created_l3_dir = false;
+        let mut max_job_bytes = 0u64;
+        let mut max_inputs_per_job = 0usize;
+
         for (bucket, metas) in groups {
             if ensure_bucket_dir(local, SegmentLevel::L3, bucket)? {
                 created_l3_dir = true;
             }
-            let mut compact_inputs = Vec::with_capacity(metas.len());
+            let job_bytes = sum_segment_bytes(&metas);
+            max_job_bytes = max_job_bytes.max(job_bytes);
+            max_inputs_per_job = max_inputs_per_job.max(metas.len());
+
+            let mut lazy_specs = Vec::with_capacity(metas.len());
             let mut source_ids = Vec::with_capacity(metas.len());
             for seg in &metas {
                 let passthrough = if seg.level == SegmentLevel::L3 || !upgrade_fast_l2 {
@@ -283,12 +365,7 @@ impl StoreInner {
                     PassthroughMode::TextUpgrade
                 };
                 source_ids.push(seg.seg_id);
-                compact_inputs.push(CompactInput {
-                    reader: self.open_segment_for_compaction(seg)?,
-                    stream_indices: None,
-                    passthrough,
-                    time_epoch_filter: None,
-                });
+                lazy_specs.push((seg.clone(), passthrough));
             }
             retired.extend(metas);
             let seg_id = local.manifest.alloc_segment_id();
@@ -299,7 +376,7 @@ impl StoreInner {
                 seg_id,
                 rel_path,
                 abs_path,
-                inputs: Arc::from(compact_inputs),
+                inputs: BucketJobInputs::Lazy(lazy_specs),
                 inherit_from: source_ids,
             });
         }
@@ -310,49 +387,98 @@ impl StoreInner {
         let opts = self.owned_write_options_for(local, SegmentLevel::L3, true, true);
         let epoch = self.writer_epoch();
         let budget = resolve_compaction_workers(local.config.compaction_workers);
-        let (outer_workers, inner_workers) = split_worker_budget(budget, jobs.len());
-        let created = run_bucket_compactions(
-            jobs,
-            SegmentLevel::L3,
+        let (outer_workers, inner_workers) = split_compaction_worker_budget(
+            budget,
+            jobs.len(),
+            max_job_bytes,
+            max_inputs_per_job,
+            COMPACTION_MEM_BUDGET_BYTES,
+        );
+        let ctx = BucketRunCtx {
+            store: self,
+            level: SegmentLevel::L3,
             epoch,
-            &opts,
+            opts: &opts,
             outer_workers,
             inner_workers,
-        )?;
+        };
+        let created = run_bucket_compactions(&ctx, jobs)?;
         self.commit_compaction_batch(local, &retired, created)
     }
 
-    fn compact_l1_to_l2_buckets(
-        &self,
+    fn compact_fanout_to_buckets(
+        self: &Arc<Self>,
         local: &LocalWriteHandle,
         inputs: &[SegmentMeta],
+        target_level: SegmentLevel,
     ) -> Result<(), StoreError> {
         let _guard = self.read.catalog.load();
         let mut readers = Vec::with_capacity(inputs.len());
+        let total_input_bytes = sum_segment_bytes(inputs);
         for seg in inputs {
             readers.push(self.open_segment_for_compaction(seg)?);
         }
 
-        let l2_dir = ensure_l2_dir(local)?;
+        let l2_dir = match target_level {
+            SegmentLevel::L2 => Some(ensure_l2_dir(local)?),
+            _ => None,
+        };
         let jobs = if let Some(epoch_ms) = local.config.retention.epoch_ms() {
-            build_l1_to_l2_epoch_jobs(local, &readers, local.config.retention.time_basis, epoch_ms)?
+            build_fanout_epoch_jobs(
+                local,
+                &readers,
+                target_level,
+                local.config.retention.time_basis,
+                epoch_ms,
+            )?
         } else {
-            build_l1_to_l2_bucket_jobs(local, &readers)
+            build_fanout_bucket_jobs(local, &readers, target_level)
         };
 
-        let opts = self.owned_write_options_for(local, SegmentLevel::L2, true, false);
+        if target_level == SegmentLevel::L3 {
+            let mut created_l3_dir = false;
+            for job in &jobs {
+                if ensure_bucket_dir(local, SegmentLevel::L3, job.bucket)? {
+                    created_l3_dir = true;
+                }
+            }
+            if created_l3_dir {
+                sync_dir(&local.config.data_dir.join("blocks/L3"))?;
+            }
+        }
+
+        let sync_parent_dir = target_level == SegmentLevel::L3;
+        let opts = self.owned_write_options_for(local, target_level, true, sync_parent_dir);
         let epoch = self.writer_epoch();
         let budget = resolve_compaction_workers(local.config.compaction_workers);
-        let (outer_workers, inner_workers) = split_worker_budget(budget, jobs.len());
-        let created = run_bucket_compactions(
-            jobs,
-            SegmentLevel::L2,
+        let estimated_job_bytes = total_input_bytes / (jobs.len().max(1) as u64);
+        let (mut outer_workers, mut inner_workers) = split_compaction_worker_budget(
+            budget,
+            jobs.len(),
+            estimated_job_bytes,
+            0,
+            COMPACTION_MEM_BUDGET_BYTES,
+        );
+        let max_outer_for_shared_fds = MAX_COMPACTION_OPEN_FDS
+            .saturating_sub(readers.len().saturating_add(PUBLISH_PIPELINE_CAPACITY))
+            .max(1);
+        if outer_workers > max_outer_for_shared_fds {
+            outer_workers = max_outer_for_shared_fds;
+            inner_workers = (budget.max(1) / outer_workers).max(1);
+        }
+        drop(readers);
+
+        let ctx = BucketRunCtx {
+            store: self,
+            level: target_level,
             epoch,
-            &opts,
+            opts: &opts,
             outer_workers,
             inner_workers,
-        )?;
-        if !created.is_empty()
+        };
+        let created = run_bucket_compactions(&ctx, jobs)?;
+        if let Some(l2_dir) = l2_dir
+            && !created.is_empty()
             && let Err(error) = sync_dir(&l2_dir)
         {
             for item in created {
@@ -420,7 +546,60 @@ impl StoreInner {
     }
 }
 
-fn select_l2_to_l3_groups(
+fn sum_segment_bytes(segs: &[SegmentMeta]) -> u64 {
+    segs.iter()
+        .fold(0u64, |acc, seg| acc.saturating_add(seg.size_bytes))
+}
+
+fn has_urgent_l2_backlog(
+    l2_by_group: &BTreeMap<BucketEpochKey, Vec<SegmentMeta>>,
+    l2_trigger: usize,
+    l3_cap: u64,
+) -> bool {
+    let half_l3_cap = l3_cap / 2;
+    l2_by_group.values().any(|group| {
+        if group.len() < l2_trigger {
+            return false;
+        }
+        group.len() >= URGENT_L2_BUCKET_SEGMENTS
+            || (half_l3_cap > 0 && sum_segment_bytes(group) >= half_l3_cap)
+    })
+}
+
+fn select_direct_l3_window(
+    l0: &mut [SegmentMeta],
+    l1: &mut [SegmentMeta],
+    l0_direct_l3_threshold: usize,
+) -> Vec<SegmentMeta> {
+    l0.sort_by_key(|seg| seg.seg_id);
+    let Some(oldest_l0_min_seq) = l0.first().map(|seg| seg.min_seq) else {
+        return Vec::new();
+    };
+    l1.sort_by_key(|seg| seg.seg_id);
+    let min_segments = l0_direct_l3_threshold.min(MAX_FANOUT_INPUT_SEGMENTS);
+    let mut window = Vec::with_capacity(MAX_FANOUT_INPUT_SEGMENTS);
+    let mut window_bytes = 0u64;
+
+    for seg in l1
+        .iter()
+        .filter(|seg| seg.max_seq < oldest_l0_min_seq)
+        .chain(l0.iter())
+    {
+        if window.len() >= MAX_FANOUT_INPUT_SEGMENTS {
+            break;
+        }
+        if window.len() >= min_segments
+            && window_bytes.saturating_add(seg.size_bytes) > MAX_DIRECT_L3_WINDOW_BYTES
+        {
+            break;
+        }
+        window_bytes = window_bytes.saturating_add(seg.size_bytes);
+        window.push(seg.clone());
+    }
+    window
+}
+
+pub(super) fn select_l2_to_l3_groups(
     l2_by_group: BTreeMap<BucketEpochKey, Vec<SegmentMeta>>,
     l3_by_group: &BTreeMap<BucketEpochKey, Vec<SegmentMeta>>,
     l2_trigger: usize,
@@ -433,27 +612,75 @@ fn select_l2_to_l3_groups(
     if ready_groups.is_empty() {
         return Vec::new();
     }
-    ready_groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    ready_groups.sort_by(|a, b| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then_with(|| sum_segment_bytes(&b.1).cmp(&sum_segment_bytes(&a.1)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     ready_groups.truncate(MAX_L2_BUCKETS_PER_STEP);
-    let l2_batch_cap = l2_trigger.saturating_mul(2);
+
+    let l2_count_cap = MAX_L2_INPUTS_PER_L3.max(l2_trigger);
+    let step_byte_cap = l3_cap.saturating_mul(4).max(MIN_L2_TO_L3_STEP_BYTES);
+    let mut step_bytes = 0u64;
     let mut groups = Vec::with_capacity(ready_groups.len());
+
     for (key, mut l2_group) in ready_groups {
         l2_group.sort_by_key(|seg| seg.seg_id);
-        l2_group.truncate(l2_batch_cap);
-        let l2_batch_bytes: u64 = l2_group
-            .iter()
-            .fold(0u64, |acc, seg| acc.saturating_add(seg.size_bytes));
-        let l3_fold_limit = l2_batch_bytes.saturating_mul(2);
+        let mut batch = Vec::with_capacity(l2_group.len().min(l2_count_cap));
+        let mut l2_batch_bytes = 0u64;
+        for seg in l2_group {
+            if batch.len() >= l2_count_cap {
+                break;
+            }
+            if batch.len() >= l2_trigger && l2_batch_bytes.saturating_add(seg.size_bytes) > l3_cap {
+                break;
+            }
+            l2_batch_bytes = l2_batch_bytes.saturating_add(seg.size_bytes);
+            batch.push(seg);
+        }
+
+        let l3_fold_limit = l2_batch_bytes;
+        let small_l3_fold_limit = l2_batch_bytes.saturating_mul(2);
+        let mut folded_l3_bytes = 0u64;
         if let Some(existing_l3) = l3_by_group.get(&key) {
             let mut eligible: Vec<SegmentMeta> = existing_l3
                 .iter()
-                .filter(|seg| seg.size_bytes < l3_cap && seg.size_bytes <= l3_fold_limit)
+                .filter(|seg| {
+                    let limit = if l3_size_tier(seg.size_bytes) == 0 {
+                        small_l3_fold_limit
+                    } else {
+                        l3_fold_limit
+                    };
+                    seg.size_bytes < l3_cap && seg.size_bytes <= limit
+                })
                 .cloned()
                 .collect();
-            eligible.sort_by_key(|seg| seg.seg_id);
-            l2_group.extend(eligible);
+            eligible.sort_by_key(|seg| (seg.size_bytes, seg.seg_id));
+            for seg in eligible {
+                if batch.len() >= l2_count_cap {
+                    break;
+                }
+                let limit = if l3_size_tier(seg.size_bytes) == 0 {
+                    small_l3_fold_limit
+                } else {
+                    l3_fold_limit
+                };
+                let next_folded = folded_l3_bytes.saturating_add(seg.size_bytes);
+                if next_folded > limit || l2_batch_bytes.saturating_add(next_folded) > l3_cap {
+                    break;
+                }
+                folded_l3_bytes = next_folded;
+                batch.push(seg);
+            }
         }
-        groups.push((key.0, l2_group));
+
+        let group_bytes = l2_batch_bytes.saturating_add(folded_l3_bytes);
+        if !groups.is_empty() && step_bytes.saturating_add(group_bytes) > step_byte_cap {
+            break;
+        }
+        step_bytes = step_bytes.saturating_add(group_bytes);
+        groups.push((key.0, batch));
     }
     groups
 }
@@ -487,9 +714,10 @@ fn select_l3_tier_groups(
     l3_merge_groups
 }
 
-fn build_l1_to_l2_bucket_jobs(
+fn build_fanout_bucket_jobs(
     local: &LocalWriteHandle,
     readers: &[Arc<SegmentReader>],
+    target_level: SegmentLevel,
 ) -> Vec<BucketJob> {
     let mut reader_bucket_streams: Vec<[Vec<u32>; 256]> = Vec::with_capacity(readers.len());
     for reader in readers {
@@ -521,23 +749,24 @@ fn build_l1_to_l2_bucket_jobs(
         }
         let bucket = u8::try_from(b_idx).unwrap_or(0);
         let seg_id = local.manifest.alloc_segment_id();
-        let rel_path = segment_rel_path(SegmentLevel::L2, Some(bucket), seg_id);
+        let rel_path = segment_rel_path(target_level, Some(bucket), seg_id);
         let abs_path = local.config.data_dir.join(&rel_path);
         jobs.push(BucketJob {
             bucket,
             seg_id,
             rel_path,
             abs_path,
-            inputs: Arc::from(compact_inputs),
+            inputs: BucketJobInputs::Opened(Arc::from(compact_inputs)),
             inherit_from: Vec::new(),
         });
     }
     jobs
 }
 
-fn build_l1_to_l2_epoch_jobs(
+fn build_fanout_epoch_jobs(
     local: &LocalWriteHandle,
     readers: &[Arc<SegmentReader>],
+    target_level: SegmentLevel,
     basis: RetentionTimeBasis,
     epoch_ms: i64,
 ) -> Result<Vec<BucketJob>, StoreError> {
@@ -603,14 +832,14 @@ fn build_l1_to_l2_epoch_jobs(
             continue;
         }
         let seg_id = local.manifest.alloc_segment_id();
-        let rel_path = segment_rel_path(SegmentLevel::L2, Some(bucket), seg_id);
+        let rel_path = segment_rel_path(target_level, Some(bucket), seg_id);
         let abs_path = local.config.data_dir.join(&rel_path);
         jobs.push(BucketJob {
             bucket,
             seg_id,
             rel_path,
             abs_path,
-            inputs: Arc::from(compact_inputs),
+            inputs: BucketJobInputs::Opened(Arc::from(compact_inputs)),
             inherit_from: Vec::new(),
         });
     }
@@ -642,10 +871,15 @@ fn ensure_bucket_dir(
     if flag.load(Ordering::Acquire) {
         return Ok(false);
     }
-    let dir = local
-        .config
-        .data_dir
-        .join(format!("blocks/L3/b{bucket:02x}"));
+    let l3_root = local.config.data_dir.join("blocks/L3");
+    if !local.write.l3_root_ready.load(Ordering::Acquire) {
+        fs::create_dir_all(&l3_root)?;
+        if let Some(blocks_dir) = l3_root.parent() {
+            sync_dir(blocks_dir)?;
+        }
+        local.write.l3_root_ready.store(true, Ordering::Release);
+    }
+    let dir = l3_root.join(format!("b{bucket:02x}"));
     fs::create_dir_all(&dir)?;
     sync_dir(&dir)?;
     flag.store(true, Ordering::Release);
@@ -683,86 +917,279 @@ pub(super) fn split_worker_budget(budget: usize, jobs: usize) -> (usize, usize) 
     (outer, inner)
 }
 
-fn run_bucket_compactions(
-    jobs: Vec<BucketJob>,
+pub(super) fn split_compaction_worker_budget(
+    budget: usize,
+    jobs: usize,
+    estimated_job_bytes: u64,
+    max_inputs_per_job: usize,
+    mem_budget_bytes: u64,
+) -> (usize, usize) {
+    let budget = budget.max(1);
+    let jobs = jobs.max(1);
+    let per_job_mem = estimated_job_bytes
+        .saturating_mul(2)
+        .max(MIN_ESTIMATED_JOB_WORKING_SET_BYTES);
+    let max_outer_by_mem =
+        usize::try_from((mem_budget_bytes / per_job_mem).clamp(1, budget as u64)).unwrap_or(budget);
+    let fd_budget = MAX_COMPACTION_OPEN_FDS.saturating_sub(PUBLISH_PIPELINE_CAPACITY);
+    let max_outer_by_fd = if max_inputs_per_job == 0 {
+        budget
+    } else {
+        (fd_budget / max_inputs_per_job.saturating_add(1)).max(1)
+    };
+    let outer = budget
+        .min(jobs)
+        .min(max_outer_by_mem)
+        .min(max_outer_by_fd)
+        .max(1);
+    let inner = (budget / outer).max(1);
+    (outer, inner)
+}
+
+fn stage_bucket_job(
+    store: &StoreInner,
+    job: BucketJob,
+    opts: &Arc<OwnedWriteOptions>,
+    inner_workers: usize,
+) -> Result<Option<StagedBucketOutput>, StoreError> {
+    let BucketJob {
+        bucket,
+        seg_id,
+        rel_path,
+        abs_path,
+        inputs,
+        inherit_from,
+    } = job;
+    let compact_inputs: Arc<[CompactInput]> = match inputs {
+        BucketJobInputs::Opened(opened) => opened,
+        BucketJobInputs::Lazy(specs) => {
+            let mut opened = Vec::with_capacity(specs.len());
+            for (seg, passthrough) in specs {
+                opened.push(CompactInput {
+                    reader: store.open_segment_for_compaction(&seg)?,
+                    stream_indices: None,
+                    passthrough,
+                    time_epoch_filter: None,
+                });
+            }
+            Arc::from(opened)
+        }
+    };
+    let staged_opt = compact_segments_streaming_staged(
+        &abs_path,
+        &compact_inputs,
+        opts,
+        inner_workers,
+        fold_duplicates,
+    )?;
+    Ok(staged_opt.map(|staged| StagedBucketOutput {
+        bucket,
+        seg_id,
+        rel_path,
+        abs_path,
+        inherit_from,
+        staged,
+    }))
+}
+
+fn publish_bucket_output(
+    output: StagedBucketOutput,
     level: SegmentLevel,
     epoch: u64,
-    opts: &Arc<OwnedWriteOptions>,
-    outer_workers: usize,
-    inner_workers: usize,
-) -> Result<Vec<CompactionCreated>, StoreError> {
-    let run_one = move |job: &BucketJob,
-                        opts_ref: &Arc<OwnedWriteOptions>|
-          -> Result<Option<CompactionCreated>, StoreError> {
-        let summary_opt = compact_segments_streaming(
-            &job.abs_path,
-            &job.inputs,
-            opts_ref,
-            inner_workers,
-            fold_duplicates,
-        )?;
-        Ok(summary_opt.map(|summary| {
-            let meta = meta_from_summary(
-                job.seg_id,
-                level,
-                Some(job.bucket),
-                job.rel_path.clone(),
-                epoch,
-                &summary,
-            );
-            CompactionCreated {
-                meta,
-                filter: summary.filter,
-                filter_blob: summary.filter_blob,
-                abs_path: job.abs_path.clone(),
-                referenced_file_hashes: summary.referenced_file_hashes,
-                inherit_from: job.inherit_from.clone(),
-            }
-        }))
-    };
+) -> Result<CompactionCreated, StoreError> {
+    let summary = output.staged.publish()?;
+    let meta = meta_from_summary(
+        output.seg_id,
+        level,
+        Some(output.bucket),
+        output.rel_path,
+        epoch,
+        &summary,
+    );
+    Ok(CompactionCreated {
+        meta,
+        filter: summary.filter,
+        filter_blob: summary.filter_blob,
+        abs_path: output.abs_path,
+        referenced_file_hashes: summary.referenced_file_hashes,
+        inherit_from: output.inherit_from,
+    })
+}
 
-    let outcomes: Vec<Result<Option<CompactionCreated>, StoreError>> =
-        if outer_workers <= 1 || jobs.len() <= 1 {
-            jobs.iter().map(|job| run_one(job, opts)).collect()
-        } else {
-            let job_count = jobs.len();
-            let jobs_arc: Arc<[BucketJob]> = Arc::from(jobs);
-            let jobs_ref = Arc::clone(&jobs_arc);
-            let opts_ref = Arc::clone(opts);
-            if let Ok(results) = segment_pool().run_collect(job_count, outer_workers, move |idx| {
-                run_one(&jobs_ref[idx], &opts_ref)
-            }) {
-                results
-            } else {
-                for job in jobs_arc.iter() {
-                    let _ = fs::remove_file(&job.abs_path);
-                }
-                return Err(StoreError::Io(io::Error::other(
-                    "compaction worker panicked",
-                )));
-            }
-        };
-
-    let mut created = Vec::with_capacity(outcomes.len());
+fn publish_channel_worker(
+    rx: mpsc::Receiver<StagedBucketOutput>,
+    cancel: &AtomicBool,
+    level: SegmentLevel,
+    epoch: u64,
+) -> PublishOutcome {
+    let mut created = Vec::new();
     let mut first_err: Option<StoreError> = None;
-    for res in outcomes {
-        match res {
-            Ok(Some(item)) => created.push(item),
-            Ok(None) => {}
+    for output in rx {
+        if cancel.load(Ordering::Acquire) {
+            continue;
+        }
+        match publish_bucket_output(output, level, epoch) {
+            Ok(item) => created.push(item),
             Err(err) => {
+                cancel.store(true, Ordering::Release);
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
             }
         }
     }
-    if let Some(error) = first_err {
-        for item in created {
-            let _ = fs::remove_file(item.abs_path);
+    PublishOutcome { created, first_err }
+}
+
+fn stage_jobs_into_channel(
+    ctx: &BucketRunCtx<'_>,
+    jobs: Vec<BucketJob>,
+    tx: mpsc::SyncSender<StagedBucketOutput>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<StoreError>, ()> {
+    if ctx.outer_workers <= 1 {
+        let mut first_err = None;
+        for job in jobs {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            match stage_bucket_job(ctx.store, job, ctx.opts, ctx.inner_workers) {
+                Ok(Some(staged)) => {
+                    if tx.send(staged).is_err() {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    cancel.store(true, Ordering::Release);
+                    first_err = Some(err);
+                    break;
+                }
+            }
         }
-        return Err(error);
+        drop(tx);
+        return Ok(first_err);
     }
-    Ok(created)
+
+    let job_count = jobs.len();
+    let slots: Arc<Vec<Mutex<Option<BucketJob>>>> =
+        Arc::new(jobs.into_iter().map(|job| Mutex::new(Some(job))).collect());
+    let slots_ref = Arc::clone(&slots);
+    let store_ref = Arc::clone(ctx.store);
+    let opts_ref = Arc::clone(ctx.opts);
+    let cancel_ref = Arc::clone(cancel);
+    let inner_workers = ctx.inner_workers;
+    let tx_work = tx.clone();
+    drop(tx);
+
+    let collected = segment_pool().run_collect(job_count, ctx.outer_workers, move |idx| {
+        let Some(job) = slots_ref[idx].lock().take() else {
+            return Ok(());
+        };
+        if cancel_ref.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match stage_bucket_job(&store_ref, job, &opts_ref, inner_workers) {
+            Ok(Some(staged)) => {
+                if cancel_ref.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if tx_work.send(staged).is_err() {
+                    cancel_ref.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                cancel_ref.store(true, Ordering::Release);
+                Err(err)
+            }
+        }
+    });
+
+    if let Ok(results) = collected {
+        Ok(results.into_iter().find_map(Result::err))
+    } else {
+        cancel.store(true, Ordering::Release);
+        Err(())
+    }
+}
+
+fn run_bucket_compactions(
+    ctx: &BucketRunCtx<'_>,
+    mut jobs: Vec<BucketJob>,
+) -> Result<Vec<CompactionCreated>, StoreError> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if jobs.len() == 1 {
+        let Some(job) = jobs.pop() else {
+            return Ok(Vec::new());
+        };
+        let Some(staged) = stage_bucket_job(ctx.store, job, ctx.opts, ctx.inner_workers)? else {
+            return Ok(Vec::new());
+        };
+        let abs_path = staged.abs_path.clone();
+        return match publish_bucket_output(staged, ctx.level, ctx.epoch) {
+            Ok(item) => Ok(vec![item]),
+            Err(err) => {
+                let _ = fs::remove_file(abs_path);
+                Err(err)
+            }
+        };
+    }
+
+    let abs_paths: Vec<PathBuf> = jobs.iter().map(|job| job.abs_path.clone()).collect();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel::<StagedBucketOutput>(PUBLISH_PIPELINE_CAPACITY);
+
+    let mut stage_err: Option<StoreError> = None;
+    let mut stage_panicked = false;
+    let mut pub_result: Result<PublishOutcome, ()> = Err(());
+
+    std::thread::scope(|scope| {
+        let cancel_pub = Arc::clone(&cancel);
+        let level = ctx.level;
+        let epoch = ctx.epoch;
+        let pub_handle = scope.spawn(move || publish_channel_worker(rx, &cancel_pub, level, epoch));
+
+        match stage_jobs_into_channel(ctx, jobs, tx, &cancel) {
+            Ok(err) => stage_err = err,
+            Err(()) => stage_panicked = true,
+        }
+
+        pub_result = pub_handle.join().map_err(|_| ());
+    });
+
+    match pub_result {
+        Ok(outcome) if !stage_panicked && stage_err.is_none() && outcome.first_err.is_none() => {
+            Ok(outcome.created)
+        }
+        Ok(outcome) => {
+            for item in outcome.created {
+                let _ = fs::remove_file(item.abs_path);
+            }
+            for path in abs_paths {
+                let _ = fs::remove_file(path);
+            }
+            if let Some(err) = stage_err.or(outcome.first_err) {
+                Err(err)
+            } else {
+                Err(StoreError::Io(io::Error::other(
+                    "compaction worker panicked",
+                )))
+            }
+        }
+        Err(()) => {
+            for path in abs_paths {
+                let _ = fs::remove_file(path);
+            }
+            Err(StoreError::Io(io::Error::other(
+                "compaction publish worker panicked",
+            )))
+        }
+    }
 }
 
 pub(super) fn meta_from_summary(

@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::io;
 use std::sync::Arc;
 
 use kernel::Timestamp;
@@ -31,6 +32,7 @@ const ZSTD_BULK_FAST_LIMIT: usize = 256 << 10;
 const ZSTD_PREFIX_BULK_LIMIT: usize = 32 << 10;
 const ZSTD_STREAM_INIT_CAP: usize = 64 << 10;
 const MAX_LEAPFROG_INLINE: usize = 16;
+const STREAM_ENCODE_PAGE_BATCH: usize = 64;
 
 thread_local! {
     static ZSTD_COMP: RefCell<[Option<(i32, Compressor<'static>)>; 2]> =
@@ -213,6 +215,20 @@ pub(crate) struct RawPostingPageBuilder {
     payloads: Vec<u8>,
 }
 
+/// Incrementally builds a posting directory while page payloads are streamed to disk.
+#[derive(Default)]
+pub(crate) struct PostingDirBuilder {
+    entries: Vec<(u64, PostingPageMeta)>,
+    cursor: u32,
+}
+
+/// Incrementally builds an ingested-time directory while page payloads are streamed to disk.
+#[derive(Default)]
+pub(crate) struct IngestedDirBuilder {
+    entries: Vec<IngestedPageMeta>,
+    cursor: u32,
+}
+
 impl PostingGranularity {
     #[inline]
     pub(crate) const fn from_bits(bits: u8) -> Self {
@@ -289,6 +305,112 @@ impl BucketEncoded {
         let start = self.payload_starts[idx];
         let end = self.payload_starts[idx + 1];
         &self.payloads[start..end]
+    }
+}
+
+impl PostingDirBuilder {
+    pub(crate) fn with_capacity(pages: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(pages),
+            cursor: 0,
+        }
+    }
+
+    pub(crate) fn push_page(
+        &mut self,
+        first_key: u64,
+        mut meta: PostingPageMeta,
+        packed_len: usize,
+    ) -> Result<(), io::Error> {
+        let len_u32 = u32::try_from(packed_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "posting page length exceeds u32 limit",
+            )
+        })?;
+        let next_cursor = self.cursor.checked_add(len_u32).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "posting directory offset exceeds u32 limit",
+            )
+        })?;
+        meta.rel_offset = self.cursor;
+        self.cursor = next_cursor;
+        self.entries.push((first_key, meta));
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Vec<u8> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut dir = Vec::with_capacity(4 + self.entries.len() * 24);
+        dir.extend_from_slice(
+            &u32::try_from(self.entries.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for (first_key, page) in self.entries {
+            dir.extend_from_slice(&first_key.to_le_bytes());
+            dir.extend_from_slice(&page.rel_offset.to_le_bytes());
+            dir.extend_from_slice(&page.len_flags.to_le_bytes());
+            dir.extend_from_slice(&page.raw_len.to_le_bytes());
+            dir.extend_from_slice(&page.crc32c.to_le_bytes());
+        }
+        dir
+    }
+}
+
+impl IngestedDirBuilder {
+    pub(crate) fn with_capacity(pages: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(pages),
+            cursor: 0,
+        }
+    }
+
+    pub(crate) fn push_page(
+        &mut self,
+        mut meta: IngestedPageMeta,
+        packed_len: usize,
+    ) -> Result<(), io::Error> {
+        let len_u32 = u32::try_from(packed_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ingested page length exceeds u32 limit",
+            )
+        })?;
+        let next_cursor = self.cursor.checked_add(len_u32).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ingested directory offset exceeds u32 limit",
+            )
+        })?;
+        meta.rel_offset = self.cursor;
+        self.cursor = next_cursor;
+        self.entries.push(meta);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Vec<u8> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut dir = Vec::with_capacity(4 + self.entries.len() * 32);
+        dir.extend_from_slice(
+            &u32::try_from(self.entries.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for page in self.entries {
+            dir.extend_from_slice(&page.first_ts.to_le_bytes());
+            dir.extend_from_slice(&page.last_ts.to_le_bytes());
+            dir.extend_from_slice(&page.rel_offset.to_le_bytes());
+            dir.extend_from_slice(&page.len_flags.to_le_bytes());
+            dir.extend_from_slice(&page.raw_len.to_le_bytes());
+            dir.extend_from_slice(&page.crc32c.to_le_bytes());
+        }
+        dir
     }
 }
 
@@ -507,6 +629,12 @@ impl DecodedPostingPage {
     #[inline]
     pub fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Returns the first entry index whose key is greater than or equal to `min_key`.
+    #[inline]
+    pub(crate) fn first_idx_ge(&self, min_key: u64) -> usize {
+        self.keys.partition_point(|&k| k < min_key)
     }
 
     /// Returns the approximate in-memory footprint of this decoded posting page in bytes.
@@ -1363,6 +1491,16 @@ impl DecodedIngestedPage {
         self.times.len()
     }
 
+    #[inline]
+    pub(crate) fn times(&self) -> &[i64] {
+        &self.times
+    }
+
+    #[inline]
+    pub(crate) fn doc_ids(&self) -> &[u32] {
+        &self.doc_ids
+    }
+
     /// Returns the approximate in-memory footprint of this decoded ingested-time page in bytes.
     pub(crate) fn approx_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -1370,6 +1508,7 @@ impl DecodedIngestedPage {
             + self.doc_ids.len() * std::mem::size_of::<u32>()
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn entry(&self, idx: usize) -> Option<(i64, u32)> {
         Some((*self.times.get(idx)?, *self.doc_ids.get(idx)?))
@@ -1631,6 +1770,90 @@ pub(crate) fn zstd_decompress_prefix_tl_into(
     }
 }
 
+pub(crate) fn stream_single_posting_bucket<E>(
+    bucket: &BucketEncoded,
+    zstd_level: i32,
+    mut emit_body: impl FnMut(&[u8]) -> Result<(), E>,
+    map_overflow_err: impl Fn() -> E,
+) -> Result<Vec<u8>, E> {
+    let total_keys = bucket.keys.len();
+    if total_keys == 0 {
+        return Ok(Vec::new());
+    }
+    let page_count = total_keys.div_ceil(POSTING_PAGE_KEYS);
+    let mut dir = PostingDirBuilder::with_capacity(page_count);
+    for page_idx in 0..page_count {
+        let start = page_idx * POSTING_PAGE_KEYS;
+        let end = (start + POSTING_PAGE_KEYS).min(total_keys);
+        let (first_key, meta, packed) =
+            encode_posting_page_from_single_bucket(bucket, start, end, zstd_level);
+        emit_body(&packed)?;
+        dir.push_page(first_key, meta, packed.len())
+            .map_err(|_| map_overflow_err())?;
+    }
+    Ok(dir.finish())
+}
+
+pub(crate) fn stream_posting_buckets<E>(
+    buckets: &Arc<[BucketEncoded; 256]>,
+    zstd_level: i32,
+    inner_workers: usize,
+    mut emit_body: impl FnMut(&[u8]) -> Result<(), E>,
+    map_pool_err: impl Fn(PoolError) -> E,
+    map_overflow_err: impl Fn() -> E,
+) -> Result<Vec<u8>, E> {
+    let mut bucket_key_offsets = [0usize; 257];
+    for b in 0..256 {
+        bucket_key_offsets[b + 1] = bucket_key_offsets[b] + buckets[b].keys.len();
+    }
+    let total_keys = bucket_key_offsets[256];
+    if total_keys == 0 {
+        return Ok(Vec::new());
+    }
+    let page_count = total_keys.div_ceil(POSTING_PAGE_KEYS);
+    let mut dir = PostingDirBuilder::with_capacity(page_count);
+    if inner_workers <= 1 || page_count < 4 {
+        for page_idx in 0..page_count {
+            let (first_key, meta, packed) = encode_posting_page_from_buckets(
+                buckets,
+                &bucket_key_offsets,
+                total_keys,
+                page_idx,
+                zstd_level,
+            );
+            emit_body(&packed)?;
+            dir.push_page(first_key, meta, packed.len())
+                .map_err(|_| map_overflow_err())?;
+        }
+        return Ok(dir.finish());
+    }
+    let mut batch_start = 0usize;
+    while batch_start < page_count {
+        let batch_len = (page_count - batch_start).min(STREAM_ENCODE_PAGE_BATCH);
+        let workers = if batch_len < 4 { 1 } else { inner_workers };
+        let buckets_ref = Arc::clone(buckets);
+        let batch = segment_pool()
+            .run_collect(batch_len, workers, move |offset| {
+                encode_posting_page_from_buckets(
+                    &buckets_ref,
+                    &bucket_key_offsets,
+                    total_keys,
+                    batch_start + offset,
+                    zstd_level,
+                )
+            })
+            .map_err(&map_pool_err)?;
+        for (first_key, meta, packed) in batch {
+            emit_body(&packed)?;
+            dir.push_page(first_key, meta, packed.len())
+                .map_err(|_| map_overflow_err())?;
+        }
+        batch_start += batch_len;
+    }
+    Ok(dir.finish())
+}
+
+#[cfg(test)]
 pub(crate) fn encode_single_posting_bucket(
     bucket: &BucketEncoded,
     zstd_level: i32,
@@ -1651,6 +1874,7 @@ pub(crate) fn encode_single_posting_bucket(
     assemble_posting_parts(encoded_pages)
 }
 
+#[cfg(test)]
 pub(crate) fn encode_posting_buckets_parallel(
     buckets: Arc<[BucketEncoded; 256]>,
     zstd_level: i32,
@@ -1695,6 +1919,90 @@ pub(crate) fn compress_raw_posting_pages_batch(
     })
 }
 
+pub(crate) fn stream_single_ingested_bucket<E>(
+    bucket: &IngestedBucket,
+    zstd_level: i32,
+    mut emit_body: impl FnMut(&[u8]) -> Result<(), E>,
+    map_overflow_err: impl Fn() -> E,
+) -> Result<Vec<u8>, E> {
+    let total_rows = bucket.times_u.len();
+    if total_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let page_count = total_rows.div_ceil(INGESTED_PAGE_ROWS);
+    let mut dir = IngestedDirBuilder::with_capacity(page_count);
+    for page_idx in 0..page_count {
+        let start = page_idx * INGESTED_PAGE_ROWS;
+        let end = (start + INGESTED_PAGE_ROWS).min(total_rows);
+        let (meta, packed) =
+            encode_ingested_page_from_single_bucket(bucket, start, end, zstd_level);
+        emit_body(&packed)?;
+        dir.push_page(meta, packed.len())
+            .map_err(|_| map_overflow_err())?;
+    }
+    Ok(dir.finish())
+}
+
+pub(crate) fn stream_ingested_buckets<E>(
+    buckets: &Arc<[IngestedBucket; 256]>,
+    zstd_level: i32,
+    inner_workers: usize,
+    mut emit_body: impl FnMut(&[u8]) -> Result<(), E>,
+    map_pool_err: impl Fn(PoolError) -> E,
+    map_overflow_err: impl Fn() -> E,
+) -> Result<Vec<u8>, E> {
+    let mut bucket_row_offsets = [0usize; 257];
+    for b in 0..256 {
+        bucket_row_offsets[b + 1] = bucket_row_offsets[b] + buckets[b].times_u.len();
+    }
+    let total_rows = bucket_row_offsets[256];
+    if total_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let page_count = total_rows.div_ceil(INGESTED_PAGE_ROWS);
+    let mut dir = IngestedDirBuilder::with_capacity(page_count);
+    if inner_workers <= 1 || page_count < 4 {
+        for page_idx in 0..page_count {
+            let (meta, packed) = encode_ingested_page_from_buckets(
+                buckets,
+                &bucket_row_offsets,
+                total_rows,
+                page_idx,
+                zstd_level,
+            );
+            emit_body(&packed)?;
+            dir.push_page(meta, packed.len())
+                .map_err(|_| map_overflow_err())?;
+        }
+        return Ok(dir.finish());
+    }
+    let mut batch_start = 0usize;
+    while batch_start < page_count {
+        let batch_len = (page_count - batch_start).min(STREAM_ENCODE_PAGE_BATCH);
+        let workers = if batch_len < 4 { 1 } else { inner_workers };
+        let buckets_ref = Arc::clone(buckets);
+        let batch = segment_pool()
+            .run_collect(batch_len, workers, move |offset| {
+                encode_ingested_page_from_buckets(
+                    &buckets_ref,
+                    &bucket_row_offsets,
+                    total_rows,
+                    batch_start + offset,
+                    zstd_level,
+                )
+            })
+            .map_err(&map_pool_err)?;
+        for (meta, packed) in batch {
+            emit_body(&packed)?;
+            dir.push_page(meta, packed.len())
+                .map_err(|_| map_overflow_err())?;
+        }
+        batch_start += batch_len;
+    }
+    Ok(dir.finish())
+}
+
+#[cfg(test)]
 pub(crate) fn encode_single_ingested_bucket(
     bucket: &IngestedBucket,
     zstd_level: i32,
@@ -1715,6 +2023,7 @@ pub(crate) fn encode_single_ingested_bucket(
     assemble_ingested_parts(encoded_pages)
 }
 
+#[cfg(test)]
 pub(crate) fn encode_ingested_buckets_parallel(
     buckets: Arc<[IngestedBucket; 256]>,
     zstd_level: i32,
@@ -2917,6 +3226,7 @@ fn compress_compact_posting_page_with_buf(
 
 /// Assembles encoded posting pages into separate `(dir_bytes, body_bytes)` blobs with page
 /// `rel_offset` relative to the start of `body_bytes` (`0`).
+#[cfg(test)]
 pub(crate) fn assemble_posting_parts(
     pages: Vec<(u64, PostingPageMeta, Vec<u8>)>,
 ) -> (Vec<u8>, Vec<u8>) {
@@ -3113,6 +3423,7 @@ fn compress_ingested_raw_page_with_buf(
 
 /// Assembles encoded ingested-time pages into separate `(dir_bytes, body_bytes)` blobs with page
 /// `rel_offset` relative to the start of `body_bytes` (`0`).
+#[cfg(test)]
 pub(crate) fn assemble_ingested_parts(
     pages: Vec<(IngestedPageMeta, Vec<u8>)>,
 ) -> (Vec<u8>, Vec<u8>) {
@@ -4401,5 +4712,251 @@ mod tests {
         assert_eq!(count_delta_u32_in_range(&b, 100, 100), 1);
         assert_eq!(count_delta_u32_in_range(&b, 101, 199), 0);
         assert_eq!(count_delta_u32_in_range(&b, 500, 100), 0);
+    }
+
+    #[test]
+    fn streaming_posting_encoders_match_reference_bytes() {
+        let empty_posting = BucketEncoded::default();
+        let mut empty_body = Vec::new();
+        let empty_dir = stream_single_posting_bucket::<()>(
+            &empty_posting,
+            1,
+            |chunk| {
+                empty_body.extend_from_slice(chunk);
+                Ok(())
+            },
+            || (),
+        )
+        .unwrap();
+        assert!(empty_dir.is_empty());
+        assert!(empty_body.is_empty());
+
+        // > 128 pages across 256 partitioned buckets (> 2 streaming batches of 64 pages).
+        let total_keys = POSTING_PAGE_KEYS * 130 + 17;
+        let mut single_post = BucketEncoded::with_capacity(total_keys, total_keys * 4);
+        let mut part_post: [BucketEncoded; 256] = std::array::from_fn(|_| BucketEncoded::default());
+        for i in 0..total_keys {
+            let bucket_idx = (i * 256) / total_keys;
+            let key = ((bucket_idx as u64) << 56) | (i as u64);
+            let doc = u32::try_from(i).unwrap();
+            let gran = if i % 11 == 0 {
+                PostingGranularity::Block
+            } else {
+                PostingGranularity::Row
+            };
+            single_post.push_delta_ids(key, gran, &[doc, doc + 1]);
+            part_post[bucket_idx].push_delta_ids(key, gran, &[doc, doc + 1]);
+        }
+
+        let (ref_single_dir, ref_single_body) = encode_single_posting_bucket(&single_post, 1);
+        let mut streamed_single_body = Vec::new();
+        let streamed_single_dir = stream_single_posting_bucket::<()>(
+            &single_post,
+            1,
+            |chunk| {
+                streamed_single_body.extend_from_slice(chunk);
+                Ok(())
+            },
+            || (),
+        )
+        .unwrap();
+        assert_eq!(streamed_single_dir, ref_single_dir);
+        assert_eq!(streamed_single_body, ref_single_body);
+
+        let part_post_arc = Arc::new(part_post);
+        let (ref_part_dir, ref_part_body) =
+            encode_posting_buckets_parallel(Arc::clone(&part_post_arc), 1, 4).unwrap();
+        for workers in [1usize, 4] {
+            let mut streamed_body = Vec::new();
+            let streamed_dir = stream_posting_buckets(
+                &part_post_arc,
+                1,
+                workers,
+                |chunk| {
+                    streamed_body.extend_from_slice(chunk);
+                    Ok::<(), PoolError>(())
+                },
+                |err| err,
+                || PoolError::WorkerPanicked,
+            )
+            .unwrap();
+            assert_eq!(streamed_dir, ref_part_dir);
+            assert_eq!(streamed_body, ref_part_body);
+        }
+
+        // Verify DecodedPostingPage::first_idx_ge on the first decoded page.
+        let decoded_dir = decode_posting_dir(&ref_part_dir).unwrap();
+        let page0 = decoded_dir.pages[0];
+        let page0_end = (page0.rel_offset + page0.packed_len()) as usize;
+        let decoded_page =
+            decode_posting_page(&ref_part_body[page0.rel_offset as usize..page0_end], page0)
+                .unwrap();
+        assert_eq!(decoded_page.first_idx_ge(0), 0);
+        let mid_key = decoded_page.entry(100).unwrap().key;
+        assert_eq!(decoded_page.first_idx_ge(mid_key), 100);
+        assert_eq!(decoded_page.first_idx_ge(mid_key + 1), 101);
+        assert_eq!(decoded_page.first_idx_ge(u64::MAX), decoded_page.len());
+    }
+
+    #[test]
+    fn streaming_ingested_encoders_match_reference_bytes() {
+        let empty_ingested = IngestedBucket::default();
+        let mut empty_body = Vec::new();
+        let empty_ing_dir = stream_single_ingested_bucket::<()>(
+            &empty_ingested,
+            1,
+            |chunk| {
+                empty_body.extend_from_slice(chunk);
+                Ok(())
+            },
+            || (),
+        )
+        .unwrap();
+        assert!(empty_ing_dir.is_empty());
+        assert!(empty_body.is_empty());
+
+        // > 128 ingested pages across 256 partitioned buckets.
+        let total_rows = INGESTED_PAGE_ROWS * 130 + 23;
+        let mut single_ing = IngestedBucket::default();
+        let mut part_ing: [IngestedBucket; 256] =
+            std::array::from_fn(|_| IngestedBucket::default());
+        for i in 0..total_rows {
+            let bucket_idx = (i * 256) / total_rows;
+            let ts = 1_700_000_000_000i64 + i64::try_from(i).unwrap() * 5;
+            let ts_u = ordered_i64_to_u64(ts);
+            let doc = u32::try_from(i).unwrap();
+            single_ing.times_u.push(ts_u);
+            single_ing.docs.push(doc);
+            part_ing[bucket_idx].times_u.push(ts_u);
+            part_ing[bucket_idx].docs.push(doc);
+        }
+
+        let (ref_ing_single_dir, ref_ing_single_body) =
+            encode_single_ingested_bucket(&single_ing, 1);
+        let mut streamed_ing_single_body = Vec::new();
+        let streamed_ing_single_dir = stream_single_ingested_bucket::<()>(
+            &single_ing,
+            1,
+            |chunk| {
+                streamed_ing_single_body.extend_from_slice(chunk);
+                Ok(())
+            },
+            || (),
+        )
+        .unwrap();
+        assert_eq!(streamed_ing_single_dir, ref_ing_single_dir);
+        assert_eq!(streamed_ing_single_body, ref_ing_single_body);
+
+        let part_ing_arc = Arc::new(part_ing);
+        let (ref_ing_part_dir, ref_ing_part_body) =
+            encode_ingested_buckets_parallel(Arc::clone(&part_ing_arc), 1, 4).unwrap();
+        for workers in [1usize, 4] {
+            let mut streamed_body = Vec::new();
+            let streamed_dir = stream_ingested_buckets(
+                &part_ing_arc,
+                1,
+                workers,
+                |chunk| {
+                    streamed_body.extend_from_slice(chunk);
+                    Ok::<(), PoolError>(())
+                },
+                |err| err,
+                || PoolError::WorkerPanicked,
+            )
+            .unwrap();
+            assert_eq!(streamed_dir, ref_ing_part_dir);
+            assert_eq!(streamed_body, ref_ing_part_body);
+        }
+
+        // Verify DecodedIngestedPage::times() and doc_ids().
+        let ing_dir = decode_ingested_dir(&ref_ing_part_dir).unwrap();
+        let ing_page0 = ing_dir.pages[0];
+        let ing_end = (ing_page0.rel_offset + ing_page0.packed_len()) as usize;
+        let decoded_ing = decode_ingested_page(
+            &ref_ing_part_body[ing_page0.rel_offset as usize..ing_end],
+            ing_page0,
+        )
+        .unwrap();
+        assert_eq!(decoded_ing.times().len(), decoded_ing.len());
+        assert_eq!(decoded_ing.doc_ids().len(), decoded_ing.len());
+        assert_eq!(decoded_ing.times()[0], 1_700_000_000_000i64);
+        assert_eq!(decoded_ing.doc_ids()[0], 0);
+    }
+
+    #[test]
+    fn dir_builders_reject_u32_cursor_overflow() {
+        let posting_meta = PostingPageMeta {
+            rel_offset: 0,
+            len_flags: 16,
+            raw_len: 16,
+            crc32c: 0,
+        };
+        let mut p_dir = PostingDirBuilder::with_capacity(4);
+        p_dir
+            .push_page(1, posting_meta, (u32::MAX as usize) - 16)
+            .unwrap();
+        assert_eq!(p_dir.cursor, u32::MAX - 16);
+
+        let err = p_dir.push_page(2, posting_meta, 17).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(p_dir.cursor, u32::MAX - 16);
+        assert_eq!(p_dir.entries.len(), 1);
+
+        p_dir.push_page(2, posting_meta, 16).unwrap();
+        assert_eq!(p_dir.cursor, u32::MAX);
+        assert_eq!(p_dir.entries.len(), 2);
+
+        let err = p_dir.push_page(3, posting_meta, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(p_dir.cursor, u32::MAX);
+        assert_eq!(p_dir.entries.len(), 2);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut big_p_dir = PostingDirBuilder::with_capacity(1);
+            let err = big_p_dir
+                .push_page(1, posting_meta, (u32::MAX as usize) + 1)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(big_p_dir.cursor, 0);
+        }
+
+        let ingested_meta = IngestedPageMeta {
+            first_ts: 1,
+            last_ts: 2,
+            rel_offset: 0,
+            len_flags: 16,
+            raw_len: 16,
+            crc32c: 0,
+        };
+        let mut i_dir = IngestedDirBuilder::with_capacity(4);
+        i_dir
+            .push_page(ingested_meta, (u32::MAX as usize) - 16)
+            .unwrap();
+        assert_eq!(i_dir.cursor, u32::MAX - 16);
+
+        let err = i_dir.push_page(ingested_meta, 17).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(i_dir.cursor, u32::MAX - 16);
+        assert_eq!(i_dir.entries.len(), 1);
+
+        i_dir.push_page(ingested_meta, 16).unwrap();
+        assert_eq!(i_dir.cursor, u32::MAX);
+        assert_eq!(i_dir.entries.len(), 2);
+
+        let err = i_dir.push_page(ingested_meta, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(i_dir.cursor, u32::MAX);
+        assert_eq!(i_dir.entries.len(), 2);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut big_i_dir = IngestedDirBuilder::with_capacity(1);
+            let err = big_i_dir
+                .push_page(ingested_meta, (u32::MAX as usize) + 1)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(big_i_dir.cursor, 0);
+        }
     }
 }

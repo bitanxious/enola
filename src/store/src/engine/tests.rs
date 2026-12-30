@@ -5336,3 +5336,589 @@ fn regex_non_ascii_fold_omits_ascii_chars_mask_and_writer_sets_folded_bits() {
         "new segment must index folded 'k' into ascii_chars"
     );
 }
+
+fn mk_fanout_event(
+    stream: &str,
+    kind: &Kind,
+    key: &str,
+    ts: i64,
+    dedup_key: Option<kernel::DedupKey>,
+    payload: String,
+) -> Event {
+    Event {
+        source: InstanceName::try_from("edge").unwrap(),
+        kind: kind.clone(),
+        version: 1,
+        stream: Stream::try_from(stream).unwrap(),
+        key: Some(Key::try_from(key).unwrap()),
+        at: Timestamp::from_millis(ts),
+        ingested_at: Timestamp::from_millis(ts),
+        origin: None,
+        parent: None,
+        dedup_key,
+        payload: kernel::Payload::from(payload.into_bytes()),
+    }
+}
+
+fn sorted_events_by_seq(mut rows: Vec<StoredEvent>) -> Vec<StoredEvent> {
+    rows.sort_by_key(|ev| ev.sequence);
+    rows
+}
+
+fn assert_segments_epoch_isolated(segs: &[&SegmentMeta], epoch_ms: i64) {
+    assert!(!segs.is_empty());
+    for seg in segs {
+        assert_eq!(
+            seg.earliest_at.as_millis().div_euclid(epoch_ms),
+            seg.latest_at.as_millis().div_euclid(epoch_ms),
+            "fanout output segment must isolate a single retention epoch"
+        );
+    }
+}
+
+fn open_epoch_fanout_test_store(dir: &Path, l2_trigger: usize, day_ms: i64) -> Store {
+    use crate::retention::RetentionTimeBasis;
+
+    let mut cfg = StoreConfig::new(dir);
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.block_events = 16;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = l2_trigger;
+    cfg.retention = RetentionPolicy {
+        ttl_ms: Some(8 * day_ms),
+        time_basis: RetentionTimeBasis::EventAt,
+        orphan_pack_grace_ms: day_ms,
+        respect_subscriber_watermarks: true,
+        remote_delete_grace_ms: 600_000,
+    };
+    assert_eq!(cfg.retention.epoch_ms(), Some(day_ms));
+    Store::open(cfg, Arc::new(Codecs::default()), Vec::new()).unwrap()
+}
+
+fn final_view_filter() -> FilterQuery {
+    use kernel::{BiTemporalView, QueryBudget};
+
+    FilterQuery {
+        filter: None,
+        view: BiTemporalView {
+            as_of_ingested: None,
+            final_view: true,
+        },
+        limit: 1_000,
+        budget: QueryBudget::default(),
+        allowed_sources: None,
+    }
+}
+
+fn seed_medium_backlog_events(store: &Store, base_day: i64, day_ms: i64) {
+    use kernel::DedupKey;
+
+    let kind_post = Kind::try_from("post").unwrap();
+    let kind_del = Kind::try_from("post.deleted").unwrap();
+    assert!(kind_del.is_tombstone());
+    let shared_dedup = DedupKey::of(b"medium-backlog-shared-dedup");
+
+    for round in 0..12i64 {
+        let ep_day = i64::from(round % 2 != 0);
+        let ts = base_day + ep_day * day_ms + 1_000 + round * 10;
+        let stream_name = if round % 3 == 0 { "alpha" } else { "beta" };
+        let key_name = if round < 4 {
+            "dedup-target".to_owned()
+        } else {
+            format!("uniq-{round}")
+        };
+        let mut batch = vec![
+            mk_fanout_event(
+                stream_name,
+                &kind_post,
+                "shared-k",
+                ts,
+                None,
+                format!("rev-{round}"),
+            ),
+            mk_fanout_event(
+                "alpha",
+                &kind_post,
+                &key_name,
+                base_day + 2_000 + round * 10,
+                (round < 4).then_some(shared_dedup),
+                format!("body-{round}"),
+            ),
+        ];
+        if round == 2 {
+            batch.push(mk_fanout_event(
+                "beta",
+                &kind_post,
+                "tomb-k",
+                base_day + 500,
+                None,
+                "alive".to_owned(),
+            ));
+        }
+        if round == 3 {
+            batch.push(mk_fanout_event(
+                "beta",
+                &kind_del,
+                "tomb-k",
+                base_day + 600,
+                None,
+                "gone".to_owned(),
+            ));
+        }
+        store.append(&batch).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+}
+
+fn seed_large_backlog_events(store: &Store, base_day: i64, day_ms: i64, l0_seals: i64) {
+    use kernel::DedupKey;
+
+    let kind_post = Kind::try_from("post").unwrap();
+    let kind_del = Kind::try_from("post.deleted").unwrap();
+    let shared_dedup = DedupKey::of(b"large-backlog-shared-dedup");
+
+    for round in 0..2i64 {
+        let ev = mk_fanout_event(
+            "room-0",
+            &kind_post,
+            "hot-key",
+            base_day + 100 + round,
+            None,
+            format!("older-l1-{round}"),
+        );
+        store.append(&[ev]).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+    assert!(store.compact_step().unwrap());
+
+    for round in 0..l0_seals {
+        let ep_day = i64::from(round % 2 != 0);
+        let ts = base_day + ep_day * day_ms + 1_000 + round * 10;
+        let stream_name = format!("room-{}", round % 4);
+        let is_dedup_pair = round == 8 || round == 12;
+        let is_tomb = round == 50;
+        let key_name = if is_dedup_pair {
+            "dedup-pair".to_owned()
+        } else if is_tomb || round == 49 {
+            "tomb-key".to_owned()
+        } else if round % 5 == 0 {
+            "hot-key".to_owned()
+        } else {
+            format!("k-{round}")
+        };
+        let kind = if is_tomb { &kind_del } else { &kind_post };
+        let ev = mk_fanout_event(
+            &stream_name,
+            kind,
+            &key_name,
+            ts,
+            is_dedup_pair.then_some(shared_dedup),
+            format!("payload-{round}"),
+        );
+        store.append(&[ev]).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+}
+
+#[test]
+fn direct_l0_to_l2_fanout_drains_medium_backlog_with_overlays_dedups_and_epochs() {
+    const DAY_MS: i64 = 86_400_000;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_epoch_fanout_test_store(dir.path(), 4, DAY_MS);
+    seed_medium_backlog_events(&store, 200 * DAY_MS, DAY_MS);
+
+    let alpha = StreamId {
+        source: InstanceName::try_from("edge").unwrap(),
+        stream: Stream::try_from("alpha").unwrap(),
+    };
+    let beta = StreamId {
+        source: InstanceName::try_from("edge").unwrap(),
+        stream: Stream::try_from("beta").unwrap(),
+    };
+    let final_filter = final_view_filter();
+    let oracle_all_raw = store.query(&Query::default()).unwrap();
+    let oracle_all = sorted_events_by_seq(super::query::fold_duplicates(oracle_all_raw.clone()));
+    assert_eq!(oracle_all_raw.len() - oracle_all.len(), 3);
+    let oracle_final = sorted_events_by_seq(store.query_filter(&final_filter).unwrap());
+    let oracle_alpha_shared = store
+        .find(&alpha, &Key::try_from("shared-k").unwrap())
+        .unwrap();
+    let oracle_beta_tomb = store
+        .find(&beta, &Key::try_from("tomb-k").unwrap())
+        .unwrap();
+    assert_eq!(oracle_beta_tomb.len(), 2);
+    assert!(!oracle_final.iter().any(|ev| {
+        ev.event
+            .key
+            .as_ref()
+            .is_some_and(|k| k.as_ref() == "tomb-k")
+    }));
+
+    assert!(store.compact_step().unwrap());
+    let segs_after = store.manifest().unwrap().live_segments().unwrap();
+    assert_eq!(
+        segs_after
+            .iter()
+            .filter(|s| s.level == SegmentLevel::L1)
+            .count(),
+        0
+    );
+    assert_eq!(
+        segs_after
+            .iter()
+            .filter(|s| s.level == SegmentLevel::L0)
+            .count(),
+        4
+    );
+    let l2_after: Vec<&SegmentMeta> = segs_after
+        .iter()
+        .filter(|s| s.level == SegmentLevel::L2)
+        .collect();
+    assert_segments_epoch_isolated(&l2_after, DAY_MS);
+
+    assert_eq!(store.query(&Query::default()).unwrap(), oracle_all);
+    assert_eq!(
+        store
+            .find(&alpha, &Key::try_from("dedup-target").unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
+    let oracle_final_post_dedup = sorted_events_by_seq(store.query_filter(&final_filter).unwrap());
+    store.compact_all().unwrap();
+    assert_eq!(store.query(&Query::default()).unwrap(), oracle_all);
+    assert_eq!(
+        sorted_events_by_seq(store.query_filter(&final_filter).unwrap()),
+        oracle_final_post_dedup
+    );
+    assert_eq!(
+        store
+            .find(&alpha, &Key::try_from("shared-k").unwrap())
+            .unwrap(),
+        oracle_alpha_shared
+    );
+    assert_eq!(
+        store
+            .find(&beta, &Key::try_from("tomb-k").unwrap())
+            .unwrap(),
+        oracle_beta_tomb
+    );
+}
+
+#[test]
+fn direct_l0_to_l3_windowed_fanout_drains_large_backlog_within_fd_bound() {
+    use super::compact::MAX_FANOUT_INPUT_SEGMENTS;
+
+    const DAY_MS: i64 = 86_400_000;
+    const L0_SEALS: i64 = 100;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_epoch_fanout_test_store(dir.path(), 2, DAY_MS);
+    seed_large_backlog_events(&store, 300 * DAY_MS, DAY_MS, L0_SEALS);
+
+    let final_filter = final_view_filter();
+    let room0 = StreamId {
+        source: InstanceName::try_from("edge").unwrap(),
+        stream: Stream::try_from("room-0").unwrap(),
+    };
+    let oracle_all_raw = store.query(&Query::default()).unwrap();
+    let oracle_all = sorted_events_by_seq(super::query::fold_duplicates(oracle_all_raw.clone()));
+    assert_eq!(oracle_all_raw.len() - oracle_all.len(), 1);
+    let oracle_hot = store
+        .find(&room0, &Key::try_from("hot-key").unwrap())
+        .unwrap();
+
+    // Step 1 drains 1 older L1 + 95 oldest L0s (= 96 == MAX_FANOUT_INPUT_SEGMENTS) directly to L3.
+    assert!(store.compact_step().unwrap());
+    let segs_after = store.manifest().unwrap().live_segments().unwrap();
+    assert_eq!(
+        segs_after
+            .iter()
+            .filter(|s| s.level == SegmentLevel::L1)
+            .count(),
+        0
+    );
+    assert_eq!(
+        segs_after
+            .iter()
+            .filter(|s| s.level == SegmentLevel::L2)
+            .count(),
+        0
+    );
+    assert_eq!(
+        segs_after
+            .iter()
+            .filter(|s| s.level == SegmentLevel::L0)
+            .count(),
+        usize::try_from(L0_SEALS).unwrap() - (MAX_FANOUT_INPUT_SEGMENTS - 1)
+    );
+    let l3_created: Vec<&SegmentMeta> = segs_after
+        .iter()
+        .filter(|s| s.level == SegmentLevel::L3)
+        .collect();
+    assert_segments_epoch_isolated(&l3_created, DAY_MS);
+
+    assert_eq!(store.query(&Query::default()).unwrap(), oracle_all);
+    assert_eq!(
+        store
+            .find(&room0, &Key::try_from("dedup-pair").unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
+    let final_after_step = sorted_events_by_seq(store.query_filter(&final_filter).unwrap());
+    store.compact_all().unwrap();
+    assert_eq!(store.query(&Query::default()).unwrap(), oracle_all);
+    assert_eq!(
+        sorted_events_by_seq(store.query_filter(&final_filter).unwrap()),
+        final_after_step
+    );
+    assert_eq!(
+        store
+            .find(&room0, &Key::try_from("hot-key").unwrap())
+            .unwrap(),
+        oracle_hot
+    );
+}
+
+#[test]
+fn l2_to_l3_byte_cap_and_tightened_fold_limit_avoid_oversized_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.block_events = 16;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+    cfg.l3_target_bytes = 256 << 20;
+
+    let mut ts = 1_000i64;
+    let mut seed = 10u64;
+    let mut total_events = 0usize;
+
+    // Seed 1 existing L3 segment of moderate size (~30 KiB) in ("src", "room").
+    let existing_l3 = {
+        let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+        total_events += seed_two_l2_wave(&store, 0, 8, 2_000, &mut ts, &mut seed);
+        assert!(store.compact_step().unwrap());
+        let l3s: Vec<SegmentMeta> = store
+            .manifest()
+            .unwrap()
+            .live_segments()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.level == SegmentLevel::L3)
+            .collect();
+        assert_eq!(l3s.len(), 1);
+        l3s[0].clone()
+    };
+
+    // Reopen with a high l2_trigger so we can accumulate 4 L2 segments without triggering L2->L3 yet.
+    // Each L2 segment is roughly ~0.35x of existing_l3.size_bytes, so:
+    // - 2 L2s ≈ 0.7x existing_l3 (existing_l3 is between 1x and 2x of l2_batch_bytes)
+    // - 4 L2s ≈ 1.4x existing_l3 (exceeds l3_target_bytes = existing_l3 + 1).
+    let mut seed_cfg = cfg.clone();
+    seed_cfg.l2_bucket_compaction_trigger = 16;
+    {
+        let store = Store::open(seed_cfg, Arc::clone(&codecs), Vec::new()).unwrap();
+        for batch_idx in 1..=2usize {
+            total_events += seed_two_l2_wave(&store, batch_idx, 5, 1_800, &mut ts, &mut seed);
+        }
+        let l2s: Vec<SegmentMeta> = store
+            .manifest()
+            .unwrap()
+            .live_segments()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.level == SegmentLevel::L2)
+            .collect();
+        assert_eq!(l2s.len(), 4);
+        let first_two_bytes = l2s[0].size_bytes + l2s[1].size_bytes;
+        let all_four_bytes: u64 = l2s.iter().map(|s| s.size_bytes).sum();
+        assert!(
+            existing_l3.size_bytes > first_two_bytes
+                && existing_l3.size_bytes < first_two_bytes.saturating_mul(2),
+            "expected existing L3 ({} B) to fall in (1x, 2x) of two-L2 batch ({} B)",
+            existing_l3.size_bytes,
+            first_two_bytes
+        );
+        assert!(
+            all_four_bytes > existing_l3.size_bytes,
+            "expected all four L2s ({} B) to exceed cap ({} B)",
+            all_four_bytes,
+            existing_l3.size_bytes
+        );
+    }
+
+    // Reopen with l2_trigger = 2 and l3_target_bytes = existing_l3.size_bytes + 1 so:
+    // 1. existing_l3.size_bytes < l3_target_bytes (eligible by size cap),
+    // 2. tightened l3_fold_limit (= l2_batch_bytes) must skip existing_l3 instead of rewriting it,
+    // 3. byte-capped L2 batching must stop before consuming all 4 L2s in one oversized L3.
+    cfg.l3_target_bytes = existing_l3.size_bytes.saturating_add(1);
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+    assert!(store.compact_step().unwrap());
+
+    let after_step = store.manifest().unwrap().live_segments().unwrap();
+    let remaining_l2s = after_step
+        .iter()
+        .filter(|s| s.level == SegmentLevel::L2)
+        .count();
+    let live_l3s: Vec<&SegmentMeta> = after_step
+        .iter()
+        .filter(|s| s.level == SegmentLevel::L3)
+        .collect();
+    assert!(
+        live_l3s.iter().any(|s| s.seg_id == existing_l3.seg_id),
+        "existing L3 between 1x and 2x of l2_batch_bytes must not be rewritten"
+    );
+    assert_eq!(live_l3s.len(), 2);
+    assert!(
+        remaining_l2s > 0 && remaining_l2s < 4,
+        "byte-capped L2->L3 batch must leave excess L2 segments (remaining={remaining_l2s})"
+    );
+
+    store.compact_all().unwrap();
+    assert_eq!(store.query(&Query::default()).unwrap().len(), total_events);
+    assert_tier1_l3_fold_limit_and_byte_cap();
+}
+
+fn assert_tier1_l3_fold_limit_and_byte_cap() {
+    use super::compact::select_l2_to_l3_groups;
+    use std::collections::BTreeMap;
+
+    let mk_meta = |id: u64, level: SegmentLevel, size_bytes: u64| SegmentMeta {
+        seg_id: SegmentId(id),
+        level,
+        bucket: Some(7),
+        rel_path: format!("blocks/test/s{id:016x}.eblk"),
+        epoch: 1,
+        size_bytes,
+        sha256: [0u8; 32],
+        event_count: 100,
+        min_seq: Sequence::FIRST,
+        max_seq: Sequence::FIRST,
+        earliest_at: Timestamp::from_millis(1_000),
+        latest_at: Timestamp::from_millis(2_000),
+        earliest_ingested_at: Timestamp::from_millis(1_000),
+        latest_ingested_at: Timestamp::from_millis(2_000),
+        replicas: 1,
+    };
+    let mut l2_map = BTreeMap::new();
+    l2_map.insert(
+        (7u8, None),
+        vec![
+            mk_meta(10, SegmentLevel::L2, 8 << 20),
+            mk_meta(11, SegmentLevel::L2, 8 << 20),
+            mk_meta(12, SegmentLevel::L2, 200 << 20),
+        ],
+    );
+    let mut l3_map = BTreeMap::new();
+    l3_map.insert(
+        (7u8, None),
+        vec![
+            // 24 MiB is in (1x, 2x) of the 16 MiB L2 batch and >= 4 MiB, so must NOT fold.
+            mk_meta(1, SegmentLevel::L3, 24 << 20),
+            // 12 MiB is <= 1x of the 16 MiB L2 batch and fits under 128 MiB cap, so DOES fold.
+            mk_meta(2, SegmentLevel::L3, 12 << 20),
+        ],
+    );
+    let selected = select_l2_to_l3_groups(l2_map, &l3_map, 2, 128 << 20);
+    assert_eq!(selected.len(), 1);
+    let picked_ids: Vec<SegmentId> = selected[0].1.iter().map(|s| s.seg_id).collect();
+    assert_eq!(picked_ids, vec![SegmentId(10), SegmentId(11), SegmentId(2)]);
+}
+
+#[test]
+fn compaction_does_not_pollute_read_caches_or_block_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.block_events = 8;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    // Seal batches and compact step-by-step through L0 -> L1 -> L2 -> L3
+    // without issuing any read queries.
+    let mut ts = 1_000i64;
+    let mut seed = 1u64;
+    let _ = seed_two_l2_wave(&store, 0, 8, 256, &mut ts, &mut seed);
+    store.compact_all().unwrap();
+
+    let live = store.manifest().unwrap().live_segments().unwrap();
+    let l3 = live
+        .iter()
+        .find(|seg| seg.level == SegmentLevel::L3)
+        .expect("expected L3 segment after full compaction");
+    assert_eq!(
+        store.cache_usage(),
+        CacheUsage::default(),
+        "compaction must leave all read caches empty"
+    );
+
+    // Direct compaction reader open must allocate zero block_headers and leave readers cache empty.
+    let reader = store.inner.open_segment_for_compaction(l3).unwrap();
+    assert_eq!(reader.block_header_page_count(), 0);
+    assert_eq!(store.cache_usage().readers_bytes, 0);
+}
+
+#[test]
+fn compaction_worker_budget_adapts_outer_and_inner_to_memory_and_fd_caps() {
+    use super::compact::{
+        COMPACTION_MEM_BUDGET_BYTES, MAX_COMPACTION_OPEN_FDS, split_compaction_worker_budget,
+    };
+
+    for budget in [0usize, 1, 2, 4, 8, 16, 32] {
+        for jobs in [0usize, 1, 4, 16, 64] {
+            for job_bytes in [0u64, 8 << 20, 64 << 20, 256 << 20, 1 << 30] {
+                for max_inputs in [0usize, 2, 8, 32, 64] {
+                    let (outer, inner) = split_compaction_worker_budget(
+                        budget,
+                        jobs,
+                        job_bytes,
+                        max_inputs,
+                        COMPACTION_MEM_BUDGET_BYTES,
+                    );
+                    let eff_budget = budget.max(1);
+                    assert!(outer >= 1);
+                    assert!(inner >= 1);
+                    assert!(outer * inner <= eff_budget);
+                    if max_inputs > 0 && max_inputs < MAX_COMPACTION_OPEN_FDS {
+                        assert!(
+                            outer * (max_inputs + 1) <= MAX_COMPACTION_OPEN_FDS,
+                            "outer={outer}, max_inputs={max_inputs} exceeded FD cap"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // As estimated job size grows under a 2 GiB budget, outer concurrency drops and inner grows.
+    let (o_small, i_small) =
+        split_compaction_worker_budget(16, 16, 1 << 20, 2, COMPACTION_MEM_BUDGET_BYTES);
+    let (o_med, i_med) =
+        split_compaction_worker_budget(16, 16, 256 << 20, 2, COMPACTION_MEM_BUDGET_BYTES);
+    let (o_large, i_large) =
+        split_compaction_worker_budget(16, 16, 512 << 20, 2, COMPACTION_MEM_BUDGET_BYTES);
+    let (o_huge, i_huge) =
+        split_compaction_worker_budget(16, 16, 2 << 30, 2, COMPACTION_MEM_BUDGET_BYTES);
+    assert_eq!((o_small, i_small), (16, 1));
+    assert_eq!((o_med, i_med), (4, 4));
+    assert_eq!((o_large, i_large), (2, 8));
+    assert_eq!((o_huge, i_huge), (1, 16));
+
+    // As per-job input count grows, FD cap reduces outer concurrency and reallocates threads to inner.
+    let (o_low_fd, i_low_fd) =
+        split_compaction_worker_budget(16, 16, 1 << 20, 2, COMPACTION_MEM_BUDGET_BYTES);
+    let (o_mid_fd, i_mid_fd) =
+        split_compaction_worker_budget(16, 16, 1 << 20, 32, COMPACTION_MEM_BUDGET_BYTES);
+    let (o_high_fd, i_high_fd) =
+        split_compaction_worker_budget(16, 16, 1 << 20, 64, COMPACTION_MEM_BUDGET_BYTES);
+    assert_eq!((o_low_fd, i_low_fd), (16, 1));
+    assert_eq!((o_mid_fd, i_mid_fd), (3, 5));
+    assert_eq!((o_high_fd, i_high_fd), (1, 16));
+}

@@ -17,7 +17,10 @@ use crate::index::{
 };
 use crate::postings::{DeltaIds, PostingGranularity, zstd_compress_tl, zstd_decompress_tl};
 
-use super::compact::{CompactInput, PassthroughMode, compact_segments_inner};
+use super::compact::{
+    CompactInput, CompactionStats, PassthroughMode, compact_segments_inner,
+    compact_segments_streaming_staged,
+};
 use super::format::{
     BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COALESCE_GAP_BYTES, COALESCE_MAX_SPAN_BYTES,
     COLUMN_COUNT, ColumnDesc, ColumnKind, FLAG_CONSTANT_KIND, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED,
@@ -27,7 +30,7 @@ use super::format::{
     KEY_RANGE_MODE_SHORTLEX, LAZY_SINGLE_READ_MAX_BYTES, LabelFilter, OverlayEntry, PAGE_BLOCKS,
     PostingSectionKind, RAW_CODEC, RAW_FLAG_KIND_CONSTANT, RAW_FLAG_ORIGINS_DELTA,
     SEGMENT_FILTER_V2_TAG, SEGMENT_MAGIC, SLAB_PAYLOAD_MAX, SectionRef, SegmentError,
-    SegmentFilter, SegmentKeyRange, TAIL_READ_BYTES, TRAILER_BYTES,
+    SegmentFilter, SegmentKeyRange, SegmentSummary, TAIL_READ_BYTES, TRAILER_BYTES,
     TRAILER_FLAG_ADAPTIVE_KEY_FILTERS, TRAILER_FLAG_BLOCKED_BLOOM2, TRAILER_FLAG_COMPRESSED_META,
     TRAILER_FLAG_DETACHED_FILTER, TermFilter2048, TermFilter4096, ZSTD_CODEC, ZSTD_MIN_BYTES,
     compress_section, encode_adaptive_key_filter_page, encode_block_page, encode_directory,
@@ -5627,4 +5630,842 @@ fn rolling_dense_multigran_crossing_64_and_parallel_fuse8() {
         };
         assert!(parent_fuse.might_contain(crate::index::hash_origin(p)));
     }
+}
+
+fn mk_passthrough_opts(
+    codecs: &Arc<Codecs>,
+    shapes: &Arc<[Arc<dyn Shape>]>,
+    block_events: usize,
+) -> Arc<OwnedWriteOptions> {
+    Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::clone(shapes),
+        block_events,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    })
+}
+
+fn build_span_test_events(
+    stream: &str,
+    count: usize,
+    start_at: i64,
+    start_seq: u64,
+    tag: &str,
+    shared_key: Option<(&str, &str)>,
+) -> Vec<StoredEvent> {
+    let parent_node = NodeId::from_public_key(b"span-parent");
+    let mut events = Vec::with_capacity(count);
+    for i in 0..count {
+        let seq = start_seq + u64::try_from(i).unwrap();
+        let at_ms = start_at + i64::try_from(i * 10).unwrap();
+        let (key_str, kind) = if i == count / 2
+            && let Some((sk, skind)) = shared_key
+        {
+            (sk.to_owned(), skind)
+        } else {
+            (format!("{tag}-k-{i}"), "post")
+        };
+        let body = format!("s={}|t=span_{tag}_row_{i} common_token", 100 + (i % 7));
+        let parent = (i == 0).then(|| Origin {
+            node: parent_node,
+            sequence: Sequence::new(NonZeroU64::new(seq.max(1)).unwrap()),
+        });
+        events.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+            event: mk_event(EventSpec {
+                source: "src",
+                stream,
+                kind,
+                key: Some(&key_str),
+                at_ms,
+                node_tag: b"span-node",
+                origin_seq: seq,
+                parent,
+                body: &body,
+            }),
+        });
+    }
+    events
+}
+
+fn build_doc_id_to_seq_map(
+    reader: &SegmentReader,
+) -> (Vec<StoredEvent>, HashMap<u32, Sequence>, Vec<Vec<Sequence>>) {
+    let row_bits = reader.row_bits();
+    let mut all_events = Vec::new();
+    let mut doc_to_seq = HashMap::new();
+    let mut block_seqs = Vec::new();
+    for meta in reader.all_blocks().unwrap() {
+        let evs = reader.read_block(&meta).unwrap();
+        let mut bseqs = Vec::with_capacity(evs.len());
+        for (row, ev) in evs.iter().enumerate() {
+            let doc_id = (meta.block_id << row_bits) | u32::try_from(row).unwrap();
+            doc_to_seq.insert(doc_id, ev.sequence);
+            bseqs.push(ev.sequence);
+        }
+        block_seqs.push(bseqs);
+        all_events.extend(evs);
+    }
+    (all_events, doc_to_seq, block_seqs)
+}
+
+fn posting_row_seqs(
+    reader: &SegmentReader,
+    kind: PostingSectionKind,
+    doc_to_seq: &HashMap<u32, Sequence>,
+) -> Vec<(u64, Vec<Sequence>)> {
+    all_posting_entries_with_granularity(reader, kind)
+        .into_iter()
+        .map(|(k, g, ids)| {
+            assert_eq!(g, PostingGranularity::Row);
+            let mut seqs: Vec<Sequence> = ids.into_iter().map(|d| doc_to_seq[&d]).collect();
+            seqs.sort_unstable();
+            (k, seqs)
+        })
+        .collect()
+}
+
+fn assert_logical_segment_equivalence(
+    label: &str,
+    rpt: &SegmentReader,
+    rdec: &SegmentReader,
+    check_keys: &[(&str, &str)],
+) {
+    assert_eq!(rpt.streams(), rdec.streams(), "{label}: streams mismatch");
+    assert_eq!(
+        rpt.block_count(),
+        rdec.block_count(),
+        "{label}: block_count mismatch"
+    );
+    let (evs_pt, doc_pt, block_seqs_pt) = build_doc_id_to_seq_map(rpt);
+    let (evs_dec, doc_dec, _) = build_doc_id_to_seq_map(rdec);
+    assert_eq!(evs_pt, evs_dec, "{label}: decoded events mismatch");
+
+    // Ingested index: exact (ingested_at, event_sequence) multiset in sorted timestamp order.
+    let ing_pt: Vec<(i64, Sequence)> = all_ingested_entries(rpt)
+        .into_iter()
+        .map(|(ts, doc)| (ts, doc_pt[&doc]))
+        .collect();
+    let ing_dec: Vec<(i64, Sequence)> = all_ingested_entries(rdec)
+        .into_iter()
+        .map(|(ts, doc)| (ts, doc_dec[&doc]))
+        .collect();
+    let mut ing_pt_norm = ing_pt;
+    let mut ing_dec_norm = ing_dec;
+    ing_pt_norm.sort_unstable();
+    ing_dec_norm.sort_unstable();
+    assert_eq!(ing_pt_norm, ing_dec_norm, "{label}: ingested mismatch");
+
+    // Row-level Senders and Parents resolve to identical event sequences for every key.
+    for kind in [PostingSectionKind::Senders, PostingSectionKind::Parents] {
+        assert_eq!(
+            posting_row_seqs(rpt, kind, &doc_pt),
+            posting_row_seqs(rdec, kind, &doc_dec),
+            "{label}: {kind:?} posting mismatch"
+        );
+    }
+
+    // FTS and SeqMap have identical key sets and zero false negatives on candidate events.
+    for kind in [PostingSectionKind::Fts, PostingSectionKind::SeqMap] {
+        let e_pt = all_posting_entries_with_granularity(rpt, kind);
+        let e_dec = all_posting_entries_with_granularity(rdec, kind);
+        assert_eq!(
+            e_pt.len(),
+            e_dec.len(),
+            "{label}: {kind:?} key count mismatch"
+        );
+        let row_bits = rpt.row_bits();
+        for ((k1, g1, ids1), (k2, g2, ids2)) in e_pt.iter().zip(e_dec.iter()) {
+            assert_eq!(k1, k2, "{label}: {kind:?} key mismatch");
+            if *g1 == PostingGranularity::Row && *g2 == PostingGranularity::Row {
+                let mut s1: Vec<Sequence> = ids1.iter().map(|d| doc_pt[d]).collect();
+                let mut s2: Vec<Sequence> = ids2.iter().map(|d| doc_dec[d]).collect();
+                s1.sort_unstable();
+                s2.sort_unstable();
+                assert_eq!(s1, s2, "{label}: {kind:?} row seqs mismatch for key {k1}");
+            } else {
+                let blocks1 = posting_entry_blocks(*g1, ids1, row_bits, rpt.block_count());
+                let cand1: std::collections::HashSet<Sequence> = blocks1
+                    .into_iter()
+                    .flat_map(|b| block_seqs_pt[b as usize].iter().copied())
+                    .collect();
+                if *g2 == PostingGranularity::Row {
+                    for d in ids2 {
+                        assert!(
+                            cand1.contains(&doc_dec[d]),
+                            "{label}: {kind:?} missing candidate event for key {k1}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        !cand1.is_empty(),
+                        "{label}: {kind:?} empty candidate set for key {k1}"
+                    );
+                }
+            }
+        }
+    }
+
+    for &(stream_name, key_name) in check_keys {
+        let sid = StreamId {
+            source: InstanceName::try_from("src").unwrap(),
+            stream: Stream::try_from(stream_name).unwrap(),
+        };
+        let key = Key::try_from(key_name).unwrap();
+        assert_eq!(
+            rpt.overlay_for(&sid, &key).unwrap(),
+            rdec.overlay_for(&sid, &key).unwrap(),
+            "{label}: overlay mismatch for {stream_name}/{key_name}"
+        );
+    }
+}
+
+fn assert_compaction_matches_full_decode(
+    dir: &Path,
+    label: &str,
+    readers: &[Arc<SegmentReader>],
+    modes: &[PassthroughMode],
+    opts: &Arc<OwnedWriteOptions>,
+    codecs: &Arc<Codecs>,
+    check_keys: &[(&str, &str)],
+) -> (SegmentSummary, CompactionStats) {
+    let inputs_pt: Arc<[CompactInput]> = readers
+        .iter()
+        .zip(modes.iter())
+        .map(|(r, &mode)| CompactInput {
+            reader: Arc::clone(r),
+            stream_indices: None,
+            passthrough: mode,
+            time_epoch_filter: None,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let inputs_dec: Arc<[CompactInput]> = readers
+        .iter()
+        .map(|r| CompactInput {
+            reader: Arc::clone(r),
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+            time_epoch_filter: None,
+        })
+        .collect::<Vec<_>>()
+        .into();
+
+    let out_pt = dir.join(format!("{label}_pt.eblk"));
+    let out_dec = dir.join(format!("{label}_dec.eblk"));
+    let (sum_pt, stats_pt) = compact_segments_inner(&out_pt, &inputs_pt, opts, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    let (sum_dec, stats_dec) =
+        compact_segments_inner(&out_dec, &inputs_dec, opts, 4, fold_dedup_test)
+            .unwrap()
+            .unwrap();
+
+    assert_eq!(stats_dec.passthrough_blocks, 0);
+    assert_eq!(
+        sum_pt.block_count, sum_dec.block_count,
+        "{label}: zero extra blocks violated"
+    );
+    assert_eq!(sum_pt.event_count, sum_dec.event_count);
+
+    let rpt = SegmentReader::open(&out_pt, Arc::clone(codecs)).unwrap();
+    let rdec = SegmentReader::open(&out_dec, Arc::clone(codecs)).unwrap();
+    assert_logical_segment_equivalence(label, &rpt, &rdec, check_keys);
+    (sum_pt, stats_pt)
+}
+
+#[test]
+fn non_contiguous_passthrough_interior_partial_and_multiway_merges_match_full_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts = mk_passthrough_opts(&codecs, &shapes, 16);
+
+    let write_seg = |name: &str, evs: Vec<StoredEvent>| -> Arc<SegmentReader> {
+        let p = dir.path().join(name);
+        write_segment_from_arc_slice(&p, Arc::from(evs), &opts, 2).unwrap();
+        Arc::new(SegmentReader::open(&p, Arc::clone(&codecs)).unwrap())
+    };
+    let build_way =
+        |prefix: &str, stream: &str, key: &str, counts: &[usize]| -> Vec<Arc<SegmentReader>> {
+            counts
+                .iter()
+                .enumerate()
+                .map(|(i, &cnt)| {
+                    let kind = if i + 1 == counts.len() {
+                        "post.deleted"
+                    } else {
+                        "post"
+                    };
+                    let evs = build_span_test_events(
+                        stream,
+                        cnt,
+                        1_000 + i64::try_from(i * 10_000).unwrap(),
+                        1 + u64::try_from(i * 100).unwrap(),
+                        &format!("{prefix}_{i}"),
+                        Some((key, kind)),
+                    );
+                    write_seg(&format!("{prefix}_{i}.eblk"), evs)
+                })
+                .collect()
+        };
+
+    // Case 1: Interior partial with r1 + r2 > block_cap (10 + 12 = 22 > 16) -> 100% passthrough.
+    let ip = build_way("ip", "s_ip", "shared_ip", &[42, 44]);
+    let (sum_ip, stats_ip) = assert_compaction_matches_full_decode(
+        dir.path(),
+        "interior_partial",
+        &ip,
+        &[PassthroughMode::Full; 2],
+        &opts,
+        &codecs,
+        &[("s_ip", "shared_ip")],
+    );
+    assert_eq!(stats_ip.passthrough_blocks, sum_ip.block_count);
+    assert_eq!(stats_ip.decoded_blocks, 0);
+
+    // Case 2: Four-way merge with excess = 1 (remainders 10, 6, 12, 10).
+    let w1 = build_way("ex1", "s_4w1", "k_ov", &[42, 22, 44, 42]);
+    let (_, stats_ex1) = assert_compaction_matches_full_decode(
+        dir.path(),
+        "four_way_ex1",
+        &w1,
+        &[PassthroughMode::Full; 4],
+        &opts,
+        &codecs,
+        &[("s_4w1", "k_ov")],
+    );
+    assert!(stats_ex1.passthrough_blocks >= 8);
+
+    // Case 3: Four-way merge with excess = 2 (remainders 5, 5, 5, 5).
+    let w2 = build_way("ex2", "s_4w2", "k_ov2", &[37, 21, 37, 21]);
+    let (_, stats_ex2) = assert_compaction_matches_full_decode(
+        dir.path(),
+        "four_way_ex2",
+        &w2,
+        &[PassthroughMode::Full; 4],
+        &opts,
+        &codecs,
+        &[("s_4w2", "k_ov2")],
+    );
+    assert!(stats_ex2.passthrough_blocks >= 4);
+}
+
+#[test]
+fn non_contiguous_passthrough_interior_overlap_and_adjacent_partials_match_full_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts = mk_passthrough_opts(&codecs, &shapes, 16);
+
+    let write_seg = |name: &str, evs: Vec<StoredEvent>| -> Arc<SegmentReader> {
+        let p = dir.path().join(name);
+        write_segment_from_arc_slice(&p, Arc::from(evs), &opts, 2).unwrap();
+        Arc::new(SegmentReader::open(&p, Arc::clone(&codecs)).unwrap())
+    };
+
+    // Case 1: Interior overlap [Full*3, OverlapA(8), OverlapB(8), Full*3].
+    let mut ov_seg0 =
+        build_span_test_events("s_ov", 48, 1_000, 1, "ov_pre", Some(("k_shared", "post")));
+    ov_seg0.extend(build_span_test_events(
+        "s_ov",
+        8,
+        5_000,
+        100,
+        "ov_mid_a",
+        Some(("k_mid", "post")),
+    ));
+    let ov_seg1 = build_span_test_events(
+        "s_ov",
+        8,
+        5_005,
+        200,
+        "ov_mid_b",
+        Some(("k_mid", "post.deleted")),
+    );
+    let ov_seg2 = build_span_test_events(
+        "s_ov",
+        48,
+        10_000,
+        300,
+        "ov_post",
+        Some(("k_shared", "post")),
+    );
+    let ov0 = write_seg("ov0.eblk", ov_seg0);
+    let ov1 = write_seg("ov1.eblk", ov_seg1);
+    let ov2 = write_seg("ov2.eblk", ov_seg2);
+    let (_, stats_ov) = assert_compaction_matches_full_decode(
+        dir.path(),
+        "interior_overlap",
+        &[ov0, ov1, ov2],
+        &[PassthroughMode::Full; 3],
+        &opts,
+        &codecs,
+        &[("s_ov", "k_shared"), ("s_ov", "k_mid")],
+    );
+    assert_eq!(stats_ov.passthrough_blocks, 6);
+    assert_eq!(stats_ov.decoded_blocks, 1);
+
+    // Case 2: Adjacent partials [Partial(6), Partial(6), Full*3].
+    let adj0 = write_seg(
+        "adj0.eblk",
+        build_span_test_events("s_adj", 6, 1_000, 1, "adj0", Some(("k_adj", "post"))),
+    );
+    let adj1 = write_seg(
+        "adj1.eblk",
+        build_span_test_events(
+            "s_adj",
+            6,
+            2_000,
+            100,
+            "adj1",
+            Some(("k_adj", "post.deleted")),
+        ),
+    );
+    let adj2 = write_seg(
+        "adj2.eblk",
+        build_span_test_events("s_adj", 48, 5_000, 200, "adj2", None),
+    );
+    let (_, stats_adj) = assert_compaction_matches_full_decode(
+        dir.path(),
+        "adjacent_partials",
+        &[adj0, adj1, adj2],
+        &[PassthroughMode::Full; 3],
+        &opts,
+        &codecs,
+        &[("s_adj", "k_adj")],
+    );
+    assert_eq!(stats_adj.passthrough_blocks, 3);
+    assert_eq!(stats_adj.decoded_blocks, 1);
+}
+
+#[test]
+fn non_contiguous_passthrough_enclosing_block_prevents_nested_block_passthrough() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts = mk_passthrough_opts(&codecs, &shapes, 16);
+
+    let mk_events_at = |timestamps: &[i64], start_seq: u64, tag: &str| -> Vec<StoredEvent> {
+        let mut events = Vec::with_capacity(timestamps.len());
+        for (i, &at_ms) in timestamps.iter().enumerate() {
+            let seq = start_seq + u64::try_from(i).unwrap();
+            let key_str = format!("{tag}-k-{i}");
+            let body = format!("s={}|t=enc_{tag}_row_{i} common_token", 100 + (i % 7));
+            events.push(StoredEvent {
+                sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+                event: mk_event(EventSpec {
+                    source: "src",
+                    stream: "s_enc",
+                    kind: "post",
+                    key: Some(&key_str),
+                    at_ms,
+                    node_tag: b"enc-node",
+                    origin_seq: seq,
+                    parent: None,
+                    body: &body,
+                }),
+            });
+        }
+        events
+    };
+
+    let write_seg = |name: &str, evs: Vec<StoredEvent>| -> Arc<SegmentReader> {
+        let p = dir.path().join(name);
+        write_segment_from_arc_slice(&p, Arc::from(evs), &opts, 2).unwrap();
+        Arc::new(SegmentReader::open(&p, Arc::clone(&codecs)).unwrap())
+    };
+
+    // Enclosing [100..500] spans nested [200..250] and [300..350], followed by disjoint [600..650].
+    let ts_0 = [
+        100, 126, 152, 178, 204, 230, 256, 282, 308, 334, 360, 386, 412, 438, 464, 500,
+    ];
+    let ts_1 = [
+        200, 201, 203, 205, 207, 209, 211, 213, 215, 217, 219, 221, 223, 225, 227, 250,
+    ];
+    let ts_2 = [
+        300, 301, 303, 305, 307, 309, 311, 313, 315, 317, 319, 321, 323, 325, 327, 350,
+    ];
+    let ts_3 = [
+        600, 603, 606, 609, 612, 615, 618, 621, 624, 627, 630, 633, 636, 639, 642, 650,
+    ];
+    let seg0 = write_seg("enc0.eblk", mk_events_at(&ts_0, 1, "b0"));
+    let seg1 = write_seg("enc1.eblk", mk_events_at(&ts_1, 101, "b1"));
+    let seg2 = write_seg("enc2.eblk", mk_events_at(&ts_2, 201, "b2"));
+    let seg3 = write_seg("enc3.eblk", mk_events_at(&ts_3, 301, "b3"));
+
+    let (summary, stats) = assert_compaction_matches_full_decode(
+        dir.path(),
+        "enclosing_overlap",
+        &[seg0, seg1, seg2, seg3],
+        &[PassthroughMode::Full; 4],
+        &opts,
+        &codecs,
+        &[],
+    );
+    assert_eq!(summary.block_count, 4);
+    assert_eq!(stats.decoded_blocks, 3);
+    assert_eq!(stats.passthrough_blocks, 1);
+
+    // Every output block and event in the compacted segment must be strictly monotonically ordered.
+    let compacted =
+        SegmentReader::open(&dir.path().join("enclosing_overlap_pt.eblk"), codecs).unwrap();
+    let out_blocks = compacted.all_blocks().unwrap();
+    assert_eq!(out_blocks.len(), 4);
+    for pair in out_blocks.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        assert!(
+            a.latest_at < b.earliest_at || (a.latest_at == b.earliest_at && a.max_seq < b.min_seq),
+            "output blocks out of order: {:?} before {:?}",
+            (a.earliest_at, a.latest_at, a.min_seq, a.max_seq),
+            (b.earliest_at, b.latest_at, b.min_seq, b.max_seq)
+        );
+    }
+    let mut prev_key: Option<(Timestamp, Sequence)> = None;
+    for meta in &out_blocks {
+        for ev in compacted.read_block(meta).unwrap() {
+            let cur = (ev.event.at, ev.sequence);
+            if let Some(prev) = prev_key {
+                assert!(prev < cur, "events out of order: {prev:?} before {cur:?}");
+            }
+            prev_key = Some(cur);
+        }
+    }
+}
+
+#[test]
+fn passthrough_ingested_merge_disjoint_pages_and_boundary_ties_match_full_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([]);
+    let opts = mk_passthrough_opts(&codecs, &shapes, 128);
+
+    let mk_ing_event = |stream: &str, seq: u64, at_ms: i64, ing_ms: i64| -> StoredEvent {
+        let mut ev = mk_event(EventSpec {
+            source: "src",
+            stream,
+            kind: "post",
+            key: None,
+            at_ms,
+            node_tag: b"ing-node",
+            origin_seq: seq,
+            parent: None,
+            body: "ingested merge body",
+        });
+        ev.ingested_at = Timestamp::from_millis(ing_ms);
+        StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+            event: ev,
+        }
+    };
+
+    let boundary_ts = 1_700_005_200i64;
+    // Seg 0: >1 full ingested page (4,352 events = 34 full blocks), ending with 8 rows at boundary_ts.
+    let seg0_evs: Vec<StoredEvent> = (0..4_352u64)
+        .map(|i| {
+            let ing = if i >= 4_344 {
+                boundary_ts
+            } else {
+                1_700_000_000 + i64::try_from(i).unwrap()
+            };
+            mk_ing_event("s_a", i + 1, 1_000 + i64::try_from(i).unwrap(), ing)
+        })
+        .collect();
+    // Seg 1: >1 full ingested page (4,352 events = 34 full blocks), starting with 8 rows at boundary_ts.
+    let seg1_evs: Vec<StoredEvent> = (0..4_352u64)
+        .map(|i| {
+            let ing = if i < 8 {
+                boundary_ts
+            } else {
+                boundary_ts + 1 + i64::try_from(i).unwrap()
+            };
+            mk_ing_event("s_b", 10_000 + i, 10_000 + i64::try_from(i).unwrap(), ing)
+        })
+        .collect();
+    // Seg 2 (fresh decoded): mixes earlier timestamps, boundary_ts ties, and later timestamps.
+    let seg2_evs: Vec<StoredEvent> = (0..512u64)
+        .map(|i| {
+            let ing = if i < 200 {
+                1_699_999_000 + i64::try_from(i).unwrap()
+            } else if i < 220 {
+                boundary_ts
+            } else {
+                boundary_ts + 20_000 + i64::try_from(i).unwrap()
+            };
+            mk_ing_event("s_c", 20_000 + i, 20_000 + i64::try_from(i).unwrap(), ing)
+        })
+        .collect();
+
+    let write_seg = |name: &str, evs: Vec<StoredEvent>| -> Arc<SegmentReader> {
+        let p = dir.path().join(name);
+        write_segment_from_arc_slice(&p, Arc::from(evs), &opts, 2).unwrap();
+        Arc::new(SegmentReader::open(&p, Arc::clone(&codecs)).unwrap())
+    };
+    let r0 = write_seg("ing0.eblk", seg0_evs);
+    let r1 = write_seg("ing1.eblk", seg1_evs);
+    let r2 = write_seg("ing2.eblk", seg2_evs);
+    assert!(r0.ingested_dir().unwrap().unwrap().pages.len() >= 2);
+    assert!(r1.ingested_dir().unwrap().unwrap().pages.len() >= 2);
+
+    let (sum_pt, stats_pt) = assert_compaction_matches_full_decode(
+        dir.path(),
+        "ingested_disjoint_ties",
+        &[r0, r1, r2],
+        &[
+            PassthroughMode::Full,
+            PassthroughMode::Full,
+            PassthroughMode::Disabled,
+        ],
+        &opts,
+        &codecs,
+        &[],
+    );
+    assert_eq!(stats_pt.passthrough_blocks, 68);
+    assert_eq!(stats_pt.decoded_blocks, 4);
+    assert!(sum_pt.filter.ingested_bloom.is_some());
+}
+
+fn build_parallel_merge_segment_events(
+    stream: &str,
+    count: usize,
+    seq_base: u64,
+    sender_base: i64,
+    parent_base: u64,
+    tag: &str,
+) -> Vec<StoredEvent> {
+    let parent_node = NodeId::from_public_key(b"parallel-merge-parent");
+    let mut events = Vec::with_capacity(count);
+    for i in 0..count {
+        // Space sequences by SEQUENCE_STRIDE (4_096) so every event lands in a distinct SeqMap
+        // stride key, ensuring >= 16 posting pages in the range-bucketed SeqMap section as well
+        // as FTS/Senders/Parents.
+        let seq = seq_base + u64::try_from(i).unwrap() * 4_096;
+        let sender_id = sender_base + i64::try_from(i).unwrap();
+        let parent = Some(Origin {
+            node: parent_node,
+            sequence: Sequence::new(
+                NonZeroU64::new(parent_base + u64::try_from(i).unwrap()).unwrap(),
+            ),
+        });
+        let c0 = char::from(b'a' + u8::try_from((i / 676) % 26).unwrap());
+        let c1 = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+        let c2 = char::from(b'a' + u8::try_from(i % 26).unwrap());
+        let word = format!("{tag}{c0}{c1}{c2}{c2}{c1}");
+        let body = format!("s={sender_id}|t=universal_term {word} promo_{:03}", i % 40);
+        events.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+            event: mk_event(EventSpec {
+                source: "src",
+                stream,
+                kind: "post",
+                key: None,
+                at_ms: 1_700_000_000_000 + i64::try_from(seq).unwrap(),
+                node_tag: b"pm-node",
+                origin_seq: seq,
+                parent,
+                body: &body,
+            }),
+        });
+    }
+    events
+}
+
+fn all_posting_entries_with_granularity(
+    reader: &SegmentReader,
+    kind: PostingSectionKind,
+) -> Vec<(u64, PostingGranularity, Vec<u32>)> {
+    let Some(dir) = reader.posting_dir(kind).unwrap() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &page_ref in &dir.pages {
+        let page = reader.read_posting_page(kind, page_ref).unwrap();
+        for idx in 0..page.len() {
+            let entry = page.entry(idx).unwrap();
+            let ids: Vec<u32> = DeltaIds::new(entry.bytes).collect();
+            out.push((entry.key, entry.granularity, ids));
+        }
+    }
+    out
+}
+
+fn posting_entry_blocks(
+    gran: PostingGranularity,
+    ids: &[u32],
+    row_bits: u8,
+    total_blocks: u32,
+) -> Vec<u32> {
+    match gran {
+        PostingGranularity::Row => {
+            let mut blocks: Vec<u32> = ids.iter().map(|&d| d >> row_bits).collect();
+            blocks.dedup();
+            blocks
+        }
+        PostingGranularity::MiniGroup16 => {
+            let mut blocks: Vec<u32> = ids
+                .iter()
+                .map(|&m| m >> crate::postings::MINI_GROUP_BITS)
+                .collect();
+            blocks.dedup();
+            blocks
+        }
+        PostingGranularity::Block => ids.to_vec(),
+        PostingGranularity::Universal => (0..total_blocks).collect(),
+    }
+}
+
+fn assert_parallel_merge_outputs_match(
+    reader_1: &SegmentReader,
+    reader_4: &SegmentReader,
+    sum_1: &SegmentSummary,
+    sum_4: &SegmentSummary,
+) {
+    assert_readers_match(reader_1, reader_4);
+    assert_eq!(
+        all_ingested_entries(reader_1),
+        all_ingested_entries(reader_4)
+    );
+    for kind in [
+        PostingSectionKind::Fts,
+        PostingSectionKind::Senders,
+        PostingSectionKind::Parents,
+        PostingSectionKind::SeqMap,
+    ] {
+        let dir4 = reader_4.posting_dir(kind).unwrap().unwrap();
+        assert!(
+            dir4.first_keys.windows(2).all(|w| w[0] < w[1]),
+            "non-monotonic PostingDir first_keys for {kind:?}"
+        );
+    }
+    for kind in [
+        PostingSectionKind::Senders,
+        PostingSectionKind::Parents,
+        PostingSectionKind::SeqMap,
+    ] {
+        assert_eq!(
+            all_posting_entries(reader_1, kind),
+            all_posting_entries(reader_4, kind),
+            "parallel vs single-worker mismatch for {kind:?}"
+        );
+    }
+
+    let fts_1 = all_posting_entries_with_granularity(reader_1, PostingSectionKind::Fts);
+    let fts_4 = all_posting_entries_with_granularity(reader_4, PostingSectionKind::Fts);
+    assert_eq!(fts_1.len(), fts_4.len());
+    let row_bits = reader_1.row_bits();
+    let fts_fuse = sum_4.filter.fts.as_fuse().expect("expected FTS Fuse8");
+    let sender_fuse = sum_4
+        .filter
+        .senders
+        .as_fuse()
+        .expect("expected Senders Fuse8");
+    let parent_fuse = sum_4
+        .filter
+        .parents
+        .as_fuse()
+        .expect("expected Parents Fuse8");
+    for ((k1, g1, ids1), (k4, g4, ids4)) in fts_1.iter().zip(fts_4.iter()) {
+        assert_eq!(k1, k4);
+        assert_eq!(
+            posting_entry_blocks(*g1, ids1, row_bits, sum_1.block_count),
+            posting_entry_blocks(*g4, ids4, row_bits, sum_4.block_count),
+            "FTS block hit mismatch for key {k1}"
+        );
+        assert!(fts_fuse.might_contain(*k4));
+    }
+    for (k, _, _) in all_posting_entries(reader_4, PostingSectionKind::Senders) {
+        assert!(sender_fuse.might_contain(k));
+    }
+    for (k, _, _) in all_posting_entries(reader_4, PostingSectionKind::Parents) {
+        assert!(parent_fuse.might_contain(k));
+    }
+}
+
+#[test]
+fn parallel_key_range_passthrough_merge_matches_single_worker_across_all_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts = mk_passthrough_opts(&codecs, &shapes, 32);
+
+    let write_seg = |name: &str, evs: Vec<StoredEvent>| -> Arc<SegmentReader> {
+        let p = dir.path().join(name);
+        write_segment_from_arc_slice(&p, Arc::from(evs), &opts, 4).unwrap();
+        Arc::new(SegmentReader::open(&p, Arc::clone(&codecs)).unwrap())
+    };
+    let r0 = write_seg(
+        "pm0.eblk",
+        build_parallel_merge_segment_events("s_pm0", 4_608, 4_096, 1, 1, "aa"),
+    );
+    let r1 = write_seg(
+        "pm1.eblk",
+        build_parallel_merge_segment_events("s_pm1", 4_608, 10_000_000, 2_500, 2_500, "bb"),
+    );
+    let r2 = write_seg(
+        "pm2.eblk",
+        build_parallel_merge_segment_events("s_pm2", 1_024, 5_000_000, 6_000, 6_000, "cc"),
+    );
+
+    // Ensure every posting section exceeds PARALLEL_MERGE_MIN_PAGES (16) across inputs.
+    for kind in [
+        PostingSectionKind::Fts,
+        PostingSectionKind::Senders,
+        PostingSectionKind::Parents,
+        PostingSectionKind::SeqMap,
+    ] {
+        let total_pages: usize = r0.posting_dir(kind).unwrap().unwrap().pages.len()
+            + r1.posting_dir(kind).unwrap().unwrap().pages.len();
+        assert!(
+            total_pages >= 16,
+            "expected >= 16 input pages for {kind:?}, got {total_pages}"
+        );
+    }
+
+    let inputs: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: Arc::clone(&r0),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+            time_epoch_filter: None,
+        },
+        CompactInput {
+            reader: Arc::clone(&r1),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+            time_epoch_filter: None,
+        },
+        CompactInput {
+            reader: Arc::clone(&r2),
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+            time_epoch_filter: None,
+        },
+    ]);
+
+    let out_seq = dir.path().join("pm_out_1.eblk");
+    let out_par = dir.path().join("pm_out_4.eblk");
+    let (sum_1, stats_1) = compact_segments_inner(&out_seq, &inputs, &opts, 1, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    let sum_4 = compact_segments_streaming_staged(&out_par, &inputs, &opts, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap()
+        .publish()
+        .unwrap();
+
+    assert_eq!(stats_1.passthrough_blocks, 288);
+    assert_eq!(stats_1.decoded_blocks, 32);
+    assert_eq!(sum_1.block_count, sum_4.block_count);
+    assert_eq!(sum_1.event_count, sum_4.event_count);
+
+    let reader_1 = SegmentReader::open(&out_seq, Arc::clone(&codecs)).unwrap();
+    let reader_4 = SegmentReader::open(&out_par, Arc::clone(&codecs)).unwrap();
+    assert_parallel_merge_outputs_match(&reader_1, &reader_4, &sum_1, &sum_4);
 }

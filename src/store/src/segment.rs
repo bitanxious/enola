@@ -7,7 +7,7 @@ mod reader;
 mod tests;
 mod writer;
 
-pub(crate) use compact::{CompactInput, PassthroughMode, compact_segments_streaming};
+pub(crate) use compact::{CompactInput, PassthroughMode, compact_segments_streaming_staged};
 pub use format::{
     BlockMeta, COLUMN_COUNT, ColumnKind, IndexConfig, LabelFilter, OverlayEntry, SEGMENT_MAGIC,
     SegmentError, SegmentFilter, SegmentKeyRange, SegmentSummary, TermFilter2048, TermFilter4096,
@@ -22,6 +22,7 @@ pub(crate) use reader::{
     plan_coalesced_spans,
 };
 pub(crate) use writer::{
-    OwnedWriteOptions, write_segment_from_wal_chunks, write_segment_from_wal_chunks_staged,
+    OwnedWriteOptions, StagedSegment, write_segment_from_wal_chunks,
+    write_segment_from_wal_chunks_staged,
 };
 pub use writer::{SegmentWriteOptions, write_segment};

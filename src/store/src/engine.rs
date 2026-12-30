@@ -274,6 +274,7 @@ struct WriteHot {
     hot: ArcSwap<HotState>,
     hot_mu: Mutex<()>,
     l2_dir_ready: AtomicBool,
+    l3_root_ready: AtomicBool,
     l3_dirs_ready: [AtomicBool; 256],
 }
 
@@ -807,6 +808,7 @@ impl Store {
                 hot: ArcSwap::from_pointee(hot_state),
                 hot_mu: Mutex::new(()),
                 l2_dir_ready: AtomicBool::new(false),
+                l3_root_ready: AtomicBool::new(false),
                 l3_dirs_ready: std::array::from_fn(|_| AtomicBool::new(false)),
             },
         });
@@ -1544,30 +1546,21 @@ impl StoreInner {
         meta: &SegmentMeta,
     ) -> Result<Arc<SegmentReader>, StoreError> {
         let local = self.require_local()?;
-        let hash = hash_seg_id(meta.seg_id);
-        if let Some(cached) = self.read.readers.get(meta.seg_id, hash)
-            && cached.is_local()
-        {
-            return Ok(cached);
-        }
         let _lease = local.leases.acquire(meta.seg_id);
         let abs_path = local.config.data_dir.join(&meta.rel_path);
-        match SegmentReader::open_with_size(&abs_path, meta.size_bytes, Arc::clone(&self.codecs)) {
-            Ok(reader) => {
-                let reader = Arc::new(reader);
-                let bytes = reader.approx_bytes();
-                self.read
-                    .readers
-                    .insert_sized(meta.seg_id, hash, Arc::clone(&reader), bytes);
-                Ok(reader)
-            }
+        match SegmentReader::open_for_compaction(
+            &abs_path,
+            meta.size_bytes,
+            Arc::clone(&self.codecs),
+        ) {
+            Ok(reader) => Ok(Arc::new(reader)),
             Err(SegmentError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {
                 #[cfg(feature = "mesh")]
                 if let Some((storage, runtime)) = self.distributed_storage() {
                     let hydrated = local
                         .hydrated_cache
                         .get_or_hydrate(meta, &storage, &runtime)?;
-                    let reader = SegmentReader::open_with_size(
+                    let reader = SegmentReader::open_for_compaction(
                         &hydrated,
                         meta.size_bytes,
                         Arc::clone(&self.codecs),

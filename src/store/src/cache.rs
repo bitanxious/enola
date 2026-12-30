@@ -55,6 +55,7 @@ pub(crate) struct ShardedArcCache<K, V> {
     shard_mask: u64,
     max_bytes: usize,
     total_bytes: AtomicUsize,
+    entry_count: AtomicUsize,
     read_shards: Box<[ReadShard<K, V>]>,
     write_shards: Box<[WriteShard]>,
 }
@@ -135,6 +136,7 @@ where
                 shard_mask: 0,
                 max_bytes: 0,
                 total_bytes: AtomicUsize::new(0),
+                entry_count: AtomicUsize::new(0),
                 read_shards: Box::default(),
                 write_shards: Box::default(),
             };
@@ -151,6 +153,7 @@ where
             shard_mask: (num_shards as u64) - 1,
             max_bytes,
             total_bytes: AtomicUsize::new(0),
+            entry_count: AtomicUsize::new(0),
             read_shards: read_shards.into_boxed_slice(),
             write_shards: write_shards.into_boxed_slice(),
         }
@@ -164,6 +167,13 @@ where
     #[cfg(test)]
     pub(crate) fn shard_count(&self) -> usize {
         self.read_shards.len()
+    }
+
+    /// Returns the number of live cached entries across all shards.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entry_count.load(Ordering::Acquire)
     }
 
     /// Returns the approximate total cached bytes tracked across all shards.
@@ -322,7 +332,7 @@ where
     }
 
     fn remove_where_entry(&self, mut pred: impl FnMut(K, &V) -> bool) {
-        if !self.enabled {
+        if !self.enabled || self.entry_count.load(Ordering::Acquire) == 0 {
             return;
         }
         for idx in 0..self.read_shards.len() {
@@ -335,6 +345,7 @@ where
             }
             let mut clear_mask = 0u8;
             let mut removed_slots = [false; WAYS];
+            let mut removed_count = 0usize;
             for (slot, removed) in removed_slots.iter_mut().enumerate() {
                 if tag_byte(tags, slot) != 0
                     && let Some(entry) = read.slots[slot].load().as_ref()
@@ -343,6 +354,7 @@ where
                     tags = set_tag_byte(tags, slot, 0);
                     clear_mask |= 1u8 << slot;
                     *removed = true;
+                    removed_count += 1;
                 }
             }
             if clear_mask == 0 {
@@ -361,6 +373,7 @@ where
             if freed_bytes > 0 {
                 self.total_bytes.fetch_sub(freed_bytes, Ordering::Relaxed);
             }
+            self.entry_count.fetch_sub(removed_count, Ordering::Release);
         }
     }
 
@@ -393,12 +406,16 @@ where
         bytes_u32: u32,
         initial_ref: bool,
     ) {
+        let was_empty = tag_byte(tags, slot) == 0;
         read.slots[slot].store(Some(Arc::new(SlotEntry { key, hash, value })));
         let bit = 1u8 << slot;
         if initial_ref {
             read.referenced.fetch_or(bit, Ordering::Relaxed);
         } else {
             read.referenced.fetch_and(!bit, Ordering::Relaxed);
+        }
+        if was_empty {
+            self.entry_count.fetch_add(1, Ordering::Release);
         }
         let next_tags = set_tag_byte(tags, slot, h2_tag(hash));
         read.tags.store(next_tags, Ordering::Release);
@@ -415,6 +432,7 @@ where
         tags: u64,
         slot: usize,
     ) -> u64 {
+        let was_occupied = tag_byte(tags, slot) != 0;
         let next_tags = set_tag_byte(tags, slot, 0);
         read.tags.store(next_tags, Ordering::Release);
         read.slots[slot].store(None);
@@ -422,6 +440,9 @@ where
         let old_bytes = state.slot_bytes[slot];
         state.slot_bytes[slot] = 0;
         self.adjust_total_bytes(old_bytes, 0);
+        if was_occupied {
+            self.entry_count.fetch_sub(1, Ordering::Release);
+        }
         next_tags
     }
 
@@ -924,5 +945,79 @@ mod tests {
         assert!(cache.get(1, h_zero).is_none());
         assert_eq!(cache.get(5, h_same_hash_other_key).as_deref(), Some(&505));
         assert_eq!(cache.approx_bytes(), 4 * 256);
+    }
+
+    #[test]
+    fn entry_count_tracks_inserts_overwrites_evictions_and_removals() {
+        let cache: ShardedArcCache<u64, u64> = ShardedArcCache::with_capacity_and_bytes(16, 4_096);
+        assert_eq!(cache.entry_count(), 0);
+
+        // Removing from an empty cache hits the zero-count fast path without touching predicates.
+        let mut pred_calls = 0usize;
+        cache.remove_where(|_| {
+            pred_calls += 1;
+            true
+        });
+        assert_eq!(pred_calls, 0);
+        assert_eq!(cache.entry_count(), 0);
+
+        // Fill shard 0 completely (8 entries).
+        for slot in 0..8u64 {
+            let key = slot + 1;
+            let hash = splitmix64(key) & !1;
+            cache.insert_sized(key, hash, Arc::new(key * 10), 128);
+        }
+        assert_eq!(cache.entry_count(), 8);
+
+        // Overwrite an existing key: count must stay unchanged.
+        let key1_hash = splitmix64(1) & !1;
+        cache.insert_sized(1, key1_hash, Arc::new(999), 256);
+        assert_eq!(cache.entry_count(), 8);
+        assert_eq!(cache.get(1, key1_hash).as_deref(), Some(&999));
+
+        // CLOCK replacement of a cold slot in full shard 0: count must stay 8.
+        let replace_key = 100u64;
+        let replace_hash = splitmix64(replace_key) & !1;
+        cache.insert_sized(replace_key, replace_hash, Arc::new(1000), 128);
+        assert_eq!(cache.entry_count(), 8);
+
+        // Insert into shard 1 with a tight budget cache to exercise budget shedding and neighbor shedding.
+        let tight: ShardedArcCache<u64, u64> = ShardedArcCache::with_capacity_and_bytes(32, 1_024);
+        for key in 0..24u64 {
+            tight.insert_sized(key, splitmix64(key), Arc::new(key), 128);
+        }
+        let live_in_tight = (0..24u64)
+            .filter(|&k| tight.get(k, splitmix64(k)).is_some())
+            .count();
+        assert_eq!(tight.entry_count(), live_in_tight);
+        assert!(tight.approx_bytes() <= 1_024);
+
+        // Single remove decrements by 1; removing a missing key does not change count.
+        cache.remove(1, key1_hash);
+        assert_eq!(cache.entry_count(), 7);
+        cache.remove(1, key1_hash);
+        assert_eq!(cache.entry_count(), 7);
+
+        // Selective remove_where decrements accurately, then full clear returns count to 0.
+        cache.remove_where(|k| k % 2 == 0);
+        let remaining = (1..=100u64)
+            .filter(|&k| {
+                let h = splitmix64(k) & !1;
+                cache.get(k, h).is_some()
+            })
+            .count();
+        assert_eq!(cache.entry_count(), remaining);
+
+        cache.remove_where(|_| true);
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.approx_bytes(), 0);
+
+        // Subsequent remove_where on emptied cache short-circuits cleanly.
+        let mut after_clear_calls = 0usize;
+        cache.remove_where(|_| {
+            after_clear_calls += 1;
+            true
+        });
+        assert_eq!(after_clear_calls, 0);
     }
 }

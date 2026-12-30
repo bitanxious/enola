@@ -29,9 +29,14 @@ use crate::pool::{PoolError, segment_pool};
 use crate::postings::{
     BucketEncoded, FTS_PROMOTE_ROW_MAX, IngestedBucket, MINI_GROUP_BITS, MULTIGRAN_BUDGET_DEN,
     MULTIGRAN_BUDGET_NUM, MULTIGRAN_MIN_BLOCKS, PostingGranularity, UNIVERSAL_DF_DEN,
-    UNIVERSAL_DF_NUM, delta_uvarint_byte_len, encode_ingested_buckets_parallel,
-    encode_posting_buckets_parallel, encode_single_ingested_bucket, encode_single_posting_bucket,
-    ordered_i64_to_u64, ordered_u64_to_i64, zstd_compress_tl_scratch,
+    UNIVERSAL_DF_NUM, delta_uvarint_byte_len, ordered_i64_to_u64, ordered_u64_to_i64,
+    stream_ingested_buckets, stream_posting_buckets, stream_single_ingested_bucket,
+    stream_single_posting_bucket, zstd_compress_tl_scratch,
+};
+#[cfg(test)]
+use crate::postings::{
+    encode_ingested_buckets_parallel, encode_posting_buckets_parallel,
+    encode_single_ingested_bucket, encode_single_posting_bucket,
 };
 use crate::wal::sync_dir;
 
@@ -54,6 +59,8 @@ use super::format::{
     encode_hot_index_dirs, encode_overlays, encode_sparse_dedups, encode_sparse_parents,
     expected_trailer_flags, temp_path_for_boot,
 };
+
+const RADIX_PARTITION_SINGLE_MIN_LEN: usize = 65_536;
 
 thread_local! {
     static BLOCK_ENC_SCRATCH: RefCell<BlockEncoderScratch> = RefCell::new(BlockEncoderScratch::new());
@@ -304,6 +311,27 @@ pub(crate) struct StagedSegment {
 }
 
 impl StagedSegment {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) const fn new(
+        file: File,
+        tmp_path: PathBuf,
+        final_path: PathBuf,
+        tmp_guard: TempPathGuard,
+        sync_file: bool,
+        sync_parent_dir: bool,
+        summary: SegmentSummary,
+    ) -> Self {
+        Self {
+            file,
+            tmp_path,
+            final_path,
+            tmp_guard,
+            sync_file,
+            sync_parent_dir,
+            summary,
+        }
+    }
+
     pub(crate) fn publish(mut self) -> Result<SegmentSummary, SegmentError> {
         if self.sync_file {
             self.file.sync_all()?;
@@ -437,48 +465,70 @@ struct MultigranCandidate {
     target: PostingGranularity,
 }
 
-struct WrittenIndexes {
-    overlays: SectionRef,
-    fts: SectionRef,
-    senders: SectionRef,
-    parents: SectionRef,
-    seq_map: SectionRef,
-    ingested_index: SectionRef,
-    ingested_bloom: Option<Bloom4096>,
-    has_ingested_fine: bool,
-    has_ingested_coarse: bool,
-    fts_fuse: Option<Fuse8>,
-    sender_fuse: Option<Fuse8>,
-    parent_fuse: Option<Fuse8>,
-}
-
-#[derive(Default)]
-pub(super) struct EncodedIngestedParts {
-    pub(super) dir: Vec<u8>,
-    pub(super) body: Vec<u8>,
-    pub(super) bloom: Option<Bloom4096>,
-    pub(super) has_fine: bool,
-    pub(super) has_coarse: bool,
-}
-
-pub(super) struct IndexBlobs {
-    pub(super) overlays: Vec<u8>,
+pub(super) struct StreamedIndexes {
+    pub(super) overlays: SectionRef,
+    pub(super) fts: SectionRef,
+    pub(super) senders: SectionRef,
+    pub(super) parents: SectionRef,
+    pub(super) seq_map: SectionRef,
+    pub(super) ingested_index: SectionRef,
     pub(super) fts_dir: Vec<u8>,
-    pub(super) fts_body: Vec<u8>,
     pub(super) senders_dir: Vec<u8>,
-    pub(super) senders_body: Vec<u8>,
     pub(super) parents_dir: Vec<u8>,
-    pub(super) parents_body: Vec<u8>,
     pub(super) seq_map_dir: Vec<u8>,
-    pub(super) seq_map_body: Vec<u8>,
     pub(super) ingested_dir: Vec<u8>,
-    pub(super) ingested_body: Vec<u8>,
     pub(super) ingested_bloom: Option<Bloom4096>,
     pub(super) has_ingested_fine: bool,
     pub(super) has_ingested_coarse: bool,
     pub(super) fts_fuse: Option<Fuse8>,
     pub(super) sender_fuse: Option<Fuse8>,
     pub(super) parent_fuse: Option<Fuse8>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StreamingSection {
+    offset: u64,
+    len: u32,
+    crc32c: u32,
+}
+
+pub(super) struct StreamedIngestedSection {
+    pub(super) section: SectionRef,
+    pub(super) dir: Vec<u8>,
+    pub(super) bloom: Option<Bloom4096>,
+    pub(super) has_fine: bool,
+    pub(super) has_coarse: bool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct EncodedIngestedParts {
+    dir: Vec<u8>,
+    body: Vec<u8>,
+    bloom: Option<Bloom4096>,
+    has_fine: bool,
+    has_coarse: bool,
+}
+
+#[cfg(test)]
+struct IndexBlobs {
+    overlays: Vec<u8>,
+    fts_dir: Vec<u8>,
+    fts_body: Vec<u8>,
+    senders_dir: Vec<u8>,
+    senders_body: Vec<u8>,
+    parents_dir: Vec<u8>,
+    parents_body: Vec<u8>,
+    seq_map_dir: Vec<u8>,
+    seq_map_body: Vec<u8>,
+    ingested_dir: Vec<u8>,
+    ingested_body: Vec<u8>,
+    ingested_bloom: Option<Bloom4096>,
+    has_ingested_fine: bool,
+    has_ingested_coarse: bool,
+    fts_fuse: Option<Fuse8>,
+    sender_fuse: Option<Fuse8>,
+    parent_fuse: Option<Fuse8>,
 }
 
 #[derive(Clone)]
@@ -524,18 +574,20 @@ struct FastSha256 {
 }
 
 pub(super) struct HashedWriter {
+    path: PathBuf,
     pub(super) writer: BufWriter<File>,
     hasher: FastSha256,
     pub(super) cursor: u64,
 }
 
-pub(super) struct FreshSortedBuckets {
-    pub(super) overlays: Vec<u8>,
-    pub(super) fts_sorted: Option<SortedPostingBuckets>,
-    pub(super) sender_sorted: Option<SortedPostingBuckets>,
-    pub(super) parent_sorted: Option<SortedPostingBuckets>,
-    pub(super) seq_sorted: Option<SortedPostingBuckets>,
-    pub(super) ing_sorted: Option<SortedIngestedBuckets>,
+#[cfg(test)]
+struct FreshSortedBuckets {
+    overlays: Vec<u8>,
+    fts_sorted: Option<SortedPostingBuckets>,
+    sender_sorted: Option<SortedPostingBuckets>,
+    parent_sorted: Option<SortedPostingBuckets>,
+    seq_sorted: Option<SortedPostingBuckets>,
+    ing_sorted: Option<SortedIngestedBuckets>,
 }
 
 impl OwnedWriteOptions {
@@ -1096,6 +1148,7 @@ impl HashedWriter {
             .write(true)
             .open(path)?;
         Ok(Self {
+            path: path.to_path_buf(),
             writer: BufWriter::with_capacity(WRITE_BUF_BYTES, file),
             hasher: FastSha256::new(),
             cursor: 0,
@@ -1111,7 +1164,10 @@ impl HashedWriter {
 
     pub(super) fn write_section(&mut self, bytes: &[u8]) -> Result<SectionRef, SegmentError> {
         let offset = self.cursor;
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(bytes.len()).map_err(|_| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "index section exceeds 4 GiB u32 limit",
+        })?;
         let crc32c = crc32c::crc32c(bytes);
         if !bytes.is_empty() {
             self.write_all(bytes)?;
@@ -1121,6 +1177,47 @@ impl HashedWriter {
             len,
             crc32c,
         })
+    }
+
+    pub(super) const fn begin_section(&self) -> StreamingSection {
+        StreamingSection {
+            offset: self.cursor,
+            len: 0,
+            crc32c: 0,
+        }
+    }
+
+    pub(super) fn write_section_chunk(
+        &mut self,
+        sec: &mut StreamingSection,
+        bytes: &[u8],
+    ) -> Result<(), SegmentError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let chunk_len = u32::try_from(bytes.len()).map_err(|_| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "index section exceeds 4 GiB u32 limit",
+        })?;
+        let new_len = sec
+            .len
+            .checked_add(chunk_len)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "index section exceeds 4 GiB u32 limit",
+            })?;
+        self.write_all(bytes)?;
+        sec.len = new_len;
+        sec.crc32c = crc32c::crc32c_append(sec.crc32c, bytes);
+        Ok(())
+    }
+
+    pub(super) const fn finish_section(sec: StreamingSection) -> SectionRef {
+        SectionRef {
+            offset: sec.offset,
+            len: sec.len,
+            crc32c: sec.crc32c,
+        }
     }
 
     pub(super) fn finish_flushed(mut self) -> Result<(File, u64, [u8; 32]), SegmentError> {
@@ -2121,17 +2218,17 @@ fn write_segment_from_source_staged(
         }
     }
 
-    let blobs = build_fresh_index_blobs(path, acc, opts, inner_workers)?;
-    let (file, summary) = finish_segment_file_staged(out, acc, &bounds, opts, blobs)?;
-    Ok(StagedSegment {
+    let indexes = write_fresh_indexes_streaming(path, &mut out, acc, opts, inner_workers)?;
+    let (file, summary) = finish_segment_file_staged(out, acc, &bounds, opts, indexes)?;
+    Ok(StagedSegment::new(
         file,
         tmp_path,
-        final_path: path.to_path_buf(),
+        path.to_path_buf(),
         tmp_guard,
-        sync_file: opts.sync_file,
-        sync_parent_dir: opts.sync_parent_dir,
+        opts.sync_file,
+        opts.sync_parent_dir,
         summary,
-    })
+    ))
 }
 
 pub(super) fn default_inner_workers() -> usize {
@@ -3438,6 +3535,7 @@ pub(super) fn pack_column_into(
     if is_text
         && let Some(name) = opts.text_codec.as_deref()
         && let Some(codec) = opts.codecs.named(name)
+        && codec.id() != ZSTD_CODEC
     {
         let encoded = if opts.fast_text_codec {
             codec.encode_fast(raw)
@@ -4274,7 +4372,7 @@ fn gather_bucket_from_scattered(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sort_fts_postings_multigran(
+pub(super) fn sort_fts_postings_multigran(
     path: &Path,
     row_pairs: &mut ChunkedPairsSoa,
     mg_pairs: &mut ChunkedPairsSoa,
@@ -4293,7 +4391,9 @@ fn sort_fts_postings_multigran(
     let run_multigran = multigran_total_blocks.filter(|&tb| tb >= MULTIGRAN_MIN_BLOCKS);
     let preserve_promotable = multigran_total_blocks.is_none();
 
-    if total < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1 {
+    let use_partitioned = total >= RADIX_PARTITION_SINGLE_MIN_LEN
+        || (inner_workers > 1 && total >= RADIX_PARALLEL_MIN_LEN);
+    if !use_partitioned {
         let mut rows = rows_chunked.into_flat();
         let mut mgs = mgs_chunked.into_flat();
         let mut heavies = heavies_chunked.into_flat();
@@ -4363,6 +4463,39 @@ fn sort_fts_buckets_multigran_partitioned(
     total_blocks: usize,
     inner_workers: usize,
 ) -> Result<Vec<BucketEncoded>, SegmentError> {
+    let mut total_saved = 0usize;
+    let mut all_cands = Vec::new();
+    let mut raw_buckets = Vec::with_capacity(256);
+
+    if inner_workers <= 1 {
+        for b in 0..256 {
+            let rows = gather_and_sort_bucket_top6(&row_chunks, b);
+            let mgs = gather_and_sort_bucket_top6(&mg_chunks, b);
+            let heavies = gather_and_sort_bucket_top6(&heavy_chunks, b);
+            let bucket = FtsSortedBucket { rows, mgs, heavies };
+            let (saved, cands) = analyze_fts_bucket_multigran(
+                &bucket,
+                u8::try_from(b).unwrap_or(0),
+                row_bits,
+                total_blocks,
+            );
+            total_saved = total_saved.saturating_add(saved);
+            all_cands.extend(cands);
+            raw_buckets.push(bucket);
+        }
+        drop(row_chunks);
+        drop(mg_chunks);
+        drop(heavy_chunks);
+        let promoted = select_multigran_promotions(total_saved, all_cands, 256);
+        return Ok(raw_buckets
+            .into_iter()
+            .zip(promoted)
+            .map(|(bucket, promo)| {
+                emit_fts_bucket_multigran(&bucket, &promo, row_bits, total_blocks)
+            })
+            .collect());
+    }
+
     let sorted_buckets: Vec<(FtsSortedBucket, usize, Vec<MultigranCandidate>)> = segment_pool()
         .run_collect(256, inner_workers, move |b| {
             let rows = gather_and_sort_bucket_top6(&row_chunks, b);
@@ -4379,9 +4512,6 @@ fn sort_fts_buckets_multigran_partitioned(
         })
         .map_err(|err| pool_err(path, err))?;
 
-    let mut total_saved = 0usize;
-    let mut all_cands = Vec::new();
-    let mut raw_buckets = Vec::with_capacity(256);
     for (bucket, saved, cands) in sorted_buckets {
         total_saved = total_saved.saturating_add(saved);
         all_cands.extend(cands);
@@ -4417,6 +4547,21 @@ fn sort_fts_buckets_simple_partitioned(
     preserve_promotable: bool,
     inner_workers: usize,
 ) -> Result<Vec<BucketEncoded>, SegmentError> {
+    if inner_workers <= 1 {
+        let mut out = Vec::with_capacity(256);
+        for b in 0..256 {
+            let rows = gather_and_sort_bucket_top6(&row_chunks, b);
+            let mgs = gather_and_sort_bucket_top6(&mg_chunks, b);
+            let heavies = gather_and_sort_bucket_top6(&heavy_chunks, b);
+            let bucket = FtsSortedBucket { rows, mgs, heavies };
+            out.push(encode_fts_bucket_simple(
+                &bucket,
+                row_bits,
+                preserve_promotable,
+            ));
+        }
+        return Ok(out);
+    }
     segment_pool()
         .run_collect(256, inner_workers, move |b| {
             let rows = gather_and_sort_bucket_top6(&row_chunks, b);
@@ -4443,7 +4588,7 @@ fn encode_sorted_bucket_block(keys: &[u64], vals: &[u32]) -> BucketEncoded {
     out
 }
 
-fn sort_row_postings_soa(
+pub(super) fn sort_row_postings_soa(
     path: &Path,
     row_pairs: &mut ChunkedPairsSoa,
     inner_workers: usize,
@@ -4453,7 +4598,9 @@ fn sort_row_postings_soa(
     if total == 0 {
         return Ok(None);
     }
-    if total < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1 {
+    let use_partitioned = total >= RADIX_PARTITION_SINGLE_MIN_LEN
+        || (inner_workers > 1 && total >= RADIX_PARALLEL_MIN_LEN);
+    if !use_partitioned {
         let mut rows = chunked.into_flat();
         sort_soa_msd(&mut rows.keys, &mut rows.vals, 7);
         return Ok(Some(SortedPostingBuckets::Single(Arc::new(
@@ -4462,19 +4609,28 @@ fn sort_row_postings_soa(
     }
 
     let row_chunks = parallel_partition_chunks_256(path, chunked, inner_workers)?;
-    let vec_buckets = segment_pool()
-        .run_collect(256, inner_workers, move |b| {
-            let bucket = gather_and_sort_bucket_top6(&row_chunks, b);
-            encode_sorted_bucket_row(&bucket.keys, &bucket.vals)
-        })
-        .map_err(|err| pool_err(path, err))?;
+    let vec_buckets = if inner_workers <= 1 {
+        (0..256)
+            .map(|b| {
+                let bucket = gather_and_sort_bucket_top6(&row_chunks, b);
+                encode_sorted_bucket_row(&bucket.keys, &bucket.vals)
+            })
+            .collect()
+    } else {
+        segment_pool()
+            .run_collect(256, inner_workers, move |b| {
+                let bucket = gather_and_sort_bucket_top6(&row_chunks, b);
+                encode_sorted_bucket_row(&bucket.keys, &bucket.vals)
+            })
+            .map_err(|err| pool_err(path, err))?
+    };
     let arr: [BucketEncoded; 256] = vec_buckets
         .try_into()
         .unwrap_or_else(|_| std::array::from_fn(|_| BucketEncoded::default()));
     Ok(Some(SortedPostingBuckets::Partitioned(Arc::new(arr))))
 }
 
-fn sort_block_postings_soa(
+pub(super) fn sort_block_postings_soa(
     path: &Path,
     pairs: &mut PostingPairsSoa,
     inner_workers: usize,
@@ -4495,7 +4651,10 @@ fn sort_block_postings_soa(
         *pairs = PostingPairsSoa::default();
         return Ok(Some(SortedPostingBuckets::Single(Arc::new(bucket))));
     }
-    if pairs.len() < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1 {
+    let total = pairs.len();
+    let use_partitioned = total >= RADIX_PARTITION_SINGLE_MIN_LEN
+        || (inner_workers > 1 && total >= RADIX_PARALLEL_MIN_LEN);
+    if !use_partitioned {
         sort_soa_msd(&mut pairs.keys, &mut pairs.vals, 7);
         let bucket = encode_sorted_bucket_block(&pairs.keys, &pairs.vals);
         *pairs = PostingPairsSoa::default();
@@ -4504,21 +4663,33 @@ fn sort_block_postings_soa(
 
     let shift = (64 - (max_k - min_k).leading_zeros()).saturating_sub(8);
     let taken = std::mem::take(pairs);
-    let scattered = Arc::new(scatter_chunks_range_256(&[taken], min_k, shift));
-    let vec_buckets = segment_pool()
-        .run_collect(256, inner_workers, move |b| {
-            let mut p = gather_bucket_from_scattered(std::slice::from_ref(&*scattered), b);
-            sort_soa_msd(&mut p.keys, &mut p.vals, 7);
-            encode_sorted_bucket_block(&p.keys, &p.vals)
-        })
-        .map_err(|err| pool_err(path, err))?;
+    let scattered = scatter_chunks_range_256(std::slice::from_ref(&taken), min_k, shift);
+    drop(taken);
+    let vec_buckets = if inner_workers <= 1 {
+        (0..256)
+            .map(|b| {
+                let mut p = gather_bucket_from_scattered(std::slice::from_ref(&scattered), b);
+                sort_soa_msd(&mut p.keys, &mut p.vals, 7);
+                encode_sorted_bucket_block(&p.keys, &p.vals)
+            })
+            .collect()
+    } else {
+        let scattered = Arc::new(scattered);
+        segment_pool()
+            .run_collect(256, inner_workers, move |b| {
+                let mut p = gather_bucket_from_scattered(std::slice::from_ref(&*scattered), b);
+                sort_soa_msd(&mut p.keys, &mut p.vals, 7);
+                encode_sorted_bucket_block(&p.keys, &p.vals)
+            })
+            .map_err(|err| pool_err(path, err))?
+    };
     let arr: [BucketEncoded; 256] = vec_buckets
         .try_into()
         .unwrap_or_else(|_| std::array::from_fn(|_| BucketEncoded::default()));
     Ok(Some(SortedPostingBuckets::Partitioned(Arc::new(arr))))
 }
 
-fn sort_ingested_soa(
+pub(super) fn sort_ingested_soa(
     path: &Path,
     rows: &mut ChunkedPairsSoa,
     inner_workers: usize,
@@ -4542,7 +4713,10 @@ fn sort_ingested_soa(
             docs: flat.vals,
         })));
     }
-    if chunked.len() < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1 {
+    let total = chunked.len();
+    let use_partitioned = total >= RADIX_PARTITION_SINGLE_MIN_LEN
+        || (inner_workers > 1 && total >= RADIX_PARALLEL_MIN_LEN);
+    if !use_partitioned {
         let mut flat = chunked.into_flat();
         sort_soa_msd(&mut flat.keys, &mut flat.vals, 7);
         return Ok(Some(SortedIngestedBuckets::Single(IngestedBucket {
@@ -4554,22 +4728,36 @@ fn sort_ingested_soa(
     let shift = (64 - (max_u - min_u).leading_zeros()).saturating_sub(8);
     let scattered =
         parallel_partition_chunks_range_256(path, chunked, min_u, shift, inner_workers)?;
-    let vec_buckets = segment_pool()
-        .run_collect(256, inner_workers, move |b| {
-            let mut p = gather_bucket_from_scattered(&scattered, b);
-            sort_soa_msd(&mut p.keys, &mut p.vals, 7);
-            IngestedBucket {
-                times_u: p.keys,
-                docs: p.vals,
-            }
-        })
-        .map_err(|err| pool_err(path, err))?;
+    let vec_buckets = if inner_workers <= 1 {
+        (0..256)
+            .map(|b| {
+                let mut p = gather_bucket_from_scattered(&scattered, b);
+                sort_soa_msd(&mut p.keys, &mut p.vals, 7);
+                IngestedBucket {
+                    times_u: p.keys,
+                    docs: p.vals,
+                }
+            })
+            .collect()
+    } else {
+        segment_pool()
+            .run_collect(256, inner_workers, move |b| {
+                let mut p = gather_bucket_from_scattered(&scattered, b);
+                sort_soa_msd(&mut p.keys, &mut p.vals, 7);
+                IngestedBucket {
+                    times_u: p.keys,
+                    docs: p.vals,
+                }
+            })
+            .map_err(|err| pool_err(path, err))?
+    };
     let arr: [IngestedBucket; 256] = vec_buckets
         .try_into()
         .unwrap_or_else(|_| std::array::from_fn(|_| IngestedBucket::default()));
     Ok(Some(SortedIngestedBuckets::Partitioned(Arc::new(arr))))
 }
 
+#[cfg(test)]
 fn encode_sorted_posting_buckets(
     path: &Path,
     sorted: Option<SortedPostingBuckets>,
@@ -4609,6 +4797,7 @@ fn build_ingested_bloom_from_sorted(
     builder.finish()
 }
 
+#[cfg(test)]
 fn encode_sorted_ingested_buckets(
     path: &Path,
     sorted: Option<SortedIngestedBuckets>,
@@ -4635,6 +4824,7 @@ fn encode_sorted_ingested_buckets(
     })
 }
 
+#[cfg(test)]
 fn sorted_posting_key_count(sorted: Option<&SortedPostingBuckets>) -> usize {
     match sorted {
         None => 0,
@@ -4668,7 +4858,8 @@ pub(super) fn build_fuse8_from_sorted(
     }
 }
 
-pub(super) fn sort_fresh_index_buckets(
+#[cfg(test)]
+fn sort_fresh_index_buckets(
     path: &Path,
     acc: &mut SegmentIndexAcc,
     opts: &OwnedWriteOptions,
@@ -4716,12 +4907,14 @@ pub(super) fn sort_fresh_index_buckets(
     })
 }
 
+#[cfg(test)]
 struct BuiltFuse8Filters {
     fts: Option<Fuse8>,
     sender: Option<Fuse8>,
     parent: Option<Fuse8>,
 }
 
+#[cfg(test)]
 fn build_fresh_fuse8_filters(
     path: &Path,
     sorted: &FreshSortedBuckets,
@@ -4775,7 +4968,8 @@ fn build_fresh_fuse8_filters(
     Ok(out)
 }
 
-pub(super) fn build_fresh_index_blobs(
+#[cfg(test)]
+fn build_fresh_index_blobs(
     path: &Path,
     acc: &mut SegmentIndexAcc,
     opts: &OwnedWriteOptions,
@@ -4817,10 +5011,173 @@ pub(super) fn build_fresh_index_blobs(
     })
 }
 
+fn stream_sorted_posting_section(
+    path: &Path,
+    out: &mut HashedWriter,
+    sorted: Option<SortedPostingBuckets>,
+    zstd_level: i32,
+    inner_workers: usize,
+) -> Result<(SectionRef, Vec<u8>), SegmentError> {
+    let mut sec = out.begin_section();
+    let overflow_err = || SegmentError::Corrupt {
+        path: path.to_path_buf(),
+        reason: "index section exceeds 4 GiB u32 limit",
+    };
+    let dir = match sorted {
+        None => Vec::new(),
+        Some(SortedPostingBuckets::Single(bucket)) => stream_single_posting_bucket(
+            &bucket,
+            zstd_level,
+            |chunk| out.write_section_chunk(&mut sec, chunk),
+            overflow_err,
+        )?,
+        Some(SortedPostingBuckets::Partitioned(buckets)) => stream_posting_buckets(
+            &buckets,
+            zstd_level,
+            inner_workers,
+            |chunk| out.write_section_chunk(&mut sec, chunk),
+            |err| pool_err(path, err),
+            overflow_err,
+        )?,
+    };
+    Ok((HashedWriter::finish_section(sec), dir))
+}
+
+fn stream_sorted_ingested_section(
+    path: &Path,
+    out: &mut HashedWriter,
+    sorted: Option<SortedIngestedBuckets>,
+    zstd_level: i32,
+    inner_workers: usize,
+) -> Result<StreamedIngestedSection, SegmentError> {
+    let mut sec = out.begin_section();
+    let Some(sorted) = sorted else {
+        return Ok(StreamedIngestedSection {
+            section: HashedWriter::finish_section(sec),
+            dir: Vec::new(),
+            bloom: None,
+            has_fine: false,
+            has_coarse: false,
+        });
+    };
+    let (bloom, has_fine, has_coarse) = build_ingested_bloom_from_sorted(&sorted);
+    let overflow_err = || SegmentError::Corrupt {
+        path: path.to_path_buf(),
+        reason: "index section exceeds 4 GiB u32 limit",
+    };
+    let dir = match sorted {
+        SortedIngestedBuckets::Single(bucket) => stream_single_ingested_bucket(
+            &bucket,
+            zstd_level,
+            |chunk| out.write_section_chunk(&mut sec, chunk),
+            overflow_err,
+        )?,
+        SortedIngestedBuckets::Partitioned(buckets) => stream_ingested_buckets(
+            &buckets,
+            zstd_level,
+            inner_workers,
+            |chunk| out.write_section_chunk(&mut sec, chunk),
+            |err| pool_err(path, err),
+            overflow_err,
+        )?,
+    };
+    Ok(StreamedIngestedSection {
+        section: HashedWriter::finish_section(sec),
+        dir,
+        bloom,
+        has_fine,
+        has_coarse,
+    })
+}
+
+/// Sorts, streams directly to `out`, and frees each index section one at a time
+/// in exact file layout order (`overlays -> fts -> senders -> parents -> seq_map -> ingested`).
+pub(super) fn write_fresh_indexes_streaming(
+    path: &Path,
+    out: &mut HashedWriter,
+    acc: &mut SegmentIndexAcc,
+    opts: &OwnedWriteOptions,
+    inner_workers: usize,
+) -> Result<StreamedIndexes, SegmentError> {
+    let total_blocks = acc.blocks.len();
+    let zstd_level = opts.zstd_level;
+    let row_bits = acc.row_bits;
+
+    acc.flush_active_stream_overlays();
+    let overlays_bytes = build_overlays_section(&acc.finished_overlays, zstd_level);
+    acc.finished_overlays = Vec::new();
+    let overlays = out.write_section(&overlays_bytes)?;
+    drop(overlays_bytes);
+
+    let fts_sorted = if opts.index.fts_enabled {
+        sort_fts_postings_multigran(
+            path,
+            &mut acc.fts_row_pairs,
+            &mut acc.fts_mg_pairs,
+            &mut acc.fts_heavy_pairs,
+            row_bits,
+            Some(total_blocks),
+            inner_workers,
+        )?
+    } else {
+        None
+    };
+    let fts_fuse = build_fuse8_from_sorted(fts_sorted.as_ref(), FUSE8_FTS_MIN_KEYS);
+    let (fts, fts_dir) =
+        stream_sorted_posting_section(path, out, fts_sorted, zstd_level, inner_workers)?;
+
+    let sender_sorted = if opts.index.sender_enabled {
+        sort_row_postings_soa(path, &mut acc.sender_pairs, inner_workers)?
+    } else {
+        None
+    };
+    let sender_fuse = build_fuse8_from_sorted(sender_sorted.as_ref(), FUSE8_SENDER_MIN_KEYS);
+    let (senders, senders_dir) =
+        stream_sorted_posting_section(path, out, sender_sorted, zstd_level, inner_workers)?;
+
+    let parent_sorted = if acc.has_parents {
+        sort_row_postings_soa(path, &mut acc.parent_pairs, inner_workers)?
+    } else {
+        None
+    };
+    let parent_fuse = build_fuse8_from_sorted(parent_sorted.as_ref(), FUSE8_PARENT_MIN_KEYS);
+    let (parents, parents_dir) =
+        stream_sorted_posting_section(path, out, parent_sorted, zstd_level, inner_workers)?;
+
+    let seq_sorted = sort_block_postings_soa(path, &mut acc.seq_pairs, inner_workers)?;
+    let (seq_map, seq_map_dir) =
+        stream_sorted_posting_section(path, out, seq_sorted, zstd_level, inner_workers)?;
+
+    let ing_sorted = sort_ingested_soa(path, &mut acc.ingested_rows, inner_workers)?;
+    let ingested =
+        stream_sorted_ingested_section(path, out, ing_sorted, zstd_level, inner_workers)?;
+
+    Ok(StreamedIndexes {
+        overlays,
+        fts,
+        senders,
+        parents,
+        seq_map,
+        ingested_index: ingested.section,
+        fts_dir,
+        senders_dir,
+        parents_dir,
+        seq_map_dir,
+        ingested_dir: ingested.dir,
+        ingested_bloom: ingested.bloom,
+        has_ingested_fine: ingested.has_fine,
+        has_ingested_coarse: ingested.has_coarse,
+        fts_fuse,
+        sender_fuse,
+        parent_fuse,
+    })
+}
+
+#[cfg(test)]
 fn write_segment_indexes(
     out: &mut HashedWriter,
     blobs: IndexBlobs,
-) -> Result<WrittenIndexes, SegmentError> {
+) -> Result<StreamedIndexes, SegmentError> {
     let overlays = out.write_section(&blobs.overlays)?;
     let fts = out.write_section(&blobs.fts_body)?;
     let senders = out.write_section(&blobs.senders_body)?;
@@ -4828,13 +5185,18 @@ fn write_segment_indexes(
     let seq_map = out.write_section(&blobs.seq_map_body)?;
     let ingested_index = out.write_section(&blobs.ingested_body)?;
 
-    Ok(WrittenIndexes {
+    Ok(StreamedIndexes {
         overlays,
         fts,
         senders,
         parents,
         seq_map,
         ingested_index,
+        fts_dir: blobs.fts_dir,
+        senders_dir: blobs.senders_dir,
+        parents_dir: blobs.parents_dir,
+        seq_map_dir: blobs.seq_map_dir,
+        ingested_dir: blobs.ingested_dir,
         ingested_bloom: blobs.ingested_bloom,
         has_ingested_fine: blobs.has_ingested_fine,
         has_ingested_coarse: blobs.has_ingested_coarse,
@@ -4844,14 +5206,16 @@ fn write_segment_indexes(
     })
 }
 
-pub(super) fn finish_segment_file(
-    out: HashedWriter,
+#[cfg(test)]
+fn finish_segment_file(
+    mut out: HashedWriter,
     acc: &SegmentIndexAcc,
     bounds: &SegmentBounds,
     opts: &OwnedWriteOptions,
     blobs: IndexBlobs,
 ) -> Result<SegmentSummary, SegmentError> {
-    let (file, summary) = finish_segment_file_staged(out, acc, bounds, opts, blobs)?;
+    let indexes = write_segment_indexes(&mut out, blobs)?;
+    let (file, summary) = finish_segment_file_staged(out, acc, bounds, opts, indexes)?;
     if opts.sync_file {
         file.sync_all()?;
     }
@@ -4859,21 +5223,20 @@ pub(super) fn finish_segment_file(
 }
 
 #[allow(clippy::too_many_lines)]
-fn finish_segment_file_staged(
+pub(super) fn finish_segment_file_staged(
     mut out: HashedWriter,
     acc: &SegmentIndexAcc,
     bounds: &SegmentBounds,
     opts: &OwnedWriteOptions,
-    blobs: IndexBlobs,
+    indexes: StreamedIndexes,
 ) -> Result<(File, SegmentSummary), SegmentError> {
     let raw_hot_index_dirs = encode_hot_index_dirs([
-        &blobs.fts_dir,
-        &blobs.senders_dir,
-        &blobs.parents_dir,
-        &blobs.seq_map_dir,
-        &blobs.ingested_dir,
+        &indexes.fts_dir,
+        &indexes.senders_dir,
+        &indexes.parents_dir,
+        &indexes.seq_map_dir,
+        &indexes.ingested_dir,
     ]);
-    let indexes = write_segment_indexes(&mut out, blobs)?;
     let page_count = acc.blocks.len().div_ceil(PAGE_BLOCKS);
 
     let mut raw_key_filters = Vec::with_capacity(page_count);
@@ -5176,5 +5539,432 @@ mod tests {
             flattened.extend(bucket.keys.iter().copied().zip(bucket.vals.iter().copied()));
         }
         assert_eq!(flattened, reference);
+    }
+
+    #[test]
+    fn pack_column_into_zstd_text_fast_path_round_trips() {
+        use kernel::{InstanceName, Origin, Payload, Stream};
+
+        use crate::segment::reader::{LazyBlock, SegmentReader};
+
+        let codecs = Arc::new(Codecs::default());
+        let opts = OwnedWriteOptions {
+            codecs: Arc::clone(&codecs),
+            text_codec: Some(Arc::from("zstd")),
+            fast_text_codec: false,
+            zstd_level: 3,
+            shapes: Arc::from([]),
+            block_events: 16,
+            index: IndexConfig::default(),
+            sync_file: false,
+            sync_parent_dir: false,
+            boot_gen: 0,
+        };
+
+        let mut scratch = Vec::new();
+        let mut frame = Vec::new();
+
+        // Compressible text >= ZSTD_MIN_BYTES uses ZSTD_CODEC directly.
+        let repeated = b"enola streaming text payload repeated phrase ".repeat(20);
+        let id = pack_column_into(&repeated, true, &opts, &mut scratch, &mut frame);
+        assert_eq!(id, ZSTD_CODEC);
+        assert!(frame.len() < repeated.len());
+
+        // Tiny text < ZSTD_MIN_BYTES falls back to RAW_CODEC.
+        frame.clear();
+        let tiny = b"tiny text";
+        let tiny_id = pack_column_into(tiny, true, &opts, &mut scratch, &mut frame);
+        assert_eq!(tiny_id, RAW_CODEC);
+        assert_eq!(frame.as_slice(), tiny);
+
+        // Full segment write + read round-trip with text_codec = Some("zstd").
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("zstd_text_fast_path.eblk");
+        let source = InstanceName::try_from("src").unwrap();
+        let stream = Stream::try_from("chat").unwrap();
+        let kind = Kind::try_from("msg").unwrap();
+        let node = NodeId::from_public_key(b"zstd-text-node");
+        let events: Vec<StoredEvent> = (0..32u64)
+            .map(|i| {
+                let ts = Timestamp::from_millis(1_700_000_000_000 + i.cast_signed() * 10);
+                let text = format!(
+                    "repeated message body for zstd text column validation index={i} repeated repeated repeated"
+                );
+                StoredEvent {
+                    sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+                    event: Event {
+                        source: source.clone(),
+                        kind: kind.clone(),
+                        version: 1,
+                        stream: stream.clone(),
+                        key: None,
+                        at: ts,
+                        ingested_at: ts,
+                        origin: Some(Origin {
+                            node,
+                            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+                        }),
+                        parent: None,
+                        dedup_key: None,
+                        payload: Payload::from(text.as_bytes()),
+                    },
+                }
+            })
+            .collect();
+        let write_opts = SegmentWriteOptions {
+            codecs: &codecs,
+            text_codec: Some("zstd"),
+            fast_text_codec: false,
+            zstd_level: 3,
+            shapes: &[],
+            block_events: 16,
+            index: IndexConfig::default(),
+            sync_file: false,
+            sync_parent_dir: false,
+        };
+        let _ = write_segment(&seg_path, events.clone(), &write_opts).unwrap();
+        let reader = SegmentReader::open(&seg_path, codecs).unwrap();
+        let metas = reader.all_blocks().unwrap();
+        assert_eq!(metas.len(), 2);
+
+        let mut decoded = Vec::new();
+        for meta in &metas {
+            decoded.extend(reader.read_block(meta).unwrap());
+        }
+        assert_eq!(decoded.len(), events.len());
+        for (got, want) in decoded.iter().zip(events.iter()) {
+            assert_eq!(got.sequence, want.sequence);
+            assert_eq!(got.event.payload.as_ref(), want.event.payload.as_ref());
+        }
+
+        // Prefix text decode exercises unpack_column_prefix_into with ZSTD_CODEC.
+        let mut lazy = LazyBlock::open(&reader, &metas[0]).unwrap();
+        let prefix = lazy.ensure_col_prefix(ColumnKind::Text, 40).unwrap();
+        assert_eq!(prefix.len(), 40);
+        assert_eq!(&prefix[..40], &events[0].event.payload.as_ref()[..40]);
+    }
+
+    fn flatten_sorted_posting(
+        sorted: Option<SortedPostingBuckets>,
+    ) -> Vec<(u64, PostingGranularity, Vec<u8>)> {
+        let mut out = Vec::new();
+        match sorted {
+            None => {}
+            Some(SortedPostingBuckets::Single(b)) => {
+                for i in 0..b.keys.len() {
+                    out.push((b.keys[i], b.granularities[i], b.entry_bytes(i).to_vec()));
+                }
+            }
+            Some(SortedPostingBuckets::Partitioned(arr)) => {
+                for b in arr.iter() {
+                    for i in 0..b.keys.len() {
+                        out.push((b.keys[i], b.granularities[i], b.entry_bytes(i).to_vec()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn make_chunked_test_pairs(chunks: u32, per_chunk: u32) -> ChunkedPairsSoa {
+        let mut chunked = ChunkedPairsSoa::default();
+        for c in 0..chunks {
+            let mut soa = PostingPairsSoa::with_capacity(per_chunk as usize);
+            for j in 0..per_chunk {
+                let doc = c * per_chunk + j;
+                let key = splitmix64(u64::from(doc % 8_000));
+                soa.push(key, doc);
+            }
+            chunked.push_chunk(soa);
+        }
+        chunked
+    }
+
+    #[test]
+    fn single_worker_partitioned_posting_and_fts_sorts_match_parallel() {
+        let path = Path::new("radix_posting_test");
+
+        let mut row_input_single = make_chunked_test_pairs(70, 1_000);
+        let mut row_input_parallel = make_chunked_test_pairs(70, 1_000);
+        let row_single = sort_row_postings_soa(path, &mut row_input_single, 1).unwrap();
+        let row_parallel = sort_row_postings_soa(path, &mut row_input_parallel, 4).unwrap();
+        assert!(matches!(
+            row_single,
+            Some(SortedPostingBuckets::Partitioned(_))
+        ));
+        assert_eq!(
+            flatten_sorted_posting(row_single),
+            flatten_sorted_posting(row_parallel)
+        );
+
+        let make_block_pairs = || -> PostingPairsSoa {
+            let mut soa = PostingPairsSoa::with_capacity(70_000);
+            for i in 0..70_000u32 {
+                let key = 1_000_000 + (splitmix64(u64::from(i % 4_000)) & 0x0fff_ffff);
+                soa.push(key, i);
+            }
+            soa
+        };
+        let mut block_input_single = make_block_pairs();
+        let mut block_input_parallel = make_block_pairs();
+        let block_single = sort_block_postings_soa(path, &mut block_input_single, 1).unwrap();
+        let block_parallel = sort_block_postings_soa(path, &mut block_input_parallel, 4).unwrap();
+        assert!(matches!(
+            block_single,
+            Some(SortedPostingBuckets::Partitioned(_))
+        ));
+        assert_eq!(
+            flatten_sorted_posting(block_single),
+            flatten_sorted_posting(block_parallel)
+        );
+
+        for multigran in [Some(64usize), None] {
+            let mut fts_row_single = make_chunked_test_pairs(70, 1_000);
+            let mut fts_mg_single = ChunkedPairsSoa::default();
+            let mut fts_heavy_single = ChunkedPairsSoa::default();
+            let mut fts_row_parallel = make_chunked_test_pairs(70, 1_000);
+            let mut fts_mg_parallel = ChunkedPairsSoa::default();
+            let mut fts_heavy_parallel = ChunkedPairsSoa::default();
+            let fts_single = sort_fts_postings_multigran(
+                path,
+                &mut fts_row_single,
+                &mut fts_mg_single,
+                &mut fts_heavy_single,
+                9,
+                multigran,
+                1,
+            )
+            .unwrap();
+            let fts_parallel = sort_fts_postings_multigran(
+                path,
+                &mut fts_row_parallel,
+                &mut fts_mg_parallel,
+                &mut fts_heavy_parallel,
+                9,
+                multigran,
+                4,
+            )
+            .unwrap();
+            assert!(matches!(
+                fts_single,
+                Some(SortedPostingBuckets::Partitioned(_))
+            ));
+            assert_eq!(
+                flatten_sorted_posting(fts_single),
+                flatten_sorted_posting(fts_parallel)
+            );
+        }
+    }
+
+    #[test]
+    fn single_worker_partitioned_ingested_sort_matches_parallel_and_is_stable() {
+        let path = Path::new("radix_ingested_test");
+        let make_ingested_pairs = || -> ChunkedPairsSoa {
+            let mut chunked = ChunkedPairsSoa::default();
+            for c in 0..70u32 {
+                let mut soa = PostingPairsSoa::with_capacity(1_000);
+                for j in 0..1_000u32 {
+                    let doc = c * 1_000 + j;
+                    let ts = 1_700_000_000_000i64 + i64::from((doc * 37) % 10_000);
+                    soa.push(ordered_i64_to_u64(ts), doc);
+                }
+                chunked.push_chunk(soa);
+            }
+            chunked
+        };
+        let flatten_ingested = |sorted: Option<SortedIngestedBuckets>| -> Vec<(u64, u32)> {
+            let mut out = Vec::with_capacity(70_000);
+            match sorted {
+                None => {}
+                Some(SortedIngestedBuckets::Single(b)) => {
+                    out.extend(b.times_u.into_iter().zip(b.docs));
+                }
+                Some(SortedIngestedBuckets::Partitioned(arr)) => {
+                    for b in arr.iter() {
+                        out.extend(b.times_u.iter().copied().zip(b.docs.iter().copied()));
+                    }
+                }
+            }
+            out
+        };
+
+        let mut ing_input_single = make_ingested_pairs();
+        let mut ing_input_parallel = make_ingested_pairs();
+        let ing_single = sort_ingested_soa(path, &mut ing_input_single, 1).unwrap();
+        let ing_parallel = sort_ingested_soa(path, &mut ing_input_parallel, 4).unwrap();
+        assert!(matches!(
+            ing_single,
+            Some(SortedIngestedBuckets::Partitioned(_))
+        ));
+        let flat_single = flatten_ingested(ing_single);
+        let flat_parallel = flatten_ingested(ing_parallel);
+        assert_eq!(flat_single, flat_parallel);
+        assert!(
+            flat_single
+                .windows(2)
+                .all(|w| w[0].0 < w[1].0 || (w[0].0 == w[1].0 && w[0].1 < w[1].1))
+        );
+    }
+
+    fn write_segment_with_emission_mode(
+        file_path: &Path,
+        events_arc: &Arc<[StoredEvent]>,
+        opts: &Arc<OwnedWriteOptions>,
+        streaming: bool,
+    ) -> SegmentSummary {
+        let row_bits = compute_row_bits(opts.block_events);
+        let mut acc = SegmentIndexAcc::new(row_bits);
+        let mut specs = Vec::new();
+        let total_chunks = events_arc.len().div_ceil(opts.block_events);
+        for (block_idx, chunk) in events_arc.chunks(opts.block_events).enumerate() {
+            let s_idx = acc.dicts.intern_stream(StreamId::of(&chunk[0].event));
+            for ev in chunk {
+                let _ = acc.dicts.intern_kind(&ev.event.kind, file_path).unwrap();
+                if let Some(o) = ev.event.origin {
+                    let _ = acc.dicts.intern_node(o.node, file_path).unwrap();
+                }
+                if let Some(p) = ev.event.parent {
+                    let _ = acc.dicts.intern_node(p.node, file_path).unwrap();
+                }
+            }
+            let start = block_idx * opts.block_events;
+            specs.push(WorkSpanSpec {
+                block_id: u32::try_from(block_idx).unwrap(),
+                stream_idx: s_idx,
+                is_single_block_stream: total_chunks == 1,
+                start,
+                end: start + chunk.len(),
+            });
+        }
+        let snap = Arc::new(acc.dicts.snapshot());
+        let source = Arc::new(OwnedBlockSource::Slice(Arc::clone(events_arc)));
+        let mut out = HashedWriter::create(file_path).unwrap();
+        out.write_all(SEGMENT_MAGIC).unwrap();
+        let mut bounds = empty_bounds();
+        for wave in specs.chunks(PARALLEL_BLOCK_WAVE) {
+            let built_wave =
+                build_block_wave(file_path, &source, wave, row_bits, &snap, opts, 2).unwrap();
+            for built in built_wave {
+                let file_offset = out.cursor;
+                out.write_all(&built.bytes).unwrap();
+                acc.record_built(built, file_offset, &mut bounds, None);
+            }
+        }
+        if streaming {
+            let indexes =
+                write_fresh_indexes_streaming(file_path, &mut out, &mut acc, opts, 2).unwrap();
+            let (_file, summary) =
+                finish_segment_file_staged(out, &acc, &bounds, opts, indexes).unwrap();
+            summary
+        } else {
+            let blobs = build_fresh_index_blobs(file_path, &mut acc, opts, 2).unwrap();
+            finish_segment_file(out, &acc, &bounds, opts, blobs).unwrap()
+        }
+    }
+
+    #[test]
+    fn streaming_index_emission_matches_buffered_segment_bytes_and_crcs() {
+        use kernel::{InstanceName, Origin, Payload, Stream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let codecs = Arc::new(Codecs::default());
+        let source_name = InstanceName::try_from("src").unwrap();
+        let stream_name = Stream::try_from("stream-cmp").unwrap();
+        let kind = Kind::try_from("msg").unwrap();
+        let node = NodeId::from_public_key(b"stream-cmp-node");
+
+        for (label, count, fts_enabled) in [
+            ("empty_fts", 8usize, false),
+            ("multi_page", 4_000usize, true),
+        ] {
+            let events: Vec<StoredEvent> = (0..count)
+                .map(|i| {
+                    let seq = Sequence::new(NonZeroU64::new(i as u64 + 1).unwrap());
+                    let ts =
+                        Timestamp::from_millis(1_700_000_000_000 + i64::try_from(i).unwrap() * 3);
+                    let text = format!("w{i:06} a{i:05} b{i:05} c{i:05} d{i:05} e{i:05} f{i:05}");
+                    StoredEvent {
+                        sequence: seq,
+                        event: Event {
+                            source: source_name.clone(),
+                            kind: kind.clone(),
+                            version: 1,
+                            stream: stream_name.clone(),
+                            key: None,
+                            at: ts,
+                            ingested_at: ts,
+                            origin: Some(Origin {
+                                node,
+                                sequence: Sequence::new(NonZeroU64::new(i as u64 + 1).unwrap()),
+                            }),
+                            parent: (i > 0).then(|| Origin {
+                                node,
+                                sequence: Sequence::new(NonZeroU64::new(i as u64).unwrap()),
+                            }),
+                            dedup_key: None,
+                            payload: Payload::from(text.as_bytes()),
+                        },
+                    }
+                })
+                .collect();
+
+            let opts = Arc::new(OwnedWriteOptions {
+                codecs: Arc::clone(&codecs),
+                text_codec: None,
+                fast_text_codec: false,
+                zstd_level: 1,
+                shapes: Arc::from([]),
+                block_events: 32,
+                index: IndexConfig {
+                    fts_enabled,
+                    sender_enabled: fts_enabled,
+                },
+                sync_file: false,
+                sync_parent_dir: false,
+                boot_gen: 0,
+            });
+            let events_arc: Arc<[StoredEvent]> = Arc::from(events);
+            let streamed_path = dir.path().join(format!("{label}_streamed.eblk"));
+            let buffered_path = dir.path().join(format!("{label}_buffered.eblk"));
+            let s_sum = write_segment_with_emission_mode(&streamed_path, &events_arc, &opts, true);
+            let b_sum = write_segment_with_emission_mode(&buffered_path, &events_arc, &opts, false);
+
+            assert_eq!(
+                s_sum.size_bytes, b_sum.size_bytes,
+                "size mismatch for {label}"
+            );
+            assert_eq!(s_sum.sha256, b_sum.sha256, "sha256 mismatch for {label}");
+            assert_eq!(
+                fs::read(&streamed_path).unwrap(),
+                fs::read(&buffered_path).unwrap(),
+                "raw segment bytes mismatch for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_section_chunk_rejects_u32_length_overflow_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overflow.eblk");
+        let mut writer = HashedWriter::create(&path).unwrap();
+        let mut sec = StreamingSection {
+            offset: 0,
+            len: u32::MAX - 4,
+            crc32c: 0,
+        };
+
+        let err = writer.write_section_chunk(&mut sec, b"12345").unwrap_err();
+        assert!(matches!(err, SegmentError::Corrupt { .. }));
+        assert_eq!(writer.cursor, 0);
+        assert_eq!(sec.len, u32::MAX - 4);
+
+        writer.write_section_chunk(&mut sec, b"1234").unwrap();
+        assert_eq!(writer.cursor, 4);
+        assert_eq!(sec.len, u32::MAX);
+
+        let err = writer.write_section_chunk(&mut sec, b"x").unwrap_err();
+        assert!(matches!(err, SegmentError::Corrupt { .. }));
+        assert_eq!(writer.cursor, 4);
+        assert_eq!(sec.len, u32::MAX);
     }
 }

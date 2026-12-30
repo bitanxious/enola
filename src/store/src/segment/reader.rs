@@ -51,6 +51,7 @@ use super::format::{
 
 #[cfg(feature = "mesh")]
 const REMOTE_RANGE_TIMEOUT: Duration = Duration::from_secs(30);
+const PREFETCH_CHUNK_BYTES: usize = 2 << 20;
 
 pub(super) enum SegmentSource {
     Local(File),
@@ -3595,7 +3596,7 @@ impl SegmentReader {
     pub fn open(path: &Path, codecs: Arc<Codecs>) -> Result<Self, SegmentError> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        Self::open_source_with_size(path, SegmentSource::Local(file), len, codecs)
+        Self::open_source_with_size(path, SegmentSource::Local(file), len, codecs, true)
     }
 
     pub fn open_with_size(
@@ -3604,7 +3605,17 @@ impl SegmentReader {
         codecs: Arc<Codecs>,
     ) -> Result<Self, SegmentError> {
         let file = File::open(path)?;
-        Self::open_source_with_size(path, SegmentSource::Local(file), size_bytes, codecs)
+        Self::open_source_with_size(path, SegmentSource::Local(file), size_bytes, codecs, true)
+    }
+
+    /// Opens a local segment for compaction without allocating per-block header caches.
+    pub(crate) fn open_for_compaction(
+        path: &Path,
+        size_bytes: u64,
+        codecs: Arc<Codecs>,
+    ) -> Result<Self, SegmentError> {
+        let file = File::open(path)?;
+        Self::open_source_with_size(path, SegmentSource::Local(file), size_bytes, codecs, false)
     }
 
     /// Opens an immutable remote segment backed by verified range reads over [`DistributedStorage`].
@@ -3625,7 +3636,7 @@ impl SegmentReader {
             runtime,
             fetch_sem,
         };
-        Self::open_source_with_size(&path, source, size_bytes, codecs)
+        Self::open_source_with_size(&path, source, size_bytes, codecs, true)
     }
 
     pub(crate) const fn is_local(&self) -> bool {
@@ -3637,6 +3648,7 @@ impl SegmentReader {
         source: SegmentSource,
         len: u64,
         codecs: Arc<Codecs>,
+        cache_block_headers: bool,
     ) -> Result<Self, SegmentError> {
         if len < (SEGMENT_MAGIC.len() + TRAILER_BYTES) as u64 {
             return Err(SegmentError::Corrupt {
@@ -3696,8 +3708,14 @@ impl SegmentReader {
         }
         let pages_cache: Vec<OnceLock<Box<[BlockMeta]>>> =
             (0..dir.pages.len()).map(|_| OnceLock::new()).collect();
-        let block_headers: Vec<OnceLock<BlockHeaderPage>> =
-            (0..dir.pages.len()).map(|_| OnceLock::new()).collect();
+        let block_headers: Box<[OnceLock<BlockHeaderPage>]> = if cache_block_headers {
+            (0..dir.pages.len())
+                .map(|_| OnceLock::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        } else {
+            Box::default()
+        };
 
         let reader = Self {
             path: path.to_path_buf(),
@@ -3708,7 +3726,7 @@ impl SegmentReader {
             filter: OnceLock::new(),
             hot_index_dirs: OnceLock::new(),
             pages_cache: pages_cache.into_boxed_slice(),
-            block_headers: block_headers.into_boxed_slice(),
+            block_headers,
             fts_dir: OnceLock::new(),
             senders_dir: OnceLock::new(),
             parents_dir: OnceLock::new(),
@@ -3757,19 +3775,24 @@ impl SegmentReader {
             .len()
             .saturating_mul(std::mem::size_of::<OnceLock<Box<[BlockMeta]>>>())
             .saturating_add(initialized_block_metas.max(estimated_block_metas));
-        let initialized_block_headers = self
-            .block_headers
-            .iter()
-            .filter_map(OnceLock::get)
-            .map(|page| page.len() * std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>())
-            .sum::<usize>();
-        let estimated_block_headers = (self.dir.block_count as usize)
-            .saturating_mul(std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>());
-        let block_headers_bytes = self
-            .block_headers
-            .len()
-            .saturating_mul(std::mem::size_of::<OnceLock<BlockHeaderPage>>())
-            .saturating_add(initialized_block_headers.max(estimated_block_headers));
+        let block_headers_bytes = if self.block_headers.is_empty() {
+            0
+        } else {
+            let initialized_block_headers = self
+                .block_headers
+                .iter()
+                .filter_map(OnceLock::get)
+                .map(|page| {
+                    page.len() * std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>()
+                })
+                .sum::<usize>();
+            let estimated_block_headers = (self.dir.block_count as usize)
+                .saturating_mul(std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>());
+            self.block_headers
+                .len()
+                .saturating_mul(std::mem::size_of::<OnceLock<BlockHeaderPage>>())
+                .saturating_add(initialized_block_headers.max(estimated_block_headers))
+        };
         std::mem::size_of::<Self>()
             .saturating_add(self.path.capacity())
             .saturating_add(dir_pages)
@@ -3807,13 +3830,15 @@ impl SegmentReader {
     }
 
     #[cfg(test)]
-    pub(super) const fn block_header_page_count(&self) -> usize {
+    pub(crate) const fn block_header_page_count(&self) -> usize {
         self.block_headers.len()
     }
 
     #[cfg(test)]
     pub(super) fn is_block_header_page_loaded(&self, page_idx: usize) -> bool {
-        self.block_headers[page_idx].get().is_some()
+        self.block_headers
+            .get(page_idx)
+            .is_some_and(|cell| cell.get().is_some())
     }
 
     #[cfg(test)]
@@ -4794,6 +4819,119 @@ impl SegmentReader {
             Some(entry) => CachedLookup::Hit(&entry.dir),
             None => CachedLookup::Unloaded,
         }
+    }
+
+    pub(super) fn posting_inline_bytes(&self, kind: PostingSectionKind) -> Option<&[u8]> {
+        let cell = match kind {
+            PostingSectionKind::Fts => &self.fts_dir,
+            PostingSectionKind::Senders => &self.senders_dir,
+            PostingSectionKind::Parents => &self.parents_dir,
+            PostingSectionKind::SeqMap => &self.seq_map_dir,
+        };
+        cell.get().and_then(|entry| entry.inline.as_deref())
+    }
+
+    pub(super) fn ingested_inline_bytes(&self) -> Option<&[u8]> {
+        self.ingested_dir
+            .get()
+            .and_then(|entry| entry.inline.as_deref())
+    }
+
+    /// Reads a contiguous run of on-disk posting pages into `chunk_buf` (up to 2 MiB),
+    /// stopping at the first non-contiguous offset and returning the number of pages loaded.
+    pub(super) fn read_posting_pages_chunk(
+        &self,
+        kind: PostingSectionKind,
+        pages: &[PostingPageMeta],
+        chunk_buf: &mut Vec<u8>,
+    ) -> Result<usize, SegmentError> {
+        let section = match kind {
+            PostingSectionKind::Fts => self.dir.fts,
+            PostingSectionKind::Senders => self.dir.senders,
+            PostingSectionKind::Parents => self.dir.parents,
+            PostingSectionKind::SeqMap => self.dir.seq_map,
+        };
+        self.read_contiguous_pages_chunk(
+            section,
+            pages,
+            |p| (p.rel_offset, p.packed_len()),
+            chunk_buf,
+            PREFETCH_CHUNK_BYTES,
+            "posting page exceeds section",
+        )
+    }
+
+    /// Reads a contiguous run of on-disk ingested-time pages into `chunk_buf` (up to 2 MiB),
+    /// stopping at the first non-contiguous offset and returning the number of pages loaded.
+    pub(super) fn read_ingested_pages_chunk(
+        &self,
+        pages: &[IngestedPageMeta],
+        chunk_buf: &mut Vec<u8>,
+    ) -> Result<usize, SegmentError> {
+        self.read_contiguous_pages_chunk(
+            self.dir.ingested_index,
+            pages,
+            |p| (p.rel_offset, p.packed_len()),
+            chunk_buf,
+            PREFETCH_CHUNK_BYTES,
+            "ingested page exceeds section",
+        )
+    }
+
+    fn read_contiguous_pages_chunk<R: Copy>(
+        &self,
+        section: SectionRef,
+        pages: &[R],
+        meta_of: impl Fn(R) -> (u32, u32),
+        chunk_buf: &mut Vec<u8>,
+        max_chunk_bytes: usize,
+        bounds_reason: &'static str,
+    ) -> Result<usize, SegmentError> {
+        chunk_buf.clear();
+        let Some(&first) = pages.first() else {
+            return Ok(0);
+        };
+        let (start_rel, first_len) = meta_of(first);
+        let first_end = u64::from(start_rel).checked_add(u64::from(first_len));
+        if (first_len as usize) > MAX_POSTING_PAGE_BYTES
+            || first_end.is_none_or(|e| e > u64::from(section.len))
+        {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: bounds_reason,
+            });
+        }
+        let mut end_rel = u64::from(start_rel) + u64::from(first_len);
+        let mut count = 1usize;
+        for &page in &pages[1..] {
+            let (rel_offset, packed_len) = meta_of(page);
+            if u64::from(rel_offset) != end_rel {
+                break;
+            }
+            let Some(next_end) = u64::from(rel_offset).checked_add(u64::from(packed_len)) else {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: bounds_reason,
+                });
+            };
+            let next_span = next_end - u64::from(start_rel);
+            if next_span > max_chunk_bytes as u64 {
+                break;
+            }
+            if (packed_len as usize) > MAX_POSTING_PAGE_BYTES || next_end > u64::from(section.len) {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: bounds_reason,
+                });
+            }
+            end_rel = next_end;
+            count += 1;
+        }
+        let total_len = usize::try_from(end_rel - u64::from(start_rel)).unwrap_or(0);
+        chunk_buf.resize(total_len, 0);
+        self.source
+            .read_exact_at(section.offset + u64::from(start_rel), chunk_buf, None)?;
+        Ok(count)
     }
 
     pub(crate) fn read_posting_page(
@@ -5828,7 +5966,7 @@ impl SegmentReader {
                             path: self.path.clone(),
                             reason: "coalesced block slice out of bounds",
                         })?;
-                let descs = self.validate_raw_block_slice(meta, block_slice)?;
+                let descs = self.validate_raw_block_slice(meta, block_slice, true)?;
                 tmp.clear();
                 self.decode_block_from_raw_buf(meta, &descs, block_slice, cols, tmp)?;
                 if !visit_block(meta, tmp)? {
@@ -5874,6 +6012,7 @@ impl SegmentReader {
         &self,
         meta: &BlockMeta,
         raw_slice: &[u8],
+        populate_header_cache: bool,
     ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
         if raw_slice.len() < BLOCK_HEADER_BYTES {
             return Err(SegmentError::Corrupt {
@@ -5911,7 +6050,7 @@ impl SegmentReader {
                 });
             }
         }
-        if let Some(slot) = self.block_header_slot(meta.block_id) {
+        if populate_header_cache && let Some(slot) = self.block_header_slot(meta.block_id) {
             let _ = slot.set(descs);
         }
         Ok(descs)
@@ -5925,7 +6064,19 @@ impl SegmentReader {
         raw_buf.resize(meta.block_len as usize, 0);
         self.source
             .read_exact_at_checked(meta.file_offset, raw_buf, validate_raw_block_bytes)?;
-        self.validate_raw_block_slice(meta, raw_buf)
+        self.validate_raw_block_slice(meta, raw_buf, true)
+    }
+
+    /// Reads and validates a raw block without populating `block_headers` on the reader.
+    pub(super) fn read_raw_block_uncached_into(
+        &self,
+        meta: &BlockMeta,
+        raw_buf: &mut Vec<u8>,
+    ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
+        raw_buf.resize(meta.block_len as usize, 0);
+        self.source
+            .read_exact_at_checked(meta.file_offset, raw_buf, validate_raw_block_bytes)?;
+        self.validate_raw_block_slice(meta, raw_buf, false)
     }
 
     pub(super) fn unpack_single_column_from_body(
@@ -7868,4 +8019,249 @@ fn dicts_bytes(dicts: &Dictionaries) -> usize {
         + dicts.kinds.iter().map(|k| k.as_ref().len()).sum::<usize>();
     let nodes_bytes = dicts.nodes.len() * std::mem::size_of::<NodeId>();
     streams_bytes + kinds_bytes + nodes_bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use kernel::{
+        Codecs, Event, InstanceName, Kind, Payload, Sequence, StoredEvent, Stream, Timestamp,
+    };
+
+    use super::*;
+    use crate::segment::format::IndexConfig;
+    use crate::segment::writer::{SegmentWriteOptions, write_segment};
+
+    fn make_reader_test_events(count: usize) -> Vec<StoredEvent> {
+        let source = InstanceName::try_from("src").unwrap();
+        let stream = Stream::try_from("stream-a").unwrap();
+        let kind = Kind::try_from("msg").unwrap();
+        (0..count)
+            .map(|i| {
+                let seq = Sequence::new(NonZeroU64::new(i as u64 + 1).unwrap());
+                let ts = Timestamp::from_millis(1_700_000_000_000 + i64::try_from(i).unwrap() * 10);
+                let text = format!("token_{i:05} alpha_{} beta_{}", i % 97, i / 3);
+                StoredEvent {
+                    sequence: seq,
+                    event: Event {
+                        source: source.clone(),
+                        kind: kind.clone(),
+                        version: 1,
+                        stream: stream.clone(),
+                        key: None,
+                        at: ts,
+                        ingested_at: ts,
+                        origin: None,
+                        parent: None,
+                        dedup_key: None,
+                        payload: Payload::from(text.as_bytes()),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn open_for_compaction_and_uncached_block_read_never_populate_block_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("compact_reader.eblk");
+        let codecs = Arc::new(Codecs::default());
+        let events = make_reader_test_events(64);
+        let opts = SegmentWriteOptions {
+            codecs: &codecs,
+            text_codec: None,
+            fast_text_codec: false,
+            zstd_level: 1,
+            shapes: &[],
+            block_events: 16,
+            index: IndexConfig::default(),
+            sync_file: false,
+            sync_parent_dir: false,
+        };
+        let summary = write_segment(&seg_path, events, &opts).unwrap();
+
+        let compact_reader =
+            SegmentReader::open_for_compaction(&seg_path, summary.size_bytes, Arc::clone(&codecs))
+                .unwrap();
+        assert_eq!(compact_reader.block_header_page_count(), 0);
+        let metas = compact_reader.all_blocks().unwrap();
+        assert_eq!(metas.len(), 4);
+
+        let mut raw_buf = Vec::new();
+        for meta in &metas {
+            let _ = compact_reader
+                .read_raw_block_into(meta, &mut raw_buf)
+                .unwrap();
+            let _ = compact_reader
+                .read_raw_block_uncached_into(meta, &mut raw_buf)
+                .unwrap();
+        }
+        assert!(!compact_reader.is_block_header_page_loaded(0));
+
+        // Shared reader with read_raw_block_uncached_into must also avoid populating block_headers.
+        let normal_reader = SegmentReader::open(&seg_path, codecs).unwrap();
+        assert!(normal_reader.block_header_page_count() >= 1);
+        assert!(!normal_reader.is_block_header_page_loaded(0));
+        let _ = normal_reader
+            .read_raw_block_uncached_into(&metas[0], &mut raw_buf)
+            .unwrap();
+        assert!(!normal_reader.is_block_header_page_loaded(0));
+        let _ = normal_reader
+            .read_raw_block_into(&metas[0], &mut raw_buf)
+            .unwrap();
+        assert!(normal_reader.is_block_header_page_loaded(0));
+    }
+
+    fn write_chunk_test_segment(dir: &Path) -> SegmentReader {
+        let seg_path = dir.join("chunk_reads.eblk");
+        let codecs = Arc::new(Codecs::default());
+        let events = make_reader_test_events(1_200);
+        let opts = SegmentWriteOptions {
+            codecs: &codecs,
+            text_codec: None,
+            fast_text_codec: false,
+            zstd_level: 1,
+            shapes: &[],
+            block_events: 64,
+            index: IndexConfig::default(),
+            sync_file: false,
+            sync_parent_dir: false,
+        };
+        let summary = write_segment(&seg_path, events, &opts).unwrap();
+        SegmentReader::open_for_compaction(&seg_path, summary.size_bytes, codecs).unwrap()
+    }
+
+    #[test]
+    fn coalesced_posting_chunk_reads_match_single_page_decodes_and_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = write_chunk_test_segment(dir.path());
+        let fts_dir = reader
+            .posting_dir(PostingSectionKind::Fts)
+            .unwrap()
+            .unwrap();
+        assert!(fts_dir.pages.len() >= 3);
+        if let Some(inline) = reader.posting_inline_bytes(PostingSectionKind::Fts) {
+            let p0 = fts_dir.pages[0];
+            let s = p0.rel_offset as usize;
+            let from_inline =
+                decode_posting_page(&inline[s..s + p0.packed_len() as usize], p0).unwrap();
+            let single = reader
+                .read_posting_page(PostingSectionKind::Fts, p0)
+                .unwrap();
+            assert_eq!(from_inline.len(), single.len());
+        }
+
+        let mut chunk_buf = Vec::new();
+        let loaded = reader
+            .read_posting_pages_chunk(PostingSectionKind::Fts, &fts_dir.pages, &mut chunk_buf)
+            .unwrap();
+        assert_eq!(loaded, fts_dir.pages.len());
+
+        let base_rel = fts_dir.pages[0].rel_offset;
+        for &page_meta in &fts_dir.pages {
+            let start = (page_meta.rel_offset - base_rel) as usize;
+            let end = start + page_meta.packed_len() as usize;
+            let from_chunk = decode_posting_page(&chunk_buf[start..end], page_meta).unwrap();
+            let single = reader
+                .read_posting_page(PostingSectionKind::Fts, page_meta)
+                .unwrap();
+            assert_eq!(from_chunk.len(), single.len());
+            for i in 0..single.len() {
+                let a = from_chunk.entry(i).unwrap();
+                let b = single.entry(i).unwrap();
+                assert_eq!(
+                    (a.key, a.granularity, a.bytes),
+                    (b.key, b.granularity, b.bytes)
+                );
+            }
+        }
+
+        // Corrupt CRC must be rejected by decode_posting_page on the chunk slice.
+        let mut corrupt_meta = fts_dir.pages[0];
+        corrupt_meta.crc32c ^= 0x1;
+        assert!(
+            decode_posting_page(
+                &chunk_buf[..corrupt_meta.packed_len() as usize],
+                corrupt_meta
+            )
+            .is_none()
+        );
+
+        // Non-contiguous page list stops before gap; tight byte cap splits runs and loads >= 1 page.
+        let gapped = [fts_dir.pages[0], fts_dir.pages[2]];
+        assert_eq!(
+            reader
+                .read_posting_pages_chunk(PostingSectionKind::Fts, &gapped, &mut chunk_buf)
+                .unwrap(),
+            1
+        );
+        let two_page_cap = (fts_dir.pages[0].packed_len() + fts_dir.pages[1].packed_len()) as usize;
+        assert_eq!(
+            reader
+                .read_contiguous_pages_chunk(
+                    reader.dir.fts,
+                    &fts_dir.pages,
+                    |p| (p.rel_offset, p.packed_len()),
+                    &mut chunk_buf,
+                    two_page_cap,
+                    "posting page exceeds section",
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            reader
+                .read_contiguous_pages_chunk(
+                    reader.dir.fts,
+                    &fts_dir.pages,
+                    |p| (p.rel_offset, p.packed_len()),
+                    &mut chunk_buf,
+                    1,
+                    "posting page exceeds section",
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn coalesced_ingested_chunk_reads_match_single_page_decodes_and_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = write_chunk_test_segment(dir.path());
+        let ing_dir = reader.ingested_dir().unwrap().unwrap();
+        assert!(ing_dir.pages.len() >= 3);
+        if let Some(inline) = reader.ingested_inline_bytes() {
+            let p0 = ing_dir.pages[0];
+            let s = p0.rel_offset as usize;
+            let from_inline =
+                decode_ingested_page(&inline[s..s + p0.packed_len() as usize], p0).unwrap();
+            let single = reader.read_ingested_page(p0).unwrap();
+            assert_eq!(from_inline.times(), single.times());
+            assert_eq!(from_inline.doc_ids(), single.doc_ids());
+        }
+
+        let mut chunk_buf = Vec::new();
+        let ing_loaded = reader
+            .read_ingested_pages_chunk(&ing_dir.pages, &mut chunk_buf)
+            .unwrap();
+        assert_eq!(ing_loaded, ing_dir.pages.len());
+        let ing_base = ing_dir.pages[0].rel_offset;
+        for &page_meta in &ing_dir.pages {
+            let start = (page_meta.rel_offset - ing_base) as usize;
+            let end = start + page_meta.packed_len() as usize;
+            let from_chunk = decode_ingested_page(&chunk_buf[start..end], page_meta).unwrap();
+            let single = reader.read_ingested_page(page_meta).unwrap();
+            assert_eq!(from_chunk.times(), single.times());
+            assert_eq!(from_chunk.doc_ids(), single.doc_ids());
+        }
+        let ing_gapped = [ing_dir.pages[0], ing_dir.pages[2]];
+        assert_eq!(
+            reader
+                .read_ingested_pages_chunk(&ing_gapped, &mut chunk_buf)
+                .unwrap(),
+            1
+        );
+    }
 }

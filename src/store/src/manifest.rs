@@ -5,7 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use kernel::{NodeId, Sequence, Timestamp};
 use parking_lot::Mutex;
@@ -351,6 +351,7 @@ pub struct ManifestDb {
     seg_id_hi: AtomicU64,
     next_pack_id: AtomicU64,
     live_pack_count: AtomicUsize,
+    has_any_pack_refs: AtomicBool,
     live_dict_count: AtomicUsize,
     pending_purges: Mutex<Vec<SegmentId>>,
 }
@@ -619,6 +620,11 @@ impl ManifestDb {
         let next_pack = stored_next_pack.max(max_pack.saturating_add(1)).max(1);
         let live_pack_count =
             query_count_usize(&conn, "SELECT COUNT(*) FROM packs WHERE live = 1")?;
+        let has_any_pack_refs = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM segment_pack_refs LIMIT 1)",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
         let live_dict_count = query_count_usize(&conn, "SELECT COUNT(*) FROM dicts")?;
         let read_conn = Connection::open_with_flags(
             path,
@@ -636,6 +642,7 @@ impl ManifestDb {
             seg_id_hi: AtomicU64::new(next_id),
             next_pack_id: AtomicU64::new(next_pack),
             live_pack_count: AtomicUsize::new(live_pack_count),
+            has_any_pack_refs: AtomicBool::new(has_any_pack_refs),
             live_dict_count: AtomicUsize::new(live_dict_count),
             pending_purges: Mutex::new(Vec::new()),
         })
@@ -1062,6 +1069,7 @@ impl ManifestDb {
         let prev_max = get_meta_u64(&tx, "max_assigned_seq").unwrap_or(0);
         let mut max_seq_seen = prev_max;
         let mut max_seg_id = 0u64;
+        let mut added_pack_refs = false;
         {
             let mut wal_stmt =
                 tx.prepare_cached("INSERT INTO wal_sealed (wal_id, seg_id) VALUES (?1, ?2)")?;
@@ -1074,6 +1082,9 @@ impl ManifestDb {
                     segment.seg_id.0.cast_signed()
                 ])?;
                 insert_segment(&tx, segment, filter_blob)?;
+                if !pack_ids.is_empty() {
+                    added_pack_refs = true;
+                }
                 for &pack_id in pack_ids {
                     ref_stmt.execute(params![
                         segment.seg_id.0.cast_signed(),
@@ -1098,6 +1109,9 @@ impl ManifestDb {
         if let Err(err) = tx.commit() {
             self.requeue_pending_purges(drained_purges);
             return Err(ManifestError::Sqlite(err));
+        }
+        if added_pack_refs {
+            self.has_any_pack_refs.store(true, Ordering::Release);
         }
         self.seg_id_hi.fetch_max(next_id, Ordering::AcqRel);
         Ok(generation)
@@ -1151,7 +1165,11 @@ impl ManifestDb {
                 del_filter_stmt.execute(params![old.0.cast_signed()])?;
             }
         }
-        {
+        let has_explicit_refs = add.iter().any(|entry| !entry.explicit_pack_ids.is_empty());
+        let may_have_pack_refs = self.live_pack_count.load(Ordering::Acquire) > 0
+            || self.has_any_pack_refs.load(Ordering::Acquire)
+            || has_explicit_refs;
+        if may_have_pack_refs {
             let mut inherit_stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO segment_pack_refs (seg_id, pack_id)
                  SELECT ?1, pack_id FROM segment_pack_refs WHERE seg_id = ?2",
@@ -1171,12 +1189,16 @@ impl ManifestDb {
                 max_added = max_added.max(entry.meta.seg_id.0);
                 max_seq_seen = max_seq_seen.max(entry.meta.max_seq.get());
             }
-        }
-        {
             let mut del_ref_stmt =
                 tx.prepare_cached("DELETE FROM segment_pack_refs WHERE seg_id = ?1")?;
             for &old in retire {
                 del_ref_stmt.execute(params![old.0.cast_signed()])?;
+            }
+        } else {
+            for entry in add {
+                insert_segment(&tx, entry.meta, entry.filter_blob)?;
+                max_added = max_added.max(entry.meta.seg_id.0);
+                max_seq_seen = max_seq_seen.max(entry.meta.max_seq.get());
             }
         }
         set_meta_u64(&tx, "max_assigned_seq", max_seq_seen)?;
@@ -1191,6 +1213,9 @@ impl ManifestDb {
         if let Err(err) = tx.commit() {
             self.requeue_pending_purges(drained_purges);
             return Err(ManifestError::Sqlite(err));
+        }
+        if has_explicit_refs {
+            self.has_any_pack_refs.store(true, Ordering::Release);
         }
         self.seg_id_hi.fetch_max(next_id, Ordering::AcqRel);
         Ok(generation)
@@ -1436,6 +1461,7 @@ impl ManifestDb {
 
     /// Replaces this manifest's tables and watermarks from `snapshot` inside a single `Immediate`
     /// `SQLite` transaction (used by zero-copy branching and O(delta) snapshot sync).
+    #[allow(clippy::too_many_lines)]
     pub fn seed_from_snapshot(
         &self,
         snapshot: &ManifestSnapshot,
@@ -1543,6 +1569,8 @@ impl ManifestDb {
         self.next_pack_id.store(next_pack_id, Ordering::Release);
         self.live_pack_count
             .store(snapshot.packs.len(), Ordering::Release);
+        self.has_any_pack_refs
+            .store(!pack_refs.is_empty(), Ordering::Release);
         self.live_dict_count
             .store(snapshot.dicts.len(), Ordering::Release);
         Ok(())
@@ -2794,6 +2822,118 @@ mod tests {
         assert_eq!(
             get_meta_u64(&db.read_conn.lock(), "next_segment_id").unwrap(),
             updated_hi
+        );
+    }
+
+    #[test]
+    fn commit_compaction_with_refs_skips_and_tracks_pack_refs_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manifest.db");
+        let db = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        assert_eq!(db.live_pack_count(), 0);
+        assert!(!db.has_any_pack_refs.load(Ordering::Acquire));
+
+        let mk_seg = |id: u64, level: SegmentLevel| SegmentMeta {
+            seg_id: SegmentId(id),
+            level,
+            bucket: Some(0),
+            rel_path: format!("blocks/{id:08}.eblk"),
+            epoch: 1,
+            size_bytes: 256,
+            sha256: [u8::try_from(id).unwrap(); 32],
+            event_count: 10,
+            min_seq: Sequence::new(NonZeroU64::new(1).unwrap()),
+            max_seq: Sequence::new(NonZeroU64::new(10).unwrap()),
+            earliest_at: Timestamp::from_millis(100),
+            latest_at: Timestamp::from_millis(200),
+            earliest_ingested_at: Timestamp::from_millis(100),
+            latest_ingested_at: Timestamp::from_millis(200),
+            replicas: REPLICA_BIT_LOCAL,
+        };
+
+        let seg1 = mk_seg(1, SegmentLevel::L0);
+        db.commit_sealed_wal(1, 1, &seg1, b"f1").unwrap();
+        assert!(!db.has_any_pack_refs.load(Ordering::Acquire));
+
+        // Zero-pack compaction skips segment_pack_refs queries and commits cleanly.
+        let seg2 = mk_seg(2, SegmentLevel::L1);
+        db.commit_compaction_with_refs(
+            1,
+            &[SegmentId(1)],
+            &[CompactionAddEntry {
+                meta: &seg2,
+                filter_blob: b"f2",
+                explicit_pack_ids: &[],
+                inherit_from: &[SegmentId(1)],
+            }],
+        )
+        .unwrap();
+        assert!(!db.has_any_pack_refs.load(Ordering::Acquire));
+        assert!(db.segment_pack_refs_for(SegmentId(2)).unwrap().is_empty());
+
+        // Register a pack and attach a pack ref via compaction, then verify inheritance and retirement cleanup.
+        let pack1 = PackMeta {
+            pack_id: PackId(10),
+            rel_path: "packs/00000010.epk".to_string(),
+            epoch: 1,
+            size_bytes: 512,
+            sha256: [7u8; 32],
+            entry_count: 2,
+            replicas: REPLICA_BIT_LOCAL,
+            created_at_ms: 100,
+        };
+        db.commit_sealed_pack(1, &pack1).unwrap();
+        assert_eq!(db.live_pack_count(), 1);
+
+        let seg3 = mk_seg(3, SegmentLevel::L2);
+        db.commit_compaction_with_refs(
+            1,
+            &[SegmentId(2)],
+            &[CompactionAddEntry {
+                meta: &seg3,
+                filter_blob: b"f3",
+                explicit_pack_ids: &[PackId(10)],
+                inherit_from: &[SegmentId(2)],
+            }],
+        )
+        .unwrap();
+        assert!(db.has_any_pack_refs.load(Ordering::Acquire));
+        assert_eq!(
+            db.segment_pack_refs_for(SegmentId(3)).unwrap(),
+            vec![PackId(10)]
+        );
+
+        // Even after reopening with the pack retired (live_pack_count == 0), has_any_pack_refs detects existing refs.
+        db.retire_pack(1, PackId(10)).unwrap();
+        assert_eq!(db.live_pack_count(), 0);
+        drop(db);
+
+        let reopened = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        assert_eq!(reopened.live_pack_count(), 0);
+        assert!(reopened.has_any_pack_refs.load(Ordering::Acquire));
+
+        let seg4 = mk_seg(4, SegmentLevel::L3);
+        reopened
+            .commit_compaction_with_refs(
+                1,
+                &[SegmentId(3)],
+                &[CompactionAddEntry {
+                    meta: &seg4,
+                    filter_blob: b"f4",
+                    explicit_pack_ids: &[],
+                    inherit_from: &[SegmentId(3)],
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            reopened.segment_pack_refs_for(SegmentId(4)).unwrap(),
+            vec![PackId(10)]
+        );
+        assert!(
+            reopened
+                .segment_pack_refs_for(SegmentId(3))
+                .unwrap()
+                .is_empty()
         );
     }
 }
