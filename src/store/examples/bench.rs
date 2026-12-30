@@ -6,7 +6,6 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -1091,7 +1090,7 @@ fn read_process_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         let pid = std::process::id().to_string();
-        let output = Command::new("ps")
+        let output = std::process::Command::new("ps")
             .args(["-o", "rss=", "-p", &pid])
             .output()
             .ok()?;

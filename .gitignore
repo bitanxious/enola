@@ -20,6 +20,7 @@
 *.sock
 *.lock
 !Cargo.lock
+!src/store/tests/fixtures/**
 
 # Secrets and local environment overrides
 .env

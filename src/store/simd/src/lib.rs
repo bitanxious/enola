@@ -1078,8 +1078,7 @@ mod avx2 {
     }
 
     #[inline(always)]
-    #[target_feature(enable = "avx2")]
-    unsafe fn check_mask<V>(mut mask: u32, base: usize, verify: &V) -> Option<usize>
+    fn check_mask<V>(mut mask: u32, base: usize, verify: &V) -> Option<usize>
     where
         V: Fn(usize) -> bool,
     {
@@ -1094,7 +1093,7 @@ mod avx2 {
         None
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn cmp_anchor<const MODE: u8>(v: __m256i, lo: __m256i, hi_or_mask: __m256i) -> __m256i {
         match MODE {
