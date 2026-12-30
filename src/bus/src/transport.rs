@@ -55,6 +55,58 @@ pub enum TransportError {
     Closed,
 }
 
+pub trait BusTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    type ReadHalf: AsyncRead + Unpin + Send + 'static;
+    type WriteHalf: AsyncWrite + Unpin + Send + 'static;
+
+    fn into_halves(self) -> (Self::ReadHalf, Self::WriteHalf);
+}
+
+impl BusTransport for UnixStream {
+    type ReadHalf = tokio::net::unix::OwnedReadHalf;
+    type WriteHalf = tokio::net::unix::OwnedWriteHalf;
+
+    fn into_halves(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        self.into_split()
+    }
+}
+
+impl BusTransport for TcpStream {
+    type ReadHalf = tokio::net::tcp::OwnedReadHalf;
+    type WriteHalf = tokio::net::tcp::OwnedWriteHalf;
+
+    fn into_halves(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        self.into_split()
+    }
+}
+
+impl BusTransport for tokio_rustls::server::TlsStream<TcpStream> {
+    type ReadHalf = tokio::io::ReadHalf<Self>;
+    type WriteHalf = tokio::io::WriteHalf<Self>;
+
+    fn into_halves(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        tokio::io::split(self)
+    }
+}
+
+impl BusTransport for tokio_rustls::client::TlsStream<TcpStream> {
+    type ReadHalf = tokio::io::ReadHalf<Self>;
+    type WriteHalf = tokio::io::WriteHalf<Self>;
+
+    fn into_halves(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        tokio::io::split(self)
+    }
+}
+
+impl BusTransport for tokio::io::DuplexStream {
+    type ReadHalf = tokio::io::ReadHalf<Self>;
+    type WriteHalf = tokio::io::WriteHalf<Self>;
+
+    fn into_halves(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        tokio::io::split(self)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PeerAuth {
     LocalUnix { uid: u32 },
@@ -477,7 +529,7 @@ impl StreamRx {
             return Ok(None);
         };
         let end = frame.flags & FLAG_END != 0;
-        let message = Message::decode(&frame)?;
+        let message = Message::decode_owned(frame)?;
         Ok(Some((message, end)))
     }
 }
@@ -590,6 +642,16 @@ impl Multiplexer {
         self.send_frame(frame).await
     }
 
+    pub async fn send_owned(
+        &self,
+        stream_id: u32,
+        message: Message,
+        end_stream: bool,
+    ) -> Result<(), TransportError> {
+        let frame = message.encode_owned(stream_id, end_stream, self.compress_frames)?;
+        self.send_frame(frame).await
+    }
+
     pub async fn request_with(
         &self,
         encode: impl FnOnce(u32) -> Result<Frame, WireError>,
@@ -614,7 +676,7 @@ impl Multiplexer {
             () = self.cancel.cancelled() => return Err(TransportError::Closed),
         };
         guard.armed = false;
-        Ok(Message::decode(&reply)?)
+        Ok(Message::decode_owned(reply)?)
     }
 
     pub async fn request(&self, message: &Message) -> Result<Message, TransportError> {
@@ -755,13 +817,13 @@ pub async fn handshake_and_spawn<S>(
     cancel: CancellationToken,
 ) -> Result<MultiplexedConnection, TransportError>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: BusTransport,
 {
     timeout(HANDSHAKE_TIMEOUT, exchange_magic(&mut stream))
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
 
-    let (reader, writer) = tokio::io::split(stream);
+    let (reader, writer) = stream.into_halves();
     let reader = BufReader::with_capacity(READ_BUF_BYTES, reader);
     let (write_tx, write_rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
     let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(INCOMING_STREAMS);
@@ -1150,15 +1212,24 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, Trans
     let mut header = [0u8; HEADER_BYTES];
     reader.read_exact(&mut header).await?;
     let (len, stream_id, kind, flags) = Frame::parse_header(header)?;
-    let mut body = vec![0u8; len];
+    let mut body = Vec::with_capacity(len);
     if len > 0 {
-        reader.read_exact(&mut body).await?;
+        let mut limited = reader.take(len as u64);
+        while body.len() < len {
+            let n = limited.read_buf(&mut body).await?;
+            if n == 0 {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "early eof while reading bus frame body",
+                )));
+            }
+        }
     }
     Ok(Frame {
         stream_id,
         kind,
         flags,
-        body: Arc::from(body),
+        body,
     })
 }
 
@@ -1257,9 +1328,9 @@ mod tests {
                 kind: FrameKind::Ping,
                 flags: if i % 2 == 0 { FLAG_END } else { 0 },
                 body: if i % 5 == 0 {
-                    Arc::from([])
+                    Vec::new()
                 } else {
-                    Arc::from(vec![u8::try_from(i).unwrap(); 13 + i * 7])
+                    vec![u8::try_from(i).unwrap(); 13 + i * 7]
                 },
             })
             .collect();
@@ -1414,7 +1485,7 @@ mod tests {
             stream_id: 1,
             kind: FrameKind::Ping,
             flags: 0,
-            body: Arc::from([]),
+            body: Vec::new(),
         };
         let timed_out = timeout(Duration::from_millis(20), mux.send_frame(frame)).await;
         assert!(timed_out.is_err());

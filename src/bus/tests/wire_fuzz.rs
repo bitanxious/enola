@@ -4,14 +4,15 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::sync::Arc;
 
-use bus::{FLAG_END, FLAG_ZSTD, Frame, FrameKind, Message, PeerRole, WireError};
+use bus::{FLAG_END, FLAG_ZSTD, Frame, FrameKind, Message, PeerRole, QuerySortOrder, WireError};
 use kernel::{
-    Activity, Capabilities, CodecId, Cursor, DedupKey, DeliveryMode, Draft, Event, FileHash,
-    FileMeta, HandleOutcome, IngressLane, InstanceName, Interest, KernelStatus, Key, Kind,
-    KindFilter, KindVersion, Manifest, MediaHint, ModuleStatus, NodeId, Origin, Payload, Query,
-    ReplayOrder, Sequence, StartPosition, StoredEvent, Stream, StreamId, Timestamp, WriterStatus,
+    Activity, AggregateQuery, AggregateSpec, BiTemporalView, Capabilities, CodecId, Cursor,
+    DedupKey, DeliveryMode, Draft, Event, FileHash, FileMeta, FilterExpr, FilterQuery, GroupField,
+    HandleOutcome, IngressLane, InstanceName, Interest, KernelStatus, Key, Kind, KindFilter,
+    KindVersion, Manifest, MediaHint, ModuleStatus, NodeId, Origin, PartialAggregate, Payload,
+    Query, QueryBudget, ReplayOrder, Sequence, StartPosition, StoredEvent, Stream, StreamId,
+    Timestamp, WriterStatus,
 };
 
 const DEFAULT_SEED: u64 = 0xb055_f022_2026_0005;
@@ -19,7 +20,7 @@ const DEFAULT_CASES: usize = 350;
 const MAX_FRAME_BYTES: usize = 8 << 20;
 const MAX_ITEMS_PLUS_ONE: u32 = 65_537;
 
-const ALL_KINDS: [FrameKind; 45] = [
+const ALL_KINDS: [FrameKind; 48] = [
     FrameKind::Hello,
     FrameKind::HelloAck,
     FrameKind::Credit,
@@ -65,6 +66,9 @@ const ALL_KINDS: [FrameKind; 45] = [
     FrameKind::ObjectMeta,
     FrameKind::ObjectDelete,
     FrameKind::ObjectDeleted,
+    FrameKind::OrderedQueryRequest,
+    FrameKind::AggregateRequest,
+    FrameKind::AggregateReply,
 ];
 
 const ALL_FLAGS: [u8; 4] = [0, FLAG_END, FLAG_ZSTD, FLAG_ZSTD | FLAG_END];
@@ -370,6 +374,29 @@ fn sample_messages() -> Vec<Message> {
             key: "blocks/0001.eblk".to_owned(),
         },
         Message::ObjectDeleted { existed: true },
+        Message::OrderedQueryRequest {
+            query: FilterQuery {
+                filter: Some(FilterExpr::Kind { kind: kind.clone() }),
+                view: BiTemporalView {
+                    as_of_ingested: None,
+                    final_view: true,
+                },
+                limit: 25,
+                budget: QueryBudget::default(),
+                allowed_sources: None,
+            },
+            sort_order: QuerySortOrder::AtDesc,
+        },
+        Message::AggregateRequest(AggregateQuery {
+            spec: AggregateSpec::GroupBy {
+                field: GroupField::Kind,
+            },
+            filter: Some(FilterExpr::Kind { kind }),
+            view: BiTemporalView::default(),
+            budget: QueryBudget::default(),
+            allowed_sources: None,
+        }),
+        Message::AggregateReply(PartialAggregate::Count { count: 99 }),
     ]
 }
 
@@ -410,7 +437,7 @@ fn check_headers_and_bombs(rng: &mut SplitMix64, cases: usize) {
             stream_id: 1,
             kind,
             flags: FLAG_END,
-            body: Arc::from(over_max_items.as_slice()),
+            body: over_max_items.clone(),
         });
 
         let mut huge_raw = Vec::with_capacity(4 + zero_bomb_zstd.len());
@@ -420,7 +447,7 @@ fn check_headers_and_bombs(rng: &mut SplitMix64, cases: usize) {
             stream_id: 1,
             kind,
             flags: FLAG_ZSTD | FLAG_END,
-            body: Arc::from(huge_raw),
+            body: huge_raw,
         });
 
         let mut mismatched_bomb = Vec::with_capacity(4 + streamed_bomb.len());
@@ -430,7 +457,7 @@ fn check_headers_and_bombs(rng: &mut SplitMix64, cases: usize) {
             stream_id: 1,
             kind,
             flags: FLAG_ZSTD,
-            body: Arc::from(mismatched_bomb),
+            body: mismatched_bomb,
         });
 
         for &flags in &ALL_FLAGS {
@@ -438,7 +465,7 @@ fn check_headers_and_bombs(rng: &mut SplitMix64, cases: usize) {
                 stream_id: 0,
                 kind,
                 flags,
-                body: Arc::from([]),
+                body: Vec::new(),
             });
         }
     }
@@ -462,6 +489,7 @@ fn fuzz_frame_header_and_message_decode_across_all_kinds_never_panic_or_oom() {
                 .encode_with_compression(u32::try_from(idx + 1).unwrap(), true, false)
                 .unwrap();
             assert_eq!(Message::decode(&frame).unwrap(), *msg);
+            assert_eq!(Message::decode_owned(frame.clone()).unwrap(), *msg);
             frame
         })
         .collect();
@@ -469,14 +497,14 @@ fn fuzz_frame_header_and_message_decode_across_all_kinds_never_panic_or_oom() {
     for case in 0..cases {
         let base = &encoded_samples[case % encoded_samples.len()];
 
-        let mut mutated = base.body.to_vec();
+        let mut mutated = base.body.clone();
         mutate_bytes(&mut rng, &mut mutated);
         let flags = ALL_FLAGS[rng.gen_range(ALL_FLAGS.len())];
         let _ = Message::decode(&Frame {
             stream_id: base.stream_id,
             kind: base.kind,
             flags,
-            body: Arc::from(mutated.as_slice()),
+            body: mutated.clone(),
         });
 
         if let Ok(compressed) = zstd::bulk::compress(&mutated, 1) {
@@ -487,7 +515,7 @@ fn fuzz_frame_header_and_message_decode_across_all_kinds_never_panic_or_oom() {
                 stream_id: base.stream_id,
                 kind: base.kind,
                 flags: FLAG_ZSTD | FLAG_END,
-                body: Arc::from(zbody),
+                body: zbody,
             });
         }
 
@@ -500,7 +528,7 @@ fn fuzz_frame_header_and_message_decode_across_all_kinds_never_panic_or_oom() {
             stream_id: u32::try_from(rng.next_u64() & 0xffff_ffff).unwrap(),
             kind: rand_kind,
             flags: rand_flags,
-            body: Arc::from(rand_body),
+            body: rand_body,
         });
     }
 }

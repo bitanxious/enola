@@ -1277,9 +1277,9 @@ async fn r2_keep_alive_pool_reuse_retry_on_closed_socket_multipart_and_pooled_ve
     let server = KeepAliveMockR2Server::start().await;
     let r2 = CloudflareR2Backend::new(R2Config::new(
         server.endpoint(),
-        "enola-n7",
-        "AKIAN7TEST",
-        "SECRETN7TEST",
+        "enola-r2-pool",
+        "AKIAPOOLTEST",
+        "SECRETPOOLTEST",
     ))
     .unwrap();
 

@@ -1,35 +1,40 @@
+mod analytics;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 #[cfg(feature = "files")]
 use std::io::{Read, Seek, SeekFrom};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-#[cfg(feature = "files")]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use arc_swap::ArcSwap;
+#[cfg(feature = "mesh")]
+use bus::{QuerySortOrder, ScatterClient, ScatterError, ScatterOutcome, ShardFailure};
 use kernel::{
     Capabilities, Cursor, Draft, IngressLane, InstanceName, KernelClient, Key, Kind,
-    MAX_PAYLOAD_BYTES, NodeId, Origin, Payload, Query, Sequence, StoredEvent, StoredEventRef,
-    Stream, StreamId, Timestamp, WarmVisit,
+    MAX_PAYLOAD_BYTES, Origin, Payload, Query, Sequence, StoredEvent, StoredEventRef, Stream,
+    StreamId, Timestamp, WarmVisit,
 };
 #[cfg(feature = "files")]
 use kernel::{FileHash, MediaHint};
+pub use kernel::{parse_node_id_hex, parse_origin_str};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "files")]
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
-#[cfg(feature = "files")]
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 #[cfg(feature = "files")]
 use tokio::time::timeout;
 
-use crate::config::{ApiSection, ResolvedApiToken};
+use crate::config::{
+    ApiSection, DEFAULT_API_MAX_STREAM_CONNS, DEFAULT_STREAM_AUTH_RECHECK_SECS,
+    DEFAULT_STREAM_MAX_REPLAY_LAG, DEFAULT_STREAM_MAX_TTL_SECS, ResolvedApiToken,
+};
 use crate::http::{
     BodyError, HttpBody, HttpHandler, HttpResponse, HttpServerConfig, HttpServerHandle,
     HttpTlsConfig, HttpWriter, RequestHead, ct_eq_32, format_chunk_header, sha256_bytes,
@@ -39,6 +44,7 @@ use crate::shapes::parse_file_hash_hex;
 use crate::shapes::{
     SWAR_BACKSLASH, SWAR_QUOTE, compact_json_into, parse_dedup_hex, swar_has_byte, swar_has_ctrl,
 };
+use crate::stream::{StreamContext, handle_stream};
 
 const DEFAULT_QUERY_LIMIT: usize = 100;
 const DEFAULT_LATEST_LIMIT: usize = 50;
@@ -47,6 +53,7 @@ const MAX_ATOMIC_EVENTS_BYTES: u64 = 16 << 20;
 const MAX_NDJSON_LINE_BYTES: usize = MAX_PAYLOAD_BYTES * 2;
 const NDJSON_BATCH_EVENTS: usize = 4_096;
 const NDJSON_BATCH_BYTES: usize = 4 << 20;
+const NDJSON_COMMIT_PIPELINE: usize = 4;
 const SLAB_PAYLOAD_MAX: usize = 4_096;
 const FIRST_CHUNK_FLUSH_BYTES: usize = 4 << 10;
 const STREAM_CHUNK_FLUSH_BYTES: usize = 64 << 10;
@@ -62,6 +69,7 @@ const UPLOAD_PIPE_CHUNKS: usize = 8;
 const UPLOAD_SEM_TIMEOUT: Duration = Duration::from_secs(5);
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const EVENT_JSON_SCRATCH_TRIM_CAP: usize = 256 << 10;
+const DEFAULT_STREAM_HEARTBEAT: Duration = Duration::from_secs(15);
 
 thread_local! {
     static EVENT_JSON_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -76,11 +84,47 @@ pub struct ApiServerConfig {
     pub max_concurrent_uploads: usize,
     pub max_events_body_bytes: u64,
     pub max_file_upload_bytes: u64,
+    pub max_stream_connections: usize,
+    pub stream_max_replay_lag: u64,
+    pub stream_max_ttl: Duration,
+    pub stream_auth_recheck: Duration,
+    pub stream_heartbeat: Duration,
     pub tokens: Vec<ResolvedApiToken>,
+    #[cfg(feature = "mesh")]
+    pub scatter: Option<Arc<ScatterClient>>,
+}
+
+impl Default for ApiServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tls: None,
+            allow_insecure_non_loopback: false,
+            max_connections: 128,
+            max_concurrent_uploads: 16,
+            max_events_body_bytes: 64 << 20,
+            max_file_upload_bytes: 2_048 << 20,
+            max_stream_connections: DEFAULT_API_MAX_STREAM_CONNS,
+            stream_max_replay_lag: DEFAULT_STREAM_MAX_REPLAY_LAG,
+            stream_max_ttl: Duration::from_secs(DEFAULT_STREAM_MAX_TTL_SECS),
+            stream_auth_recheck: Duration::from_secs(DEFAULT_STREAM_AUTH_RECHECK_SECS),
+            stream_heartbeat: DEFAULT_STREAM_HEARTBEAT,
+            tokens: Vec::new(),
+            #[cfg(feature = "mesh")]
+            scatter: None,
+        }
+    }
 }
 
 pub struct ApiServerHandle {
     inner: HttpServerHandle,
+    tokens: Arc<ArcSwap<Vec<ResolvedApiToken>>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AuthGrant {
+    pub(crate) token: ResolvedApiToken,
+    pub(crate) digest: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -148,10 +192,31 @@ pub struct IngestBatchBuilder {
     last_kind: Option<Kind>,
 }
 
-type InFlightCommit = (
-    usize,
-    tokio::task::JoinHandle<Result<(u64, Option<Sequence>), String>>,
-);
+struct InFlightCommit {
+    last_line: usize,
+    count: u64,
+    receipt: oneshot::Receiver<Sequence>,
+}
+
+struct FlushedBatch {
+    source: InstanceName,
+    drafts: Vec<Draft>,
+    last_line: usize,
+}
+
+enum ChunkScanAction {
+    Consumed(usize),
+    SubmitBatch {
+        consumed: usize,
+        batch: FlushedBatch,
+    },
+    Error {
+        consumed: usize,
+        status: &'static str,
+        message: String,
+        failed_line: usize,
+    },
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -231,13 +296,20 @@ struct ModuleStatusJson {
 
 struct ApiHandler {
     kernel: KernelClient,
-    tokens: Vec<ResolvedApiToken>,
+    tokens: Arc<ArcSwap<Vec<ResolvedApiToken>>>,
     local_dev_token: Option<ResolvedApiToken>,
+    stream_sem: Arc<Semaphore>,
+    stream_max_replay_lag: u64,
+    stream_max_ttl: Duration,
+    stream_auth_recheck: Duration,
+    stream_heartbeat: Duration,
     #[cfg(feature = "files")]
     upload_sem: Arc<Semaphore>,
     max_events_body_bytes: u64,
     #[cfg(feature = "files")]
     max_file_upload_bytes: u64,
+    #[cfg(feature = "mesh")]
+    scatter: Option<Arc<ScatterClient>>,
 }
 
 #[cfg(feature = "files")]
@@ -266,7 +338,13 @@ enum ByteRange {
 enum Route<'a> {
     Healthz,
     Status,
+    Stream,
     Events,
+    EventsSearch,
+    EventsAggregate,
+    Lineage {
+        origin: &'a str,
+    },
     Streams,
     StreamLatest {
         source: &'a str,
@@ -478,18 +556,33 @@ impl IngestBatchBuilder {
         let mut drafts = std::mem::replace(&mut self.drafts, Vec::with_capacity(self.cap));
         if self.slab_slots.is_empty() {
             self.slab.clear();
-        } else {
-            let shared: Arc<[u8]> = Arc::from(self.slab.as_slice());
-            for (idx, start, len) in self.slab_slots.drain(..) {
-                if let Some(payload) = Payload::from_shared_slice(Arc::clone(&shared), start, len) {
-                    drafts[idx].payload = payload;
-                } else if let Some(slice) = self.slab.get(start..start.saturating_add(len)) {
-                    drafts[idx].payload = Payload::from(slice);
-                }
-            }
-            self.slab.clear();
             if self.slab.capacity() > NDJSON_BATCH_BYTES.saturating_mul(2) {
                 self.slab.shrink_to(NDJSON_BATCH_BYTES);
+            }
+        } else {
+            let shared = if self.slab.len().saturating_mul(2) >= self.slab.capacity() {
+                let next_cap = self
+                    .slab
+                    .len()
+                    .clamp(self.cap.min(4_096).saturating_mul(64), NDJSON_BATCH_BYTES);
+                Arc::new(std::mem::replace(
+                    &mut self.slab,
+                    Vec::with_capacity(next_cap),
+                ))
+            } else {
+                let copied = Arc::new(self.slab.as_slice().to_vec());
+                self.slab.clear();
+                if self.slab.capacity() > NDJSON_BATCH_BYTES.saturating_mul(2) {
+                    self.slab.shrink_to(NDJSON_BATCH_BYTES);
+                }
+                copied
+            };
+            for (idx, start, len) in self.slab_slots.drain(..) {
+                if let Some(payload) = Payload::from_shared_vec(Arc::clone(&shared), start, len) {
+                    drafts[idx].payload = payload;
+                } else if let Some(slice) = shared.get(start..start.saturating_add(len)) {
+                    drafts[idx].payload = Payload::from(slice);
+                }
             }
         }
         self.approx_bytes = 0;
@@ -574,7 +667,14 @@ impl ApiServerConfig {
             max_concurrent_uploads: section.max_concurrent_uploads,
             max_events_body_bytes: section.max_events_body_mib.saturating_mul(1 << 20),
             max_file_upload_bytes: section.max_file_upload_mib.saturating_mul(1 << 20),
+            max_stream_connections: section.max_stream_connections,
+            stream_max_replay_lag: section.stream_max_replay_lag,
+            stream_max_ttl: Duration::from_secs(section.stream_max_ttl_secs),
+            stream_auth_recheck: Duration::from_secs(section.stream_auth_recheck_secs),
+            stream_heartbeat: DEFAULT_STREAM_HEARTBEAT,
             tokens,
+            #[cfg(feature = "mesh")]
+            scatter: None,
         }
     }
 
@@ -632,18 +732,30 @@ impl ApiServerHandle {
         let mut http_cfg = HttpServerConfig::new(config.bind);
         http_cfg.max_connections = config.max_connections;
         http_cfg.tls = config.tls;
+        let tokens = Arc::new(ArcSwap::from_pointee(config.tokens));
         let handler = Arc::new(ApiHandler {
             kernel,
-            tokens: config.tokens,
+            tokens: Arc::clone(&tokens),
             local_dev_token,
+            stream_sem: Arc::new(Semaphore::new(config.max_stream_connections.max(1))),
+            stream_max_replay_lag: config.stream_max_replay_lag.max(1),
+            stream_max_ttl: config.stream_max_ttl,
+            stream_auth_recheck: config.stream_auth_recheck,
+            stream_heartbeat: config.stream_heartbeat,
             #[cfg(feature = "files")]
             upload_sem: Arc::new(Semaphore::new(config.max_concurrent_uploads.max(1))),
             max_events_body_bytes: config.max_events_body_bytes,
             #[cfg(feature = "files")]
             max_file_upload_bytes: config.max_file_upload_bytes,
+            #[cfg(feature = "mesh")]
+            scatter: config.scatter,
         });
         let inner = HttpServerHandle::start(http_cfg, handler).await?;
-        Ok(Self { inner })
+        Ok(Self { inner, tokens })
+    }
+
+    pub fn reload_tokens(&self, tokens: Vec<ResolvedApiToken>) {
+        self.tokens.store(Arc::new(tokens));
     }
 
     pub const fn local_addr(&self) -> SocketAddr {
@@ -701,21 +813,29 @@ impl Read for ChannelUploadReader {
 }
 
 impl ApiHandler {
-    fn authenticate(&self, head: &RequestHead<'_>) -> Option<&ResolvedApiToken> {
-        if self.tokens.is_empty() {
-            return self.local_dev_token.as_ref();
+    fn authenticate(&self, head: &RequestHead<'_>) -> Option<AuthGrant> {
+        let tokens = self.tokens.load();
+        if tokens.is_empty() {
+            return self.local_dev_token.clone().map(|token| AuthGrant {
+                token,
+                digest: None,
+            });
         }
         let raw = head.bearer_token()?;
         let digest = sha256_bytes(raw.as_bytes());
         let mut matched: Option<&ResolvedApiToken> = None;
-        for token in &self.tokens {
+        for token in tokens.iter() {
             if ct_eq_32(&digest, &token.sha256) {
                 matched = Some(token);
             }
         }
-        matched
+        matched.map(|token| AuthGrant {
+            token: token.clone(),
+            digest: Some(digest),
+        })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn dispatch<'a, 'b>(
         &'a self,
         head: RequestHead<'a>,
@@ -745,16 +865,29 @@ impl ApiHandler {
                 .is_ok();
         }
 
-        let Some(token) = self.authenticate(&head) else {
+        let Some(grant) = self.authenticate(&head) else {
             let resp = json_error_response("401 Unauthorized", "missing or invalid bearer token")
                 .with_header("WWW-Authenticate", "Bearer");
             let _ = writer.write_response(&resp, true).await;
             return false;
         };
+        let token = &grant.token;
 
         match route {
             Route::Healthz => false,
             Route::Status => self.handle_status(&head, token, writer).await,
+            Route::Stream => {
+                let ctx = StreamContext {
+                    kernel: &self.kernel,
+                    tokens: &self.tokens,
+                    stream_sem: &self.stream_sem,
+                    max_replay_lag: self.stream_max_replay_lag,
+                    max_ttl: self.stream_max_ttl,
+                    auth_recheck: self.stream_auth_recheck,
+                    heartbeat: self.stream_heartbeat,
+                };
+                handle_stream(ctx, &head, &grant, writer).await
+            }
             Route::Streams => self.handle_streams(&head, token, writer).await,
             Route::Events => match head.method {
                 "POST" => self.handle_ingest(&head, token, body, writer).await,
@@ -764,6 +897,9 @@ impl ApiHandler {
                         .await
                 }
             },
+            Route::EventsSearch => self.handle_search(&head, token, body, writer).await,
+            Route::EventsAggregate => self.handle_aggregate(&head, token, body, writer).await,
+            Route::Lineage { origin } => self.handle_lineage(&head, token, origin, writer).await,
             Route::StreamLatest { source, stream } => {
                 self.handle_latest(&head, token, source, stream, writer)
                     .await
@@ -901,6 +1037,10 @@ impl ApiHandler {
                 true,
             )
             .await;
+        }
+        #[cfg(feature = "mesh")]
+        if let Some(scatter) = &self.scatter {
+            return send_scattered_streams(scatter, token, writer).await;
         }
         let streams = match self.kernel.journal().try_streams_warm() {
             Ok(Some(list)) => list,
@@ -1067,7 +1207,6 @@ impl ApiHandler {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn ingest_ndjson_streaming(
         &self,
         defaults: &IngestDefaults,
@@ -1076,256 +1215,103 @@ impl ApiHandler {
         body: &mut HttpBody<'_>,
         writer: &mut HttpWriter<'_>,
     ) -> bool {
-        let mut read_buf = Vec::<u8>::with_capacity(64 << 10);
         let mut pending_line = Vec::<u8>::with_capacity(4 << 10);
-        let mut builder = IngestBatchBuilder::new(NDJSON_BATCH_EVENTS);
-        let mut in_flight: Option<InFlightCommit> = None;
-        let mut accepted = 0u64;
-        let mut first_seq: Option<u64> = None;
-        let mut last_seq: Option<u64> = None;
+        let mut pipe = NdjsonPipeline::new(&self.kernel, lane);
         let mut line_no = 0usize;
-        let mut batch_last_line = 0usize;
 
         loop {
-            let n = match body.read_chunk_into(&mut read_buf).await {
-                Ok(n) => n,
+            let action = match body.fill_buf_chunk().await {
+                Ok([]) => None,
+                Ok(chunk) => Some(scan_ndjson_chunk(
+                    chunk,
+                    &mut pending_line,
+                    &mut line_no,
+                    &mut pipe.batch_last_line,
+                    defaults,
+                    token,
+                    &mut pipe.builder,
+                )),
                 Err(err) => {
-                    let _ = finish_in_flight(
-                        &mut in_flight,
-                        &mut accepted,
-                        &mut first_seq,
-                        &mut last_seq,
-                    )
-                    .await;
-                    if let Some((src, drafts)) = builder.take_batch() {
-                        let _ = flush_single_run(&self.kernel, src, drafts, lane).await;
-                    }
+                    let _ = pipe.flush_before_error().await;
+                    let _ = pipe.drain_all().await;
                     return send_body_error(writer, &err).await;
                 }
             };
 
-            if n == 0 {
+            let Some(action) = action else {
                 let tail = strip_cr(&pending_line);
                 if !is_blank_ascii(tail) {
                     line_no += 1;
-                    if let Some((status, msg, failed_line)) = process_ndjson_line(
-                        &self.kernel,
+                    match parse_and_push_ndjson_line(
                         tail,
                         line_no,
                         defaults,
-                        lane,
                         token,
-                        &mut builder,
-                        &mut in_flight,
-                        &mut batch_last_line,
-                        &mut accepted,
-                        &mut first_seq,
-                        &mut last_seq,
-                    )
-                    .await
-                    {
-                        return send_partial_error(
+                        &mut pipe.builder,
+                        &mut pipe.batch_last_line,
+                    ) {
+                        Ok(Some(batch)) => {
+                            if let Err((failed_line, msg)) = pipe.submit(batch).await {
+                                return pipe
+                                    .send_partial_error(
+                                        writer,
+                                        "500 Internal Server Error",
+                                        msg,
+                                        failed_line,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err((status, msg)) => {
+                            return pipe
+                                .flush_and_send_error(writer, status, msg, line_no)
+                                .await;
+                        }
+                    }
+                }
+                return match pipe.finish().await {
+                    Ok(summary) => send_json_ok(writer, &summary).await,
+                    Err((failed_line, msg)) => {
+                        pipe.send_partial_error(
                             writer,
-                            status,
+                            "500 Internal Server Error",
                             msg,
                             failed_line,
-                            accepted,
-                            first_seq,
-                            last_seq,
                         )
-                        .await;
-                    }
-                }
-                if let Err((failed_line, msg)) =
-                    finish_in_flight(&mut in_flight, &mut accepted, &mut first_seq, &mut last_seq)
                         .await
-                {
-                    return send_partial_error(
-                        writer,
-                        "500 Internal Server Error",
-                        msg,
-                        failed_line,
-                        accepted,
-                        first_seq,
-                        last_seq,
-                    )
-                    .await;
-                }
-                if let Some((src, drafts)) = builder.take_batch() {
-                    match flush_single_run(&self.kernel, src, drafts, lane).await {
-                        Ok(stats) => {
-                            apply_commit_stats(stats, &mut accepted, &mut first_seq, &mut last_seq);
-                        }
-                        Err(msg) => {
-                            return send_partial_error(
-                                writer,
-                                "500 Internal Server Error",
-                                msg,
-                                batch_last_line,
-                                accepted,
-                                first_seq,
-                                last_seq,
-                            )
-                            .await;
-                        }
                     }
-                }
-                break;
-            }
+                };
+            };
 
-            let mut pos = 0usize;
-            while pos < n {
-                if let Some(rel) = read_buf[pos..n].iter().position(|&b| b == b'\n') {
-                    let seg = &read_buf[pos..pos + rel];
-                    pos += rel + 1;
-                    line_no += 1;
-                    let too_long = if pending_line.is_empty() {
-                        seg.len() > MAX_NDJSON_LINE_BYTES
-                    } else {
-                        pending_line.len().saturating_add(seg.len()) > MAX_NDJSON_LINE_BYTES
-                    };
-                    if too_long {
-                        if let Err((failed_line, msg)) = flush_pending_before_error(
-                            &self.kernel,
-                            lane,
-                            &mut builder,
-                            &mut in_flight,
-                            batch_last_line,
-                            &mut accepted,
-                            &mut first_seq,
-                            &mut last_seq,
-                        )
-                        .await
-                        {
-                            return send_partial_error(
+            match action {
+                ChunkScanAction::Consumed(consumed) => body.consume_chunk(consumed),
+                ChunkScanAction::SubmitBatch { consumed, batch } => {
+                    body.consume_chunk(consumed);
+                    if let Err((failed_line, msg)) = pipe.submit(batch).await {
+                        return pipe
+                            .send_partial_error(
                                 writer,
                                 "500 Internal Server Error",
                                 msg,
                                 failed_line,
-                                accepted,
-                                first_seq,
-                                last_seq,
                             )
                             .await;
-                        }
-                        return send_partial_error(
-                            writer,
-                            "413 Payload Too Large",
-                            "ndjson line exceeds maximum size".to_owned(),
-                            line_no,
-                            accepted,
-                            first_seq,
-                            last_seq,
-                        )
-                        .await;
                     }
-                    let outcome = if pending_line.is_empty() {
-                        let line_bytes = strip_cr(seg);
-                        if is_blank_ascii(line_bytes) {
-                            None
-                        } else {
-                            process_ndjson_line(
-                                &self.kernel,
-                                line_bytes,
-                                line_no,
-                                defaults,
-                                lane,
-                                token,
-                                &mut builder,
-                                &mut in_flight,
-                                &mut batch_last_line,
-                                &mut accepted,
-                                &mut first_seq,
-                                &mut last_seq,
-                            )
-                            .await
-                        }
-                    } else {
-                        pending_line.extend_from_slice(seg);
-                        let line_bytes = strip_cr(&pending_line);
-                        let res = if is_blank_ascii(line_bytes) {
-                            None
-                        } else {
-                            process_ndjson_line(
-                                &self.kernel,
-                                line_bytes,
-                                line_no,
-                                defaults,
-                                lane,
-                                token,
-                                &mut builder,
-                                &mut in_flight,
-                                &mut batch_last_line,
-                                &mut accepted,
-                                &mut first_seq,
-                                &mut last_seq,
-                            )
-                            .await
-                        };
-                        pending_line.clear();
-                        res
-                    };
-                    if let Some((status, msg, failed_line)) = outcome {
-                        return send_partial_error(
-                            writer,
-                            status,
-                            msg,
-                            failed_line,
-                            accepted,
-                            first_seq,
-                            last_seq,
-                        )
+                }
+                ChunkScanAction::Error {
+                    consumed,
+                    status,
+                    message,
+                    failed_line,
+                } => {
+                    body.consume_chunk(consumed);
+                    return pipe
+                        .flush_and_send_error(writer, status, message, failed_line)
                         .await;
-                    }
-                } else {
-                    let rem = &read_buf[pos..n];
-                    if pending_line.len().saturating_add(rem.len()) > MAX_NDJSON_LINE_BYTES {
-                        if let Err((failed_line, msg)) = flush_pending_before_error(
-                            &self.kernel,
-                            lane,
-                            &mut builder,
-                            &mut in_flight,
-                            batch_last_line,
-                            &mut accepted,
-                            &mut first_seq,
-                            &mut last_seq,
-                        )
-                        .await
-                        {
-                            return send_partial_error(
-                                writer,
-                                "500 Internal Server Error",
-                                msg,
-                                failed_line,
-                                accepted,
-                                first_seq,
-                                last_seq,
-                            )
-                            .await;
-                        }
-                        return send_partial_error(
-                            writer,
-                            "413 Payload Too Large",
-                            "ndjson line exceeds maximum size".to_owned(),
-                            line_no + 1,
-                            accepted,
-                            first_seq,
-                            last_seq,
-                        )
-                        .await;
-                    }
-                    pending_line.extend_from_slice(rem);
-                    break;
                 }
             }
         }
-
-        let summary = IngestSummary {
-            accepted,
-            first_sequence: first_seq,
-            last_sequence: last_seq,
-        };
-        send_json_ok(writer, &summary).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1367,6 +1353,32 @@ impl ApiHandler {
                 "403 Forbidden",
                 "token is not allowed to read requested stream source",
                 false,
+            )
+            .await;
+        }
+        if analytics::has_extended_query_params(head) {
+            return self
+                .handle_extended_events_query(
+                    head,
+                    &query,
+                    token,
+                    format_ndjson,
+                    raw_b64,
+                    parse_json,
+                    writer,
+                )
+                .await;
+        }
+        #[cfg(feature = "mesh")]
+        if let Some(scatter) = &self.scatter {
+            return send_scattered_flat_query(
+                scatter,
+                &query,
+                token,
+                format_ndjson,
+                raw_b64,
+                parse_json,
+                writer,
             )
             .await;
         }
@@ -1521,6 +1533,14 @@ impl ApiHandler {
         };
         let sid = StreamId { source, stream };
 
+        #[cfg(feature = "mesh")]
+        if let Some(scatter) = &self.scatter {
+            return send_scattered_latest(
+                scatter, &sid, before, limit, raw_b64, parse_json, writer,
+            )
+            .await;
+        }
+
         let mut out = Vec::with_capacity(limit.get().min(256).saturating_mul(256).max(512));
         out.extend_from_slice(br#"{"events":["#);
         let checkpoint = out.len();
@@ -1651,6 +1671,11 @@ impl ApiHandler {
         let raw_b64 = query_bool(head, "raw");
         let parse_json = query_bool(head, "jsonPayload");
         let sid = StreamId { source, stream };
+
+        #[cfg(feature = "mesh")]
+        if let Some(scatter) = &self.scatter {
+            return send_scattered_find(scatter, &sid, &key, raw_b64, parse_json, writer).await;
+        }
 
         let mut out = Vec::with_capacity(4 << 10);
         out.extend_from_slice(br#"{"events":["#);
@@ -2203,7 +2228,7 @@ fn format_u64_ascii_str(n: u64, buf: &mut [u8; 24]) -> &str {
 }
 
 #[inline]
-fn write_u64_ascii(out: &mut Vec<u8>, n: u64) {
+pub(crate) fn write_u64_ascii(out: &mut Vec<u8>, n: u64) {
     let mut buf = [0u8; 24];
     out.extend_from_slice(format_u64_ascii(n, &mut buf));
 }
@@ -2288,6 +2313,304 @@ fn write_latest_trailer(out: &mut Vec<u8>, last_cursor: Option<(i64, u64)>) {
             out.extend_from_slice(br#"],"nextCursor":null}"#);
         }
     }
+}
+
+#[cfg(feature = "mesh")]
+pub(super) fn append_scatter_partial_fields(
+    out: &mut Vec<u8>,
+    partial: bool,
+    failed_shards: &[ShardFailure],
+) {
+    if !partial {
+        return;
+    }
+    out.extend_from_slice(br#","partial":true,"failedShards":["#);
+    for (idx, fail) in failed_shards.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#"{"shardId":"#);
+        write_u64_ascii(out, u64::from(fail.shard_id));
+        out.extend_from_slice(br#","message":"#);
+        write_json_str(out, &fail.message);
+        out.push(b'}');
+    }
+    out.push(b']');
+}
+
+#[cfg(feature = "mesh")]
+pub(super) fn map_scatter_error(err: &ScatterError) -> (&'static str, String) {
+    match err {
+        ScatterError::Filter(fe) => match fe {
+            kernel::FilterError::TimedOut { .. } => ("408 Request Timeout", fe.to_string()),
+            kernel::FilterError::BudgetExceeded { .. }
+            | kernel::FilterError::FinalKeyLimitExceeded { .. } => {
+                ("422 Unprocessable Entity", fe.to_string())
+            }
+            _ => ("400 Bad Request", fe.to_string()),
+        },
+        ScatterError::Aggregate(ae) => ("400 Bad Request", ae.to_string()),
+        ScatterError::ShardFailed { .. } => ("503 Service Unavailable", err.to_string()),
+        _ => ("500 Internal Server Error", err.to_string()),
+    }
+}
+
+#[cfg(feature = "mesh")]
+pub(super) fn encode_scattered_events_body(
+    outcome: &ScatterOutcome<Vec<StoredEvent>>,
+    format_ndjson: bool,
+    raw_b64: bool,
+    parse_json: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(outcome.data.len().saturating_mul(256).max(64));
+    if format_ndjson {
+        for ev in &outcome.data {
+            write_stored_event_ref_json_into(&mut out, ev.as_ref(), raw_b64, parse_json);
+            out.push(b'\n');
+        }
+        return out;
+    }
+    out.extend_from_slice(br#"{"events":["#);
+    for (idx, ev) in outcome.data.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        write_stored_event_ref_json_into(&mut out, ev.as_ref(), raw_b64, parse_json);
+    }
+    out.push(b']');
+    append_scatter_partial_fields(&mut out, outcome.partial, &outcome.failed_shards);
+    out.push(b'}');
+    out
+}
+
+#[cfg(feature = "mesh")]
+async fn send_scattered_streams(
+    scatter: &ScatterClient,
+    token: &ResolvedApiToken,
+    writer: &mut HttpWriter<'_>,
+) -> bool {
+    let outcome = match scatter.streams().await {
+        Ok(res) => res,
+        Err(err) => {
+            let (status, msg) = map_scatter_error(&err);
+            return send_json_error(writer, status, &msg, false).await;
+        }
+    };
+    let mut out = Vec::with_capacity(64 + outcome.data.len().saturating_mul(48));
+    out.extend_from_slice(br#"{"streams":["#);
+    let mut first = true;
+    for sid in &outcome.data {
+        if !token_allows_source(token, &sid.source) {
+            continue;
+        }
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.extend_from_slice(br#"{"source":"#);
+        write_json_str(&mut out, sid.source.as_ref());
+        out.extend_from_slice(br#","stream":"#);
+        write_json_str(&mut out, sid.stream.as_ref());
+        out.push(b'}');
+    }
+    out.push(b']');
+    append_scatter_partial_fields(&mut out, outcome.partial, &outcome.failed_shards);
+    out.push(b'}');
+    writer
+        .write_response_parts(
+            "200 OK",
+            "application/json; charset=utf-8",
+            &[],
+            &out,
+            false,
+        )
+        .await
+        .is_ok()
+}
+
+#[cfg(feature = "mesh")]
+fn format_failed_shards_csv(failed_shards: &[ShardFailure]) -> String {
+    let mut out = String::new();
+    for (idx, fail) in failed_shards.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}", fail.shard_id));
+    }
+    out
+}
+
+#[cfg(feature = "mesh")]
+pub(super) async fn write_scattered_events_response(
+    outcome: &ScatterOutcome<Vec<StoredEvent>>,
+    format_ndjson: bool,
+    raw_b64: bool,
+    parse_json: bool,
+    started: Instant,
+    writer: &mut HttpWriter<'_>,
+) -> bool {
+    let body = encode_scattered_events_body(outcome, format_ndjson, raw_b64, parse_json);
+    let query_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let mut ns_buf = [0u8; 24];
+    let ns_str = format_u64_ascii_str(query_ns, &mut ns_buf);
+    let content_type = if format_ndjson {
+        "application/x-ndjson; charset=utf-8"
+    } else {
+        "application/json; charset=utf-8"
+    };
+    if format_ndjson && outcome.partial {
+        let failed_csv = format_failed_shards_csv(&outcome.failed_shards);
+        return writer
+            .write_response_parts(
+                "200 OK",
+                content_type,
+                &[
+                    ("X-Enola-Query-Ns", ns_str),
+                    ("X-Enola-Partial", "true"),
+                    ("X-Enola-Failed-Shards", failed_csv.as_str()),
+                ],
+                &body,
+                false,
+            )
+            .await
+            .is_ok();
+    }
+    writer
+        .write_response_parts(
+            "200 OK",
+            content_type,
+            &[("X-Enola-Query-Ns", ns_str)],
+            &body,
+            false,
+        )
+        .await
+        .is_ok()
+}
+
+#[cfg(feature = "mesh")]
+async fn send_scattered_flat_query(
+    scatter: &ScatterClient,
+    query: &Query,
+    token: &ResolvedApiToken,
+    format_ndjson: bool,
+    raw_b64: bool,
+    parse_json: bool,
+    writer: &mut HttpWriter<'_>,
+) -> bool {
+    let started = Instant::now();
+    let fq = kernel::FilterQuery {
+        filter: kernel::FilterExpr::from_query(query),
+        view: kernel::BiTemporalView::default(),
+        limit: query.limit,
+        budget: kernel::QueryBudget::default(),
+        allowed_sources: token.allowed_sources.clone(),
+    };
+    let outcome = match scatter.query_ordered(&fq, QuerySortOrder::AtDesc).await {
+        Ok(res) => res,
+        Err(err) => {
+            let (status, msg) = map_scatter_error(&err);
+            return send_json_error(writer, status, &msg, false).await;
+        }
+    };
+    write_scattered_events_response(
+        &outcome,
+        format_ndjson,
+        raw_b64,
+        parse_json,
+        started,
+        writer,
+    )
+    .await
+}
+
+#[cfg(feature = "mesh")]
+async fn send_scattered_latest(
+    scatter: &ScatterClient,
+    sid: &StreamId,
+    before: Option<Cursor>,
+    limit: NonZeroUsize,
+    raw_b64: bool,
+    parse_json: bool,
+    writer: &mut HttpWriter<'_>,
+) -> bool {
+    let started = Instant::now();
+    let outcome = match scatter.latest(sid, before, limit).await {
+        Ok(res) => res,
+        Err(err) => {
+            let (status, msg) = map_scatter_error(&err);
+            return send_json_error(writer, status, &msg, false).await;
+        }
+    };
+    let mut out = Vec::with_capacity(outcome.data.len().saturating_mul(256).max(64));
+    out.extend_from_slice(br#"{"events":["#);
+    let mut last_cursor = None;
+    for (idx, ev) in outcome.data.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        write_stored_event_ref_json_into(&mut out, ev.as_ref(), raw_b64, parse_json);
+        last_cursor = Some((ev.event.at.as_millis(), ev.sequence.get()));
+    }
+    match last_cursor {
+        Some((at, sequence)) => {
+            out.extend_from_slice(br#"],"nextCursor":{"at":"#);
+            write_i64_ascii(&mut out, at);
+            out.extend_from_slice(br#","sequence":"#);
+            write_u64_ascii(&mut out, sequence);
+            out.push(b'}');
+        }
+        None => {
+            out.extend_from_slice(br#"],"nextCursor":null"#);
+        }
+    }
+    append_scatter_partial_fields(&mut out, outcome.partial, &outcome.failed_shards);
+    out.push(b'}');
+    let query_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let mut ns_buf = [0u8; 24];
+    let ns_str = format_u64_ascii_str(query_ns, &mut ns_buf);
+    writer
+        .write_response_parts(
+            "200 OK",
+            "application/json; charset=utf-8",
+            &[("X-Enola-Query-Ns", ns_str)],
+            &out,
+            false,
+        )
+        .await
+        .is_ok()
+}
+
+#[cfg(feature = "mesh")]
+async fn send_scattered_find(
+    scatter: &ScatterClient,
+    sid: &StreamId,
+    key: &Key,
+    raw_b64: bool,
+    parse_json: bool,
+    writer: &mut HttpWriter<'_>,
+) -> bool {
+    let started = Instant::now();
+    let outcome = match scatter.find(sid, key).await {
+        Ok(res) => res,
+        Err(err) => {
+            let (status, msg) = map_scatter_error(&err);
+            return send_json_error(writer, status, &msg, false).await;
+        }
+    };
+    let body = encode_scattered_events_body(&outcome, false, raw_b64, parse_json);
+    let query_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let mut ns_buf = [0u8; 24];
+    let ns_str = format_u64_ascii_str(query_ns, &mut ns_buf);
+    writer
+        .write_response_parts(
+            "200 OK",
+            "application/json; charset=utf-8",
+            &[("X-Enola-Query-Ns", ns_str)],
+            &body,
+            false,
+        )
+        .await
+        .is_ok()
 }
 
 fn deserialize_cow<'de, D>(deserializer: D) -> Result<Cow<'de, str>, D::Error>
@@ -2403,20 +2726,6 @@ pub fn parse_timestamp_str(raw: &str) -> Result<Timestamp, String> {
     parse_rfc3339_millis(trimmed).map(Timestamp::from_millis)
 }
 
-pub fn parse_origin_str(raw: &str) -> Result<Origin, String> {
-    let (node_hex, seq_raw) = raw
-        .split_once(':')
-        .ok_or_else(|| "origin must use <32-hex-node>:<sequence> format".to_owned())?;
-    let node = parse_node_id_hex(node_hex)?;
-    let seq_u64 = seq_raw
-        .parse::<u64>()
-        .map_err(|_| "invalid origin sequence".to_owned())?;
-    let sequence = NonZeroU64::new(seq_u64)
-        .map(Sequence::new)
-        .ok_or_else(|| "origin sequence must be >= 1".to_owned())?;
-    Ok(Origin { node, sequence })
-}
-
 #[cfg(feature = "files")]
 pub fn parse_media_hint(raw: &str) -> Result<MediaHint, String> {
     match raw.to_ascii_lowercase().as_str() {
@@ -2497,7 +2806,11 @@ fn match_route(path: &str) -> Route<'_> {
     }
     match &segs[..count] {
         ["v1", "status"] => Route::Status,
+        ["v1", "stream"] => Route::Stream,
         ["v1", "events"] => Route::Events,
+        ["v1", "events", "search"] => Route::EventsSearch,
+        ["v1", "events", "aggregate"] => Route::EventsAggregate,
+        ["v1", "lineage", origin] if !origin.is_empty() => Route::Lineage { origin },
         ["v1", "streams"] => Route::Streams,
         ["v1", "streams", source, stream, "latest"] if !source.is_empty() && !stream.is_empty() => {
             Route::StreamLatest { source, stream }
@@ -2520,7 +2833,7 @@ fn match_route(path: &str) -> Route<'_> {
     }
 }
 
-fn token_allows_source(token: &ResolvedApiToken, source: &InstanceName) -> bool {
+pub(crate) fn token_allows_source(token: &ResolvedApiToken, source: &InstanceName) -> bool {
     token
         .allowed_sources
         .as_ref()
@@ -2603,122 +2916,276 @@ fn parse_atomic_records(raw: &[u8], is_ndjson: bool) -> Result<Vec<IngestRecordR
     }
 }
 
-async fn finish_in_flight(
-    in_flight: &mut Option<InFlightCommit>,
-    accepted: &mut u64,
-    first_seq: &mut Option<u64>,
-    last_seq: &mut Option<u64>,
-) -> Result<(), (usize, String)> {
-    let Some((failed_line, handle)) = in_flight.take() else {
-        return Ok(());
-    };
-    match handle.await {
-        Ok(Ok(stats)) => {
-            apply_commit_stats(stats, accepted, first_seq, last_seq);
-            Ok(())
+fn scan_ndjson_chunk(
+    chunk: &[u8],
+    pending_line: &mut Vec<u8>,
+    line_no: &mut usize,
+    batch_last_line: &mut usize,
+    defaults: &IngestDefaults,
+    token: &ResolvedApiToken,
+    builder: &mut IngestBatchBuilder,
+) -> ChunkScanAction {
+    let mut pos = 0usize;
+    while pos < chunk.len() {
+        let Some(rel) = chunk[pos..].iter().position(|&b| b == b'\n') else {
+            let rem = &chunk[pos..];
+            if pending_line.len().saturating_add(rem.len()) > MAX_NDJSON_LINE_BYTES {
+                pending_line.clear();
+                return ChunkScanAction::Error {
+                    consumed: chunk.len(),
+                    status: "413 Payload Too Large",
+                    message: "ndjson line exceeds maximum size".to_owned(),
+                    failed_line: *line_no + 1,
+                };
+            }
+            pending_line.extend_from_slice(rem);
+            return ChunkScanAction::Consumed(chunk.len());
+        };
+        let seg = &chunk[pos..pos + rel];
+        pos += rel + 1;
+        *line_no += 1;
+        let too_long = if pending_line.is_empty() {
+            seg.len() > MAX_NDJSON_LINE_BYTES
+        } else {
+            pending_line.len().saturating_add(seg.len()) > MAX_NDJSON_LINE_BYTES
+        };
+        if too_long {
+            pending_line.clear();
+            return ChunkScanAction::Error {
+                consumed: pos,
+                status: "413 Payload Too Large",
+                message: "ndjson line exceeds maximum size".to_owned(),
+                failed_line: *line_no,
+            };
         }
-        Ok(Err(msg)) => Err((failed_line, msg)),
-        Err(_) => Err((failed_line, "ingest commit task interrupted".to_owned())),
+        let step = if pending_line.is_empty() {
+            let line_bytes = strip_cr(seg);
+            if is_blank_ascii(line_bytes) {
+                Ok(None)
+            } else {
+                parse_and_push_ndjson_line(
+                    line_bytes,
+                    *line_no,
+                    defaults,
+                    token,
+                    builder,
+                    batch_last_line,
+                )
+            }
+        } else {
+            pending_line.extend_from_slice(seg);
+            let res = {
+                let line_bytes = strip_cr(pending_line);
+                if is_blank_ascii(line_bytes) {
+                    Ok(None)
+                } else {
+                    parse_and_push_ndjson_line(
+                        line_bytes,
+                        *line_no,
+                        defaults,
+                        token,
+                        builder,
+                        batch_last_line,
+                    )
+                }
+            };
+            pending_line.clear();
+            res
+        };
+        match step {
+            Ok(Some(batch)) => {
+                return ChunkScanAction::SubmitBatch {
+                    consumed: pos,
+                    batch,
+                };
+            }
+            Ok(None) => {}
+            Err((status, message)) => {
+                return ChunkScanAction::Error {
+                    consumed: pos,
+                    status,
+                    message,
+                    failed_line: *line_no,
+                };
+            }
+        }
     }
+    ChunkScanAction::Consumed(pos)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn process_ndjson_line(
-    kernel: &KernelClient,
+fn parse_and_push_ndjson_line(
     raw_line: &[u8],
     line_no: usize,
     defaults: &IngestDefaults,
-    lane: IngressLane,
     token: &ResolvedApiToken,
     builder: &mut IngestBatchBuilder,
-    in_flight: &mut Option<InFlightCommit>,
     batch_last_line: &mut usize,
-    accepted: &mut u64,
-    first_seq: &mut Option<u64>,
-    last_seq: &mut Option<u64>,
-) -> Option<(&'static str, String, usize)> {
-    let parsed = serde_json::from_slice::<IngestRecordRef<'_>>(raw_line)
-        .map_err(|err| ("400 Bad Request", err.to_string()))
-        .and_then(|rec| {
-            builder
-                .prepare_record(rec, defaults)
-                .map_err(|err| ("400 Bad Request", err))
-        })
-        .and_then(|item| {
-            if token_allows_source(token, &item.source) {
-                Ok(item)
-            } else {
-                Err((
-                    "403 Forbidden",
-                    format!("token is not allowed to write to source {}", item.source),
-                ))
-            }
-        });
-    let prepared = match parsed {
-        Ok(item) => item,
-        Err((status, msg)) => {
-            if let Err((prior_line, prior_msg)) = flush_pending_before_error(
-                kernel,
-                lane,
-                builder,
-                in_flight,
-                *batch_last_line,
-                accepted,
-                first_seq,
-                last_seq,
-            )
-            .await
-            {
-                return Some(("500 Internal Server Error", prior_msg, prior_line));
-            }
-            return Some((status, msg, line_no));
-        }
-    };
-
-    if builder.should_flush(
+) -> Result<Option<FlushedBatch>, (&'static str, String)> {
+    let rec = serde_json::from_slice::<IngestRecordRef<'_>>(raw_line)
+        .map_err(|err| ("400 Bad Request", err.to_string()))?;
+    let prepared = builder
+        .prepare_record(rec, defaults)
+        .map_err(|err| ("400 Bad Request", err))?;
+    if !token_allows_source(token, &prepared.source) {
+        return Err((
+            "403 Forbidden",
+            format!(
+                "token is not allowed to write to source {}",
+                prepared.source
+            ),
+        ));
+    }
+    let flushed = if builder.should_flush(
         &prepared.source,
         prepared.est_bytes(),
         NDJSON_BATCH_EVENTS,
         NDJSON_BATCH_BYTES,
     ) {
-        if let Err((prior_line, prior_msg)) =
-            finish_in_flight(in_flight, accepted, first_seq, last_seq).await
-        {
-            return Some(("500 Internal Server Error", prior_msg, prior_line));
-        }
-        if let Some((prev_src, drafts)) = builder.take_batch() {
-            let kernel_bg = kernel.clone();
-            let handle =
-                tokio::spawn(
-                    async move { flush_single_run(&kernel_bg, prev_src, drafts, lane).await },
-                );
-            *in_flight = Some((*batch_last_line, handle));
-        }
-    }
+        let last_line = *batch_last_line;
+        builder.take_batch().map(|(source, drafts)| FlushedBatch {
+            source,
+            drafts,
+            last_line,
+        })
+    } else {
+        None
+    };
     builder.push_prepared(prepared);
     *batch_last_line = line_no;
-    None
+    Ok(flushed)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn flush_pending_before_error(
-    kernel: &KernelClient,
+struct NdjsonPipeline<'a> {
+    kernel: &'a KernelClient,
     lane: IngressLane,
-    builder: &mut IngestBatchBuilder,
-    in_flight: &mut Option<InFlightCommit>,
+    builder: IngestBatchBuilder,
+    in_flight: VecDeque<InFlightCommit>,
+    accepted: u64,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
     batch_last_line: usize,
-    accepted: &mut u64,
-    first_seq: &mut Option<u64>,
-    last_seq: &mut Option<u64>,
-) -> Result<(), (usize, String)> {
-    finish_in_flight(in_flight, accepted, first_seq, last_seq).await?;
-    if let Some((prev_src, drafts)) = builder.take_batch() {
-        match flush_single_run(kernel, prev_src, drafts, lane).await {
-            Ok(stats) => apply_commit_stats(stats, accepted, first_seq, last_seq),
-            Err(msg) => return Err((batch_last_line, msg)),
+}
+
+impl<'a> NdjsonPipeline<'a> {
+    fn new(kernel: &'a KernelClient, lane: IngressLane) -> Self {
+        Self {
+            kernel,
+            lane,
+            builder: IngestBatchBuilder::new(NDJSON_BATCH_EVENTS),
+            in_flight: VecDeque::with_capacity(NDJSON_COMMIT_PIPELINE),
+            accepted: 0,
+            first_seq: None,
+            last_seq: None,
+            batch_last_line: 0,
         }
     }
-    Ok(())
+
+    async fn drain_one(&mut self) -> Result<(), (usize, String)> {
+        let Some(commit) = self.in_flight.pop_front() else {
+            return Ok(());
+        };
+        match commit.receipt.await {
+            Ok(first) => {
+                apply_commit_stats(
+                    (commit.count, Some(first)),
+                    &mut self.accepted,
+                    &mut self.first_seq,
+                    &mut self.last_seq,
+                );
+                Ok(())
+            }
+            Err(_) => Err((commit.last_line, "journal closed during ingest".to_owned())),
+        }
+    }
+
+    async fn drain_all(&mut self) -> Result<(), (usize, String)> {
+        while !self.in_flight.is_empty() {
+            self.drain_one().await?;
+        }
+        Ok(())
+    }
+
+    async fn submit(&mut self, batch: FlushedBatch) -> Result<(), (usize, String)> {
+        while self.in_flight.len() >= NDJSON_COMMIT_PIPELINE {
+            self.drain_one().await?;
+        }
+        let count = batch.drafts.len() as u64;
+        match self
+            .kernel
+            .ingest_drafts_submit(batch.source, batch.drafts, self.lane)
+            .await
+        {
+            Ok(Some(receipt)) => {
+                self.in_flight.push_back(InFlightCommit {
+                    last_line: batch.last_line,
+                    count,
+                    receipt,
+                });
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                self.drain_all().await?;
+                Err((batch.last_line, err.to_string()))
+            }
+        }
+    }
+
+    async fn flush_before_error(&mut self) -> Result<(), (usize, String)> {
+        if let Some((source, drafts)) = self.builder.take_batch() {
+            self.submit(FlushedBatch {
+                source,
+                drafts,
+                last_line: self.batch_last_line,
+            })
+            .await?;
+        }
+        self.drain_all().await
+    }
+
+    async fn finish(&mut self) -> Result<IngestSummary, (usize, String)> {
+        self.flush_before_error().await?;
+        Ok(IngestSummary {
+            accepted: self.accepted,
+            first_sequence: self.first_seq,
+            last_sequence: self.last_seq,
+        })
+    }
+
+    async fn send_partial_error(
+        &self,
+        writer: &mut HttpWriter<'_>,
+        status: &'static str,
+        message: String,
+        failed_line: usize,
+    ) -> bool {
+        send_partial_error(
+            writer,
+            status,
+            message,
+            failed_line,
+            self.accepted,
+            self.first_seq,
+            self.last_seq,
+        )
+        .await
+    }
+
+    async fn flush_and_send_error(
+        &mut self,
+        writer: &mut HttpWriter<'_>,
+        status: &'static str,
+        message: String,
+        failed_line: usize,
+    ) -> bool {
+        if let Err((prior_line, prior_msg)) = self.flush_before_error().await {
+            return self
+                .send_partial_error(writer, "500 Internal Server Error", prior_msg, prior_line)
+                .await;
+        }
+        self.send_partial_error(writer, status, message, failed_line)
+            .await
+    }
 }
 
 async fn flush_single_run(
@@ -2972,12 +3439,12 @@ fn parse_byte_range(header: &str, total: u64) -> Option<ByteRange> {
     Some(ByteRange::Partial { start, end })
 }
 
-fn query_bool(head: &RequestHead<'_>, key: &str) -> bool {
+pub(crate) fn query_bool(head: &RequestHead<'_>, key: &str) -> bool {
     head.query_param(key)
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn json_error_response(status: &'static str, message: &str) -> HttpResponse {
+pub(crate) fn json_error_response(status: &'static str, message: &str) -> HttpResponse {
     let body = serde_json::to_vec(&ErrorJson { error: message })
         .unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
     HttpResponse::json(status, body)
@@ -2999,7 +3466,7 @@ async fn send_json_ok<T: Serialize>(writer: &mut HttpWriter<'_>, value: &T) -> b
         .is_ok()
 }
 
-async fn send_json_error(
+pub(crate) async fn send_json_error(
     writer: &mut HttpWriter<'_>,
     status: &'static str,
     message: &str,
@@ -3457,20 +3924,6 @@ async fn stream_file_range(
     writer.flush().await.is_ok()
 }
 
-pub fn parse_node_id_hex(hex: &str) -> Result<NodeId, String> {
-    if hex.len() != 32 {
-        return Err("node id must be 32 hex characters".to_owned());
-    }
-    let mut bytes = [0u8; 16];
-    let raw = hex.as_bytes();
-    for (idx, slot) in bytes.iter_mut().enumerate() {
-        let hi = hex_nibble(raw[idx * 2]).ok_or_else(|| "invalid hex in node id".to_owned())?;
-        let lo = hex_nibble(raw[idx * 2 + 1]).ok_or_else(|| "invalid hex in node id".to_owned())?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(NodeId::from(bytes))
-}
-
 fn strip_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
@@ -3479,15 +3932,6 @@ fn is_blank_ascii(bytes: &[u8]) -> bool {
     bytes
         .iter()
         .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 const fn decode_b64_char(byte: u8) -> Option<u8> {
@@ -3607,7 +4051,7 @@ const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use kernel::DedupKey;
+    use kernel::{DedupKey, NodeId};
 
     use super::*;
 
@@ -3959,5 +4403,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sparse_slab_batch_does_not_retain_256kib_backing_capacity() {
+        let mut builder = IngestBatchBuilder::new(NDJSON_BATCH_EVENTS);
+        assert!(builder.slab.capacity() >= 256 << 10);
+
+        let src = InstanceName::try_from("app_1").unwrap();
+        let stream = Stream::try_from("room-1").unwrap();
+        let kind = Kind::try_from("msg.v1").unwrap();
+        builder.push_plain_text(src.clone(), stream.clone(), kind.clone(), 1, b"x");
+
+        let (_, drafts) = builder.take_batch().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].payload.as_slice(), b"x");
+        assert_eq!(
+            drafts[0].payload.backing_capacity(),
+            1,
+            "sparse 1-byte batch must not pin a 256 KiB slab"
+        );
+
+        builder
+            .slab
+            .reserve_exact(NDJSON_BATCH_BYTES.saturating_mul(2) + 4096);
+        assert!(builder.slab.capacity() > NDJSON_BATCH_BYTES * 2);
+        builder.push_plain_text(src.clone(), stream.clone(), kind.clone(), 1, b"ab");
+        let (_, drafts2) = builder.take_batch().unwrap();
+        assert_eq!(drafts2[0].payload.as_slice(), b"ab");
+        assert_eq!(drafts2[0].payload.backing_capacity(), 2);
+        assert!(builder.slab.capacity() <= NDJSON_BATCH_BYTES);
+
+        // Dense batch (>= 50% slab utilization) moves zero-copy.
+        let mut dense = IngestBatchBuilder::new(8);
+        let target_len = dense.slab.capacity().div_ceil(2);
+        let chunk = vec![b'z'; SLAB_PAYLOAD_MAX.min(target_len).max(1)];
+        let orig_ptr = dense.slab.as_ptr();
+        while dense.slab.len() < target_len {
+            dense.push_plain_text(src.clone(), stream.clone(), kind.clone(), 1, &chunk);
+        }
+        let (_, dense_drafts) = dense.take_batch().unwrap();
+        assert_eq!(dense_drafts[0].payload.as_slice().as_ptr(), orig_ptr);
     }
 }

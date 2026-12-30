@@ -4,9 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kernel::{
-    Capabilities, Cursor, DeliveryMode, Draft, Event, FileHash, FileMeta, HandleOutcome,
-    IngressLane, InstanceName, Interest, KernelStatus, Key, Manifest, MediaHint, NodeId, Payload,
-    Query, ReplayOrder, SavedFile, Sequence, StartPosition, StoredEvent, StreamId,
+    AggregateQuery, Capabilities, Cursor, DeliveryMode, Draft, Event, FileHash, FileMeta,
+    FilterQuery, HandleOutcome, IngressLane, InstanceName, Interest, KernelStatus, Key, Manifest,
+    MediaHint, NodeId, PartialAggregate, Payload, Query, ReplayOrder, SavedFile, Sequence,
+    StartPosition, StoredEvent, StreamId,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -17,12 +18,13 @@ use tokio_util::sync::CancellationToken;
 use crate::identity::{IdentityError, NodePublicKey, NodeSecret, PeerRole, client_tls_config};
 use crate::relay::{BandwidthPacer, RelayOutcome};
 use crate::transport::{
-    HANDSHAKE_TIMEOUT, Incoming, Multiplexer, StreamRx, TransportError, connect_tls, connect_unix,
-    handshake_and_spawn,
+    BusTransport, HANDSHAKE_TIMEOUT, Incoming, Multiplexer, StreamRx, TransportError, connect_tls,
+    connect_unix, handshake_and_spawn,
 };
-use crate::wire::{FILE_CHUNK_BYTES, FrameKind, Message};
+use crate::wire::{FILE_CHUNK_BYTES, FrameKind, Message, QuerySortOrder};
 
 const INITIAL_CREDITS: u32 = 64;
+const FILE_STREAM_PIPELINE: usize = 4;
 const MAX_FILE_GET_BYTES: usize = 256 << 20;
 const MAX_CLIENT_QUERY_BYTES: usize = 64 << 20;
 
@@ -57,6 +59,16 @@ impl Drop for MuxCloseGuard {
     fn drop(&mut self) {
         self.0.close();
     }
+}
+
+enum FilePacer<'a> {
+    Exclusive(&'a mut BandwidthPacer),
+    Shared(Arc<Mutex<BandwidthPacer>>),
+}
+
+enum DownloadMsg {
+    Chunk(Vec<u8>),
+    Finish,
 }
 
 #[derive(Clone)]
@@ -119,7 +131,7 @@ impl BusClient {
         compress_frames: bool,
     ) -> Result<Self, ClientError>
     where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        S: BusTransport,
     {
         let cancel = CancellationToken::new();
         let mut conn = handshake_and_spawn(stream, false, compress_frames, cancel).await?;
@@ -137,7 +149,7 @@ impl BusClient {
         else {
             return Err(ClientError::Transport(TransportError::Closed));
         };
-        let reply = Message::decode(&reply_frame).map_err(TransportError::Wire)?;
+        let reply = Message::decode_owned(reply_frame).map_err(TransportError::Wire)?;
         let (server_node_id, granted) = match reply {
             Message::HelloAck {
                 node_id, granted, ..
@@ -160,7 +172,7 @@ impl BusClient {
                     break;
                 };
                 if frame.kind == FrameKind::Ping
-                    && let Ok(Message::Ping(nonce)) = Message::decode(&frame)
+                    && let Ok(Message::Ping(nonce)) = Message::decode_owned(frame)
                 {
                     let _ = mux.send(0, &Message::Pong(nonce), false).await;
                 }
@@ -300,6 +312,35 @@ impl BusClient {
         Self::recv_query_stream(rx).await
     }
 
+    /// Executes an ordered filter query on the remote bus node, streaming sorted top-K rows back.
+    pub async fn query_ordered(
+        &self,
+        query: FilterQuery,
+        sort_order: QuerySortOrder,
+    ) -> Result<Vec<StoredEvent>, ClientError> {
+        let (stream_id, rx) = self.mux.open_stream();
+        self.mux
+            .send(
+                stream_id,
+                &Message::OrderedQueryRequest { query, sort_order },
+                true,
+            )
+            .await?;
+        Self::recv_query_stream(rx).await
+    }
+
+    /// Executes a local partial aggregation on the remote bus node and returns its monoid state.
+    pub async fn aggregate_partial(
+        &self,
+        query: AggregateQuery,
+    ) -> Result<PartialAggregate, ClientError> {
+        match self.mux.request(&Message::AggregateRequest(query)).await? {
+            Message::AggregateReply(partial) => Ok(partial),
+            Message::Error { code, message } => Err(ClientError::Remote { code, message }),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
     pub async fn file_head(&self, hash: FileHash) -> Result<Option<FileMeta>, ClientError> {
         match self.mux.request(&Message::FileHeadRequest { hash }).await? {
             Message::FileHeadReply { meta } => Ok(meta),
@@ -395,8 +436,44 @@ impl BusClient {
         expected_hash: FileHash,
         hint: MediaHint,
         total_size: u64,
+        reader: R,
+        pacer: Option<&mut BandwidthPacer>,
+    ) -> Result<SavedFile, ClientError> {
+        self.put_file_reader_inner(
+            expected_hash,
+            hint,
+            total_size,
+            reader,
+            pacer.map(FilePacer::Exclusive),
+        )
+        .await
+    }
+
+    pub(crate) async fn put_file_reader_shared<R: Read + Send + 'static>(
+        &self,
+        expected_hash: FileHash,
+        hint: MediaHint,
+        total_size: u64,
+        reader: R,
+        pacer: Arc<Mutex<BandwidthPacer>>,
+    ) -> Result<SavedFile, ClientError> {
+        self.put_file_reader_inner(
+            expected_hash,
+            hint,
+            total_size,
+            reader,
+            Some(FilePacer::Shared(pacer)),
+        )
+        .await
+    }
+
+    async fn put_file_reader_inner<R: Read + Send + 'static>(
+        &self,
+        expected_hash: FileHash,
+        hint: MediaHint,
+        total_size: u64,
         mut reader: R,
-        mut pacer: Option<&mut BandwidthPacer>,
+        mut pacer: Option<FilePacer<'_>>,
     ) -> Result<SavedFile, ClientError> {
         let (stream_id, mut rx) = self.mux.open_stream();
         let start = Message::FilePutStart {
@@ -404,31 +481,63 @@ impl BusClient {
             hint,
             total_size,
         };
-        self.mux.send(stream_id, &start, false).await?;
-        loop {
-            let step = tokio::task::spawn_blocking(move || {
-                let mut buf = vec![0u8; FILE_CHUNK_BYTES];
-                let res = reader.read(&mut buf);
-                (reader, buf, res)
-            })
-            .await
-            .map_err(|_| TransportError::Closed)?;
-            reader = step.0;
-            let mut buf = step.1;
-            let count = step.2?;
-            if count == 0 {
-                break;
+        self.mux.send_owned(stream_id, start, false).await?;
+
+        let (chunk_tx, mut chunk_rx) =
+            mpsc::channel::<std::io::Result<Vec<u8>>>(FILE_STREAM_PIPELINE);
+        let reader_task = tokio::task::spawn_blocking(move || {
+            let mut scratch = Vec::new();
+            loop {
+                if scratch.is_empty() {
+                    scratch.resize(FILE_CHUNK_BYTES, 0);
+                }
+                match reader.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = take_read_chunk(&mut scratch, n);
+                        if chunk_tx.blocking_send(Ok(chunk)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = chunk_tx.blocking_send(Err(err));
+                        break;
+                    }
+                }
             }
-            buf.truncate(count);
-            if let Some(pacer) = pacer.as_deref_mut() {
-                pacer.acquire(buf.len()).await;
+        });
+
+        while let Some(step) = chunk_rx.recv().await {
+            let buf = match step {
+                Ok(buf) => buf,
+                Err(err) => {
+                    drop(chunk_rx);
+                    let _ = reader_task.await;
+                    return Err(ClientError::Io(err));
+                }
+            };
+            match pacer.as_mut() {
+                Some(FilePacer::Exclusive(p)) => p.acquire(buf.len()).await,
+                Some(FilePacer::Shared(p)) => {
+                    let _ =
+                        BandwidthPacer::acquire_shared(p, buf.len(), std::future::pending()).await;
+                }
+                None => {}
             }
-            self.mux
-                .send(stream_id, &Message::FilePutChunk { data: buf }, false)
-                .await?;
+            if let Err(err) = self
+                .mux
+                .send_owned(stream_id, Message::FilePutChunk { data: buf }, false)
+                .await
+            {
+                drop(chunk_rx);
+                let _ = reader_task.await;
+                return Err(ClientError::Transport(err));
+            }
         }
+        reader_task.await.map_err(|_| TransportError::Closed)?;
+
         self.mux
-            .send(stream_id, &Message::FilePutFinish, true)
+            .send_owned(stream_id, Message::FilePutFinish, true)
             .await?;
         match rx.recv_message().await? {
             Some((
@@ -510,7 +619,7 @@ impl BusClient {
     ) -> Result<Option<(FileMeta, W)>, ClientError> {
         let (stream_id, mut rx) = self.mux.open_stream();
         self.mux
-            .send(stream_id, &Message::FileGetRequest { hash }, true)
+            .send_owned(stream_id, Message::FileGetRequest { hash }, true)
             .await?;
         let meta = match rx.recv_message().await? {
             Some((Message::FileGetStart { meta }, _)) => meta,
@@ -520,48 +629,84 @@ impl BusClient {
             }
             _ => return Err(ClientError::UnexpectedReply),
         };
-        let mut hasher = Sha256::new();
-        while let Some((msg, _)) = rx.recv_message().await? {
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<DownloadMsg>(FILE_STREAM_PIPELINE);
+        let verify_hash = meta.is_exact.then_some(hash);
+        let writer_task = tokio::task::spawn_blocking(move || -> std::io::Result<W> {
+            let mut hasher = verify_hash.map(|_| Sha256::new());
+            let mut completed = false;
+            while let Some(msg) = chunk_rx.blocking_recv() {
+                match msg {
+                    DownloadMsg::Chunk(data) => {
+                        if let Some(h) = hasher.as_mut() {
+                            h.update(&data);
+                        }
+                        writer.write_all(&data)?;
+                    }
+                    DownloadMsg::Finish => {
+                        completed = true;
+                        break;
+                    }
+                }
+            }
+            if !completed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "download stream aborted before finish",
+                ));
+            }
+            writer.flush()?;
+            if let (Some(expected), Some(h)) = (verify_hash, hasher) {
+                let digest: [u8; 32] = h.finalize().into();
+                if FileHash::from(digest) != expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "downloaded file checksum mismatch",
+                    ));
+                }
+            }
+            Ok(writer)
+        });
+
+        loop {
+            let msg = match rx.recv_message().await {
+                Ok(Some((msg, _))) => msg,
+                Ok(None) => break,
+                Err(err) => {
+                    drop(chunk_tx);
+                    let _ = writer_task.await;
+                    return Err(err.into());
+                }
+            };
             match msg {
                 Message::FileGetChunk { data } => {
-                    if meta.is_exact {
-                        hasher.update(&data);
+                    if chunk_tx.send(DownloadMsg::Chunk(data)).await.is_err() {
+                        drop(rx);
+                        drop(chunk_tx);
+                        let res = writer_task.await.map_err(|_| TransportError::Closed)?;
+                        res?;
+                        return Err(ClientError::Transport(TransportError::Closed));
                     }
-                    let step = tokio::task::spawn_blocking(move || {
-                        let res = writer.write_all(&data);
-                        (writer, res)
-                    })
-                    .await
-                    .map_err(|_| TransportError::Closed)?;
-                    writer = step.0;
-                    step.1?;
                 }
                 Message::FileGetFinish => {
-                    let step = tokio::task::spawn_blocking(move || {
-                        let res = writer.flush();
-                        (writer, res)
-                    })
-                    .await
-                    .map_err(|_| TransportError::Closed)?;
-                    writer = step.0;
-                    step.1?;
-                    if meta.is_exact {
-                        let digest: [u8; 32] = hasher.finalize().into();
-                        if FileHash::from(digest) != hash {
-                            return Err(ClientError::Io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "downloaded file checksum mismatch",
-                            )));
-                        }
-                    }
+                    let _ = chunk_tx.send(DownloadMsg::Finish).await;
+                    drop(chunk_tx);
+                    let writer = writer_task.await.map_err(|_| TransportError::Closed)??;
                     return Ok(Some((meta, writer)));
                 }
                 Message::Error { code, message } => {
+                    drop(chunk_tx);
+                    let _ = writer_task.await;
                     return Err(ClientError::Remote { code, message });
                 }
-                _ => return Err(ClientError::UnexpectedReply),
+                _ => {
+                    drop(chunk_tx);
+                    let _ = writer_task.await;
+                    return Err(ClientError::UnexpectedReply);
+                }
             }
         }
+        drop(chunk_tx);
+        let _ = writer_task.await;
         Err(ClientError::Transport(TransportError::Closed))
     }
 
@@ -635,9 +780,9 @@ impl BusClient {
             .await?;
         for chunk in bytes.chunks(FILE_CHUNK_BYTES) {
             self.mux
-                .send(
+                .send_owned(
                     stream_id,
-                    &Message::ObjectPutChunk {
+                    Message::ObjectPutChunk {
                         data: chunk.to_vec(),
                     },
                     false,
@@ -663,8 +808,22 @@ impl BusClient {
         total_size: u64,
         sha256: [u8; 32],
     ) -> Result<(), ClientError> {
+        let (stream_id, mut rx) = self.mux.open_stream();
+        self.mux
+            .send_owned(
+                stream_id,
+                Message::ObjectPutStart {
+                    key: key.to_owned(),
+                    total_size,
+                    sha256,
+                },
+                false,
+            )
+            .await?;
+
         let owned_path = path.to_path_buf();
-        let (tx, mut rx_chunks) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let (tx, mut rx_chunks) =
+            mpsc::channel::<Result<Vec<u8>, std::io::Error>>(FILE_STREAM_PIPELINE);
         let reader_handle = tokio::task::spawn_blocking(move || {
             let mut file = match std::fs::File::open(&owned_path) {
                 Ok(f) => f,
@@ -673,12 +832,16 @@ impl BusClient {
                     return;
                 }
             };
-            let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+            let mut scratch = Vec::new();
             loop {
-                match file.read(&mut buf) {
+                if scratch.is_empty() {
+                    scratch.resize(FILE_CHUNK_BYTES, 0);
+                }
+                match file.read(&mut scratch) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                        let chunk = take_read_chunk(&mut scratch, n);
+                        if tx.blocking_send(Ok(chunk)).is_err() {
                             break;
                         }
                     }
@@ -690,27 +853,28 @@ impl BusClient {
             }
         });
 
-        let (stream_id, mut rx) = self.mux.open_stream();
-        self.mux
-            .send(
-                stream_id,
-                &Message::ObjectPutStart {
-                    key: key.to_owned(),
-                    total_size,
-                    sha256,
-                },
-                false,
-            )
-            .await?;
         let mut sent = 0u64;
         while let Some(item) = rx_chunks.recv().await {
-            let chunk = item.map_err(|err| ClientError::Transport(TransportError::Io(err)))?;
+            let chunk = match item {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    drop(rx_chunks);
+                    let _ = reader_handle.await;
+                    return Err(ClientError::Transport(TransportError::Io(err)));
+                }
+            };
             sent = sent.saturating_add(chunk.len() as u64);
-            self.mux
-                .send(stream_id, &Message::ObjectPutChunk { data: chunk }, false)
-                .await?;
+            if let Err(err) = self
+                .mux
+                .send_owned(stream_id, Message::ObjectPutChunk { data: chunk }, false)
+                .await
+            {
+                drop(rx_chunks);
+                let _ = reader_handle.await;
+                return Err(ClientError::Transport(err));
+            }
         }
-        let _ = reader_handle.await;
+        reader_handle.await.map_err(|_| TransportError::Closed)?;
         if sent != total_size {
             return Err(ClientError::Transport(TransportError::Io(
                 std::io::Error::new(
@@ -789,7 +953,7 @@ impl BusClient {
             while let Some(next) = incoming.recv().await {
                 let (stream_id, msg) = match next {
                     Incoming::Unary { stream_id, frame } => {
-                        let Ok(decoded) = Message::decode(&frame) else {
+                        let Ok(decoded) = Message::decode_owned(frame) else {
                             continue;
                         };
                         (stream_id, decoded)
@@ -952,5 +1116,15 @@ impl RemoteSubscription {
             .send(self.stream_id, &Message::SubscribeAck { outcome }, finish)
             .await?;
         Ok(())
+    }
+}
+
+fn take_read_chunk(scratch: &mut Vec<u8>, n: usize) -> Vec<u8> {
+    if n >= FILE_CHUNK_BYTES / 2 {
+        let mut owned = std::mem::take(scratch);
+        owned.truncate(n);
+        owned
+    } else {
+        scratch[..n].to_vec()
     }
 }

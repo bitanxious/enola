@@ -62,6 +62,23 @@ pub trait Codec: Send + Sync + 'static {
     }
 
     fn decode(&self, packed: &[u8], raw_size: usize) -> Result<Vec<u8>, CodecError>;
+
+    fn decode_prefix_into(
+        &self,
+        packed: &[u8],
+        raw_size: usize,
+        prefix_size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        let mut block = self.decode(packed, raw_size)?;
+        if block.len() != raw_size {
+            out.clear();
+            return Err(CodecError::Damaged("size does not match"));
+        }
+        block.truncate(prefix_size.min(raw_size));
+        *out = block;
+        Ok(())
+    }
 }
 
 pub trait CloseCodec: Send + Sync + 'static {
@@ -132,6 +149,23 @@ impl Codec for Raw {
     fn decode(&self, packed: &[u8], _raw_size: usize) -> Result<Vec<u8>, CodecError> {
         Ok(packed.to_vec())
     }
+
+    fn decode_prefix_into(
+        &self,
+        packed: &[u8],
+        raw_size: usize,
+        prefix_size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        if packed.len() != raw_size {
+            out.clear();
+            return Err(CodecError::Damaged("size does not match"));
+        }
+        let want = prefix_size.min(raw_size);
+        out.clear();
+        out.extend_from_slice(&packed[..want]);
+        Ok(())
+    }
 }
 
 impl Default for Codecs {
@@ -192,6 +226,33 @@ impl Codecs {
         if block.len() == raw_size {
             Ok(block)
         } else {
+            Err(CodecError::Damaged("size does not match"))
+        }
+    }
+
+    pub fn decode_prefix_into(
+        &self,
+        id: CodecId,
+        packed: &[u8],
+        raw_size: usize,
+        prefix_size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        if raw_size > MAX_BLOCK_BYTES {
+            out.clear();
+            return Err(CodecError::TooLarge(raw_size));
+        }
+        let codec = self.exact_by_id.get(&id).ok_or(CodecError::UnknownId(id))?;
+        let want = prefix_size.min(raw_size);
+        if want == 0 {
+            out.clear();
+            return Ok(());
+        }
+        codec.decode_prefix_into(packed, raw_size, want, out)?;
+        if out.len() == want {
+            Ok(())
+        } else {
+            out.clear();
             Err(CodecError::Damaged("size does not match"))
         }
     }
@@ -285,6 +346,45 @@ mod tests {
         assert_eq!(
             CodecError::UnknownId(CodecId(99)).to_string(),
             "no codec has id 99"
+        );
+    }
+
+    #[test]
+    fn decode_prefix_into_works_for_raw_and_default_codecs() {
+        let mut codecs = Codecs::default();
+        codecs.add(Reversed(7, "reversed")).unwrap();
+        let raw_payload = b"hello world prefix test";
+        let packed_rev = codecs
+            .named("reversed")
+            .unwrap()
+            .encode(raw_payload)
+            .unwrap();
+
+        let mut out = Vec::new();
+        for prefix in [0, 1, 5, raw_payload.len() - 1, raw_payload.len(), 100] {
+            let want = prefix.min(raw_payload.len());
+            codecs
+                .decode_prefix_into(CodecId(0), raw_payload, raw_payload.len(), prefix, &mut out)
+                .unwrap();
+            assert_eq!(out, &raw_payload[..want]);
+
+            codecs
+                .decode_prefix_into(CodecId(7), &packed_rev, raw_payload.len(), prefix, &mut out)
+                .unwrap();
+            assert_eq!(out, &raw_payload[..want]);
+        }
+
+        assert_eq!(
+            codecs.decode_prefix_into(CodecId(9), raw_payload, raw_payload.len(), 0, &mut out),
+            Err(CodecError::UnknownId(CodecId(9)))
+        );
+        assert_eq!(
+            codecs.decode_prefix_into(CodecId(0), raw_payload, MAX_BLOCK_BYTES + 1, 4, &mut out),
+            Err(CodecError::TooLarge(MAX_BLOCK_BYTES + 1))
+        );
+        assert_eq!(
+            codecs.decode_prefix_into(CodecId(0), raw_payload, raw_payload.len() + 1, 4, &mut out),
+            Err(CodecError::Damaged("size does not match"))
         );
     }
 }

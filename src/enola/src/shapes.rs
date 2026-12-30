@@ -2,6 +2,8 @@ use std::borrow::Cow;
 
 use kernel::{DedupKey, Extracted, FileHash, Kind, KindVersion, Shape};
 
+use crate::http::{decode_hex_bytes_into, hex_nibble};
+
 const MAX_JSON_DEPTH: usize = 32;
 const MAX_COMPACT_JSON_DEPTH: usize = 128;
 const MAX_FIELD_PATH_LEN: usize = 128;
@@ -13,6 +15,10 @@ const DEAD_STATE: u16 = u16::MAX;
 const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 const SWAR_LO_BITS: u64 = 0x0101_0101_0101_0101;
 const SWAR_SPACE: u64 = 0x2020_2020_2020_2020;
+const SWAR_LBRACE: u64 = 0x7b7b_7b7b_7b7b_7b7b;
+const SWAR_RBRACE: u64 = 0x7d7d_7d7d_7d7d_7d7d;
+const SWAR_LBRACKET: u64 = 0x5b5b_5b5b_5b5b_5b5b;
+const SWAR_RBRACKET: u64 = 0x5d5d_5d5d_5d5d_5d5d;
 pub(crate) const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
 pub(crate) const SWAR_BACKSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
 
@@ -384,6 +390,14 @@ impl Shape for JsonShape {
                     }
                     match byte {
                         b'{' => {
+                            if cur_state == DEAD_STATE {
+                                let Some(next) = skip_dead_container(payload, pos, depth) else {
+                                    return;
+                                };
+                                pos = next;
+                                expect = Expect::AfterValue;
+                                continue;
+                            }
                             if depth >= MAX_JSON_DEPTH {
                                 return;
                             }
@@ -396,6 +410,14 @@ impl Shape for JsonShape {
                             expect = Expect::ObjectKeyOrEnd;
                         }
                         b'[' => {
+                            if cur_state == DEAD_STATE {
+                                let Some(next) = skip_dead_container(payload, pos, depth) else {
+                                    return;
+                                };
+                                pos = next;
+                                expect = Expect::AfterValue;
+                                continue;
+                            }
                             if depth >= MAX_JSON_DEPTH {
                                 return;
                             }
@@ -524,27 +546,6 @@ fn parse_dedup_hex_bytes(raw: &[u8]) -> Option<DedupKey> {
     Some(DedupKey::from(bytes))
 }
 
-fn decode_hex_bytes_into(raw: &[u8], out: &mut [u8]) -> Option<()> {
-    if raw.len() != out.len() * 2 {
-        return None;
-    }
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(raw[idx * 2])?;
-        let lo = hex_nibble(raw[idx * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(())
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn insert_trie_path(builder: &mut Vec<TrieBuildNode>, path: &str, role: u8) -> bool {
     let mut cur = 0usize;
     for seg in path.split('.') {
@@ -629,6 +630,88 @@ pub(crate) const fn swar_has_byte(word: u64, splat: u64) -> u64 {
 #[inline]
 pub(crate) const fn swar_has_ctrl(word: u64) -> u64 {
     word.wrapping_sub(SWAR_SPACE) & !word & SWAR_HI_BITS
+}
+
+fn skip_dead_container(payload: &[u8], start: usize, base_depth: usize) -> Option<usize> {
+    if base_depth >= MAX_JSON_DEPTH {
+        return None;
+    }
+    let first_is_array = match *payload.get(start)? {
+        b'{' => false,
+        b'[' => true,
+        _ => return None,
+    };
+    let mut stack = [false; MAX_JSON_DEPTH];
+    stack[0] = first_is_array;
+    let mut local_depth = 1usize;
+    let mut pos = start + 1;
+
+    while pos < payload.len() {
+        while pos + 8 <= payload.len() {
+            let Ok(chunk): Result<[u8; 8], _> = payload[pos..pos + 8].try_into() else {
+                break;
+            };
+            let word = u64::from_le_bytes(chunk);
+            let mask = swar_has_byte(word, SWAR_QUOTE)
+                | swar_has_byte(word, SWAR_LBRACE)
+                | swar_has_byte(word, SWAR_RBRACE)
+                | swar_has_byte(word, SWAR_LBRACKET)
+                | swar_has_byte(word, SWAR_RBRACKET);
+            if mask == 0 {
+                pos += 8;
+                continue;
+            }
+            pos += (mask.trailing_zeros() as usize) >> 3;
+            break;
+        }
+        let &b = payload.get(pos)?;
+        match b {
+            b'"' => {
+                let scanned = scan_json_string(payload, pos)?;
+                pos = scanned.next;
+            }
+            b'{' => {
+                if base_depth + local_depth >= MAX_JSON_DEPTH {
+                    return None;
+                }
+                stack[local_depth] = false;
+                local_depth += 1;
+                pos += 1;
+            }
+            b'[' => {
+                if base_depth + local_depth >= MAX_JSON_DEPTH {
+                    return None;
+                }
+                stack[local_depth] = true;
+                local_depth += 1;
+                pos += 1;
+            }
+            b'}' => {
+                if stack[local_depth - 1] {
+                    return None;
+                }
+                local_depth -= 1;
+                pos += 1;
+                if local_depth == 0 {
+                    return Some(pos);
+                }
+            }
+            b']' => {
+                if !stack[local_depth - 1] {
+                    return None;
+                }
+                local_depth -= 1;
+                pos += 1;
+                if local_depth == 0 {
+                    return Some(pos);
+                }
+            }
+            _ => {
+                pos += 1;
+            }
+        }
+    }
+    None
 }
 
 fn parse_hex_u16(bytes: &[u8], start: usize) -> Option<u16> {
@@ -1711,6 +1794,81 @@ mod tests {
                     String::from_utf8_lossy(&mutated)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn skip_dead_container_matches_serde_oracle_across_nested_braces_strings_and_depth_edges() {
+        let shape = JsonShape::new(
+            &Kind::try_from("message").unwrap(),
+            1,
+            vec!["body".to_owned(), "meta.title".to_owned()],
+            Some("author.id".to_owned()),
+            vec!["files".to_owned()],
+            Some("dedup".to_owned()),
+        );
+        let spec = OracleSpec {
+            text_fields: &["body", "meta.title"],
+            sender_field: Some("author.id"),
+            file_hash_fields: &["files"],
+            dedup_field: Some("dedup"),
+        };
+
+        let big_pad = "0123456789abcdef".repeat(32);
+        let hash = FileHash::of(b"dead-skip-test").to_string();
+        let docs = [
+            // Large dead object & array with escaped quotes and fake braces/brackets inside strings.
+            format!(
+                r#"{{"dead_obj":{{"pad":"{big_pad}","tricky":"}}\"][{{\\\"body\\\":\\\"fake\\\"","arr":[1,2,3,{{"nested":[true,false,null,"]}}"]}}]}},"dead_arr":[[[1,2,3,"{{}}"],{{"k":"[]"}}],4,5],"body":"real text","meta":{{"dead_sub":{{"a":[1,2,3],"b":"{big_pad}"}},"title":"real title"}},"author":{{"dead":[1,2],"id":777}},"files":["{hash}"],"dedup":"dead-skip-1"}}"#
+            ),
+            // Empty dead containers immediately before active fields.
+            r#"{"a":{},"b":[],"c":[{},[]],"body":"after-empty","author":{"id":-42}}"#.to_owned(),
+            // Dead container at exact MAX_JSON_DEPTH boundary (root=1, dead nested 31 deep => 32).
+            {
+                let inner_depth = MAX_JSON_DEPTH - 1;
+                let opens = "[".repeat(inner_depth);
+                let closes = "]".repeat(inner_depth);
+                format!(r#"{{"deep_dead":{opens}123{closes},"body":"exact-depth-ok"}}"#)
+            },
+        ];
+
+        let mut extracted = Extracted::default();
+        for doc in &docs {
+            extracted.clear();
+            shape.extract(doc.as_bytes(), &mut extracted);
+            let oracle = extract_via_serde_oracle(doc.as_bytes(), &spec);
+            let mut got_texts: Vec<String> = extracted
+                .text_spans
+                .iter()
+                .map(|r| {
+                    let quoted = format!("\"{}\"", &doc[r.start..r.end]);
+                    serde_json::from_str::<String>(&quoted).unwrap()
+                })
+                .collect();
+            got_texts.sort();
+            let mut want_texts = oracle.texts;
+            want_texts.sort();
+            assert_eq!(got_texts, want_texts, "doc={doc}");
+            assert_eq!(extracted.sender, oracle.sender, "doc={doc}");
+            assert_eq!(extracted.file_hashes, oracle.hashes, "doc={doc}");
+            assert_eq!(extracted.dedup_key, oracle.dedup, "doc={doc}");
+        }
+
+        // Mismatched brackets or exceeding MAX_JSON_DEPTH inside dead subtree aborts cleanly.
+        for bad in [
+            r#"{"dead":{"a":[1,2]},"body":"ok"}"#.replace("]}", "}]"),
+            format!(
+                r#"{{"dead":{}{}{},"body":"too-deep"}}"#,
+                "[".repeat(MAX_JSON_DEPTH),
+                "0",
+                "]".repeat(MAX_JSON_DEPTH)
+            ),
+            r#"{"dead":{"unterminated":"abc"#.to_owned(),
+            r#"{"dead":{"bad_escape":"\uD83D"},"body":"nope"}"#.to_owned(),
+        ] {
+            extracted.clear();
+            shape.extract(bad.as_bytes(), &mut extracted);
+            assert!(extracted.text_spans.is_empty(), "expected abort for {bad}");
         }
     }
 }

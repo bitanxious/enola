@@ -5,11 +5,11 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use kernel::{
-    Activity, Capabilities, CodecId, Cursor, DedupKey, DeliveryMode, Draft, Event, FileHash,
-    FileMeta, HandleOutcome, IngressLane, InstanceName, Interest, KernelStatus, Key, Kind,
-    KindFilter, KindVersion, Manifest, MediaHint, ModuleStatus, NodeId, Origin, Payload, Query,
-    ReplayOrder, Sequence, StartPosition, StoredEvent, StoredEventRef, Stream, StreamId, Timestamp,
-    WriterStatus,
+    Activity, AggregateQuery, Capabilities, CodecId, Cursor, DedupKey, DeliveryMode, Draft, Event,
+    FileHash, FileMeta, FilterQuery, HandleOutcome, IngressLane, InstanceName, Interest,
+    KernelStatus, Key, Kind, KindFilter, KindVersion, Manifest, MediaHint, ModuleStatus, NodeId,
+    Origin, PartialAggregate, Payload, Query, ReplayOrder, Sequence, StartPosition, StoredEvent,
+    StoredEventRef, Stream, StreamId, Timestamp, WriterStatus,
 };
 
 use crate::identity::PeerRole;
@@ -24,7 +24,9 @@ pub(crate) const MAX_BATCH_WIRE_BUDGET: usize = MAX_FRAME_BYTES - (512 << 10);
 
 const ZSTD_MIN_BYTES: usize = 512;
 const ZSTD_LEVEL: i32 = 1;
+const WIRE_ZSTD_SCRATCH_TRIM_BYTES: usize = 512 << 10;
 const MAX_ITEMS: usize = 65_536;
+const MAX_JSON_REQUEST_BYTES: usize = 256 << 10;
 const INTERN_CACHE_SLOTS: usize = 8;
 
 thread_local! {
@@ -32,6 +34,7 @@ thread_local! {
         const { RefCell::new(None) };
     static WIRE_ZSTD_DECOMP: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { RefCell::new(None) };
+    static WIRE_ZSTD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -99,6 +102,32 @@ pub enum FrameKind {
     ObjectMeta = 57,
     ObjectDelete = 58,
     ObjectDeleted = 59,
+    OrderedQueryRequest = 60,
+    AggregateRequest = 61,
+    AggregateReply = 62,
+}
+
+/// Ordering requested for distributed `OrderedQueryRequest` execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum QuerySortOrder {
+    /// Ascending by local journal sequence number.
+    #[default]
+    SequenceAsc = 0,
+    /// Descending by `(at, origin_node, origin_seq, sequence)`.
+    AtDesc = 1,
+}
+
+impl TryFrom<u8> for QuerySortOrder {
+    type Error = WireError;
+
+    fn try_from(byte: u8) -> Result<Self, WireError> {
+        match byte {
+            0 => Ok(Self::SequenceAsc),
+            1 => Ok(Self::AtDesc),
+            _ => Err(WireError::Invalid("unknown query sort order")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +135,7 @@ pub struct Frame {
     pub stream_id: u32,
     pub kind: FrameKind,
     pub flags: u8,
-    pub body: Arc<[u8]>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +283,12 @@ pub enum Message {
     ObjectDeleted {
         existed: bool,
     },
+    OrderedQueryRequest {
+        query: FilterQuery,
+        sort_order: QuerySortOrder,
+    },
+    AggregateRequest(AggregateQuery),
+    AggregateReply(PartialAggregate),
 }
 
 struct Writer(Vec<u8>);
@@ -270,7 +305,7 @@ struct InternCache<T, const N: usize> {
 }
 
 struct Reader<'a> {
-    backing: &'a Arc<[u8]>,
+    backing: &'a Arc<Vec<u8>>,
     bytes: &'a [u8],
     at: usize,
 }
@@ -325,6 +360,9 @@ impl TryFrom<u8> for FrameKind {
             57 => Ok(Self::ObjectMeta),
             58 => Ok(Self::ObjectDelete),
             59 => Ok(Self::ObjectDeleted),
+            60 => Ok(Self::OrderedQueryRequest),
+            61 => Ok(Self::AggregateRequest),
+            62 => Ok(Self::AggregateReply),
             other => Err(WireError::UnknownKind(other)),
         }
     }
@@ -338,7 +376,7 @@ impl Frame {
             stream_id,
             kind: FrameKind::Credit,
             flags: 0,
-            body: Arc::from(delta.to_be_bytes()),
+            body: delta.to_be_bytes().to_vec(),
         }
     }
 
@@ -459,6 +497,33 @@ impl Message {
         finish_frame(stream_id, kind, end_stream, compress && compressible, raw)
     }
 
+    pub fn encode_owned(
+        self,
+        stream_id: u32,
+        end_stream: bool,
+        compress: bool,
+    ) -> Result<Frame, WireError> {
+        match self {
+            Self::FilePutChunk { data } => {
+                finish_frame(stream_id, FrameKind::FilePutChunk, end_stream, false, data)
+            }
+            Self::FileGetChunk { data } => {
+                finish_frame(stream_id, FrameKind::FileGetChunk, end_stream, false, data)
+            }
+            Self::ObjectPutChunk { data } => finish_frame(
+                stream_id,
+                FrameKind::ObjectPutChunk,
+                end_stream,
+                false,
+                data,
+            ),
+            Self::ObjectData { bytes } => {
+                finish_frame(stream_id, FrameKind::ObjectData, end_stream, false, bytes)
+            }
+            other => other.encode_with_compression(stream_id, end_stream, compress),
+        }
+    }
+
     pub fn encode_relay_stored(
         stream_id: u32,
         end_stream: bool,
@@ -543,7 +608,11 @@ impl Message {
     }
 
     pub fn decode(frame: &Frame) -> Result<Self, WireError> {
-        let backing: Arc<[u8]> = if frame.flags & FLAG_ZSTD != 0 {
+        Self::decode_owned(frame.clone())
+    }
+
+    pub fn decode_owned(frame: Frame) -> Result<Self, WireError> {
+        let raw: Vec<u8> = if frame.flags & FLAG_ZSTD != 0 {
             if matches!(
                 frame.kind,
                 FrameKind::Hello
@@ -569,10 +638,18 @@ impl Message {
             if unpacked.len() != raw_len {
                 return Err(WireError::Decompress);
             }
-            Arc::from(unpacked)
+            unpacked
         } else {
-            Arc::clone(&frame.body)
+            frame.body
         };
+        match frame.kind {
+            FrameKind::FilePutChunk => return Ok(Self::FilePutChunk { data: raw }),
+            FrameKind::FileGetChunk => return Ok(Self::FileGetChunk { data: raw }),
+            FrameKind::ObjectPutChunk => return Ok(Self::ObjectPutChunk { data: raw }),
+            FrameKind::ObjectData => return Ok(Self::ObjectData { bytes: raw }),
+            _ => {}
+        }
+        let backing = Arc::new(raw);
         let mut reader = Reader::new(&backing);
         let message = Self::deserialize_body(frame.kind, &mut reader)?;
         if reader.remaining() != 0 {
@@ -637,7 +714,10 @@ impl Message {
             | Self::LatestRequest { .. }
             | Self::FindRequest { .. }
             | Self::FileHeadRequest { .. }
-            | Self::FileHeadReply { .. } => self.serialize_query_and_head(&mut writer)?,
+            | Self::FileHeadReply { .. }
+            | Self::OrderedQueryRequest { .. }
+            | Self::AggregateRequest(_)
+            | Self::AggregateReply(_) => self.serialize_query_and_head(&mut writer)?,
             Self::FileCheck { .. }
             | Self::FileMissing { .. }
             | Self::FilePutStart { .. }
@@ -838,6 +918,19 @@ impl Message {
                 })?;
                 (FrameKind::FileHeadReply, false)
             }
+            Self::OrderedQueryRequest { query, sort_order } => {
+                writer.u8(*sort_order as u8);
+                writer.json(query, MAX_JSON_REQUEST_BYTES)?;
+                (FrameKind::OrderedQueryRequest, true)
+            }
+            Self::AggregateRequest(query) => {
+                writer.json(query, MAX_JSON_REQUEST_BYTES)?;
+                (FrameKind::AggregateRequest, true)
+            }
+            Self::AggregateReply(partial) => {
+                writer.json(partial, MAX_FRAME_BYTES)?;
+                (FrameKind::AggregateReply, true)
+            }
             _ => return Err(WireError::Invalid("unexpected query message")),
         })
     }
@@ -1003,7 +1096,10 @@ impl Message {
             | FrameKind::LatestRequest
             | FrameKind::FindRequest
             | FrameKind::FileHeadRequest
-            | FrameKind::FileHeadReply => Self::deserialize_query_and_head(kind, r),
+            | FrameKind::FileHeadReply
+            | FrameKind::OrderedQueryRequest
+            | FrameKind::AggregateRequest
+            | FrameKind::AggregateReply => Self::deserialize_query_and_head(kind, r),
             FrameKind::FileCheck
             | FrameKind::FileMissing
             | FrameKind::FilePutStart
@@ -1158,6 +1254,25 @@ impl Message {
                     })
                 })?,
             }),
+            FrameKind::OrderedQueryRequest => {
+                let sort_order = QuerySortOrder::try_from(r.u8()?)?;
+                let bytes = r.bounded_blob_slice(MAX_JSON_REQUEST_BYTES)?;
+                let query: FilterQuery = serde_json::from_slice(bytes)
+                    .map_err(|_| WireError::Invalid("invalid ordered query json"))?;
+                Ok(Self::OrderedQueryRequest { query, sort_order })
+            }
+            FrameKind::AggregateRequest => {
+                let bytes = r.bounded_blob_slice(MAX_JSON_REQUEST_BYTES)?;
+                let query: AggregateQuery = serde_json::from_slice(bytes)
+                    .map_err(|_| WireError::Invalid("invalid aggregate query json"))?;
+                Ok(Self::AggregateRequest(query))
+            }
+            FrameKind::AggregateReply => {
+                let bytes = r.bounded_blob_slice(MAX_FRAME_BYTES)?;
+                let partial: PartialAggregate = serde_json::from_slice(bytes)
+                    .map_err(|_| WireError::Invalid("invalid aggregate reply json"))?;
+                Ok(Self::AggregateReply(partial))
+            }
             _ => Err(WireError::Invalid("unexpected query frame")),
         }
     }
@@ -1296,6 +1411,15 @@ impl Writer {
         self.u32(len);
         self.bytes(data);
         Ok(())
+    }
+
+    fn json<T: serde::Serialize>(&mut self, value: &T, max_len: usize) -> Result<(), WireError> {
+        let encoded = serde_json::to_vec(value)
+            .map_err(|_| WireError::Invalid("json serialization failed"))?;
+        if encoded.len() > max_len {
+            return Err(WireError::FrameTooLarge(encoded.len()));
+        }
+        self.blob(&encoded)
     }
 
     fn str(&mut self, text: &str) -> Result<(), WireError> {
@@ -1543,10 +1667,10 @@ impl<T: AsRef<str> + Clone, const N: usize> InternCache<T, N> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(backing: &'a Arc<[u8]>) -> Self {
+    fn new(backing: &'a Arc<Vec<u8>>) -> Self {
         Self {
             backing,
-            bytes: backing.as_ref(),
+            bytes: backing.as_slice(),
             at: 0,
         }
     }
@@ -1647,8 +1771,16 @@ impl<'a> Reader<'a> {
         if len == 0 {
             return Ok(Payload::default());
         }
-        Payload::from_shared_slice(Arc::clone(self.backing), start, len)
+        Payload::from_shared_vec(Arc::clone(self.backing), start, len)
             .ok_or(WireError::Invalid("payload slice"))
+    }
+
+    fn bounded_blob_slice(&mut self, max_len: usize) -> Result<&'a [u8], WireError> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return Err(WireError::FrameTooLarge(len));
+        }
+        self.take(len)
     }
 
     fn str_slice(&mut self) -> Result<&'a str, WireError> {
@@ -1986,15 +2118,8 @@ fn finish_frame(
     }
     let mut flags = if end_stream { FLAG_END } else { 0 };
     let body = if compressible && raw.len() >= ZSTD_MIN_BYTES {
-        if let Some(packed) = compress_wire_zstd(&raw)
-            && packed.len() + 4 < raw.len()
-        {
+        if let Some(prefixed) = compress_wire_zstd_prefixed(&raw) {
             flags |= FLAG_ZSTD;
-            let mut prefixed = Vec::with_capacity(4 + packed.len());
-            let raw_len =
-                u32::try_from(raw.len()).map_err(|_| WireError::FrameTooLarge(raw.len()))?;
-            prefixed.extend_from_slice(&raw_len.to_be_bytes());
-            prefixed.extend_from_slice(&packed);
             prefixed
         } else {
             raw
@@ -2009,17 +2134,39 @@ fn finish_frame(
         stream_id,
         kind,
         flags,
-        body: Arc::from(body),
+        body,
     })
 }
 
-fn compress_wire_zstd(raw: &[u8]) -> Option<Vec<u8>> {
-    WIRE_ZSTD_COMP.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        if guard.is_none() {
-            *guard = zstd::bulk::Compressor::new(ZSTD_LEVEL).ok();
+fn compress_wire_zstd_prefixed(raw: &[u8]) -> Option<Vec<u8>> {
+    let max_packed = raw.len().checked_sub(5)?;
+    let raw_len = u32::try_from(raw.len()).ok()?;
+    WIRE_ZSTD_COMP.with(|comp_cell| {
+        let mut comp_guard = comp_cell.borrow_mut();
+        if comp_guard.is_none() {
+            *comp_guard = zstd::bulk::Compressor::new(ZSTD_LEVEL).ok();
         }
-        guard.as_mut().and_then(|comp| comp.compress(raw).ok())
+        let comp = comp_guard.as_mut()?;
+        WIRE_ZSTD_SCRATCH.with(|scratch_cell| {
+            let mut scratch = scratch_cell.borrow_mut();
+            if scratch.len() < max_packed {
+                scratch.resize(max_packed, 0);
+            }
+            let result = comp
+                .compress_to_buffer(raw, &mut scratch[..max_packed])
+                .ok()
+                .map(|written| {
+                    let mut prefixed = Vec::with_capacity(4 + written);
+                    prefixed.extend_from_slice(&raw_len.to_be_bytes());
+                    prefixed.extend_from_slice(&scratch[..written]);
+                    prefixed
+                });
+            if scratch.capacity() > WIRE_ZSTD_SCRATCH_TRIM_BYTES {
+                scratch.clear();
+                scratch.shrink_to(WIRE_ZSTD_SCRATCH_TRIM_BYTES);
+            }
+            result
+        })
     })
 }
 
@@ -2217,7 +2364,7 @@ mod tests {
             stream_id: 1,
             kind: FrameKind::Hello,
             flags: 0,
-            body: Arc::from([1u8, 2, 3]),
+            body: vec![1u8, 2, 3],
         };
         assert_eq!(Message::decode(&frame), Err(WireError::Truncated));
     }
@@ -2256,25 +2403,25 @@ mod tests {
         assert_ne!(zstd_frame.flags & FLAG_ZSTD, 0);
         assert_eq!(Message::decode(&zstd_frame).unwrap(), msg);
 
-        let mut forged_raw_len = zstd_frame.body.to_vec();
+        let mut forged_raw_len = zstd_frame.body.clone();
         forged_raw_len[0..4]
             .copy_from_slice(&(u32::try_from(MAX_FRAME_BYTES).unwrap()).to_be_bytes());
         let bomb_frame = Frame {
             stream_id: 1,
             kind: FrameKind::RelayBatch,
             flags: FLAG_ZSTD | FLAG_END,
-            body: Arc::from(forged_raw_len),
+            body: forged_raw_len,
         };
         assert_eq!(Message::decode(&bomb_frame), Err(WireError::Decompress));
 
-        let mut oversized_hdr = zstd_frame.body.to_vec();
+        let mut oversized_hdr = zstd_frame.body.clone();
         oversized_hdr[0..4]
             .copy_from_slice(&(u32::try_from(MAX_FRAME_BYTES + 1).unwrap()).to_be_bytes());
         let oversized_frame = Frame {
             stream_id: 1,
             kind: FrameKind::RelayBatch,
             flags: FLAG_ZSTD | FLAG_END,
-            body: Arc::from(oversized_hdr),
+            body: oversized_hdr,
         };
         assert!(matches!(
             Message::decode(&oversized_frame),
@@ -2285,7 +2432,7 @@ mod tests {
             stream_id: 1,
             kind: FrameKind::RelayBatch,
             flags: FLAG_ZSTD | FLAG_END,
-            body: Arc::from(&zstd_frame.body[..12]),
+            body: zstd_frame.body[..12].to_vec(),
         };
         assert_eq!(Message::decode(&truncated_zstd), Err(WireError::Decompress));
 
@@ -2313,8 +2460,44 @@ mod tests {
             stream_id: 1,
             kind: FrameKind::RelayBatch,
             flags: FLAG_ZSTD | FLAG_END,
-            body: Arc::from(unknown_size_bomb),
+            body: unknown_size_bomb,
         };
         assert_eq!(Message::decode(&unknown_frame), Err(WireError::Decompress));
+    }
+
+    #[test]
+    fn encode_owned_and_decode_owned_move_bulk_buffers_without_copy_and_enforce_limit() {
+        let raw = vec![0x7au8; 16_384];
+        let ptr_before = raw.as_ptr();
+        let frame = Message::FilePutChunk { data: raw }
+            .encode_owned(7, false, true)
+            .unwrap();
+        assert_eq!(frame.body.as_ptr(), ptr_before);
+        assert_eq!(frame.flags & FLAG_ZSTD, 0);
+        let decoded = Message::decode_owned(frame).unwrap();
+        match decoded {
+            Message::FilePutChunk { data } => {
+                assert_eq!(data.as_ptr(), ptr_before);
+                assert_eq!(data.len(), 16_384);
+            }
+            _ => panic!("expected FilePutChunk"),
+        }
+
+        let obj_raw = vec![0x33u8; 8_192];
+        let obj_ptr = obj_raw.as_ptr();
+        let obj_frame = Message::ObjectData { bytes: obj_raw }
+            .encode_owned(9, true, true)
+            .unwrap();
+        assert_eq!(obj_frame.body.as_ptr(), obj_ptr);
+        match Message::decode_owned(obj_frame).unwrap() {
+            Message::ObjectData { bytes } => assert_eq!(bytes.as_ptr(), obj_ptr),
+            _ => panic!("expected ObjectData"),
+        }
+
+        let too_big = vec![0u8; MAX_FRAME_BYTES + 1];
+        assert!(matches!(
+            Message::FileGetChunk { data: too_big }.encode_owned(1, false, false),
+            Err(WireError::FrameTooLarge(_))
+        ));
     }
 }

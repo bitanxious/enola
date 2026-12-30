@@ -17,7 +17,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
@@ -135,6 +135,10 @@ struct RawHead {
     header_len: usize,
 }
 
+pub struct StreamPermitGuard {
+    _permit: OwnedSemaphorePermit,
+}
+
 pub struct HttpWriter<'a> {
     writer: &'a mut (dyn AsyncWrite + Unpin + Send),
     resp_buf: &'a mut Vec<u8>,
@@ -142,6 +146,8 @@ pub struct HttpWriter<'a> {
     keep_alive: bool,
     closed_by_response: bool,
     io_timeout: Duration,
+    cancel: &'a CancellationToken,
+    conn_permit: Option<&'a mut Option<OwnedSemaphorePermit>>,
 }
 
 pub trait HttpHandler: Send + Sync + 'static {
@@ -359,15 +365,14 @@ impl<'a> HttpBody<'a> {
         self.drained
     }
 
-    pub async fn read_chunk_into(&mut self, buf: &mut Vec<u8>) -> Result<usize, BodyError> {
-        buf.clear();
+    pub async fn fill_buf_chunk(&mut self) -> Result<&[u8], BodyError> {
         if self.drained {
-            return Ok(0);
+            return Ok(&[]);
         }
         match self.framing {
             BodyFraming::None => {
                 self.drained = true;
-                Ok(0)
+                Ok(&[])
             }
             BodyFraming::ContentLength(total) => {
                 if total > self.max_bytes {
@@ -375,28 +380,72 @@ impl<'a> HttpBody<'a> {
                 }
                 if self.remaining_fixed == 0 {
                     self.drained = true;
-                    return Ok(0);
+                    return Ok(&[]);
                 }
-                let want = usize::try_from(self.remaining_fixed.min(READ_CHUNK_BYTES as u64))
-                    .unwrap_or(READ_CHUNK_BYTES);
-                buf.resize(want, 0);
-                let n = timeout(self.io_timeout, self.reader.read(buf))
+                let avail = timeout(self.io_timeout, self.reader.fill_buf())
                     .await
                     .map_err(|_| BodyError::Timeout)??;
-                if n == 0 {
-                    buf.clear();
+                if avail.is_empty() {
                     return Err(BodyError::UnexpectedEof);
                 }
-                buf.truncate(n);
-                self.remaining_fixed = self.remaining_fixed.saturating_sub(n as u64);
-                self.total_read = self.total_read.saturating_add(n as u64);
+                let cap = usize::try_from(self.remaining_fixed.min(avail.len() as u64))
+                    .unwrap_or(avail.len());
+                Ok(&avail[..cap])
+            }
+            BodyFraming::Chunked => {
+                if self.chunk_remaining == 0 {
+                    self.advance_chunk_header().await?;
+                    if self.drained {
+                        return Ok(&[]);
+                    }
+                }
+                let avail = timeout(self.io_timeout, self.reader.fill_buf())
+                    .await
+                    .map_err(|_| BodyError::Timeout)??;
+                if avail.is_empty() {
+                    return Err(BodyError::UnexpectedEof);
+                }
+                let cap = usize::try_from(self.chunk_remaining.min(avail.len() as u64))
+                    .unwrap_or(avail.len());
+                Ok(&avail[..cap])
+            }
+        }
+    }
+
+    pub fn consume_chunk(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        match self.framing {
+            BodyFraming::None => {}
+            BodyFraming::ContentLength(_) => {
+                let take = usize::try_from(self.remaining_fixed.min(n as u64)).unwrap_or(n);
+                self.reader.consume(take);
+                self.remaining_fixed = self.remaining_fixed.saturating_sub(take as u64);
+                self.total_read = self.total_read.saturating_add(take as u64);
                 if self.remaining_fixed == 0 {
                     self.drained = true;
                 }
-                Ok(n)
             }
-            BodyFraming::Chunked => self.read_chunked_piece_into(buf).await,
+            BodyFraming::Chunked => {
+                let take = usize::try_from(self.chunk_remaining.min(n as u64)).unwrap_or(n);
+                self.reader.consume(take);
+                self.chunk_remaining = self.chunk_remaining.saturating_sub(take as u64);
+                self.total_read = self.total_read.saturating_add(take as u64);
+            }
         }
+    }
+
+    pub async fn read_chunk_into(&mut self, buf: &mut Vec<u8>) -> Result<usize, BodyError> {
+        buf.clear();
+        let slice = self.fill_buf_chunk().await?;
+        let take = slice.len().min(READ_CHUNK_BYTES);
+        if take == 0 {
+            return Ok(0);
+        }
+        buf.extend_from_slice(&slice[..take]);
+        self.consume_chunk(take);
+        Ok(take)
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, BodyError> {
@@ -417,64 +466,54 @@ impl<'a> HttpBody<'a> {
             .unwrap_or(0)
             .min(1 << 20);
         let mut out = Vec::with_capacity(cap);
-        let mut scratch = Vec::new();
-        while self.read_chunk_into(&mut scratch).await? > 0 {
-            out.extend_from_slice(&scratch);
+        loop {
+            let chunk = self.fill_buf_chunk().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            let n = chunk.len();
+            out.extend_from_slice(chunk);
+            self.consume_chunk(n);
         }
         Ok(out)
     }
 
-    async fn read_chunked_piece_into(&mut self, buf: &mut Vec<u8>) -> Result<usize, BodyError> {
-        if self.chunk_remaining == 0 {
-            if self.chunk_expect_crlf {
-                let mut crlf = [0u8; 2];
-                timeout(self.io_timeout, self.reader.read_exact(&mut crlf))
-                    .await
-                    .map_err(|_| BodyError::Timeout)??;
-                if crlf != *b"\r\n" {
-                    return Err(BodyError::MalformedChunked);
-                }
-                self.chunk_expect_crlf = false;
-            }
-            let size_line = read_bounded_line(self.reader, MAX_LINE_BYTES, self.io_timeout)
+    async fn advance_chunk_header(&mut self) -> Result<(), BodyError> {
+        if self.chunk_expect_crlf {
+            let mut crlf = [0u8; 2];
+            timeout(self.io_timeout, self.reader.read_exact(&mut crlf))
                 .await
-                .map_err(map_head_to_body_err)?;
-            let size_token = size_line
-                .split(';')
-                .next()
-                .map(str::trim)
-                .ok_or(BodyError::MalformedChunked)?;
-            if size_token.is_empty() || !size_token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                .map_err(|_| BodyError::Timeout)??;
+            if crlf != *b"\r\n" {
                 return Err(BodyError::MalformedChunked);
             }
-            let chunk_size =
-                u64::from_str_radix(size_token, 16).map_err(|_| BodyError::MalformedChunked)?;
-            if chunk_size == 0 {
-                drain_trailers(self.reader, self.io_timeout).await?;
-                self.drained = true;
-                return Ok(0);
-            }
-            let projected = self.total_read.checked_add(chunk_size);
-            if projected.is_none_or(|n| n > self.max_bytes) {
-                return Err(BodyError::TooLarge);
-            }
-            self.chunk_remaining = chunk_size;
-            self.chunk_expect_crlf = true;
+            self.chunk_expect_crlf = false;
         }
-        let want = usize::try_from(self.chunk_remaining.min(READ_CHUNK_BYTES as u64))
-            .unwrap_or(READ_CHUNK_BYTES);
-        buf.resize(want, 0);
-        let n = timeout(self.io_timeout, self.reader.read(buf))
+        let size_line = read_bounded_line(self.reader, MAX_LINE_BYTES, self.io_timeout)
             .await
-            .map_err(|_| BodyError::Timeout)??;
-        if n == 0 {
-            buf.clear();
-            return Err(BodyError::UnexpectedEof);
+            .map_err(map_head_to_body_err)?;
+        let size_token = size_line
+            .split(';')
+            .next()
+            .map(str::trim)
+            .ok_or(BodyError::MalformedChunked)?;
+        if size_token.is_empty() || !size_token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BodyError::MalformedChunked);
         }
-        buf.truncate(n);
-        self.chunk_remaining = self.chunk_remaining.saturating_sub(n as u64);
-        self.total_read = self.total_read.saturating_add(n as u64);
-        Ok(n)
+        let chunk_size =
+            u64::from_str_radix(size_token, 16).map_err(|_| BodyError::MalformedChunked)?;
+        if chunk_size == 0 {
+            drain_trailers(self.reader, self.io_timeout).await?;
+            self.drained = true;
+            return Ok(());
+        }
+        let projected = self.total_read.checked_add(chunk_size);
+        if projected.is_none_or(|n| n > self.max_bytes) {
+            return Err(BodyError::TooLarge);
+        }
+        self.chunk_remaining = chunk_size;
+        self.chunk_expect_crlf = true;
+        Ok(())
     }
 }
 
@@ -485,6 +524,8 @@ impl<'a> HttpWriter<'a> {
         keep_alive: bool,
         is_head: bool,
         io_timeout: Duration,
+        cancel: &'a CancellationToken,
+        conn_permit: Option<&'a mut Option<OwnedSemaphorePermit>>,
     ) -> Self {
         Self {
             writer,
@@ -493,6 +534,8 @@ impl<'a> HttpWriter<'a> {
             keep_alive,
             closed_by_response: false,
             io_timeout,
+            cancel,
+            conn_permit,
         }
     }
 
@@ -502,6 +545,20 @@ impl<'a> HttpWriter<'a> {
 
     pub const fn is_head(&self) -> bool {
         self.is_head
+    }
+
+    pub const fn cancel_token(&self) -> &CancellationToken {
+        self.cancel
+    }
+
+    /// Drops the regular HTTP connection permit immediately and transfers ownership of the
+    /// dedicated stream permit to the returned guard while disabling post-stream keep-alive.
+    pub fn upgrade_to_stream(&mut self, permit: OwnedSemaphorePermit) -> StreamPermitGuard {
+        if let Some(slot) = self.conn_permit.as_deref_mut() {
+            drop(slot.take());
+        }
+        self.closed_by_response = true;
+        StreamPermitGuard { _permit: permit }
     }
 
     pub async fn send_continue(&mut self) -> io::Result<()> {
@@ -780,7 +837,7 @@ impl HttpServerHandle {
                 let mut tasks = conn_tasks_bg.lock().await;
                 while tasks.try_join_next().is_some() {}
                 tasks.spawn(async move {
-                    let _permit = conn_permit;
+                    let conn_permit = Some(conn_permit);
                     if let Some(acceptor) = tls_opt {
                         let Ok(hs_permit) = hs_sem_c.try_acquire_owned() else {
                             return;
@@ -794,10 +851,12 @@ impl HttpServerHandle {
                             return;
                         };
                         let (read_half, write_half) = tokio::io::split(tls_stream);
-                        serve_halves(read_half, write_half, h, &cfg, conn_cancel).await;
+                        serve_halves(read_half, write_half, h, &cfg, conn_cancel, conn_permit)
+                            .await;
                     } else {
                         let (read_half, write_half) = tcp.into_split();
-                        serve_halves(read_half, write_half, h, &cfg, conn_cancel).await;
+                        serve_halves(read_half, write_half, h, &cfg, conn_cancel, conn_permit)
+                            .await;
                     }
                 });
             }
@@ -912,6 +971,7 @@ async fn serve_halves<R, W, H>(
     handler: Arc<H>,
     cfg: &HttpServerConfig,
     cancel: CancellationToken,
+    mut conn_permit: Option<OwnedSemaphorePermit>,
 ) where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
@@ -935,8 +995,15 @@ async fn serve_halves<R, W, H>(
             Ok(raw) => raw,
             Err(HeadError::Eof | HeadError::Timeout | HeadError::Io) => return,
             Err(HeadError::Protocol(status, msg)) => {
-                let mut w =
-                    HttpWriter::new(&mut write_half, &mut resp_buf, false, false, cfg.io_timeout);
+                let mut w = HttpWriter::new(
+                    &mut write_half,
+                    &mut resp_buf,
+                    false,
+                    false,
+                    cfg.io_timeout,
+                    &cancel,
+                    None,
+                );
                 let _ = w
                     .write_response_parts(
                         status,
@@ -956,8 +1023,15 @@ async fn serve_halves<R, W, H>(
             Ok(h) => h,
             Err(HeadError::Eof | HeadError::Timeout | HeadError::Io) => return,
             Err(HeadError::Protocol(status, msg)) => {
-                let mut w =
-                    HttpWriter::new(&mut write_half, &mut resp_buf, false, false, cfg.io_timeout);
+                let mut w = HttpWriter::new(
+                    &mut write_half,
+                    &mut resp_buf,
+                    false,
+                    false,
+                    cfg.io_timeout,
+                    &cancel,
+                    None,
+                );
                 let _ = w
                     .write_response_parts(
                         status,
@@ -982,9 +1056,11 @@ async fn serve_halves<R, W, H>(
                 want_keep_alive,
                 is_head,
                 cfg.io_timeout,
+                &cancel,
+                Some(&mut conn_permit),
             );
             let allow_keep = handler.handle(head, &mut body, &mut writer).await;
-            allow_keep && body.is_drained() && writer.allows_keep_alive()
+            allow_keep && body.is_drained() && writer.allows_keep_alive() && conn_permit.is_some()
         };
         if !keep_conn {
             return;
@@ -1419,13 +1495,25 @@ fn has_crlf(s: &str) -> bool {
     s.bytes().any(|b| b == b'\r' || b == b'\n')
 }
 
-const fn hex_nibble(byte: u8) -> Option<u8> {
+pub(crate) const fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+pub(crate) fn decode_hex_bytes_into(raw: &[u8], out: &mut [u8]) -> Option<()> {
+    if raw.len() != out.len() * 2 {
+        return None;
+    }
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(raw[idx * 2])?;
+        let lo = hex_nibble(raw[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -1802,9 +1890,11 @@ mod tests {
             writes: 0,
             bytes: Vec::new(),
         };
+        let cancel = CancellationToken::new();
         let mut resp_buf = Vec::new();
         {
-            let mut writer = HttpWriter::new(&mut cw, &mut resp_buf, true, false, wait);
+            let mut writer =
+                HttpWriter::new(&mut cw, &mut resp_buf, true, false, wait, &cancel, None);
             writer
                 .write_response_parts(
                     "200 OK",
@@ -1829,7 +1919,15 @@ mod tests {
             bytes: Vec::new(),
         };
         {
-            let mut writer = HttpWriter::new(&mut cw_large, &mut resp_buf, true, false, wait);
+            let mut writer = HttpWriter::new(
+                &mut cw_large,
+                &mut resp_buf,
+                true,
+                false,
+                wait,
+                &cancel,
+                None,
+            );
             writer
                 .write_response_parts(
                     "200 OK",
@@ -1852,7 +1950,8 @@ mod tests {
             bytes: Vec::new(),
         };
         {
-            let mut writer = HttpWriter::new(&mut cw_head, &mut resp_buf, true, true, wait);
+            let mut writer =
+                HttpWriter::new(&mut cw_head, &mut resp_buf, true, true, wait, &cancel, None);
             writer
                 .write_response_parts(
                     "200 OK",
@@ -1904,8 +2003,10 @@ mod tests {
         let (r, w) = tokio::io::split(server);
         let cfg = HttpServerConfig::new("127.0.0.1:0".parse().unwrap());
         let cancel = CancellationToken::new();
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.try_acquire_owned().ok();
         let task = tokio::spawn(async move {
-            serve_halves(r, w, Arc::new(EchoKeepAliveHandler), &cfg, cancel).await;
+            serve_halves(r, w, Arc::new(EchoKeepAliveHandler), &cfg, cancel, permit).await;
         });
 
         let batch = concat!(

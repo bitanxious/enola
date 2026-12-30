@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kernel::{
-    CodecError, CodecId, InstanceName, Key, Kind, NodeId, Sequence, Stream, StreamId, Timestamp,
+    CodecError, CodecId, FileHash, InstanceName, Key, Kind, NodeId, Sequence, Stream, StreamId,
+    Timestamp,
 };
 
 use crate::index::{
@@ -55,7 +56,7 @@ pub(super) const SLAB_PAYLOAD_MAX: usize = 4_096;
 pub(super) const TAIL_READ_BYTES: u64 = 64 << 10;
 pub(super) const SPECULATIVE_DIR_READ_BYTES: usize = 16 << 10;
 pub(crate) const LAZY_SINGLE_READ_MAX_BYTES: u32 = 256 << 10;
-pub(super) const LAZY_METADATA_PREFIX_BYTES: u32 = 8 << 10;
+pub(super) const LAZY_METADATA_PREFIX_BYTES: u32 = 16 << 10;
 pub(crate) const COALESCE_GAP_BYTES: u64 = 16 << 10;
 pub(crate) const COALESCE_MAX_SPAN_BYTES: u64 = 4 << 20;
 pub(super) const WRITE_BUF_BYTES: usize = 256 << 10;
@@ -72,6 +73,23 @@ pub(super) const LABEL_MODE_BLOOM: u8 = 1;
 pub(super) const LABEL_MODE_UNKNOWN: u8 = 2;
 pub(super) const FLAG_KIND_SOURCE_FILTER: u8 = 1 << 6;
 pub(super) const FLAG_FUSE8_EXT: u8 = 1 << 7;
+pub(super) const SEGMENT_FILTER_V2_TAG: u8 = 0x30;
+const V2_FLAG_HAS_PARENTS: u16 = 1 << 0;
+const V2_FLAG_HAS_FTS: u16 = 1 << 1;
+const V2_FLAG_HAS_SENDERS: u16 = 1 << 2;
+const V2_FLAG_INGESTED_BLOOM: u16 = 1 << 3;
+const V2_FLAG_INGESTED_FINE: u16 = 1 << 4;
+const V2_FLAG_INGESTED_COARSE: u16 = 1 << 5;
+const V2_SHIFT_FTS_MODE: u32 = 6;
+const V2_SHIFT_SENDERS_MODE: u32 = 8;
+const V2_SHIFT_PARENTS_MODE: u32 = 10;
+const V2_FLAG_KIND_SOURCE: u16 = 1 << 12;
+const V2_FLAG_STREAMS: u16 = 1 << 13;
+const V2_FLAG_SHORT_TEXT: u16 = 1 << 14;
+const V2_FLAG_KEY_RANGE: u16 = 1 << 15;
+const TERM_MODE_NONE: u16 = 0;
+const TERM_MODE_BLOOM: u16 = 1;
+const TERM_MODE_FUSE: u16 = 2;
 pub(super) const FUSE8_SUB_FTS: u8 = 1 << 0;
 pub(super) const FUSE8_SUB_SENDERS: u8 = 1 << 1;
 pub(super) const FUSE8_SUB_PARENTS: u8 = 1 << 2;
@@ -80,7 +98,12 @@ pub(super) const FUSE8_SUB_KEY_RANGE: u8 = 1 << 4;
 pub(super) const TRAILER_FLAG_SHORT_TEXT: u32 = 1 << 2;
 pub(super) const TRAILER_FLAG_COMPRESSED_META: u32 = 1 << 3;
 pub(super) const TRAILER_FLAG_ADAPTIVE_KEY_FILTERS: u32 = 1 << 4;
-pub(super) const TRAILER_INDEX_FLAGS_MASK: u32 = (1 << 0) | (1 << 1) | TRAILER_FLAG_SHORT_TEXT;
+pub(super) const TRAILER_FLAG_DETACHED_FILTER: u32 = 1 << 5;
+pub(super) const TRAILER_FLAG_BLOCKED_BLOOM2: u32 = 1 << 6;
+pub(super) const TRAILER_INDEX_FLAGS_MASK: u32 =
+    (1 << 0) | (1 << 1) | TRAILER_FLAG_SHORT_TEXT | TRAILER_FLAG_BLOCKED_BLOOM2;
+pub(super) const HOT_INDEX_DIR_SLOTS: usize = 5;
+pub(super) const HOT_INDEX_DIR_INGESTED: usize = 4;
 pub(super) const KEY_RANGE_MAX_BYTES: usize = 64;
 pub(super) const KEY_RANGE_MODE_EMPTY: u8 = 0;
 pub(super) const KEY_RANGE_MODE_SHORTLEX: u8 = 1;
@@ -214,6 +237,26 @@ pub(crate) enum BlockKeyFilter {
     Bloom(Box<Bloom4096>),
 }
 
+/// Mutually exclusive 4096-bit bloom or `Fuse8` membership filter for segment FTS terms.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TermFilter4096 {
+    #[default]
+    None,
+    Bloom(Box<Bloom4096>),
+    Fuse(Fuse8),
+}
+
+/// Mutually exclusive 2048-bit bloom or `Fuse8` membership filter for segment senders or parents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TermFilter2048 {
+    #[default]
+    None,
+    Bloom(Box<Bloom2048>),
+    Fuse(Fuse8),
+}
+
 /// Segment-level bloom, fuse8, and label filters used to prune reads without opening blocks.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -223,15 +266,13 @@ pub struct SegmentFilter {
     pub has_senders: bool,
     pub has_ingested_fine: bool,
     pub has_ingested_coarse: bool,
-    pub fts_bloom: Bloom4096,
-    pub sender_bloom: Bloom2048,
-    pub parent_bloom: Bloom2048,
-    pub ingested_bloom: Option<Bloom4096>,
+    pub fts: TermFilter4096,
+    pub senders: TermFilter2048,
+    pub parents: TermFilter2048,
+    pub ingested_bloom: Option<Box<Bloom4096>>,
     pub kinds: LabelFilter<Kind>,
     pub sources: LabelFilter<InstanceName>,
-    pub fts_fuse: Option<Fuse8>,
-    pub sender_fuse: Option<Fuse8>,
-    pub parent_fuse: Option<Fuse8>,
+    pub streams: LabelFilter<Stream>,
     pub has_short_text: bool,
     pub ascii_chars: [u64; 2],
     pub key_range: SegmentKeyRange,
@@ -262,6 +303,7 @@ pub struct SegmentSummary {
     pub sha256: [u8; 32],
     pub filter: SegmentFilter,
     pub filter_blob: Vec<u8>,
+    pub referenced_file_hashes: Vec<FileHash>,
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +330,33 @@ pub(super) struct Directory {
     pub(super) parents: SectionRef,
     pub(super) seq_map: SectionRef,
     pub(super) ingested_index: SectionRef,
+    pub(super) index_dirs: SectionRef,
+}
+
+#[derive(Debug)]
+pub(super) struct HotIndexDirs {
+    raw: Box<[u8]>,
+    spans: [(usize, usize); HOT_INDEX_DIR_SLOTS],
+}
+
+impl HotIndexDirs {
+    pub(super) fn empty() -> Self {
+        Self {
+            raw: Box::default(),
+            spans: [(0, 0); HOT_INDEX_DIR_SLOTS],
+        }
+    }
+
+    #[inline]
+    pub(super) fn slice(&self, slot: usize) -> &[u8] {
+        let (start, end) = self.spans[slot];
+        &self.raw[start..end]
+    }
+
+    #[inline]
+    pub(super) fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.raw.len()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -353,13 +422,103 @@ impl BlockKeyFilter {
     }
 
     #[inline]
-    pub(crate) fn may_contain(&self, key_bytes: &[u8], probe: BlockBloomProbe) -> bool {
+    pub(crate) fn may_contain(
+        &self,
+        key_bytes: &[u8],
+        probe: BlockBloomProbe,
+        blocked_bloom2: bool,
+    ) -> bool {
         match self {
             Self::Empty => false,
             Self::ShortlexRange { min, max } => shortlex_contains(key_bytes, min, max),
-            Self::Bloom(bloom) => bloom.matches_probe(probe),
+            Self::Bloom(bloom) => {
+                if blocked_bloom2 {
+                    bloom.matches_probe_blocked2(probe)
+                } else {
+                    bloom.matches_probe(probe)
+                }
+            }
         }
     }
+}
+
+impl TermFilter4096 {
+    #[inline]
+    pub const fn as_bloom(&self) -> Option<&Bloom4096> {
+        match self {
+            Self::Bloom(b) => Some(b),
+            Self::None | Self::Fuse(_) => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_fuse(&self) -> Option<&Fuse8> {
+        match self {
+            Self::Fuse(f) => Some(f),
+            Self::None | Self::Bloom(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn encoded_len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Bloom(_) => Bloom4096::BYTE_LEN,
+            Self::Fuse(f) => f.encoded_len(),
+        }
+    }
+
+    #[inline]
+    const fn mode_bits(&self) -> u16 {
+        match self {
+            Self::None => TERM_MODE_NONE,
+            Self::Bloom(_) => TERM_MODE_BLOOM,
+            Self::Fuse(_) => TERM_MODE_FUSE,
+        }
+    }
+}
+
+impl TermFilter2048 {
+    #[inline]
+    pub const fn as_bloom(&self) -> Option<&Bloom2048> {
+        match self {
+            Self::Bloom(b) => Some(b),
+            Self::None | Self::Fuse(_) => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_fuse(&self) -> Option<&Fuse8> {
+        match self {
+            Self::Fuse(f) => Some(f),
+            Self::None | Self::Bloom(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn encoded_len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Bloom(_) => 256,
+            Self::Fuse(f) => f.encoded_len(),
+        }
+    }
+
+    #[inline]
+    const fn mode_bits(&self) -> u16 {
+        match self {
+            Self::None => TERM_MODE_NONE,
+            Self::Bloom(_) => TERM_MODE_BLOOM,
+            Self::Fuse(_) => TERM_MODE_FUSE,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamsEncodeMode {
+    Omit,
+    Native,
+    Bloom256,
 }
 
 impl SegmentFilter {
@@ -378,24 +537,168 @@ impl SegmentFilter {
             }
             _ => 0,
         };
-        let has_fuse = self.fts_fuse.is_some()
-            || self.sender_fuse.is_some()
-            || self.parent_fuse.is_some()
+        let ingested_bytes = if self.ingested_bloom.is_some() {
+            Bloom4096::BYTE_LEN
+        } else {
+            0
+        };
+        let labels_bytes = if has_labels {
+            encoded_label_filter_len(&self.kinds) + encoded_label_filter_len(&self.sources)
+        } else {
+            0
+        };
+        let short_text_bytes = if self.has_short_text { 16 } else { 0 };
+        let fts_fuse_bytes = self.fts.as_fuse().map_or(0, Fuse8::encoded_len);
+        let sender_fuse_bytes = self.senders.as_fuse().map_or(0, Fuse8::encoded_len);
+        let parent_fuse_bytes = self.parents.as_fuse().map_or(0, Fuse8::encoded_len);
+        let has_v1_ext = self.fts.as_fuse().is_some()
+            || self.senders.as_fuse().is_some()
+            || self.parents.as_fuse().is_some()
             || self.has_short_text
             || encode_key_range;
-        let cap = 1
+
+        let v1_len = 1
             + Bloom4096::BYTE_LEN
             + 256 * 2
-            + if self.ingested_bloom.is_some() {
-                Bloom4096::BYTE_LEN
+            + ingested_bytes
+            + labels_bytes
+            + if has_v1_ext {
+                1 + fts_fuse_bytes
+                    + sender_fuse_bytes
+                    + parent_fuse_bytes
+                    + short_text_bytes
+                    + key_range_bytes
             } else {
                 0
-            }
-            + self.fts_fuse.as_ref().map_or(0, Fuse8::encoded_len)
-            + self.sender_fuse.as_ref().map_or(0, Fuse8::encoded_len)
-            + self.parent_fuse.as_ref().map_or(0, Fuse8::encoded_len)
-            + if self.has_short_text { 16 } else { 0 }
+            };
+
+        let v2_base_len = 3
+            + self.fts.encoded_len()
+            + self.senders.encoded_len()
+            + self.parents.encoded_len()
+            + ingested_bytes
+            + labels_bytes
+            + short_text_bytes
             + key_range_bytes;
+
+        let streams_mode = if matches!(self.streams, LabelFilter::Unknown) {
+            StreamsEncodeMode::Omit
+        } else {
+            let native_len = encoded_label_filter_len(&self.streams);
+            if v2_base_len + native_len <= v1_len {
+                StreamsEncodeMode::Native
+            } else if v2_base_len + 33 <= v1_len {
+                StreamsEncodeMode::Bloom256
+            } else {
+                StreamsEncodeMode::Omit
+            }
+        };
+
+        if v2_base_len <= v1_len {
+            let streams_len = match streams_mode {
+                StreamsEncodeMode::Omit => 0,
+                StreamsEncodeMode::Native => encoded_label_filter_len(&self.streams),
+                StreamsEncodeMode::Bloom256 => 33,
+            };
+            return self.encode_v2(
+                has_labels,
+                encode_key_range,
+                streams_mode,
+                v2_base_len + streams_len,
+            );
+        }
+        self.encode_v1(has_labels, encode_key_range, has_v1_ext, v1_len)
+    }
+
+    fn encode_v2(
+        &self,
+        has_labels: bool,
+        encode_key_range: bool,
+        streams_mode: StreamsEncodeMode,
+        cap: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(cap);
+        out.push(SEGMENT_FILTER_V2_TAG);
+        let mut flags = 0u16;
+        if self.has_parents {
+            flags |= V2_FLAG_HAS_PARENTS;
+        }
+        if self.has_fts {
+            flags |= V2_FLAG_HAS_FTS;
+        }
+        if self.has_senders {
+            flags |= V2_FLAG_HAS_SENDERS;
+        }
+        if self.ingested_bloom.is_some() {
+            flags |= V2_FLAG_INGESTED_BLOOM;
+            if self.has_ingested_fine {
+                flags |= V2_FLAG_INGESTED_FINE;
+            }
+            if self.has_ingested_coarse {
+                flags |= V2_FLAG_INGESTED_COARSE;
+            }
+        }
+        flags |= self.fts.mode_bits() << V2_SHIFT_FTS_MODE;
+        flags |= self.senders.mode_bits() << V2_SHIFT_SENDERS_MODE;
+        flags |= self.parents.mode_bits() << V2_SHIFT_PARENTS_MODE;
+        if has_labels {
+            flags |= V2_FLAG_KIND_SOURCE;
+        }
+        if !matches!(streams_mode, StreamsEncodeMode::Omit) {
+            flags |= V2_FLAG_STREAMS;
+        }
+        if self.has_short_text {
+            flags |= V2_FLAG_SHORT_TEXT;
+        }
+        if encode_key_range {
+            flags |= V2_FLAG_KEY_RANGE;
+        }
+        out.extend_from_slice(&flags.to_le_bytes());
+
+        match &self.fts {
+            TermFilter4096::None => {}
+            TermFilter4096::Bloom(bloom) => bloom.encode_into(&mut out),
+            TermFilter4096::Fuse(fuse) => fuse.encode_into(&mut out),
+        }
+        match &self.senders {
+            TermFilter2048::None => {}
+            TermFilter2048::Bloom(bloom) => out.extend_from_slice(bloom.as_bytes()),
+            TermFilter2048::Fuse(fuse) => fuse.encode_into(&mut out),
+        }
+        match &self.parents {
+            TermFilter2048::None => {}
+            TermFilter2048::Bloom(bloom) => out.extend_from_slice(bloom.as_bytes()),
+            TermFilter2048::Fuse(fuse) => fuse.encode_into(&mut out),
+        }
+        if let Some(bloom) = &self.ingested_bloom {
+            bloom.encode_into(&mut out);
+        }
+        if has_labels {
+            encode_label_filter(&self.kinds, &mut out);
+            encode_label_filter(&self.sources, &mut out);
+        }
+        match streams_mode {
+            StreamsEncodeMode::Omit => {}
+            StreamsEncodeMode::Native => encode_label_filter(&self.streams, &mut out),
+            StreamsEncodeMode::Bloom256 => encode_label_filter_as_bloom(&self.streams, &mut out),
+        }
+        if self.has_short_text {
+            out.extend_from_slice(&self.ascii_chars[0].to_le_bytes());
+            out.extend_from_slice(&self.ascii_chars[1].to_le_bytes());
+        }
+        if encode_key_range {
+            encode_key_range_payload(&self.key_range, &mut out);
+        }
+        out
+    }
+
+    fn encode_v1(
+        &self,
+        has_labels: bool,
+        encode_key_range: bool,
+        has_fuse: bool,
+        cap: usize,
+    ) -> Vec<u8> {
         let mut out = Vec::with_capacity(cap);
         let mut flags = 0u8;
         if self.has_parents {
@@ -409,12 +712,12 @@ impl SegmentFilter {
         }
         if self.ingested_bloom.is_some() {
             flags |= 1 << 3;
-        }
-        if self.has_ingested_fine {
-            flags |= 1 << 4;
-        }
-        if self.has_ingested_coarse {
-            flags |= 1 << 5;
+            if self.has_ingested_fine {
+                flags |= 1 << 4;
+            }
+            if self.has_ingested_coarse {
+                flags |= 1 << 5;
+            }
         }
         if has_labels {
             flags |= FLAG_KIND_SOURCE_FILTER;
@@ -423,9 +726,21 @@ impl SegmentFilter {
             flags |= FLAG_FUSE8_EXT;
         }
         out.push(flags);
-        self.fts_bloom.encode_into(&mut out);
-        out.extend_from_slice(self.sender_bloom.as_bytes());
-        out.extend_from_slice(self.parent_bloom.as_bytes());
+        if let Some(bloom) = self.fts.as_bloom() {
+            bloom.encode_into(&mut out);
+        } else {
+            out.resize(out.len() + Bloom4096::BYTE_LEN, 0);
+        }
+        if let Some(bloom) = self.senders.as_bloom() {
+            out.extend_from_slice(bloom.as_bytes());
+        } else {
+            out.resize(out.len() + 256, 0);
+        }
+        if let Some(bloom) = self.parents.as_bloom() {
+            out.extend_from_slice(bloom.as_bytes());
+        } else {
+            out.resize(out.len() + 256, 0);
+        }
         if let Some(bloom) = &self.ingested_bloom {
             bloom.encode_into(&mut out);
         }
@@ -441,13 +756,13 @@ impl SegmentFilter {
 
     fn encode_fuse8_ext(&self, encode_key_range: bool, out: &mut Vec<u8>) {
         let mut sub_flags = 0u8;
-        if self.fts_fuse.is_some() {
+        if self.fts.as_fuse().is_some() {
             sub_flags |= FUSE8_SUB_FTS;
         }
-        if self.sender_fuse.is_some() {
+        if self.senders.as_fuse().is_some() {
             sub_flags |= FUSE8_SUB_SENDERS;
         }
-        if self.parent_fuse.is_some() {
+        if self.parents.as_fuse().is_some() {
             sub_flags |= FUSE8_SUB_PARENTS;
         }
         if self.has_short_text {
@@ -457,13 +772,13 @@ impl SegmentFilter {
             sub_flags |= FUSE8_SUB_KEY_RANGE;
         }
         out.push(sub_flags);
-        if let Some(fuse) = &self.fts_fuse {
+        if let Some(fuse) = self.fts.as_fuse() {
             fuse.encode_into(out);
         }
-        if let Some(fuse) = &self.sender_fuse {
+        if let Some(fuse) = self.senders.as_fuse() {
             fuse.encode_into(out);
         }
-        if let Some(fuse) = &self.parent_fuse {
+        if let Some(fuse) = self.parents.as_fuse() {
             fuse.encode_into(out);
         }
         if self.has_short_text {
@@ -471,21 +786,101 @@ impl SegmentFilter {
             out.extend_from_slice(&self.ascii_chars[1].to_le_bytes());
         }
         if encode_key_range {
-            match &self.key_range {
-                SegmentKeyRange::Empty => out.push(KEY_RANGE_MODE_EMPTY),
-                SegmentKeyRange::ShortlexRange { min, max } => {
-                    out.push(KEY_RANGE_MODE_SHORTLEX);
-                    out.push(u8::try_from(min.len()).unwrap_or(0));
-                    out.extend_from_slice(min);
-                    out.push(u8::try_from(max.len()).unwrap_or(0));
-                    out.extend_from_slice(max);
-                }
-                SegmentKeyRange::Unknown => {}
-            }
+            encode_key_range_payload(&self.key_range, out);
         }
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let &first = bytes.first()?;
+        if first == SEGMENT_FILTER_V2_TAG {
+            return Self::decode_v2(bytes);
+        }
+        Self::decode_v1(bytes)
+    }
+
+    fn decode_v2(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 3 {
+            return None;
+        }
+        let flags = u16::from_le_bytes([bytes[1], bytes[2]]);
+        let has_parents = flags & V2_FLAG_HAS_PARENTS != 0;
+        let has_fts = flags & V2_FLAG_HAS_FTS != 0;
+        let has_senders = flags & V2_FLAG_HAS_SENDERS != 0;
+        let has_ingested_bloom = flags & V2_FLAG_INGESTED_BLOOM != 0;
+        let has_ingested_fine = flags & V2_FLAG_INGESTED_FINE != 0;
+        let has_ingested_coarse = flags & V2_FLAG_INGESTED_COARSE != 0;
+        if !has_ingested_bloom && (has_ingested_fine || has_ingested_coarse) {
+            return None;
+        }
+        let mut at = 3usize;
+        let fts = match (flags >> V2_SHIFT_FTS_MODE) & 3 {
+            TERM_MODE_NONE => TermFilter4096::None,
+            TERM_MODE_BLOOM => {
+                let slice = take(bytes, &mut at, Bloom4096::BYTE_LEN)?;
+                TermFilter4096::Bloom(Box::new(Bloom4096::decode_slice(slice)?))
+            }
+            TERM_MODE_FUSE => {
+                let (fuse, used) = Fuse8::decode_slice(&bytes[at..])?;
+                at += used;
+                TermFilter4096::Fuse(fuse)
+            }
+            _ => return None,
+        };
+        let senders = decode_term2048(bytes, &mut at, (flags >> V2_SHIFT_SENDERS_MODE) & 3)?;
+        let parents = decode_term2048(bytes, &mut at, (flags >> V2_SHIFT_PARENTS_MODE) & 3)?;
+        let ingested_bloom = if has_ingested_bloom {
+            let slice = take(bytes, &mut at, Bloom4096::BYTE_LEN)?;
+            Some(Box::new(Bloom4096::decode_slice(slice)?))
+        } else {
+            None
+        };
+        let (kinds, sources) = if flags & V2_FLAG_KIND_SOURCE != 0 {
+            let kinds = decode_label_filter(bytes, &mut at, |s| Kind::try_from(s))?;
+            let sources = decode_label_filter(bytes, &mut at, |s| InstanceName::try_from(s))?;
+            (kinds, sources)
+        } else {
+            (LabelFilter::Unknown, LabelFilter::Unknown)
+        };
+        let streams = if flags & V2_FLAG_STREAMS != 0 {
+            decode_label_filter(bytes, &mut at, |s| Stream::try_from(s))?
+        } else {
+            LabelFilter::Unknown
+        };
+        let (has_short_text, ascii_chars) = if flags & V2_FLAG_SHORT_TEXT != 0 {
+            let lo = u64::from_le_bytes(take(bytes, &mut at, 8)?.try_into().ok()?);
+            let hi = u64::from_le_bytes(take(bytes, &mut at, 8)?.try_into().ok()?);
+            (true, [lo, hi])
+        } else {
+            (false, [0, 0])
+        };
+        let key_range = if flags & V2_FLAG_KEY_RANGE != 0 {
+            decode_key_range_payload(bytes, &mut at)?
+        } else {
+            SegmentKeyRange::Unknown
+        };
+        if at != bytes.len() {
+            return None;
+        }
+        Some(Self {
+            has_parents,
+            has_fts,
+            has_senders,
+            has_ingested_fine,
+            has_ingested_coarse,
+            fts,
+            senders,
+            parents,
+            ingested_bloom,
+            kinds,
+            sources,
+            streams,
+            has_short_text,
+            ascii_chars,
+            key_range,
+        })
+    }
+
+    fn decode_v1(bytes: &[u8]) -> Option<Self> {
         let base_len = 1 + Bloom4096::BYTE_LEN + 256 * 2;
         if bytes.len() < base_len {
             return None;
@@ -503,7 +898,7 @@ impl SegmentFilter {
         let mut at = parent_end;
         let ingested_bloom = if flags & (1 << 3) != 0 {
             let tail = take(bytes, &mut at, Bloom4096::BYTE_LEN)?;
-            Some(Bloom4096::decode_slice(tail)?)
+            Some(Box::new(Bloom4096::decode_slice(tail)?))
         } else {
             None
         };
@@ -524,21 +919,40 @@ impl SegmentFilter {
         if at != bytes.len() {
             return None;
         }
+        let fts = if let Some(fuse) = ext.fts_fuse {
+            TermFilter4096::Fuse(fuse)
+        } else if has_fts {
+            TermFilter4096::Bloom(Box::new(fts_bloom))
+        } else {
+            TermFilter4096::None
+        };
+        let senders = if let Some(fuse) = ext.sender_fuse {
+            TermFilter2048::Fuse(fuse)
+        } else if has_senders {
+            TermFilter2048::Bloom(Box::new(sender_bloom))
+        } else {
+            TermFilter2048::None
+        };
+        let parents = if let Some(fuse) = ext.parent_fuse {
+            TermFilter2048::Fuse(fuse)
+        } else if has_parents {
+            TermFilter2048::Bloom(Box::new(parent_bloom))
+        } else {
+            TermFilter2048::None
+        };
         Some(Self {
             has_parents,
             has_fts,
             has_senders,
             has_ingested_fine,
             has_ingested_coarse,
-            fts_bloom,
-            sender_bloom,
-            parent_bloom,
+            fts,
+            senders,
+            parents,
             ingested_bloom,
             kinds,
             sources,
-            fts_fuse: ext.fts_fuse,
-            sender_fuse: ext.sender_fuse,
-            parent_fuse: ext.parent_fuse,
+            streams: LabelFilter::Unknown,
             has_short_text: ext.has_short_text,
             ascii_chars: ext.ascii_chars,
             key_range: ext.key_range,
@@ -576,33 +990,7 @@ impl SegmentFilter {
             (false, [0, 0])
         };
         let key_range = if sub_flags & FUSE8_SUB_KEY_RANGE != 0 {
-            let &mode = bytes.get(*at)?;
-            *at += 1;
-            match mode {
-                KEY_RANGE_MODE_EMPTY => SegmentKeyRange::Empty,
-                KEY_RANGE_MODE_SHORTLEX => {
-                    let min_len = usize::from(*bytes.get(*at)?);
-                    *at += 1;
-                    if !(1..=KEY_RANGE_MAX_BYTES).contains(&min_len) {
-                        return None;
-                    }
-                    let min = take(bytes, at, min_len)?;
-                    let max_len = usize::from(*bytes.get(*at)?);
-                    *at += 1;
-                    if !(1..=KEY_RANGE_MAX_BYTES).contains(&max_len) {
-                        return None;
-                    }
-                    let max = take(bytes, at, max_len)?;
-                    if shortlex_cmp(min, max) == Ordering::Greater {
-                        return None;
-                    }
-                    SegmentKeyRange::ShortlexRange {
-                        min: min.into(),
-                        max: max.into(),
-                    }
-                }
-                _ => return None,
-            }
+            decode_key_range_payload(bytes, at)?
         } else {
             SegmentKeyRange::Unknown
         };
@@ -617,13 +1005,77 @@ impl SegmentFilter {
     }
 }
 
+fn decode_term2048(bytes: &[u8], at: &mut usize, mode: u16) -> Option<TermFilter2048> {
+    match mode {
+        TERM_MODE_NONE => Some(TermFilter2048::None),
+        TERM_MODE_BLOOM => {
+            let slice = take(bytes, at, 256)?;
+            Some(TermFilter2048::Bloom(Box::new(Bloom2048::from_bytes(
+                slice.try_into().ok()?,
+            ))))
+        }
+        TERM_MODE_FUSE => {
+            let (fuse, used) = Fuse8::decode_slice(&bytes[*at..])?;
+            *at += used;
+            Some(TermFilter2048::Fuse(fuse))
+        }
+        _ => None,
+    }
+}
+
+fn encode_key_range_payload(key_range: &SegmentKeyRange, out: &mut Vec<u8>) {
+    match key_range {
+        SegmentKeyRange::Empty => out.push(KEY_RANGE_MODE_EMPTY),
+        SegmentKeyRange::ShortlexRange { min, max } => {
+            out.push(KEY_RANGE_MODE_SHORTLEX);
+            out.push(u8::try_from(min.len()).unwrap_or(0));
+            out.extend_from_slice(min);
+            out.push(u8::try_from(max.len()).unwrap_or(0));
+            out.extend_from_slice(max);
+        }
+        SegmentKeyRange::Unknown => {}
+    }
+}
+
+fn decode_key_range_payload(bytes: &[u8], at: &mut usize) -> Option<SegmentKeyRange> {
+    let &mode = bytes.get(*at)?;
+    *at += 1;
+    match mode {
+        KEY_RANGE_MODE_EMPTY => Some(SegmentKeyRange::Empty),
+        KEY_RANGE_MODE_SHORTLEX => {
+            let min_len = usize::from(*bytes.get(*at)?);
+            *at += 1;
+            if !(1..=KEY_RANGE_MAX_BYTES).contains(&min_len) {
+                return None;
+            }
+            let min = take(bytes, at, min_len)?;
+            let max_len = usize::from(*bytes.get(*at)?);
+            *at += 1;
+            if !(1..=KEY_RANGE_MAX_BYTES).contains(&max_len) {
+                return None;
+            }
+            let max = take(bytes, at, max_len)?;
+            if shortlex_cmp(min, max) == Ordering::Greater {
+                return None;
+            }
+            Some(SegmentKeyRange::ShortlexRange {
+                min: min.into(),
+                max: max.into(),
+            })
+        }
+        _ => None,
+    }
+}
+
 #[inline]
 pub(super) const fn expected_trailer_flags(index: IndexConfig) -> u32 {
-    (if index.fts_enabled {
-        (1 << 0) | TRAILER_FLAG_SHORT_TEXT
-    } else {
-        0
-    }) | (if index.sender_enabled { 1 << 1 } else { 0 })
+    TRAILER_FLAG_BLOCKED_BLOOM2
+        | (if index.fts_enabled {
+            (1 << 0) | TRAILER_FLAG_SHORT_TEXT
+        } else {
+            0
+        })
+        | (if index.sender_enabled { 1 << 1 } else { 0 })
 }
 
 pub(super) fn parse_block_header(header: &[u8]) -> [ColumnDesc; COLUMN_COUNT] {
@@ -953,6 +1405,48 @@ pub(super) fn decode_overlays_grouped(bytes: &[u8]) -> Option<ReaderOverlaysMap>
     Some(map)
 }
 
+fn uvarint_len(mut v: u64) -> usize {
+    let mut len = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn encoded_label_filter_len<T: AsRef<str>>(filter: &LabelFilter<T>) -> usize {
+    match filter {
+        LabelFilter::Exact(items) if items.len() <= LABEL_EXACT_MAX => {
+            let mut total = 2usize;
+            for item in items {
+                let raw_len = item.as_ref().len();
+                total += uvarint_len(raw_len as u64) + raw_len;
+            }
+            total
+        }
+        LabelFilter::Exact(_) | LabelFilter::Bloom(_) => 33,
+        LabelFilter::Unknown => 1,
+    }
+}
+
+fn encode_label_filter_as_bloom<T: AsRef<str>>(filter: &LabelFilter<T>, out: &mut Vec<u8>) {
+    match filter {
+        LabelFilter::Exact(items) => {
+            let mut bloom = Bloom256::default();
+            for item in items {
+                bloom.insert_bytes(item.as_ref().as_bytes());
+            }
+            out.push(LABEL_MODE_BLOOM);
+            out.extend_from_slice(bloom.as_bytes());
+        }
+        LabelFilter::Bloom(bloom) => {
+            out.push(LABEL_MODE_BLOOM);
+            out.extend_from_slice(bloom.as_bytes());
+        }
+        LabelFilter::Unknown => out.push(LABEL_MODE_UNKNOWN),
+    }
+}
+
 pub(super) fn encode_label_filter<T: AsRef<str>>(filter: &LabelFilter<T>, out: &mut Vec<u8>) {
     match filter {
         LabelFilter::Exact(items) if items.len() <= LABEL_EXACT_MAX => {
@@ -1065,6 +1559,66 @@ pub(super) fn build_sources_label_filter(streams: &[StreamId]) -> LabelFilter<In
     }
 }
 
+pub(super) fn build_streams_label_filter(streams: &[StreamId]) -> LabelFilter<Stream> {
+    let mut seen: HashSet<Stream, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+    for sid in streams {
+        seen.insert(sid.stream.clone());
+    }
+    if seen.len() <= LABEL_EXACT_MAX {
+        let mut items: Vec<Stream> = seen.into_iter().collect();
+        items.sort_unstable();
+        LabelFilter::Exact(items.into_boxed_slice())
+    } else {
+        let mut bloom = Bloom256::default();
+        for stream in &seen {
+            bloom.insert_bytes(stream.as_ref().as_bytes());
+        }
+        LabelFilter::Bloom(bloom)
+    }
+}
+
+pub(super) fn encode_hot_index_dirs(dirs: [&[u8]; HOT_INDEX_DIR_SLOTS]) -> Vec<u8> {
+    let body_len: usize = dirs.iter().map(|s| s.len()).sum();
+    if body_len == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(HOT_INDEX_DIR_SLOTS * 4 + body_len);
+    for slice in dirs {
+        let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+    }
+    for slice in dirs {
+        out.extend_from_slice(slice);
+    }
+    out
+}
+
+pub(super) fn decode_hot_index_dirs(raw: Vec<u8>) -> Option<HotIndexDirs> {
+    if raw.is_empty() {
+        return Some(HotIndexDirs::empty());
+    }
+    let header_len = HOT_INDEX_DIR_SLOTS * 4;
+    if raw.len() < header_len {
+        return None;
+    }
+    let mut spans = [(0usize, 0usize); HOT_INDEX_DIR_SLOTS];
+    let mut cursor = header_len;
+    for (slot, span) in spans.iter_mut().enumerate() {
+        let off = slot * 4;
+        let len = u32::from_be_bytes(raw[off..off + 4].try_into().ok()?) as usize;
+        let end = cursor.checked_add(len)?;
+        if end > raw.len() {
+            return None;
+        }
+        *span = (cursor, end);
+        cursor = end;
+    }
+    (cursor == raw.len()).then(|| HotIndexDirs {
+        raw: raw.into_boxed_slice(),
+        spans,
+    })
+}
+
 pub(super) fn encode_directory(dir: &Directory, filter_bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&dir.event_count.to_be_bytes());
@@ -1076,9 +1630,24 @@ pub(super) fn encode_directory(dir: &Directory, filter_bytes: &[u8]) -> Vec<u8> 
     out.extend_from_slice(&dir.latest_at.as_millis().to_be_bytes());
     out.extend_from_slice(&dir.earliest_ingested_at.as_millis().to_be_bytes());
     out.extend_from_slice(&dir.latest_ingested_at.as_millis().to_be_bytes());
-    let flen = u32::try_from(filter_bytes.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&flen.to_be_bytes());
-    out.extend_from_slice(filter_bytes);
+    let detached = (dir.trailer_flags & TRAILER_FLAG_DETACHED_FILTER) != 0;
+    if detached {
+        encode_section_ref(
+            SectionRef {
+                offset: dir.filter_span.0,
+                len: dir.filter_span.1,
+                crc32c: dir.filter_crc32c,
+            },
+            &mut out,
+        );
+        out.push(u8::from(dir.has_short_text));
+        out.extend_from_slice(&dir.ascii_chars[0].to_be_bytes());
+        out.extend_from_slice(&dir.ascii_chars[1].to_be_bytes());
+    } else {
+        let flen = u32::try_from(filter_bytes.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&flen.to_be_bytes());
+        out.extend_from_slice(filter_bytes);
+    }
     for section in [
         dir.dicts,
         dir.overlays,
@@ -1089,6 +1658,9 @@ pub(super) fn encode_directory(dir: &Directory, filter_bytes: &[u8]) -> Vec<u8> 
         dir.ingested_index,
     ] {
         encode_section_ref(section, &mut out);
+    }
+    if detached {
+        encode_section_ref(dir.index_dirs, &mut out);
     }
     let pcount = u32::try_from(dir.pages.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&pcount.to_be_bytes());
@@ -1165,18 +1737,22 @@ pub(super) fn encode_adaptive_key_filter_page(filters: &[BlockKeyFilter]) -> Vec
 /// Validates an encoded [`SegmentFilter`] slice with zero heap allocations and returns
 /// `(has_short_text, ascii_chars)`.
 pub(super) fn validate_segment_filter_slice(bytes: &[u8]) -> Option<(bool, [u64; 2])> {
+    let &first = bytes.first()?;
+    if first == SEGMENT_FILTER_V2_TAG {
+        return validate_segment_filter_v2_slice(bytes);
+    }
     let base_len = 1 + Bloom4096::BYTE_LEN + 256 * 2;
     if bytes.len() < base_len {
         return None;
     }
-    let flags = bytes[0];
+    let flags = first;
     let mut at = base_len;
     if flags & (1 << 3) != 0 {
         let _ = take(bytes, &mut at, Bloom4096::BYTE_LEN)?;
     }
     if flags & FLAG_KIND_SOURCE_FILTER != 0 {
-        validate_label_filter_slice(bytes, &mut at)?;
-        validate_label_filter_slice(bytes, &mut at)?;
+        validate_label_filter_slice(bytes, &mut at, is_valid_name_bytes)?;
+        validate_label_filter_slice(bytes, &mut at, is_valid_name_bytes)?;
     }
     let (has_short_text, ascii_chars) = if flags & FLAG_FUSE8_EXT != 0 {
         let &sub_flags = bytes.get(at)?;
@@ -1203,29 +1779,7 @@ pub(super) fn validate_segment_filter_slice(bytes: &[u8]) -> Option<(bool, [u64;
             (false, [0, 0])
         };
         if sub_flags & FUSE8_SUB_KEY_RANGE != 0 {
-            let &mode = bytes.get(at)?;
-            at += 1;
-            match mode {
-                KEY_RANGE_MODE_EMPTY => {}
-                KEY_RANGE_MODE_SHORTLEX => {
-                    let min_len = usize::from(*bytes.get(at)?);
-                    at += 1;
-                    if !(1..=KEY_RANGE_MAX_BYTES).contains(&min_len) {
-                        return None;
-                    }
-                    let min = take(bytes, &mut at, min_len)?;
-                    let max_len = usize::from(*bytes.get(at)?);
-                    at += 1;
-                    if !(1..=KEY_RANGE_MAX_BYTES).contains(&max_len) {
-                        return None;
-                    }
-                    let max = take(bytes, &mut at, max_len)?;
-                    if shortlex_cmp(min, max) == Ordering::Greater {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
+            validate_key_range_slice(bytes, &mut at)?;
         }
         short_res
     } else {
@@ -1234,7 +1788,97 @@ pub(super) fn validate_segment_filter_slice(bytes: &[u8]) -> Option<(bool, [u64;
     (at == bytes.len()).then_some((has_short_text, ascii_chars))
 }
 
-fn validate_label_filter_slice(bytes: &[u8], at: &mut usize) -> Option<()> {
+fn validate_segment_filter_v2_slice(bytes: &[u8]) -> Option<(bool, [u64; 2])> {
+    if bytes.len() < 3 {
+        return None;
+    }
+    let flags = u16::from_le_bytes([bytes[1], bytes[2]]);
+    let has_ingested_bloom = flags & V2_FLAG_INGESTED_BLOOM != 0;
+    if !has_ingested_bloom && (flags & (V2_FLAG_INGESTED_FINE | V2_FLAG_INGESTED_COARSE) != 0) {
+        return None;
+    }
+    let mut at = 3usize;
+    validate_term_filter_slice(
+        bytes,
+        &mut at,
+        (flags >> V2_SHIFT_FTS_MODE) & 3,
+        Bloom4096::BYTE_LEN,
+    )?;
+    validate_term_filter_slice(bytes, &mut at, (flags >> V2_SHIFT_SENDERS_MODE) & 3, 256)?;
+    validate_term_filter_slice(bytes, &mut at, (flags >> V2_SHIFT_PARENTS_MODE) & 3, 256)?;
+    if has_ingested_bloom {
+        let _ = take(bytes, &mut at, Bloom4096::BYTE_LEN)?;
+    }
+    if flags & V2_FLAG_KIND_SOURCE != 0 {
+        validate_label_filter_slice(bytes, &mut at, is_valid_name_bytes)?;
+        validate_label_filter_slice(bytes, &mut at, is_valid_name_bytes)?;
+    }
+    if flags & V2_FLAG_STREAMS != 0 {
+        validate_label_filter_slice(bytes, &mut at, is_valid_label_bytes)?;
+    }
+    let (has_short_text, ascii_chars) = if flags & V2_FLAG_SHORT_TEXT != 0 {
+        let lo = u64::from_le_bytes(take(bytes, &mut at, 8)?.try_into().ok()?);
+        let hi = u64::from_le_bytes(take(bytes, &mut at, 8)?.try_into().ok()?);
+        (true, [lo, hi])
+    } else {
+        (false, [0, 0])
+    };
+    if flags & V2_FLAG_KEY_RANGE != 0 {
+        validate_key_range_slice(bytes, &mut at)?;
+    }
+    (at == bytes.len()).then_some((has_short_text, ascii_chars))
+}
+
+fn validate_term_filter_slice(
+    bytes: &[u8],
+    at: &mut usize,
+    mode: u16,
+    bloom_bytes: usize,
+) -> Option<()> {
+    match mode {
+        TERM_MODE_NONE => Some(()),
+        TERM_MODE_BLOOM => {
+            let _ = take(bytes, at, bloom_bytes)?;
+            Some(())
+        }
+        TERM_MODE_FUSE => {
+            let used = Fuse8::validate_slice(&bytes[*at..])?;
+            *at += used;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn validate_key_range_slice(bytes: &[u8], at: &mut usize) -> Option<()> {
+    let &mode = bytes.get(*at)?;
+    *at += 1;
+    match mode {
+        KEY_RANGE_MODE_EMPTY => Some(()),
+        KEY_RANGE_MODE_SHORTLEX => {
+            let min_len = usize::from(*bytes.get(*at)?);
+            *at += 1;
+            if !(1..=KEY_RANGE_MAX_BYTES).contains(&min_len) {
+                return None;
+            }
+            let min = take(bytes, at, min_len)?;
+            let max_len = usize::from(*bytes.get(*at)?);
+            *at += 1;
+            if !(1..=KEY_RANGE_MAX_BYTES).contains(&max_len) {
+                return None;
+            }
+            let max = take(bytes, at, max_len)?;
+            (shortlex_cmp(min, max) != Ordering::Greater).then_some(())
+        }
+        _ => None,
+    }
+}
+
+fn validate_label_filter_slice(
+    bytes: &[u8],
+    at: &mut usize,
+    valid: fn(&[u8]) -> bool,
+) -> Option<()> {
     let &mode = bytes.get(*at)?;
     *at += 1;
     match mode {
@@ -1247,7 +1891,7 @@ fn validate_label_filter_slice(bytes: &[u8], at: &mut usize) -> Option<()> {
             for _ in 0..count {
                 let len = usize::try_from(decode_uvarint(bytes, at)?).ok()?;
                 let raw = take(bytes, at, len)?;
-                if !is_valid_name_bytes(raw) {
+                if !valid(raw) {
                     return None;
                 }
             }
@@ -1270,7 +1914,16 @@ fn is_valid_name_bytes(raw: &[u8]) -> bool {
         })
 }
 
-pub(super) fn decode_directory(bytes: &[u8], dir_file_offset: u64) -> Option<Directory> {
+#[inline]
+fn is_valid_label_bytes(raw: &[u8]) -> bool {
+    (1..=256).contains(&raw.len()) && std::str::from_utf8(raw).is_ok()
+}
+
+pub(super) fn decode_directory(
+    bytes: &[u8],
+    dir_file_offset: u64,
+    trailer_flags: u32,
+) -> Option<Directory> {
     let mut at = 0;
     let event_count = read_u64(bytes, &mut at)?;
     let block_count = read_u32(bytes, &mut at)?;
@@ -1284,12 +1937,38 @@ pub(super) fn decode_directory(bytes: &[u8], dir_file_offset: u64) -> Option<Dir
     let latest_at = Timestamp::from_millis(read_i64(bytes, &mut at)?);
     let earliest_ingested_at = Timestamp::from_millis(read_i64(bytes, &mut at)?);
     let latest_ingested_at = Timestamp::from_millis(read_i64(bytes, &mut at)?);
-    let flen_u32 = read_u32(bytes, &mut at)?;
-    let filter_rel = at;
-    let filter_slice = take(bytes, &mut at, flen_u32 as usize)?;
-    let (has_short_text, ascii_chars) = validate_segment_filter_slice(filter_slice)?;
-    let filter_offset = dir_file_offset.checked_add(filter_rel as u64)?;
-    let filter_crc32c = crc32c::crc32c(filter_slice);
+    let detached = (trailer_flags & TRAILER_FLAG_DETACHED_FILTER) != 0;
+    let (filter_span, filter_crc32c, has_short_text, ascii_chars) = if detached {
+        let filter_ref = decode_section_ref(bytes, &mut at)?;
+        if filter_ref.len == 0 {
+            return None;
+        }
+        let short_flag = take(bytes, &mut at, 1)?[0];
+        if short_flag > 1 {
+            return None;
+        }
+        let lo = read_u64(bytes, &mut at)?;
+        let hi = read_u64(bytes, &mut at)?;
+        (
+            (filter_ref.offset, filter_ref.len),
+            filter_ref.crc32c,
+            short_flag != 0,
+            [lo, hi],
+        )
+    } else {
+        let flen_u32 = read_u32(bytes, &mut at)?;
+        let filter_rel = at;
+        let filter_slice = take(bytes, &mut at, flen_u32 as usize)?;
+        let (has_short_text, ascii_chars) = validate_segment_filter_slice(filter_slice)?;
+        let filter_offset = dir_file_offset.checked_add(filter_rel as u64)?;
+        let filter_crc32c = crc32c::crc32c(filter_slice);
+        (
+            (filter_offset, flen_u32),
+            filter_crc32c,
+            has_short_text,
+            ascii_chars,
+        )
+    };
     let dicts = decode_section_ref(bytes, &mut at)?;
     let overlays = decode_section_ref(bytes, &mut at)?;
     let fts = decode_section_ref(bytes, &mut at)?;
@@ -1297,39 +1976,28 @@ pub(super) fn decode_directory(bytes: &[u8], dir_file_offset: u64) -> Option<Dir
     let parents = decode_section_ref(bytes, &mut at)?;
     let seq_map = decode_section_ref(bytes, &mut at)?;
     let ingested_index = decode_section_ref(bytes, &mut at)?;
-    let pcount = read_u32(bytes, &mut at)? as usize;
-    if pcount.checked_mul(48) != Some(bytes.len() - at) {
-        return None;
-    }
-    let mut pages = Vec::with_capacity(pcount);
-    for _ in 0..pcount {
-        let first_stream = read_u32(bytes, &mut at)?;
-        let last_stream = read_u32(bytes, &mut at)?;
-        let first_block = read_u32(bytes, &mut at)?;
-        let last_block = read_u32(bytes, &mut at)?;
-        let section = decode_section_ref(bytes, &mut at)?;
-        let key_filters = decode_section_ref(bytes, &mut at)?;
-        pages.push(IndexPageRef {
-            first_stream,
-            last_stream,
-            first_block,
-            last_block,
-            section,
-            key_filters,
-        });
-    }
+    let index_dirs = if detached {
+        decode_section_ref(bytes, &mut at)?
+    } else {
+        SectionRef {
+            offset: 0,
+            len: 0,
+            crc32c: 0,
+        }
+    };
+    let pages = decode_directory_pages(bytes, &mut at)?;
     (at == bytes.len()).then_some(Directory {
         event_count,
         block_count,
         row_bits,
-        trailer_flags: 0,
+        trailer_flags,
         min_seq,
         max_seq,
         earliest_at,
         latest_at,
         earliest_ingested_at,
         latest_ingested_at,
-        filter_span: (filter_offset, flen_u32),
+        filter_span,
         filter_crc32c,
         has_short_text,
         ascii_chars,
@@ -1341,7 +2009,33 @@ pub(super) fn decode_directory(bytes: &[u8], dir_file_offset: u64) -> Option<Dir
         parents,
         seq_map,
         ingested_index,
+        index_dirs,
     })
+}
+
+fn decode_directory_pages(bytes: &[u8], at: &mut usize) -> Option<Vec<IndexPageRef>> {
+    let pcount = read_u32(bytes, at)? as usize;
+    if pcount.checked_mul(48) != Some(bytes.len() - *at) {
+        return None;
+    }
+    let mut pages = Vec::with_capacity(pcount);
+    for _ in 0..pcount {
+        let first_stream = read_u32(bytes, at)?;
+        let last_stream = read_u32(bytes, at)?;
+        let first_block = read_u32(bytes, at)?;
+        let last_block = read_u32(bytes, at)?;
+        let section = decode_section_ref(bytes, at)?;
+        let key_filters = decode_section_ref(bytes, at)?;
+        pages.push(IndexPageRef {
+            first_stream,
+            last_stream,
+            first_block,
+            last_block,
+            section,
+            key_filters,
+        });
+    }
+    Some(pages)
 }
 
 pub(super) fn encode_section_ref(section: SectionRef, out: &mut Vec<u8>) {

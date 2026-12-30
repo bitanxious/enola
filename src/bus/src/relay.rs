@@ -10,15 +10,20 @@ use async_trait::async_trait;
 use kernel::{
     BatchView, Change, DedupKey, DeliveryMode, EmitError, Event, Extracted, FileHash,
     HandleOutcome, IngressLane, KernelClient, MediaHint, ModuleContext, ModuleFailure, NodeId,
-    Sequence, Shape, StartPosition, StorageError, StoredEvent, Subscriber,
+    ORIGIN_SEQ_STRIDE, ORIGIN_SEQ_STRIDE_AREA, Sequence, Shape, StartPosition, StorageError,
+    StoredEvent, Subscriber, decode_stride_span, encode_stride_span, origin_stride_key_raw,
 };
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::client::{BusClient, ClientError, HelloOptions, RelayStream};
 use crate::identity::{NodePublicKey, NodeSecret, PeerRole};
 use crate::wire::{MAX_BATCH_WIRE_BUDGET, estimate_event_wire_bytes};
+
+type StrideKey = (NodeId, u64);
+type StrideSpan = (Sequence, Sequence);
 
 const RELAY_HWM_AREA: &str = "relay_hwm";
 const DEFAULT_DEDUP_WINDOW: usize = 100_000;
@@ -26,6 +31,7 @@ const RELAY_PREFERRED_BATCH: usize = 16_384;
 const RELAY_SENDER_WINDOW: usize = 8;
 const RELAY_PIPELINE_CHUNK_BYTES: usize = 2 << 20;
 const FILE_CHECK_CHUNK_SIZE: usize = 4_096;
+const MAX_CONCURRENT_RELAY_UPLOADS: usize = 6;
 const RELAY_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RELAY_BACKOFF_MIN: Duration = Duration::from_millis(250);
 const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -73,6 +79,7 @@ pub(crate) struct FilteredRelayBatch {
     pub deduplicated: u64,
     pub pending_hwm: Vec<(NodeId, Sequence)>,
     pub pending_keys: Vec<DedupKey>,
+    pub pending_stride_offsets: Vec<(NodeId, u64, u64, u64)>,
 }
 
 enum OriginNodes {
@@ -84,6 +91,7 @@ pub struct RelayDeduplicator {
     config: RelayReceiverConfig,
     hwm: Mutex<HashMap<NodeId, Option<Sequence>>>,
     loaded_from_state: Mutex<HashSet<NodeId>>,
+    stride_spans: Mutex<HashMap<(NodeId, u64), (Sequence, Sequence)>>,
     dedup: Mutex<DedupWindow>,
     commit_lock: AsyncMutex<()>,
 }
@@ -96,7 +104,7 @@ pub struct SpoolTracker {
 
 pub struct BandwidthPacer {
     max_bytes_per_sec: Option<u64>,
-    tokens: u64,
+    token_nbytes: i128,
     last_refill: Instant,
 }
 
@@ -124,7 +132,7 @@ pub struct RelaySender {
     active_index: usize,
     client: Option<BusClient>,
     stream: Option<RelayStream>,
-    pacer: BandwidthPacer,
+    pacer: Arc<Mutex<BandwidthPacer>>,
 }
 
 impl Default for RelayReceiverConfig {
@@ -169,6 +177,7 @@ impl RelayDeduplicator {
             config,
             hwm: Mutex::default(),
             loaded_from_state: Mutex::default(),
+            stride_spans: Mutex::default(),
             dedup: Mutex::new(dedup),
             commit_lock: AsyncMutex::new(()),
         }
@@ -197,13 +206,22 @@ impl RelayDeduplicator {
         events: Vec<Event>,
     ) -> Result<RelayOutcome, RelayError> {
         let filtered = self.prepare_batch(client, via, events, None, None).await?;
-        if !filtered.accepted_events.is_empty() {
+        let first_hub_seq = if filtered.accepted_events.is_empty() {
+            None
+        } else {
             client
                 .ingest_relayed(filtered.accepted_events, lane)
-                .await?;
-        }
+                .await?
+        };
+        let resolved_strides =
+            resolve_stride_offsets(first_hub_seq, &filtered.pending_stride_offsets);
         let high_water = self
-            .commit_hwms_batch(client, &filtered.pending_hwm, &filtered.pending_keys)
+            .commit_hwms_batch(
+                client,
+                &filtered.pending_hwm,
+                &filtered.pending_keys,
+                &resolved_strides,
+            )
             .await?;
         Ok(RelayOutcome {
             accepted: filtered.accepted,
@@ -231,6 +249,7 @@ impl RelayDeduplicator {
                 deduplicated: 0,
                 pending_hwm: Vec::new(),
                 pending_keys: Vec::new(),
+                pending_stride_offsets: Vec::new(),
             });
         }
         let origins = collect_origin_nodes(&events, local)?;
@@ -345,6 +364,7 @@ impl RelayDeduplicator {
         let mut pending_hwm: HashMap<NodeId, Sequence> = HashMap::new();
         let mut pending_keys: Vec<DedupKey> = Vec::new();
         let mut batch_keys: HashSet<DedupKey> = HashSet::new();
+        let mut stride_offsets: HashMap<(NodeId, u64), (u64, u64)> = HashMap::new();
 
         for event in events {
             let Some(origin) = event.origin else {
@@ -374,16 +394,30 @@ impl RelayDeduplicator {
                 }
                 pending_keys.push(key);
             }
+            let off = accepted.len() as u64;
+            let stride = origin.sequence.get() / ORIGIN_SEQ_STRIDE;
+            stride_offsets
+                .entry((origin.node, stride))
+                .and_modify(|(lo, hi)| {
+                    *lo = (*lo).min(off);
+                    *hi = (*hi).max(off);
+                })
+                .or_insert((off, off));
             accepted.push(event);
         }
 
         let accepted_count = accepted.len() as u64;
+        let pending_stride_offsets = stride_offsets
+            .into_iter()
+            .map(|((node, stride), (lo, hi))| (node, stride, lo, hi))
+            .collect();
         FilteredRelayBatch {
             accepted_events: accepted,
             accepted: accepted_count,
             deduplicated,
             pending_hwm: pending_hwm.into_iter().collect(),
             pending_keys,
+            pending_stride_offsets,
         }
     }
 
@@ -399,6 +433,7 @@ impl RelayDeduplicator {
         let mut accepted = Vec::with_capacity(events.len());
         let mut deduplicated = 0u64;
         let mut highest_new: Option<Sequence> = None;
+        let mut pending_stride_offsets: Vec<(NodeId, u64, u64, u64)> = Vec::new();
 
         for event in events {
             let Some(origin) = event.origin else {
@@ -410,6 +445,18 @@ impl RelayDeduplicator {
             }
             mark = Some(origin.sequence);
             highest_new = Some(origin.sequence);
+            let off = accepted.len() as u64;
+            let stride = origin.sequence.get() / ORIGIN_SEQ_STRIDE;
+            if let Some(last) = pending_stride_offsets.last_mut()
+                && last.1 == stride
+            {
+                last.3 = last.3.max(off);
+            } else if let Some(slot) = pending_stride_offsets.iter_mut().find(|s| s.1 == stride) {
+                slot.2 = slot.2.min(off);
+                slot.3 = slot.3.max(off);
+            } else {
+                pending_stride_offsets.push((node, stride, off, off));
+            }
             accepted.push(event);
         }
 
@@ -424,14 +471,17 @@ impl RelayDeduplicator {
             deduplicated,
             pending_hwm,
             pending_keys: Vec::new(),
+            pending_stride_offsets,
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn commit_hwms_batch(
         &self,
         client: &KernelClient,
         pending_hwm: &[(NodeId, Sequence)],
         pending_keys: &[DedupKey],
+        pending_strides: &[(NodeId, u64, Sequence, Sequence)],
     ) -> Result<Vec<(NodeId, Sequence)>, RelayError> {
         let _commit_guard = self.commit_lock.lock().await;
         let mut merged: Vec<(NodeId, Sequence)> = Vec::with_capacity(pending_hwm.len());
@@ -454,22 +504,121 @@ impl RelayDeduplicator {
                 })
                 .collect()
         };
-        if !monotonic_to_write.is_empty() {
-            let changes: Vec<Change> = monotonic_to_write
+
+        let mut merged_strides: HashMap<(NodeId, u64), (Sequence, Sequence)> = HashMap::new();
+        for &(node, stride, lo, hi) in pending_strides {
+            merged_strides
+                .entry((node, stride))
+                .and_modify(|(cur_lo, cur_hi)| {
+                    *cur_lo = (*cur_lo).min(lo);
+                    *cur_hi = (*cur_hi).max(hi);
+                })
+                .or_insert((lo, hi));
+        }
+
+        let mut missing_stride_keys: Vec<(NodeId, u64)> = Vec::new();
+        if !merged_strides.is_empty() {
+            let cached = self.stride_spans.lock();
+            for &k in merged_strides.keys() {
+                if !cached.contains_key(&k) {
+                    missing_stride_keys.push(k);
+                }
+            }
+        }
+        if !missing_stride_keys.is_empty() {
+            let state = Arc::clone(client.state());
+            let loaded = tokio::task::spawn_blocking(
+                move || -> Result<Vec<(StrideKey, Option<StrideSpan>)>, StorageError> {
+                    let mut out = Vec::with_capacity(missing_stride_keys.len());
+                    for (node, stride) in missing_stride_keys {
+                        let key = origin_stride_key_raw(node, stride);
+                        let span = state
+                            .get(ORIGIN_SEQ_STRIDE_AREA, &key)?
+                            .and_then(|bytes| decode_stride_span(&bytes));
+                        out.push(((node, stride), span));
+                    }
+                    Ok(out)
+                },
+            )
+            .await
+            .map_err(|source| StorageError::Interrupted {
+                action: "load origin sequence strides",
+                source,
+            })??;
+            let mut cached = self.stride_spans.lock();
+            for (k, span) in loaded {
+                if let Some((lo, hi)) = span {
+                    cached
+                        .entry(k)
+                        .and_modify(|(cur_lo, cur_hi)| {
+                            *cur_lo = (*cur_lo).min(lo);
+                            *cur_hi = (*cur_hi).max(hi);
+                        })
+                        .or_insert((lo, hi));
+                }
+            }
+        }
+
+        let mut stride_updates: Vec<((NodeId, u64), (Sequence, Sequence))> = Vec::new();
+        if !merged_strides.is_empty() {
+            let cached = self.stride_spans.lock();
+            for (k, (lo, hi)) in merged_strides {
+                let next = match cached.get(&k).copied() {
+                    Some((prev_lo, prev_hi)) => (prev_lo.min(lo), prev_hi.max(hi)),
+                    None => (lo, hi),
+                };
+                if cached.get(&k).copied() != Some(next) {
+                    stride_updates.push((k, next));
+                }
+            }
+        }
+
+        if !monotonic_to_write.is_empty() || !stride_updates.is_empty() {
+            let hwm_changes: Vec<Change> = monotonic_to_write
                 .iter()
                 .map(|(node, seq)| Change {
                     key: node.to_string(),
                     value: Some(seq.get().to_be_bytes().to_vec()),
                 })
                 .collect();
+            let stride_changes: Vec<Change> = stride_updates
+                .iter()
+                .map(|&((node, stride), (lo, hi))| Change {
+                    key: origin_stride_key_raw(node, stride),
+                    value: Some(encode_stride_span(lo, hi).to_vec()),
+                })
+                .collect();
             let state = Arc::clone(client.state());
-            tokio::task::spawn_blocking(move || state.write(RELAY_HWM_AREA, &changes))
-                .await
-                .map_err(|source| StorageError::Interrupted {
-                    action: "save relay high-water marks",
-                    source,
-                })??;
+            tokio::task::spawn_blocking(move || {
+                let mut writes: Vec<(&str, &[Change])> = Vec::with_capacity(2);
+                if !hwm_changes.is_empty() {
+                    writes.push((RELAY_HWM_AREA, &hwm_changes));
+                }
+                if !stride_changes.is_empty() {
+                    writes.push((ORIGIN_SEQ_STRIDE_AREA, &stride_changes));
+                }
+                state.write_many(&writes)
+            })
+            .await
+            .map_err(|source| StorageError::Interrupted {
+                action: "save relay high-water marks and strides",
+                source,
+            })??;
         }
+
+        if !stride_updates.is_empty() {
+            let mut cached = self.stride_spans.lock();
+            for (k, span) in stride_updates {
+                cached
+                    .entry(k)
+                    .and_modify(|(lo, hi)| {
+                        *lo = (*lo).min(span.0);
+                        *hi = (*hi).max(span.1);
+                    })
+                    .or_insert(span);
+            }
+        }
+
         let mut high_water = Vec::with_capacity(monotonic_to_write.len());
         if !monotonic_to_write.is_empty() {
             let mut hwm = self.hwm.lock();
@@ -493,6 +642,19 @@ impl RelayDeduplicator {
         }
         Ok(high_water)
     }
+}
+
+pub(crate) fn resolve_stride_offsets(
+    first_hub_seq: Option<Sequence>,
+    offsets: &[(NodeId, u64, u64, u64)],
+) -> Vec<(NodeId, u64, Sequence, Sequence)> {
+    let Some(base) = first_hub_seq else {
+        return Vec::new();
+    };
+    offsets
+        .iter()
+        .map(|&(node, stride, lo, hi)| (node, stride, base.plus(lo), base.plus(hi)))
+        .collect()
 }
 
 impl SpoolTracker {
@@ -527,10 +689,51 @@ impl SpoolTracker {
 
 impl BandwidthPacer {
     pub fn new(max_bytes_per_sec: Option<u64>) -> Self {
+        let initial_nbytes =
+            max_bytes_per_sec.map_or(0, |rate| i128::from(rate).saturating_mul(1_000_000_000));
         Self {
             max_bytes_per_sec,
-            tokens: max_bytes_per_sec.unwrap_or(0),
+            token_nbytes: initial_nbytes,
             last_refill: Instant::now(),
+        }
+    }
+
+    pub fn reserve_delay(&mut self, bytes: usize) -> Option<Duration> {
+        let rate = self.max_bytes_per_sec?;
+        if rate == 0 || bytes == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let elapsed_ns = now.duration_since(self.last_refill).as_nanos();
+        self.last_refill = now;
+        let cap = i128::from(rate).saturating_mul(1_000_000_000);
+        let added = i128::try_from(elapsed_ns.saturating_mul(u128::from(rate))).unwrap_or(cap);
+        self.token_nbytes = self.token_nbytes.saturating_add(added).min(cap);
+        let needed = i128::try_from(bytes)
+            .unwrap_or(i128::MAX)
+            .saturating_mul(1_000_000_000);
+        self.token_nbytes = self.token_nbytes.saturating_sub(needed);
+        if self.token_nbytes >= 0 {
+            return None;
+        }
+        let deficit_nbytes = self.token_nbytes.unsigned_abs();
+        let wait_ns = deficit_nbytes / u128::from(rate);
+        Some(Duration::from_nanos(
+            u64::try_from(wait_ns).unwrap_or(u64::MAX),
+        ))
+    }
+
+    pub async fn acquire_shared<F>(pacer: &Mutex<Self>, bytes: usize, stopped: F) -> bool
+    where
+        F: Future<Output = ()>,
+    {
+        let delay = pacer.lock().reserve_delay(bytes);
+        let Some(wait) = delay else {
+            return true;
+        };
+        tokio::select! {
+            () = sleep(wait) => true,
+            () = stopped => false,
         }
     }
 
@@ -542,39 +745,19 @@ impl BandwidthPacer {
     where
         F: Future<Output = ()>,
     {
-        let Some(rate) = self.max_bytes_per_sec else {
+        let Some(wait) = self.reserve_delay(bytes) else {
             return true;
         };
-        if rate == 0 || bytes == 0 {
-            return true;
-        }
-        let now = Instant::now();
-        let elapsed_ns = now.duration_since(self.last_refill).as_nanos();
-        self.last_refill = now;
-        let refilled = elapsed_ns.saturating_mul(u128::from(rate)) / 1_000_000_000;
-        let added = u64::try_from(refilled).unwrap_or(rate);
-        self.tokens = self.tokens.saturating_add(added).min(rate);
-        let needed = bytes as u64;
-        if self.tokens >= needed {
-            self.tokens -= needed;
-            return true;
-        }
-        let deficit = u128::from(needed - self.tokens);
-        self.tokens = 0;
-        let wait_ns = deficit.saturating_mul(1_000_000_000) / u128::from(rate);
-        let wait = Duration::from_nanos(u64::try_from(wait_ns).unwrap_or(u64::MAX));
-        let completed = tokio::select! {
+        tokio::select! {
             () = sleep(wait) => true,
             () = stopped => false,
-        };
-        self.last_refill = Instant::now();
-        completed
+        }
     }
 }
 
 impl RelaySender {
     pub fn new(config: RelaySenderConfig) -> Self {
-        let pacer = BandwidthPacer::new(config.max_bandwidth_bps);
+        let pacer = Arc::new(Mutex::new(BandwidthPacer::new(config.max_bandwidth_bps)));
         Self {
             config,
             active_index: 0,
@@ -653,33 +836,8 @@ impl RelaySender {
                     .map_err(|_| timeout_client_err())??;
                 missing.extend(chunk_missing);
             }
-            for hash in missing {
-                let reader = ctx
-                    .open_file(hash)
-                    .await
-                    .map_err(|error| ClientError::Remote {
-                        code: 500,
-                        message: format!("failed to open local file {hash}: {error}"),
-                    })?
-                    .ok_or_else(|| ClientError::Remote {
-                        code: 404,
-                        message: format!("local file {hash} missing before relay"),
-                    })?;
-                let total_size = reader.meta().raw_size;
-                let upload_timeout = RELAY_RPC_TIMEOUT
-                    .saturating_add(Duration::from_secs((total_size / (1 << 20)).min(600)));
-                timeout(
-                    upload_timeout,
-                    client.put_file_reader(
-                        hash,
-                        MediaHint::Auto,
-                        total_size,
-                        reader,
-                        Some(&mut self.pacer),
-                    ),
-                )
-                .await
-                .map_err(|_| timeout_client_err())??;
+            if !missing.is_empty() {
+                upload_missing_files_concurrent(&client, ctx, &self.pacer, missing).await?;
             }
         }
         let lane = match batch.mode {
@@ -703,7 +861,7 @@ impl RelaySender {
                 .iter()
                 .map(|stored| estimate_event_wire_bytes(&stored.event))
                 .sum();
-            if !self.pacer.acquire_until(approx_bytes, ctx.stopped()).await {
+            if !BandwidthPacer::acquire_shared(&self.pacer, approx_bytes, ctx.stopped()).await {
                 return Err(ClientError::Transport(
                     crate::transport::TransportError::Closed,
                 ));
@@ -821,6 +979,102 @@ fn timeout_client_err() -> ClientError {
         std::io::ErrorKind::TimedOut,
         "relay rpc timed out",
     )))
+}
+
+async fn upload_missing_files_concurrent(
+    client: &BusClient,
+    ctx: &ModuleContext,
+    pacer: &Arc<Mutex<BandwidthPacer>>,
+    missing: Vec<FileHash>,
+) -> Result<(), ClientError> {
+    let mut uploads: JoinSet<Result<(), ClientError>> = JoinSet::new();
+    for hash in missing {
+        while uploads.len() >= MAX_CONCURRENT_RELAY_UPLOADS {
+            if let Err(err) = join_one_relay_upload(&mut uploads, ctx).await {
+                uploads.abort_all();
+                while uploads.join_next().await.is_some() {}
+                return Err(err);
+            }
+        }
+        let client_c = client.clone();
+        let ctx_c = ctx.clone();
+        let pacer_c = Arc::clone(pacer);
+        uploads.spawn(async move {
+            upload_single_missing_file(&client_c, &ctx_c, &pacer_c, hash).await
+        });
+    }
+    while !uploads.is_empty() {
+        if let Err(err) = join_one_relay_upload(&mut uploads, ctx).await {
+            uploads.abort_all();
+            while uploads.join_next().await.is_some() {}
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+async fn join_one_relay_upload(
+    uploads: &mut JoinSet<Result<(), ClientError>>,
+    ctx: &ModuleContext,
+) -> Result<(), ClientError> {
+    let joined = tokio::select! {
+        res = uploads.join_next() => res,
+        () = ctx.stopped() => {
+            return Err(ClientError::Transport(
+                crate::transport::TransportError::Closed,
+            ));
+        }
+    };
+    match joined {
+        Some(Ok(Ok(()))) | None => Ok(()),
+        Some(Ok(Err(err))) => Err(err),
+        Some(Err(_)) => Err(ClientError::Transport(
+            crate::transport::TransportError::Closed,
+        )),
+    }
+}
+
+async fn upload_single_missing_file(
+    client: &BusClient,
+    ctx: &ModuleContext,
+    pacer: &Arc<Mutex<BandwidthPacer>>,
+    hash: FileHash,
+) -> Result<(), ClientError> {
+    let reader = ctx
+        .open_file(hash)
+        .await
+        .map_err(|error| ClientError::Remote {
+            code: 500,
+            message: format!("failed to open local file {hash}: {error}"),
+        })?
+        .ok_or_else(|| ClientError::Remote {
+            code: 404,
+            message: format!("local file {hash} missing before relay"),
+        })?;
+    let total_size = reader.meta().raw_size;
+    let upload_timeout =
+        RELAY_RPC_TIMEOUT.saturating_add(Duration::from_secs((total_size / (1 << 20)).min(600)));
+    let saved = tokio::select! {
+        res = timeout(
+            upload_timeout,
+            client.put_file_reader_shared(
+                hash,
+                MediaHint::Auto,
+                total_size,
+                reader,
+                Arc::clone(pacer),
+            ),
+        ) => res.map_err(|_| timeout_client_err())??,
+        () = ctx.stopped() => {
+            return Err(ClientError::Transport(
+                crate::transport::TransportError::Closed,
+            ));
+        }
+    };
+    if saved.hash != hash {
+        return Err(ClientError::UnexpectedReply);
+    }
+    Ok(())
 }
 
 async fn send_relay_chunk(
@@ -970,4 +1224,32 @@ async fn verify_media_present(client: &KernelClient, events: &[Event]) -> Result
         return Err(RelayError::MissingFile(hash));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_bandwidth_pacer_accumulates_debt_and_drops_lock_before_sleep() {
+        let pacer = Arc::new(Mutex::new(BandwidthPacer::new(Some(100_000))));
+        // First 100 KB uses initial 1s burst without delay.
+        assert_eq!(pacer.lock().reserve_delay(100_000), None);
+        // Two concurrent 50 KB reservations accumulate sequential debt: ~500 ms then ~1000 ms.
+        let d1 = pacer.lock().reserve_delay(50_000).unwrap();
+        let d2 = pacer.lock().reserve_delay(50_000).unwrap();
+        assert!(d1 >= Duration::from_millis(450));
+        assert!(d2 > d1 + Duration::from_millis(450));
+
+        // Cancellation via `stopped` returns false immediately and never leaves mutex locked.
+        let cancelled =
+            BandwidthPacer::acquire_shared(&pacer, 50_000, std::future::ready(())).await;
+        assert!(!cancelled);
+        assert!(pacer.try_lock().is_some());
+
+        // Unlimited pacer never delays.
+        let unlimited = Arc::new(Mutex::new(BandwidthPacer::new(None)));
+        assert!(BandwidthPacer::acquire_shared(&unlimited, 10 << 20, std::future::pending()).await);
+    }
 }

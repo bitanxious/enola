@@ -14,6 +14,7 @@
   </p>
   <p align="center">
     <a href="#quickstart">Quickstart</a> |
+    <a href="#capabilities">Capabilities</a> |
     <a href="#how-it-works">How It Works</a> |
     <a href="#benchmarks">Benchmarks</a> |
     <a href="#cargo-features">Features</a> |
@@ -21,7 +22,7 @@
   </p>
 </div>
 
-Enola H. is an embeddable or single-binary Rust columnar archive built for high-volume structured events and messages. It delivers ClickHouse-class disk density (~31 B/event indexed) with sub-millisecond substring, key, and timeline search and zero cluster dependencies. Optional Cargo features extend the core with content-addressed file packs (`files`), `ENOBUS` mTLS relay and R2 replication (`mesh`), and domain chat codecs (`chat-codecs`).
+Enola H. is an embeddable or single-binary Rust columnar archive built for high-volume structured events and messages. It delivers ClickHouse-class disk density (~28 B/event indexed at 1B rows) with sub-millisecond substring, regex, key, provenance, and timeline queries, columnar pushdown aggregations, and zero cluster dependencies. Optional Cargo features extend the core with content-addressed file packs (`files`), `ENOBUS` mTLS relay, R2 replication, stateless remote readers, and scatter-gather queries (`mesh`), domain chat codecs (`chat-codecs`), and streaming Apache Parquet export (`export-parquet`).
 
 Every event records source time (`at`), node ingest time (`ingested_at`), origin (`NodeId`, `Sequence`), and an optional `parent` origin so derived events trace back to the raw record that produced them.
 
@@ -35,13 +36,14 @@ Start a local server (binds `127.0.0.1:8080` in loopback dev mode, writing segme
 cargo run --release -p enola -- serve --data ./data
 ```
 
-In a second terminal, ingest NDJSON events and query them over HTTP (`--url http://127.0.0.1:8080` is the default, or pass `--data ./data` when no server is running):
+In a second terminal, ingest NDJSON events, query them, and run a columnar pushdown aggregation (`--url http://127.0.0.1:8080` is the default, or pass `--data ./data` when no server is running):
 
 ```bash
 printf '{"stream":"chat-1","kind":"message","key":"m-1","payload":{"body":"hello enola"}}\n' \
   | cargo run --release -p enola -- ingest --source app
 
 cargo run --release -p enola -- query --text "hello enola"
+cargo run --release -p enola -- aggregate --op count
 ```
 
 ### Embedded Rust
@@ -61,9 +63,26 @@ store.append(&[Event::new(
 let hits = store.query(&Query { text: Some("hello".into()), limit: 10, ..Query::default() })?;
 ```
 
+## Capabilities
+
+| Capability | Surface | Highlights |
+| --- | --- | --- |
+| Boolean and Regex Search | Default (`store`, HTTP `POST /v1/events/search`, CLI `query`) | Composable `And`, `Or`, `Not` trees with literal-anchor trigram pruning for regex predicates and bounded DFA execution |
+| Context Windows (`grep -C N`) | Default (`store`, HTTP `/v1/events`, CLI `query -C/-B/-A`) | Fetches `before` and `after` neighbor rows around matches in a single stream without scanning unrelated columns |
+| Pushdown Aggregations | Default (`store`, HTTP `/v1/events/aggregate`, CLI `aggregate`) | Commutative monoid rollups (`COUNT(*)`, `GROUP BY`, `TimeHistogram`, `TopK`, HyperLogLog++ `CountDistinct`) over segment metadata and narrow columns |
+| Bi-Temporal Views | Default (`store`, HTTP, CLI `--as-of-ingested`, `--final`) | Point-in-time historical snapshots by `ingested_at` and latest-version `FINAL` deduplication by `(stream, key)` |
+| Multi-Hop Provenance | Default (`store`, HTTP `/v1/lineage/{origin}`, CLI `lineage`) | Bounded ancestor and descendant DAG traversal with depth, node, and timeout caps plus `origin_seq_stride` pruning |
+| Live Streaming | Default (HTTP `GET /v1/stream`) | SSE and NDJSON tailing with bounded replay catch-up, isolated connection permits, heartbeats, and live token re-checks |
+| Rules and Webhooks | Default (`[[rules]]` in `enola.toml`) | Declarative `FilterExpr` pipelines emitting derived events with `parent` provenance or live-only SSRF-hardened webhooks with circuit breakers and bounded DLQ |
+| Epoch Retention and Pack GC | Default (`[storage.retention]`) | O(1) expired-segment retirement from `manifest.db`, pack reference tracking (`files`), and grace-period remote delete queues (`mesh`) |
+| Zero-Copy Branching | Default (`Store::branch_to`, CLI `branch`) | Hardlink-based local clone of an archive in milliseconds with zero segment bytes copied and independent WAL/manifest |
+| Signed Snapshots and Remote Reads | Default (`snapshot create/verify`), `mesh` (`publish`, `sync`, `--remote-snapshot`) | Ed25519-signed hash-chained snapshot bundles, O(Delta) local sync, and stateless read-only HTTP serving directly over R2 |
+| Static-Shard Scatter-Gather | `mesh` (`[cluster.scatter]`) | Parallel `ENOBUS` fan-out across static shard routes with partial-failure policies and monoid aggregation merging |
+| Parquet Export | `export-parquet` (CLI `export`) | Opt-in streaming Apache Arrow and Zstd Parquet export without adding Arrow to `default` or `full` builds |
+
 ## How It Works
 
-A single `enola` binary runs as a standalone single-node event store, an edge collector, a query hub, a storage peer, or any mix via `enola.toml`.
+A single `enola` binary runs as a standalone single-node event store, an edge collector, a query hub, a storage peer, a stateless remote reader, or any mix via `enola.toml`.
 
 ```mermaid
 flowchart LR
@@ -77,70 +96,90 @@ flowchart LR
 
 ### Event Store
 
-Live and backfill lanes feed a group-commit WAL backed by `fsync` and directory syncs. Background workers seal rotated logs into immutable columnar `.eblk` segments (`ENOBLK v2`) arranged in a 2D LSM tree: `L0` by ingest order, `L1` merged, and `L2`/`L3` sharded across 256 stream buckets.
+Live and backfill lanes feed a single-token group-commit WAL backed by `fsync` and directory syncs. Background workers seal rotated logs into immutable columnar `.eblk` segments (`ENOBLK v2`) arranged in a 2D LSM tree: `L0` by ingest order, `L1` merged, and `L2`/`L3` sharded across 256 stream buckets.
 
-Each segment stores independent compressed columns and CRC-verified indexes for full-text trigrams, senders, parents, sequence maps, and ingest time. Reads prune segments in memory through a lock-free bit-sliced catalog with Binary Fuse8 filters, then decode only the matching columns on demand.
+Each segment stores independent compressed columns, a hot-tail metadata layout with detached cold filters, and CRC-verified Golomb-Rice and multi-granularity indexes for full-text trigrams, senders, parents, sequence maps, and ingest time. Reads prune segments in memory through a lock-free bit-sliced catalog with Binary Fuse8 and blocked Bloom filters, then decode only the matching columns on demand.
 
 ### File Store (`files`)
 
-Blobs are content-addressed by SHA-256 in `ENOFIL v2`. Small objects pack sequentially into 1 GiB `.pack` files; large assets stream in 4 MiB chunks with constant memory. Locations live in 256 sorted `.idx` shard tables with per-shard Bloom filters so cold startup skips pack scanning and missing hashes reject without disk I/O.
+Blobs are content-addressed by SHA-256 in `ENOFIL v2`. Small objects pack sequentially into 1 GiB `.pack` files; large assets stream in 4 MiB chunks with constant memory. Locations live in 256 sorted `.idx` shard tables with guarded interpolation search and per-shard Bloom filters so cold startup skips pack scanning and missing hashes reject without disk I/O.
 
 ### Relay and Replication (`mesh`)
 
-Nodes sync over `ENOBUS v1`, a multiplexed binary protocol with credit-based flow control and pinned Ed25519 mTLS 1.3. Edge nodes spool offline and push pipelined batches to hubs, which deduplicate retries via per-origin high-water marks and semantic `DedupKey` windows. Sealed segments and packs replicate to Rendezvous-selected storage peers and Cloudflare R2 with hedged remote reads into a local NVMe cache.
+Nodes sync over `ENOBUS v1`, a multiplexed binary protocol with credit-based flow control and pinned Ed25519 mTLS 1.3. Edge nodes spool offline and push pipelined batches to hubs, which deduplicate retries via per-origin high-water marks and semantic `DedupKey` windows. Sealed segments, packs, and signed snapshots replicate to Rendezvous-selected storage peers and Cloudflare R2 with hedged remote reads into a 16-slab CLOCK local NVMe cache.
 
 ### Scope
 
 | Built For | Out of Scope |
 | --- | --- |
-| High-volume chat, audit, and telemetry archives | SQL joins and ad-hoc relational aggregations |
-| Embedded Rust apps and single-binary servers | In-place row updates or deletes |
-| Offline edge collectors syncing over mTLS (`mesh`) | Multi-master Raft or Paxos consensus |
+| High-volume chat, audit, and telemetry archives | SQL joins and multi-table relational queries |
+| Embedded Rust apps and single-binary servers | In-place row updates or physical deletes |
+| Offline edge collectors and stateless remote readers (`mesh`) | Multi-master Raft or Paxos consensus |
 
 ## Cargo Features
 
 | Feature | Crate(s) | Enables |
 | --- | --- | --- |
-| `default` | `enola`, `store`, `codec` | Core `ENOBLK v2` event store, `zstd`/`raw` codecs, HTTP `/v1` API, `--data` and `--url` CLI |
+| `default` | `enola`, `store`, `codec` | Core `ENOBLK v2` event store, `zstd`/`raw` codecs, search, aggregations, lineage, streaming, rules, retention, branching, HTTP `/v1` API, `--data` and `--url` CLI |
 | `files` | `enola`, `store` | `ENOFIL v2` content-addressed file packs, `/v1/files` HTTP endpoints, `put-file` and `get-file` |
-| `mesh` | `enola`, `store` | `ENOBUS v1` Unix/mTLS server and CLI (`--socket`, `--connect`), relay, peer replication, R2, and cold-offload tiering (implies `files`) |
+| `mesh` | `enola`, `store` | `ENOBUS v1` Unix/mTLS server and CLI (`--socket`, `--connect`), relay, peer replication, R2, cold-offload tiering, snapshot publish/sync, stateless remote reader, and scatter-gather (implies `files`) |
 | `chat-codecs` | `enola`, `codec` | Static `chat-1` and dictionary-trained `chat-2` text codecs plus `enola train-dict` |
-| `full` | `enola` | All optional features (`files`, `mesh`, `chat-codecs`) |
+| `full` | `enola` | Standard optional features (`files`, `mesh`, `chat-codecs`) |
+| `export-parquet` | `enola`, `store` | Opt-in streaming Apache Parquet export (`enola export`); excluded from `default` and `full` |
 
 Media and image codecs (`still-1`, `photo-1`, `photo-2`) are maintained in the standalone sibling [mycroft](https://github.com/bitanxious/mycroft) workspace and can be wired into `kernel::Codecs` via a thin codec adapter when needed.
 
 ## Benchmarks
 
-Recorded in `--release` on an AMD Ryzen Threadripper 9960X (24 cores / 48 threads, 125 GiB RAM, Ubuntu 24.04, NVMe, `rustc 1.94.0`) with `fsync`, `sync_dir`, and SQLite `FULL` durability enabled.
+Recorded in `--release` on an AMD Ryzen 9 9950X (16 cores / 32 threads, 123 GiB RAM, Ubuntu 24.04, NVMe, `rustc 1.94.0`) with `fsync`, `sync_dir`, and SQLite `FULL` durability enabled.
 
 ### Query Latency
 
-100,000 events across 500 streams (217 live L2/L3 segments, 9.84 MiB blocks, 11.60 MiB total on disk, 3.12 ms cold boot).
+100,000 events across 500 streams (217 live L2/L3 segments, 8.88 MiB blocks, 10.40 MiB total on disk, 5.67 ms cold boot).
 
 | Operation | Warm (us) | Cold (us) |
 | --- | ---: | ---: |
-| `latest` (50 rows) | 3.49 | 117.70 |
-| `find` (Stream and Key) | 0.24 | 13.33 |
-| Full-Text Search (English) | 9.81 | 100.76 |
-| Full-Text Search (Cyrillic) | 10.26 | 127.82 |
-| Full-Text Search (CJK) | 9.66 | 12.23 |
-| Sender Index (202 hits) | 66.77 | 18,980.00 |
-| Provenance (`parent`) | 7.68 | 62.98 |
-| Ingested Time Window | 15.55 | 494.04 |
-| `FileStore::exists` (10,000 files) | 0.03 | 12.65 |
-| Evicted Blob Read (32 KiB) | 6.86 | 195.26 |
+| `latest` (50 rows) | 3.66 | 126.44 |
+| `find` (Stream and Key) | 0.23 | 13.59 |
+| Full-Text Search (English) | 18.04 | 1,850.00 |
+| Full-Text Search (Cyrillic) | 17.45 | 97.85 |
+| Full-Text Search (CJK) | 16.93 | 34.62 |
+| Sender Index (202 hits) | 702.15 | 20,810.00 |
+| Provenance (`parent`) | 15.09 | 68.50 |
+| Ingested Time Window | 347.71 | 648.38 |
+| `FileStore::exists` (10,000 files) | 0.03 | 14.17 |
+| Evicted Blob Read (32 KiB) | 4.82 | 181.10 |
+
+Zero-allocation visitor queries complete warm `visit_latest` (50 rows) in 1.23 us, `visit_find` in 0.18 us, and `newest_of` (20 keys) in 0.69 us.
+
+### Capabilities Latency
+
+Measured on the same 100,000-event compacted store (99,012 deduplicated rows across 217 live L2/L3 segments).
+
+| Operation | Warm (us) | Cold (us) |
+| --- | ---: | ---: |
+| Pushdown `COUNT(*)` | 5.60 | 9.04 |
+| Pushdown `TimeHistogram` (1d) | 79.79 | 94.74 |
+| Pushdown `GROUP BY stream` (500 groups) | 144.93 | 2,500.00 |
+| Pushdown `GROUP BY sender` (500 groups) | 1,460.00 | 2,140.00 |
+| Boolean and Regex `FilterExpr` (50 rows) | 169.74 | 2,190.00 |
+| Context `grep -C 5` (6 windows, 137 rows) | 50.30 | 103.77 |
+| Bi-Temporal `FINAL` (50 rows) | 21.54 | 39.73 |
+
+Zero-copy `Store::branch_to` hardlinks all 217 segments in 46.53 ms with 0 bytes copied, and opt-in Zstd Parquet export streams 99,012 rows in 64.29 ms (1,539,977 rows/s, 3.28 MiB).
 
 ### Throughput
 
 | Workload | Events | Duration (ms) | Throughput (events/s) |
 | --- | ---: | ---: | ---: |
-| WAL Append (Batches of 500) | 100,000 | 58.27 | 1,716,055 |
-| Replay (`SegmentOrder`) | 99,012 | 15.05 | 6,576,889 |
-| Replay (`StrictSequence`) | 10,000 | 9.30 | 1,074,943 |
-| Edge to Hub Relay (mTLS 1.3) | 5,000 | 10.80 | 462,986 |
-| Pipelined Relay (mTLS 1.3, Depth 8) | 5,000 | 4.02 | 1,245,041 |
+| WAL Append (Batches of 500) | 100,000 | 491.60 | 203,416 |
+| Replay (`SegmentOrder`) | 99,012 | 13.25 | 7,469,964 |
+| Replay (`StrictSequence`) | 10,000 | 5.88 | 1,700,987 |
+| Parquet Export (Zstd, `export-parquet`) | 99,012 | 64.29 | 1,539,977 |
+| Edge to Hub Relay (mTLS 1.3) | 5,000 | 84.25 | 59,345 |
+| Pipelined Relay (mTLS 1.3, Depth 8) | 5,000 | 14.60 | 342,583 |
 
-Media pack ingest sustains 141,723 blobs/s across 10,000 objects (1.40 ms cold boot). Chunked 64 MiB streaming runs at 908 MiB/s with 386.42 us random 64 KiB seeks.
+Media pack ingest sustains 32,724 blobs/s across 10,000 objects (82.46 us cold boot). Chunked 64 MiB streaming runs at 862 MiB/s with 492.18 us random 64 KiB seeks. On the bundled `./scripts/bench.sh` comparison against SQLite FTS5 (100,000 events, 500 streams), Enola H. ingests at 201,077 events/s (5.55x SQLite), uses 2.64 MiB on disk (27.73 B/event, 19.07x smaller than SQLite's 50.34 MiB), boots cold in 2.92 ms, and beats SQLite across all 8 warm query workloads (1.26x to 14.36x faster).
 
 ### 1B Event Benchmark
 
@@ -148,37 +187,44 @@ Media pack ingest sustains 141,723 blobs/s across 10,000 objects (1.40 ms cold b
 
 | Metric | Value |
 | --- | ---: |
-| Ingest and WAL Seal Throughput (events/s) | 5,527,549 |
-| Ingest and WAL Seal Duration (s) | 180.91 |
-| End-to-End with Full 2D Compaction (s) | 1,370.35 |
-| Peak Memory RSS (GiB) | 27.17 |
+| Ingest and WAL Seal Throughput (events/s) | 1,947,621 |
+| Ingest and WAL Seal Duration (s) | 513.45 |
+| End-to-End with Full 2D Compaction (s) | 1,482.53 |
+| Peak Memory RSS (GiB) | 27.14 |
 | Raw Payload Size (GiB) | 86.72 |
-| On-Disk Footprint (GiB) | 29.40 |
-| Bytes per Indexed Event (B) | 31.27 |
-| Cold Boot Across 1,792 Segments (ms) | 109.86 |
-| Cryptographic `enola verify` Duration (s) | 13 |
+| On-Disk Footprint (GiB) | 26.74 |
+| Bytes per Indexed Event (B) | 28.38 |
+| Cold Boot Across 1,434 Segments (ms) | 8.08 |
+| Cryptographic `enola verify` Duration (s) | 11.04 |
+| Zero-Copy `Store::branch_to` (ms) | 213.01 |
 
 | Operation | Warm (ms) | Cold (ms) |
 | --- | ---: | ---: |
-| `latest` (50 rows) | 0.004 | 0.024 |
-| `find` (Stream and Key) | 0.089 | 0.515 |
-| Ingested Time Window (100 rows) | 0.041 | 0.422 |
-| Kind Filter (`peer_change`, 100 rows) | 0.293 | 0.903 |
-| Provenance (`parent`, 25 hits) | 2.387 | 9.459 |
-| Full-Text Search (English, 50 hits) | 3.852 | 49.660 |
-| Full-Text Search (Cyrillic, 50 hits) | 26.201 | 34.878 |
+| `latest` (50 rows) | 0.006 | 0.242 |
+| Pushdown `COUNT(*)` (1B rows) | 0.027 | 0.048 |
+| `find` (Stream and Key) | 0.055 | 0.330 |
+| Ingested Time Window (100 rows) | 0.059 | 0.194 |
+| Kind Filter (`peer_change`, 100 rows) | 0.233 | 4.224 |
+| Time Window (1 min, 100 rows) | 0.461 | 1.446 |
+| Provenance (`parent`, 25 hits) | 1.347 | 1.513 |
+| Full-Text Search (CJK, 50 hits) | 2.303 | 3.416 |
+| Full-Text Search (Cyrillic, 50 hits) | 2.990 | 2.987 |
+| Full-Text Search (English, 50 hits) | 3.086 | 26.824 |
+| Sender Index (250 hits) | 9.859 | 12.183 |
+| Pushdown `GROUP BY sender` (65,536 groups) | 3,807.561 | 3,780.314 |
+| Pushdown `GROUP BY kind` (4 groups) | 4,875.037 | 4,865.575 |
 
 ### Codecs
 
-Text corpus: 1,089,840 B across 16 blocks of 512 lines (`chat-2` 16 KiB dictionary trained in 18.14 ms).
+Text corpus: 1,089,840 B across 16 blocks of 512 lines (`chat-2` 5,907 B dictionary trained in 49.30 ms).
 
 | Codec | Packed Size (B) | Ratio (x) | Encode (MiB/s) | Decode (MiB/s) |
 | --- | ---: | ---: | ---: | ---: |
-| `zstd` | 84,765 | 12.86 | 1,394.5 | 3,264.6 |
-| `chat-1` | 71,238 | 15.30 | 6.4 | 3,050.8 |
-| `chat-1` (Fast) | 90,768 | 12.01 | 152.7 | 1,953.9 |
-| `chat-2` | 56,548 | 19.27 | 5.7 | 2,904.7 |
-| `chat-2` (Fast) | 61,710 | 17.66 | 123.5 | 2,635.5 |
+| `zstd` | 84,765 | 12.86 | 1,456.7 | 4,503.6 |
+| `chat-1` | 71,238 | 15.30 | 7.3 | 3,264.2 |
+| `chat-1` (Fast) | 90,778 | 12.01 | 186.2 | 2,248.0 |
+| `chat-2` | 34,229 | 31.84 | 8.6 | 3,459.7 |
+| `chat-2` (Fast) | 60,501 | 18.01 | 127.0 | 2,739.2 |
 
 ### Reproduce Locally
 
@@ -194,12 +240,12 @@ Run the benchmark and bounded-resource soak harness against bundled SQLite FTS5 
 
 | Crate | Path | Role |
 | --- | --- | --- |
-| `kernel` | `src/kernel` | Runtime, event types, provenance, live ring, and module traits |
-| `store-simd` | `src/store/simd` | Audited NEON/AVX2 substring scan kernels for the query engine |
-| `store` | `src/store` | `ENOBLK v2` LSM store, query engine, optional `ENOFIL v2` packs (`files`), and replication/tiering (`mesh`) |
+| `kernel` | `src/kernel` | Runtime, event types, provenance, filter and aggregate types, live ring, and module traits |
+| `store-simd` | `src/store/simd` | Audited NEON and AVX2 substring, varint, prefix-sum, and bounds kernels |
+| `store` | `src/store` | `ENOBLK v2` LSM store, query and aggregation engine, retention, branching, optional `ENOFIL v2` packs (`files`), replication/tiering (`mesh`), and Parquet export (`export-parquet`) |
 | `codec` | `src/codec` | `zstd` block codec plus optional `chat-1` and `chat-2` text codecs (`chat-codecs`) |
-| `bus` | `src/bus` | `ENOBUS v1` framing, Unix IPC, mTLS 1.3, and multi-node relay |
-| `enola` | `src/enola` | Daemon (`serve`), config, HTTP API and client, metrics, and CLI |
+| `bus` | `src/bus` | `ENOBUS v1` framing, Unix IPC, mTLS 1.3, multi-node relay, and static-shard scatter-gather |
+| `enola` | `src/enola` | Daemon (`serve`), config, HTTP API, SSE/NDJSON stream, rules, client, metrics, and CLI |
 
 ## Build and Test
 
@@ -208,6 +254,7 @@ Requires Rust 1.94+ (Edition 2024).
 ```bash
 cargo build --release
 cargo build --release -p enola --features full
+cargo build --release -p enola --features export-parquet
 cargo test
 cargo test --workspace --all-features
 cargo fmt --all -- --check

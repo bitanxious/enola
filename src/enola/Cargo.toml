@@ -12,12 +12,16 @@ files = ["store/files"]
 mesh = ["files", "store/mesh", "dep:bus", "dep:parking_lot"]
 chat-codecs = ["codec/builtin-chat-1"]
 full = ["files", "mesh", "chat-codecs"]
+export-parquet = ["store/export-parquet"]
 
 [dependencies]
 anyhow = "1"
+arc-swap = "1"
+async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 codec = { path = "../codec" }
 kernel = { path = "../kernel" }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }

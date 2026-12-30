@@ -12,18 +12,23 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "mesh")]
-use bus::{NodePublicKey, NodeSecret, PeerPolicy, PeerRole, RelayEndpoint, TrustedPeers};
+use bus::{
+    NodeEndpoint, NodePublicKey, NodeSecret, PeerPolicy, PeerRole, RelayEndpoint, ScatterPolicy,
+    ShardMap, ShardRoute, TrustedPeers,
+};
 use clap::ValueEnum;
 #[cfg(feature = "chat-codecs")]
 use codec::DictId;
-use kernel::{Capabilities, Config, InstanceName, KernelConfig, Kind, ModuleConfig, Shape};
+use kernel::{
+    Capabilities, Config, FilterExpr, InstanceName, KernelConfig, Kind, ModuleConfig, Shape, Stream,
+};
 #[cfg(feature = "mesh")]
 use parking_lot::RwLock;
 use serde::Deserialize;
 use store::{
-    DEFAULT_BLOCK_CACHE_MAX_BYTES, DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES,
+    CompiledFilter, DEFAULT_BLOCK_CACHE_MAX_BYTES, DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES,
     DEFAULT_KEY_FILTER_CACHE_MAX_BYTES, DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES,
-    DEFAULT_READER_CACHE_MAX_BYTES, PartitionSpec, StoreConfig,
+    DEFAULT_READER_CACHE_MAX_BYTES, PartitionSpec, RetentionPolicy, StoreConfig,
 };
 #[cfg(feature = "files")]
 use store::{
@@ -36,6 +41,7 @@ use store::{
 };
 
 use crate::http::{HttpTlsConfig, sha256_bytes};
+use crate::http_client::validate_webhook_url;
 use crate::shapes::{JsonShape, validate_field_path};
 
 pub const MAX_NODE_THREADS: usize = 256;
@@ -53,6 +59,19 @@ const DEFAULT_API_MAX_CONNS: usize = 128;
 const DEFAULT_API_MAX_UPLOADS: usize = 16;
 const DEFAULT_API_MAX_EVENTS_MIB: u64 = 64;
 const DEFAULT_API_MAX_FILE_MIB: u64 = 2_048;
+pub const DEFAULT_API_MAX_STREAM_CONNS: usize = 256;
+pub const DEFAULT_STREAM_MAX_REPLAY_LAG: u64 = 100_000;
+pub const DEFAULT_STREAM_MAX_TTL_SECS: u64 = 86_400;
+pub const DEFAULT_STREAM_AUTH_RECHECK_SECS: u64 = 60;
+pub const DEFAULT_RULE_WEBHOOK_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_RULE_WEBHOOK_MAX_RPS: u32 = 50;
+pub const DEFAULT_RULE_CIRCUIT_BREAKER_FAILURES: u32 = 5;
+pub const DEFAULT_RULE_CIRCUIT_BREAKER_COOLDOWN_SECS: u64 = 30;
+pub const DEFAULT_RULE_DLQ_MAX_ENTRIES: usize = 1_000;
+#[cfg(feature = "mesh")]
+const DEFAULT_REMOTE_DELETE_GRACE_SECS: u64 = 600;
+#[cfg(feature = "mesh")]
+const DEFAULT_MAX_READER_POLL_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +87,7 @@ pub struct NodeConfig {
     pub node: NodeSection,
     pub api: Option<ApiSection>,
     pub shapes: Vec<ShapeConfig>,
+    pub rules: Vec<RuleConfig>,
     pub kernel: KernelConfig,
     pub modules: BTreeMap<InstanceName, ModuleConfig>,
     pub storage: StorageSection,
@@ -100,6 +120,14 @@ pub struct ApiSection {
     pub max_events_body_mib: u64,
     #[serde(default = "default_api_max_file_mib")]
     pub max_file_upload_mib: u64,
+    #[serde(default = "default_api_max_stream_conns")]
+    pub max_stream_connections: usize,
+    #[serde(default = "default_stream_max_replay_lag")]
+    pub stream_max_replay_lag: u64,
+    #[serde(default = "default_stream_max_ttl_secs")]
+    pub stream_max_ttl_secs: u64,
+    #[serde(default = "default_stream_auth_recheck_secs")]
+    pub stream_auth_recheck_secs: u64,
     #[serde(default)]
     pub tokens: Vec<ApiTokenConfig>,
 }
@@ -142,6 +170,77 @@ pub struct ShapeConfig {
     pub dedup_field: Option<String>,
 }
 
+/// Initial journal cursor position for a declarative rule subscriber.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleStartPosition {
+    #[default]
+    Earliest,
+    Latest,
+}
+
+/// Event subscription scope for a declarative rule.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct RuleInterestConfig {
+    pub source: Option<InstanceName>,
+    pub stream: Option<Stream>,
+    pub kinds: Vec<Kind>,
+}
+
+/// Derived-event emission specification for a declarative rule.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuleEmitConfig {
+    pub kind: Kind,
+    #[serde(default = "default_shape_version")]
+    pub version: u16,
+    #[serde(default)]
+    pub stream: Option<Stream>,
+    #[serde(default)]
+    pub payload_template: Option<String>,
+}
+
+/// Live-only webhook target configuration for a declarative rule.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuleWebhookConfig {
+    pub url: String,
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    #[serde(default = "default_rule_webhook_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_rule_webhook_max_rps")]
+    pub max_requests_per_sec: u32,
+    #[serde(default = "default_rule_cb_failures")]
+    pub circuit_breaker_failures: u32,
+    #[serde(default = "default_rule_cb_cooldown_secs")]
+    pub circuit_breaker_cooldown_secs: u64,
+    #[serde(default = "default_rule_dlq_max_entries")]
+    pub dlq_max_entries: usize,
+    #[serde(default)]
+    pub allow_private_ips: bool,
+}
+
+/// Declarative rule executed as a built-in kernel subscriber.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuleConfig {
+    pub name: InstanceName,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub start_position: RuleStartPosition,
+    #[serde(default)]
+    pub interest: RuleInterestConfig,
+    #[serde(default)]
+    pub match_expr: Option<FilterExpr>,
+    #[serde(default)]
+    pub emit: Option<RuleEmitConfig>,
+    #[serde(default)]
+    pub webhook: Option<RuleWebhookConfig>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct NodeSection {
@@ -181,6 +280,7 @@ pub struct StorageSection {
     pub ingested_page_cache_max_bytes: usize,
     pub key_filter_cache_max_bytes: usize,
     pub text_codec: String,
+    pub retention: RetentionPolicy,
     #[cfg(feature = "files")]
     pub pack_target_bytes: u64,
     #[cfg(feature = "files")]
@@ -231,6 +331,32 @@ pub enum DurabilityKind {
 
 #[cfg(feature = "mesh")]
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShardEndpointConfig {
+    #[serde(default)]
+    pub unix: Option<PathBuf>,
+    #[serde(default)]
+    pub addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub server_key: Option<NodePublicKey>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+}
+
+#[cfg(feature = "mesh")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShardRouteConfig {
+    pub shard_id: u16,
+    pub bucket_start: u8,
+    pub bucket_end: u8,
+    pub primary: ShardEndpointConfig,
+    #[serde(default)]
+    pub read_replicas: Vec<ShardEndpointConfig>,
+}
+
+#[cfg(feature = "mesh")]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct ClusterSection {
     pub trusted_peers: Vec<TrustedPeerConfig>,
@@ -240,6 +366,10 @@ pub struct ClusterSection {
     pub durability: DurabilityKind,
     pub min_sync_replicas: usize,
     pub hedge_delay_ms: u64,
+    pub shards: Vec<ShardRouteConfig>,
+    pub scatter_policy: ScatterPolicy,
+    pub scatter_timeout_secs: u64,
+    pub scatter_hedge_delay_ms: u64,
 }
 
 #[cfg(feature = "mesh")]
@@ -289,12 +419,17 @@ pub struct MaintenanceSection {
     pub enabled: bool,
     pub seal_interval_secs: u64,
     pub compact_interval_secs: u64,
+    pub retention_interval_secs: u64,
     #[cfg(feature = "files")]
     pub pack_seal_interval_secs: u64,
     #[cfg(feature = "mesh")]
     pub scrub_interval_secs: u64,
     #[cfg(feature = "mesh")]
     pub tier_interval_secs: u64,
+    #[cfg(feature = "mesh")]
+    pub remote_delete_grace_secs: u64,
+    #[cfg(feature = "mesh")]
+    pub max_reader_poll_secs: u64,
 }
 
 impl ApiSection {
@@ -309,6 +444,10 @@ impl ApiSection {
             max_concurrent_uploads: DEFAULT_API_MAX_UPLOADS,
             max_events_body_mib: DEFAULT_API_MAX_EVENTS_MIB,
             max_file_upload_mib: DEFAULT_API_MAX_FILE_MIB,
+            max_stream_connections: DEFAULT_API_MAX_STREAM_CONNS,
+            stream_max_replay_lag: DEFAULT_STREAM_MAX_REPLAY_LAG,
+            stream_max_ttl_secs: DEFAULT_STREAM_MAX_TTL_SECS,
+            stream_auth_recheck_secs: DEFAULT_STREAM_AUTH_RECHECK_SECS,
             tokens: Vec::new(),
         }
     }
@@ -355,6 +494,7 @@ impl Default for StorageSection {
             ingested_page_cache_max_bytes: DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES,
             key_filter_cache_max_bytes: DEFAULT_KEY_FILTER_CACHE_MAX_BYTES,
             text_codec: "zstd".to_owned(),
+            retention: RetentionPolicy::default(),
             #[cfg(feature = "files")]
             pack_target_bytes: DEFAULT_PACK_TARGET_BYTES,
             #[cfg(feature = "files")]
@@ -382,6 +522,10 @@ impl Default for ClusterSection {
             durability: DurabilityKind::LocalThenAsync,
             min_sync_replicas: 1,
             hedge_delay_ms: DEFAULT_HEDGE_DELAY_MS,
+            shards: Vec::new(),
+            scatter_policy: ScatterPolicy::Strict,
+            scatter_timeout_secs: DEFAULT_RPC_TIMEOUT_SECS,
+            scatter_hedge_delay_ms: DEFAULT_HEDGE_DELAY_MS,
         }
     }
 }
@@ -403,12 +547,17 @@ impl Default for MaintenanceSection {
             enabled: true,
             seal_interval_secs: 30,
             compact_interval_secs: 60,
+            retention_interval_secs: 3_600,
             #[cfg(feature = "files")]
             pack_seal_interval_secs: 300,
             #[cfg(feature = "mesh")]
             scrub_interval_secs: 3_600,
             #[cfg(feature = "mesh")]
             tier_interval_secs: 3_600,
+            #[cfg(feature = "mesh")]
+            remote_delete_grace_secs: DEFAULT_REMOTE_DELETE_GRACE_SECS,
+            #[cfg(feature = "mesh")]
+            max_reader_poll_secs: DEFAULT_MAX_READER_POLL_SECS,
         }
     }
 }
@@ -464,60 +613,146 @@ impl NodeConfig {
         if let Some(hex) = &self.node.active_chat2_dict {
             DictId::from_str(hex).map_err(|_| anyhow!("invalid activeChat2Dict hex: {hex}"))?;
         }
+        self.validate_storage()?;
+        #[cfg(feature = "mesh")]
+        self.validate_mesh()?;
+        if let Some(api) = &self.api {
+            validate_api_section(api)?;
+        }
+        validate_shapes(&self.shapes)?;
+        validate_rules(&self.rules)?;
+        self.validate_rule_collisions()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "mesh")]
+    fn validate_mesh(&self) -> Result<()> {
+        if self.cluster.durability == DurabilityKind::SyncRemote
+            && self.cluster.min_sync_replicas == 0
+        {
+            return Err(anyhow!(
+                "cluster.minSyncReplicas must be >= 1 when durability = syncRemote"
+            ));
+        }
+        for peer in &self.cluster.trusted_peers {
+            if let Some(caps) = &peer.capabilities {
+                let _ = parse_capabilities(caps)?;
+            }
+        }
+        for target in &self.relay.targets {
+            if target.name.is_empty() || target.endpoints.is_empty() {
+                return Err(anyhow!(
+                    "relay target {:?} must have a name and at least one endpoint",
+                    target.name
+                ));
+            }
+            for ep in &target.endpoints {
+                let _ = ep.to_relay_endpoint()?;
+            }
+        }
+        if !self.cluster.shards.is_empty() {
+            if self.cluster.scatter_timeout_secs == 0 {
+                return Err(anyhow!("cluster.scatterTimeoutSecs must be positive"));
+            }
+            let _ = self.build_shard_map()?;
+        }
+        if self.maintenance.remote_delete_grace_secs
+            < self.maintenance.max_reader_poll_secs.saturating_mul(2)
+        {
+            return Err(anyhow!(
+                "maintenance.remoteDeleteGraceSecs ({}) must be >= 2 * maintenance.maxReaderPollSecs ({})",
+                self.maintenance.remote_delete_grace_secs,
+                self.maintenance.max_reader_poll_secs
+            ));
+        }
+        Ok(())
+    }
+
+    /// Builds a validated [`ShardMap`] when `cluster.shards` is configured.
+    #[cfg(feature = "mesh")]
+    pub fn build_shard_map(&self) -> Result<Option<ShardMap>> {
+        if self.cluster.shards.is_empty() {
+            return Ok(None);
+        }
+        let mut routes = Vec::with_capacity(self.cluster.shards.len());
+        for cfg in &self.cluster.shards {
+            let primary = cfg.primary.to_node_endpoint()?;
+            let mut replicas = Vec::with_capacity(cfg.read_replicas.len());
+            for rep in &cfg.read_replicas {
+                replicas.push(rep.to_node_endpoint()?);
+            }
+            routes.push(ShardRoute {
+                shard_id: cfg.shard_id,
+                bucket_start: cfg.bucket_start,
+                bucket_end: cfg.bucket_end,
+                primary,
+                read_replicas: replicas,
+            });
+        }
+        ShardMap::new(routes)
+            .map(Some)
+            .map_err(|err| anyhow!("invalid cluster.shards: {err}"))
+    }
+
+    fn validate_storage(&self) -> Result<()> {
         if self.storage.block_events == 0 {
             return Err(anyhow!("storage.blockEvents must be positive"));
         }
         if self.storage.wal_rotate_bytes < 1_024 {
             return Err(anyhow!("storage.walRotateBytes must be at least 1024"));
         }
-        match self.storage.text_codec.as_str() {
-            "zstd" | "raw" => {}
-            #[cfg(feature = "chat-codecs")]
-            "chat-1" | "chat-2" => {}
-            #[cfg(not(feature = "chat-codecs"))]
-            "chat-1" | "chat-2" => {
-                return Err(anyhow!(
-                    "storage.textCodec {:?} requires rebuilding with --features chat-codecs",
-                    self.storage.text_codec
-                ));
-            }
-            _ => {
-                return Err(anyhow!(
-                    "unsupported storage.textCodec {:?}",
-                    self.storage.text_codec
-                ));
-            }
-        }
-        #[cfg(feature = "mesh")]
+        if let Some(ttl_ms) = self.storage.retention.ttl_ms
+            && ttl_ms <= 0
         {
-            if self.cluster.durability == DurabilityKind::SyncRemote
-                && self.cluster.min_sync_replicas == 0
+            return Err(anyhow!("storage.retention.ttlMs must be positive"));
+        }
+        if self.storage.retention.orphan_pack_grace_ms < 0 {
+            return Err(anyhow!(
+                "storage.retention.orphanPackGraceMs must be non-negative"
+            ));
+        }
+        if self.storage.retention.remote_delete_grace_ms < 0 {
+            return Err(anyhow!(
+                "storage.retention.remoteDeleteGraceMs must be non-negative"
+            ));
+        }
+        match self.storage.text_codec.as_str() {
+            "zstd" | "raw" => Ok(()),
+            #[cfg(feature = "chat-codecs")]
+            "chat-1" | "chat-2" => Ok(()),
+            #[cfg(not(feature = "chat-codecs"))]
+            "chat-1" | "chat-2" => Err(anyhow!(
+                "storage.textCodec {:?} requires rebuilding with --features chat-codecs",
+                self.storage.text_codec
+            )),
+            _ => Err(anyhow!(
+                "unsupported storage.textCodec {:?}",
+                self.storage.text_codec
+            )),
+        }
+    }
+
+    fn validate_rule_collisions(&self) -> Result<()> {
+        for rule in &self.rules {
+            if self.modules.contains_key(&rule.name) {
+                return Err(anyhow!(
+                    "rule name {:?} collides with a configured module instance",
+                    rule.name.as_ref()
+                ));
+            }
+            #[cfg(feature = "mesh")]
+            if self
+                .relay
+                .targets
+                .iter()
+                .any(|t| t.name == rule.name.as_ref())
             {
                 return Err(anyhow!(
-                    "cluster.minSyncReplicas must be >= 1 when durability = syncRemote"
+                    "rule name {:?} collides with a configured relay target",
+                    rule.name.as_ref()
                 ));
             }
-            for peer in &self.cluster.trusted_peers {
-                if let Some(caps) = &peer.capabilities {
-                    let _ = parse_capabilities(caps)?;
-                }
-            }
-            for target in &self.relay.targets {
-                if target.name.is_empty() || target.endpoints.is_empty() {
-                    return Err(anyhow!(
-                        "relay target {:?} must have a name and at least one endpoint",
-                        target.name
-                    ));
-                }
-                for ep in &target.endpoints {
-                    let _ = ep.to_relay_endpoint()?;
-                }
-            }
         }
-        if let Some(api) = &self.api {
-            validate_api_section(api)?;
-        }
-        validate_shapes(&self.shapes)?;
         Ok(())
     }
 
@@ -559,11 +794,16 @@ impl NodeConfig {
                 ));
             }
             let capabilities = parse_capabilities(&token.capabilities)?;
+            let allowed_sources = token.allowed_sources.clone().map(|mut sources| {
+                sources.sort();
+                sources.dedup();
+                sources
+            });
             out.push(ResolvedApiToken {
                 name: token.name.clone(),
                 sha256: sha256_bytes(secret.as_bytes()),
                 capabilities,
-                allowed_sources: token.allowed_sources.clone(),
+                allowed_sources,
             });
         }
         Ok(out)
@@ -616,8 +856,17 @@ impl NodeConfig {
         cfg.ingested_page_cache_max_bytes = self.storage.ingested_page_cache_max_bytes;
         cfg.key_filter_cache_max_bytes = self.storage.key_filter_cache_max_bytes;
         cfg.text_codec.clone_from(&self.storage.text_codec);
+        cfg.retention = self.storage.retention.clone();
         #[cfg(feature = "mesh")]
         {
+            let maint_grace_ms = i64::try_from(
+                self.maintenance
+                    .remote_delete_grace_secs
+                    .saturating_mul(1_000),
+            )
+            .unwrap_or(i64::MAX);
+            cfg.retention.remote_delete_grace_ms =
+                cfg.retention.remote_delete_grace_ms.max(maint_grace_ms);
             cfg.hydrated_cache_max_bytes = self.storage.hydrated_cache_max_bytes;
         }
         cfg.initial_epoch = self.node.initial_epoch.max(1);
@@ -631,6 +880,7 @@ impl NodeConfig {
         cfg.large_blob_threshold = self.storage.large_blob_threshold;
         cfg.chunk_size = self.storage.chunk_size;
         cfg.sync_per_blob = self.storage.sync_per_blob;
+        cfg.pack_epoch_ms = self.storage.retention.epoch_ms();
         cfg
     }
 
@@ -720,6 +970,26 @@ impl NodeConfig {
 }
 
 #[cfg(feature = "mesh")]
+impl ShardEndpointConfig {
+    pub fn to_node_endpoint(&self) -> Result<NodeEndpoint> {
+        match (&self.unix, self.addr, self.server_key) {
+            (Some(path), None, None) => {
+                let node_id = match &self.node_id {
+                    Some(raw) => kernel::parse_node_id_hex(raw)
+                        .map_err(|err| anyhow!("invalid shard endpoint nodeId: {err}"))?,
+                    None => kernel::NodeId::from_public_key(path.to_string_lossy().as_bytes()),
+                };
+                Ok(NodeEndpoint::unix(node_id, path.clone()))
+            }
+            (None, Some(addr), Some(server_key)) => Ok(NodeEndpoint::mtls(addr, server_key)),
+            _ => Err(anyhow!(
+                "shard endpoint must specify either unix or both addr and serverKey"
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "mesh")]
 impl RelayEndpointConfig {
     pub fn to_relay_endpoint(&self) -> Result<RelayEndpoint> {
         match (&self.unix, self.addr, self.server_key) {
@@ -786,6 +1056,191 @@ const fn default_api_max_file_mib() -> u64 {
     DEFAULT_API_MAX_FILE_MIB
 }
 
+const fn default_api_max_stream_conns() -> usize {
+    DEFAULT_API_MAX_STREAM_CONNS
+}
+
+const fn default_stream_max_replay_lag() -> u64 {
+    DEFAULT_STREAM_MAX_REPLAY_LAG
+}
+
+const fn default_stream_max_ttl_secs() -> u64 {
+    DEFAULT_STREAM_MAX_TTL_SECS
+}
+
+const fn default_stream_auth_recheck_secs() -> u64 {
+    DEFAULT_STREAM_AUTH_RECHECK_SECS
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_rule_webhook_timeout_secs() -> u64 {
+    DEFAULT_RULE_WEBHOOK_TIMEOUT_SECS
+}
+
+const fn default_rule_webhook_max_rps() -> u32 {
+    DEFAULT_RULE_WEBHOOK_MAX_RPS
+}
+
+const fn default_rule_cb_failures() -> u32 {
+    DEFAULT_RULE_CIRCUIT_BREAKER_FAILURES
+}
+
+const fn default_rule_cb_cooldown_secs() -> u64 {
+    DEFAULT_RULE_CIRCUIT_BREAKER_COOLDOWN_SECS
+}
+
+const fn default_rule_dlq_max_entries() -> usize {
+    DEFAULT_RULE_DLQ_MAX_ENTRIES
+}
+
+/// Validates rule definitions and verifies via 3-color DFS that enabled rules form a DAG
+/// with zero self-loops or cycles across `emit.kind -> interest.kinds`.
+pub fn validate_rules(rules: &[RuleConfig]) -> Result<()> {
+    let mut names = HashSet::with_capacity(rules.len());
+    for rule in rules {
+        if !names.insert(rule.name.as_ref()) {
+            return Err(anyhow!("duplicate rule name {:?}", rule.name.as_ref()));
+        }
+        if rule.emit.is_none() && rule.webhook.is_none() {
+            return Err(anyhow!(
+                "rule {:?} must define at least one of emit or webhook",
+                rule.name.as_ref()
+            ));
+        }
+        if let Some(expr) = &rule.match_expr {
+            CompiledFilter::compile(expr)
+                .with_context(|| format!("invalid matchExpr in rule {:?}", rule.name.as_ref()))?;
+        }
+        if let Some(emit) = &rule.emit
+            && emit.version == 0
+        {
+            return Err(anyhow!(
+                "rule {:?} emit.version must be >= 1",
+                rule.name.as_ref()
+            ));
+        }
+        if let Some(wh) = &rule.webhook {
+            validate_rule_webhook(rule.name.as_ref(), wh)?;
+        }
+    }
+    check_rule_dag_acyclic(rules)
+}
+
+fn validate_rule_webhook(rule_name: &str, wh: &RuleWebhookConfig) -> Result<()> {
+    validate_webhook_url(&wh.url)
+        .with_context(|| format!("invalid webhook url in rule {rule_name:?}"))?;
+    if let Some(env_name) = &wh.secret_env
+        && env_name.trim().is_empty()
+    {
+        return Err(anyhow!(
+            "rule {rule_name:?} webhook.secretEnv cannot be empty"
+        ));
+    }
+    if !(1..=300).contains(&wh.timeout_secs) {
+        return Err(anyhow!(
+            "rule {rule_name:?} webhook.timeoutSecs must be between 1 and 300"
+        ));
+    }
+    if !(1..=10_000).contains(&wh.max_requests_per_sec) {
+        return Err(anyhow!(
+            "rule {rule_name:?} webhook.maxRequestsPerSec must be between 1 and 10000"
+        ));
+    }
+    if !(1..=1_000).contains(&wh.circuit_breaker_failures) {
+        return Err(anyhow!(
+            "rule {rule_name:?} webhook.circuitBreakerFailures must be between 1 and 1000"
+        ));
+    }
+    if !(1..=3_600).contains(&wh.circuit_breaker_cooldown_secs) {
+        return Err(anyhow!(
+            "rule {rule_name:?} webhook.circuitBreakerCooldownSecs must be between 1 and 3600"
+        ));
+    }
+    if !(1..=100_000).contains(&wh.dlq_max_entries) {
+        return Err(anyhow!(
+            "rule {rule_name:?} webhook.dlqMaxEntries must be between 1 and 100000"
+        ));
+    }
+    Ok(())
+}
+
+fn rule_can_trigger(producer: &RuleConfig, consumer: &RuleConfig) -> bool {
+    let Some(emit) = &producer.emit else {
+        return false;
+    };
+    if let Some(want_src) = &consumer.interest.source
+        && want_src != &producer.name
+    {
+        return false;
+    }
+    if !consumer.interest.kinds.is_empty() && !consumer.interest.kinds.contains(&emit.kind) {
+        return false;
+    }
+    if let (Some(emit_stream), Some(want_stream)) = (&emit.stream, &consumer.interest.stream)
+        && emit_stream != want_stream
+    {
+        return false;
+    }
+    true
+}
+
+fn check_rule_dag_acyclic(rules: &[RuleConfig]) -> Result<()> {
+    let enabled: Vec<&RuleConfig> = rules.iter().filter(|r| r.enabled).collect();
+    let n = enabled.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in 0..n {
+            if rule_can_trigger(enabled[i], enabled[j]) {
+                adj[i].push(j);
+            }
+        }
+    }
+
+    // 0 = unvisited, 1 = visiting (on stack), 2 = done.
+    let mut color = vec![0u8; n];
+    let mut stack = Vec::new();
+    for start in 0..n {
+        if color[start] == 0 {
+            dfs_rule_cycle(start, &enabled, &adj, &mut color, &mut stack)?;
+        }
+    }
+    Ok(())
+}
+
+fn dfs_rule_cycle(
+    node: usize,
+    rules: &[&RuleConfig],
+    adj: &[Vec<usize>],
+    color: &mut [u8],
+    stack: &mut Vec<usize>,
+) -> Result<()> {
+    color[node] = 1;
+    stack.push(node);
+    for &next in &adj[node] {
+        if color[next] == 1 {
+            let cycle_start = stack.iter().position(|&idx| idx == next).unwrap_or(0);
+            let mut path: Vec<&str> = stack[cycle_start..]
+                .iter()
+                .map(|&idx| rules[idx].name.as_ref())
+                .collect();
+            path.push(rules[next].name.as_ref());
+            return Err(anyhow!(
+                "declarative rule cycle detected: {}",
+                path.join(" -> ")
+            ));
+        }
+        if color[next] == 0 {
+            dfs_rule_cycle(next, rules, adj, color, stack)?;
+        }
+    }
+    stack.pop();
+    color[node] = 2;
+    Ok(())
+}
+
 fn validate_api_section(api: &ApiSection) -> Result<()> {
     if api.tls_cert.is_some() != api.tls_key.is_some() {
         return Err(anyhow!("api.tlsCert and api.tlsKey must both be set"));
@@ -817,6 +1272,20 @@ fn validate_api_section(api: &ApiSection) -> Result<()> {
     }
     if !(1..=16_384).contains(&api.max_file_upload_mib) {
         return Err(anyhow!("api.maxFileUploadMib must be between 1 and 16384"));
+    }
+    if !(1..=4_096).contains(&api.max_stream_connections) {
+        return Err(anyhow!(
+            "api.maxStreamConnections must be between 1 and 4096"
+        ));
+    }
+    if api.stream_max_replay_lag == 0 {
+        return Err(anyhow!("api.streamMaxReplayLag must be >= 1"));
+    }
+    if api.stream_max_ttl_secs == 0 {
+        return Err(anyhow!("api.streamMaxTtlSecs must be >= 1"));
+    }
+    if api.stream_auth_recheck_secs == 0 {
+        return Err(anyhow!("api.streamAuthRecheckSecs must be >= 1"));
     }
     let mut names = HashSet::with_capacity(api.tokens.len());
     for token in &api.tokens {
@@ -1102,5 +1571,49 @@ capabilities = ["emit"]
         assert!(cfg.validate().is_err());
         cfg.api.as_mut().unwrap().allow_insecure_non_loopback = true;
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn build_api_tokens_sorts_and_dedups_allowed_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_file = dir.path().join("tok.secret");
+        fs::write(&tok_file, "super-secret-api-token-value\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let mk_cfg = |sources: &[&str]| -> NodeConfig {
+            let mut cfg = NodeConfig::default();
+            let mut api = ApiSection::with_listen("127.0.0.1:0".parse().unwrap());
+            api.tokens = vec![ApiTokenConfig {
+                name: "reader".to_owned(),
+                token_env: None,
+                token_file: Some(tok_file.clone()),
+                capabilities: vec!["readJournal".to_owned()],
+                allowed_sources: Some(
+                    sources
+                        .iter()
+                        .map(|s| InstanceName::try_from(*s).unwrap())
+                        .collect(),
+                ),
+            }];
+            cfg.api = Some(api);
+            cfg
+        };
+
+        let a = mk_cfg(&["zeta", "alpha", "zeta", "mid"])
+            .build_api_tokens()
+            .unwrap();
+        let b = mk_cfg(&["alpha", "mid", "zeta"])
+            .build_api_tokens()
+            .unwrap();
+        assert_eq!(a[0].allowed_sources, b[0].allowed_sources);
+        let expected: Vec<InstanceName> = ["alpha", "mid", "zeta"]
+            .into_iter()
+            .map(|s| InstanceName::try_from(s).unwrap())
+            .collect();
+        assert_eq!(a[0].allowed_sources.as_deref(), Some(expected.as_slice()));
     }
 }

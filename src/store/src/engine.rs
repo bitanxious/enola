@@ -1,11 +1,18 @@
 //! Core columnar event [`Store`] engine, lifecycle, segment caches, and catalog coordination.
 
+mod aggregate;
+mod bitemporal;
 mod catalog;
 mod compact;
+mod context;
+mod filter;
+mod lineage;
 mod query;
 #[cfg(test)]
 mod tests;
 mod write;
+
+pub use filter::{CompiledFilter, FilterEvalScratch};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -23,17 +30,20 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use kernel::{
-    Codecs, Cursor, Event, JournalReader, JournalWriter, Key, NodeId, Query, Sequence, Shape,
-    StorageError, StoredEvent, StreamId,
+    AggregateQuery, AggregateResult, Codecs, ContextQuery, ContextWindow, Cursor, Event, FileHash,
+    FilterQuery, JournalReader, JournalWriter, Key, LineageGraph, LineageQuery, NodeId,
+    PartialAggregate, Query, Sequence, Shape, StorageError, StoredEvent, StreamId,
 };
-use parking_lot::Mutex;
-#[cfg(feature = "mesh")]
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::cache::ShardedArcCache;
+#[cfg(feature = "files")]
+use crate::files::FileStore;
 use crate::index::{FastBuildHasher, splitmix64};
+#[cfg(feature = "mesh")]
+use crate::manifest::DictMeta;
 use crate::manifest::{
-    LeaseTable, ManifestDb, ManifestError, ManifestSnapshot, PartitionSpec, SegmentId,
+    LeaseTable, ManifestDb, ManifestError, ManifestSnapshot, PackId, PartitionSpec, SegmentId,
     SegmentLease, SegmentLevel, SegmentMeta,
 };
 #[cfg(feature = "mesh")]
@@ -42,9 +52,17 @@ use crate::object::ObjectKey;
 use crate::placement::{DistributedStorage, run_sync_bridge};
 use crate::pool::{PoolHandle, segment_pool};
 use crate::postings::{DecodedIngestedPage, DecodedPostingPage};
+use crate::retention::RetentionPolicy;
 use crate::segment::{
     BlockMeta, BlockReadHint, CachedBlock, IndexConfig, KeyFilterPage, LazyBlock,
     OwnedWriteOptions, PostingSectionKind, SegmentError, SegmentFilter, SegmentReader,
+};
+use crate::snapshot::{BranchOptions, BranchReport, SnapshotError, branch_from_manifest};
+#[cfg(feature = "mesh")]
+use crate::snapshot::{
+    DEFAULT_LATEST_SNAPSHOT_KEY, LatestSnapshotPointer, decode_filters_zst,
+    validate_latest_pointer_paths, validate_snapshot_paths, verify_ed25519_snapshot_sig,
+    verify_pointer_matches_snapshot,
 };
 use crate::state::StateDb;
 use crate::wal::{ActiveWal, WalError, sync_dir};
@@ -76,6 +94,38 @@ pub const DEFAULT_KEY_FILTER_CACHE_MAX_BYTES: usize = 32 << 20;
 const DEFAULT_HYDRATED_CACHE_MAX_BYTES: u64 = 512 << 20;
 #[cfg(feature = "mesh")]
 const REMOTE_HYDRATE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "mesh")]
+const DEFAULT_REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(30);
+#[cfg(feature = "mesh")]
+const DEFAULT_REMOTE_MAX_CONCURRENT_FETCHES: usize = 64;
+
+/// Unified error type for segment block/page callbacks that can surface either
+/// a [`StorageError`] (budget/timeout/IO) or a [`SegmentError`].
+pub(super) enum SegmentWalkErr {
+    Storage(StorageError),
+    Segment(SegmentError),
+}
+
+impl From<SegmentError> for SegmentWalkErr {
+    fn from(err: SegmentError) -> Self {
+        Self::Segment(err)
+    }
+}
+
+impl From<StorageError> for SegmentWalkErr {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}
+
+impl SegmentWalkErr {
+    pub(super) fn into_storage(self, action: &'static str) -> StorageError {
+        match self {
+            Self::Storage(err) => err,
+            Self::Segment(err) => to_storage_err(action, err),
+        }
+    }
+}
 
 /// Errors returned by [`Store`] lifecycle, sealing, and compaction operations.
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +141,10 @@ pub enum StoreError {
     Manifest(#[from] ManifestError),
     #[error("state database error")]
     State(#[from] StorageError),
+    #[error("snapshot error")]
+    Snapshot(#[from] SnapshotError),
+    #[error("store is opened in read-only remote-reader mode")]
+    ReadOnly,
     #[error("stream {stream} belongs to bucket {bucket}, outside partition {partition_id}")]
     WrongPartition {
         stream: StreamId,
@@ -98,6 +152,51 @@ pub enum StoreError {
         partition_id: u16,
     },
 }
+
+/// Configuration for a stateless remote-only object-store [`Store`] reader.
+#[cfg(feature = "mesh")]
+#[derive(Debug, Clone)]
+pub struct RemoteReaderConfig {
+    pub latest_key: String,
+    pub poll_interval: Duration,
+    pub snapshot_public_key: Option<[u8; 32]>,
+    pub max_concurrent_fetches: usize,
+    pub reader_cache_entries: usize,
+    pub block_cache_entries: usize,
+    pub posting_page_cache_entries: usize,
+    pub ingested_page_cache_entries: usize,
+    pub key_filter_cache_entries: usize,
+    pub reader_cache_max_bytes: usize,
+    pub block_cache_max_bytes: usize,
+    pub posting_page_cache_max_bytes: usize,
+    pub ingested_page_cache_max_bytes: usize,
+    pub key_filter_cache_max_bytes: usize,
+}
+
+#[cfg(feature = "mesh")]
+impl Default for RemoteReaderConfig {
+    fn default() -> Self {
+        Self {
+            latest_key: DEFAULT_LATEST_SNAPSHOT_KEY.to_owned(),
+            poll_interval: DEFAULT_REMOTE_POLL_INTERVAL,
+            snapshot_public_key: None,
+            max_concurrent_fetches: DEFAULT_REMOTE_MAX_CONCURRENT_FETCHES,
+            reader_cache_entries: DEFAULT_READER_CACHE,
+            block_cache_entries: DEFAULT_BLOCK_CACHE,
+            posting_page_cache_entries: DEFAULT_POSTING_PAGE_CACHE,
+            ingested_page_cache_entries: DEFAULT_INGESTED_PAGE_CACHE,
+            key_filter_cache_entries: DEFAULT_KEY_FILTER_CACHE,
+            reader_cache_max_bytes: DEFAULT_READER_CACHE_MAX_BYTES,
+            block_cache_max_bytes: DEFAULT_BLOCK_CACHE_MAX_BYTES,
+            posting_page_cache_max_bytes: DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES,
+            ingested_page_cache_max_bytes: DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES,
+            key_filter_cache_max_bytes: DEFAULT_KEY_FILTER_CACHE_MAX_BYTES,
+        }
+    }
+}
+
+/// Callback hook resolving referenced [`FileHash`]es into backing [`PackId`]s at seal and compaction time.
+pub type PackRefResolver = Arc<dyn Fn(&[FileHash]) -> Result<Vec<PackId>, String> + Send + Sync>;
 
 /// Configuration parameters for opening and tuning a [`Store`] instance.
 #[derive(Debug, Clone)]
@@ -113,6 +212,7 @@ pub struct StoreConfig {
     pub compaction_workers: usize,
     pub text_codec: String,
     pub index: IndexConfig,
+    pub retention: RetentionPolicy,
     pub reader_cache_entries: usize,
     pub block_cache_entries: usize,
     pub posting_page_cache_entries: usize,
@@ -167,14 +267,13 @@ struct HydratedSegmentCache {
 #[repr(align(128))]
 struct WriteHot {
     writer_epoch: AtomicU64,
-    last_seq: AtomicU64,
     hot_events: AtomicUsize,
     wal: Mutex<ActiveWal>,
     standby_slot: Arc<Mutex<StandbyState>>,
     group_commit: Mutex<GroupCommitQueue>,
     hot: ArcSwap<HotState>,
     hot_mu: Mutex<()>,
-    l2_dirs_ready: [AtomicBool; 256],
+    l2_dir_ready: AtomicBool,
     l3_dirs_ready: [AtomicBool; 256],
 }
 
@@ -208,7 +307,10 @@ impl CachedBlockEntry {
 }
 
 #[repr(align(128))]
-struct ReadHot {
+pub(crate) struct ReadHot {
+    pub(crate) last_seq: AtomicU64,
+    pub(crate) retention_floor_seq: AtomicU64,
+    empty_hot: Arc<HotState>,
     catalog: ArcSwap<LiveCatalog>,
     readers: ShardedArcCache<SegmentId, SegmentReader>,
     blocks: ShardedArcCache<(SegmentId, u32), CachedBlockEntry>,
@@ -223,29 +325,56 @@ struct DistributedStoreBridge {
     runtime: tokio::runtime::Handle,
 }
 
-/// Embedded columnar event store backed by write-ahead logs and tiered immutable segments.
-pub struct Store {
-    inner: Arc<StoreInner>,
-}
-
-struct StoreInner {
-    config: StoreConfig,
-    codecs: Arc<Codecs>,
-    shapes: Arc<[Arc<dyn Shape>]>,
-    manifest: Arc<ManifestDb>,
-    state: Arc<StateDb>,
+pub(crate) struct LocalWriteHandle {
+    pub(crate) config: StoreConfig,
+    pub(crate) manifest: Arc<ManifestDb>,
+    pub(crate) state: Arc<StateDb>,
     leases: Arc<LeaseTable>,
     boot_gen: u64,
     orphan_sweep: Mutex<Option<PoolHandle>>,
     #[cfg(feature = "mesh")]
     hydrated_cache: HydratedSegmentCache,
     seal_mu: Mutex<()>,
-    compact_mu: Mutex<()>,
-    catalog_mu: Mutex<()>,
+    pub(crate) compact_mu: Mutex<()>,
+    pub(crate) catalog_mu: Mutex<()>,
+    pack_ref_resolver: RwLock<Option<PackRefResolver>>,
     #[cfg(feature = "mesh")]
     distributed: RwLock<Option<DistributedStoreBridge>>,
     write: WriteHot,
-    read: ReadHot,
+}
+
+#[cfg(feature = "mesh")]
+struct RemoteReaderState {
+    config: RemoteReaderConfig,
+    storage: Arc<DistributedStorage>,
+    runtime: tokio::runtime::Handle,
+    fetch_sem: Arc<tokio::sync::Semaphore>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    cancel: tokio_util::sync::CancellationToken,
+    latest_etag: Mutex<Option<String>>,
+    current_generation: AtomicU64,
+    live_dicts: Arc<ArcSwap<Vec<DictMeta>>>,
+    live_pack_count: AtomicUsize,
+    current_snapshot: ArcSwap<ManifestSnapshot>,
+}
+
+enum StoreMode {
+    Local(Box<LocalWriteHandle>),
+    #[cfg(feature = "mesh")]
+    RemoteReader(Box<RemoteReaderState>),
+}
+
+/// Embedded columnar event store backed by write-ahead logs and tiered immutable segments,
+/// or a stateless remote-only reader over versioned object-store snapshots.
+pub struct Store {
+    pub(crate) inner: Arc<StoreInner>,
+}
+
+pub(crate) struct StoreInner {
+    codecs: Arc<Codecs>,
+    shapes: Arc<[Arc<dyn Shape>]>,
+    mode: StoreMode,
+    pub(crate) read: ReadHot,
     health_errors: Mutex<HealthErrors>,
 }
 
@@ -263,6 +392,7 @@ impl StoreConfig {
             compaction_workers: 0,
             text_codec: "zstd".to_owned(),
             index: IndexConfig::default(),
+            retention: RetentionPolicy::default(),
             reader_cache_entries: DEFAULT_READER_CACHE,
             block_cache_entries: DEFAULT_BLOCK_CACHE,
             posting_page_cache_entries: DEFAULT_POSTING_PAGE_CACHE,
@@ -293,21 +423,28 @@ impl CacheUsage {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        let worker = self.inner.write.standby_slot.lock().worker.take();
-        if let Some(handle) = worker {
-            let _ = handle.join();
-        }
-        let _ = self.inner.write.standby_slot.lock().ready.take();
-        let sweep_done = self
-            .inner
-            .orphan_sweep
-            .lock()
-            .take()
-            .is_none_or(|handle| handle.cancel_and_join());
-        if sweep_done {
-            let _ = self.inner.manifest.mark_clean_shutdown();
-        } else {
-            let _ = self.inner.manifest.flush_pending_purges();
+        match &self.inner.mode {
+            StoreMode::Local(local) => {
+                let worker = local.write.standby_slot.lock().worker.take();
+                if let Some(handle) = worker {
+                    let _ = handle.join();
+                }
+                let _ = local.write.standby_slot.lock().ready.take();
+                let sweep_done = local
+                    .orphan_sweep
+                    .lock()
+                    .take()
+                    .is_none_or(|handle| handle.cancel_and_join());
+                if sweep_done {
+                    let _ = local.manifest.mark_clean_shutdown();
+                } else {
+                    let _ = local.manifest.flush_pending_purges();
+                }
+            }
+            #[cfg(feature = "mesh")]
+            StoreMode::RemoteReader(remote) => {
+                remote.cancel.cancel();
+            }
         }
     }
 }
@@ -584,7 +721,8 @@ impl Store {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let (recovered, active_wal) = ActiveWal::open_unsealed(&wal_dir, min_wal_id, &sealed_wals)?;
+        let (recovered, active_wal) =
+            ActiveWal::open_unsealed_chunks(&wal_dir, min_wal_id, &sealed_wals)?;
 
         let mut recovered_unsealed = Vec::new();
         let mut removed_sealed = false;
@@ -600,14 +738,19 @@ impl Store {
                 }
                 continue;
             }
-            if let Some(max_ev) = entry.events.last().map(|stored| stored.sequence) {
+            if let Some(max_ev) = entry.max_seq {
                 last_seq = Some(last_seq.map_or(max_ev, |prev| prev.max(max_ev)));
             }
-            if !entry.events.is_empty() {
-                recovered_unsealed.push((entry.wal_id, entry.path, entry.events));
+            if entry.event_count > 0 {
+                recovered_unsealed.push((
+                    entry.wal_id,
+                    entry.path,
+                    entry.chunks,
+                    entry.event_count,
+                ));
             }
         }
-        let hot_state = HotState::from_recovered_wals(recovered_unsealed);
+        let hot_state = HotState::from_recovered_wal_chunks(recovered_unsealed);
         let hot_count = hot_state.total_events;
         if removed_sealed {
             let _ = sync_dir(&wal_dir);
@@ -631,6 +774,7 @@ impl Store {
         let ingested_max_bytes = config.ingested_page_cache_max_bytes;
         let key_filter_cap = config.key_filter_cache_entries;
         let key_filter_max_bytes = config.key_filter_cache_max_bytes;
+        let retention_floor = manifest.retention_floor_seq()?;
         let orphan_sweep = crash_sweep_ids.map(|live_ids| {
             let data_dir = config.data_dir.clone();
             let floor = boot.seg_id_floor;
@@ -639,36 +783,42 @@ impl Store {
                 sweep_orphan_segment_files_bg(&data_dir, &live_ids, floor, boot_gen, cancel)
             })
         });
+        let local = Box::new(LocalWriteHandle {
+            config,
+            manifest,
+            state,
+            leases,
+            boot_gen: boot.boot_gen,
+            orphan_sweep: Mutex::new(orphan_sweep),
+            #[cfg(feature = "mesh")]
+            hydrated_cache,
+            seal_mu: Mutex::new(()),
+            compact_mu: Mutex::new(()),
+            catalog_mu: Mutex::new(()),
+            pack_ref_resolver: RwLock::new(None),
+            #[cfg(feature = "mesh")]
+            distributed: RwLock::new(None),
+            write: WriteHot {
+                writer_epoch: AtomicU64::new(epoch),
+                hot_events: AtomicUsize::new(hot_count),
+                wal: Mutex::new(active_wal),
+                standby_slot: Arc::new(Mutex::new(StandbyState::default())),
+                group_commit: Mutex::default(),
+                hot: ArcSwap::from_pointee(hot_state),
+                hot_mu: Mutex::new(()),
+                l2_dir_ready: AtomicBool::new(false),
+                l3_dirs_ready: std::array::from_fn(|_| AtomicBool::new(false)),
+            },
+        });
         Ok(Self {
             inner: Arc::new(StoreInner {
-                config,
                 codecs,
                 shapes: Arc::from(shapes),
-                manifest,
-                state,
-                leases,
-                boot_gen: boot.boot_gen,
-                orphan_sweep: Mutex::new(orphan_sweep),
-                #[cfg(feature = "mesh")]
-                hydrated_cache,
-                seal_mu: Mutex::new(()),
-                compact_mu: Mutex::new(()),
-                catalog_mu: Mutex::new(()),
-                #[cfg(feature = "mesh")]
-                distributed: RwLock::new(None),
-                write: WriteHot {
-                    writer_epoch: AtomicU64::new(epoch),
-                    last_seq: AtomicU64::new(last_seq.map_or(0, Sequence::get)),
-                    hot_events: AtomicUsize::new(hot_count),
-                    wal: Mutex::new(active_wal),
-                    standby_slot: Arc::new(Mutex::new(StandbyState::default())),
-                    group_commit: Mutex::default(),
-                    hot: ArcSwap::from_pointee(hot_state),
-                    hot_mu: Mutex::new(()),
-                    l2_dirs_ready: std::array::from_fn(|_| AtomicBool::new(false)),
-                    l3_dirs_ready: std::array::from_fn(|_| AtomicBool::new(false)),
-                },
+                mode: StoreMode::Local(local),
                 read: ReadHot {
+                    last_seq: AtomicU64::new(last_seq.map_or(0, Sequence::get)),
+                    retention_floor_seq: AtomicU64::new(retention_floor),
+                    empty_hot: Arc::new(HotState::default()),
                     catalog: ArcSwap::from_pointee(catalog),
                     readers: ShardedArcCache::with_capacity_and_bytes(reader_cap, reader_max_bytes),
                     blocks: ShardedArcCache::with_capacity_and_bytes(block_cap, block_max_bytes),
@@ -693,8 +843,162 @@ impl Store {
         })
     }
 
-    pub fn data_dir(&self) -> &Path {
-        &self.inner.config.data_dir
+    /// Opens a stateless remote-only [`Store`] directly from a versioned object-store snapshot
+    /// with zero local data directory, zero `DataDirLock`, zero WAL, and zero `SQLite`.
+    #[cfg(feature = "mesh")]
+    pub async fn open_remote_reader(
+        cfg: RemoteReaderConfig,
+        storage: Arc<DistributedStorage>,
+        runtime: tokio::runtime::Handle,
+        codecs: Arc<Codecs>,
+        shapes: Vec<Arc<dyn Shape>>,
+    ) -> Result<Self, StoreError> {
+        let fetched = fetch_remote_snapshot_bundle(
+            &storage,
+            &cfg.latest_key,
+            None,
+            None,
+            cfg.snapshot_public_key.as_ref(),
+        )
+        .await?
+        .ok_or_else(|| {
+            StoreError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("remote snapshot pointer {} unavailable", cfg.latest_key),
+            ))
+        })?;
+
+        let last_seq = fetched
+            .snapshot
+            .max_assigned_seq
+            .unwrap_or_else(|| fetched.catalog.max_seq().map_or(0, Sequence::get));
+        let retention_floor = fetched.snapshot.retention_floor_seq.unwrap_or(0);
+        let generation = fetched.snapshot.generation;
+        let pack_count = fetched.snapshot.packs.len();
+        let dicts = fetched.snapshot.dicts.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let poll_interval = cfg.poll_interval;
+        let fetch_limit = cfg.max_concurrent_fetches.max(1);
+        let read = build_remote_read_hot(&cfg, fetched.catalog, last_seq, retention_floor);
+
+        let remote = Box::new(RemoteReaderState {
+            config: cfg,
+            storage,
+            runtime: runtime.clone(),
+            fetch_sem: Arc::new(tokio::sync::Semaphore::new(fetch_limit)),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            cancel: cancel.clone(),
+            latest_etag: Mutex::new(fetched.etag),
+            current_generation: AtomicU64::new(generation),
+            live_dicts: Arc::new(ArcSwap::from_pointee(dicts)),
+            live_pack_count: AtomicUsize::new(pack_count),
+            current_snapshot: ArcSwap::from_pointee(fetched.snapshot),
+        });
+        let inner = Arc::new(StoreInner {
+            codecs,
+            shapes: Arc::from(shapes),
+            mode: StoreMode::RemoteReader(remote),
+            read,
+            health_errors: Mutex::new(HealthErrors {
+                last_seal: None,
+                last_merge: None,
+            }),
+        });
+
+        spawn_remote_poll_loop(&inner, &runtime, poll_interval, cancel);
+        Ok(Self { inner })
+    }
+
+    /// Triggers an immediate singleflight `If-None-Match` refresh on a remote-reader [`Store`].
+    ///
+    /// Returns `Ok(true)` when a newer generation was atomically swapped in, or `Ok(false)` on 304/no-op.
+    #[cfg(feature = "mesh")]
+    pub async fn refresh_now(&self) -> Result<bool, StoreError> {
+        self.inner.refresh_remote_now().await
+    }
+
+    /// Returns the live dictionary catalog updated atomically on remote snapshot refreshes.
+    #[cfg(feature = "mesh")]
+    pub fn live_dicts_arc(&self) -> Option<Arc<ArcSwap<Vec<DictMeta>>>> {
+        match &self.inner.mode {
+            StoreMode::Local(_) => None,
+            StoreMode::RemoteReader(remote) => Some(Arc::clone(&remote.live_dicts)),
+        }
+    }
+
+    /// Returns the current snapshot generation on a remote-reader [`Store`].
+    #[cfg(feature = "mesh")]
+    pub fn remote_generation(&self) -> Option<u64> {
+        match &self.inner.mode {
+            StoreMode::Local(_) => None,
+            StoreMode::RemoteReader(remote) => {
+                Some(remote.current_generation.load(Ordering::Acquire))
+            }
+        }
+    }
+
+    /// Returns `true` when this [`Store`] is opened in read-only remote-reader mode.
+    pub fn is_read_only(&self) -> bool {
+        match &self.inner.mode {
+            StoreMode::Local(_) => false,
+            #[cfg(feature = "mesh")]
+            StoreMode::RemoteReader(_) => true,
+        }
+    }
+
+    /// Returns the local data directory path, or `None` in stateless remote-reader mode.
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.inner.local().map(|l| l.config.data_dir.as_path())
+    }
+
+    /// Returns the count of live file packs across local or remote-reader modes.
+    pub fn live_pack_count(&self) -> usize {
+        match &self.inner.mode {
+            StoreMode::Local(local) => local.manifest.live_pack_count(),
+            #[cfg(feature = "mesh")]
+            StoreMode::RemoteReader(remote) => remote.live_pack_count.load(Ordering::Acquire),
+        }
+    }
+
+    /// Returns the count of live compression dictionaries across local or remote-reader modes.
+    pub fn live_dict_count(&self) -> usize {
+        match &self.inner.mode {
+            StoreMode::Local(local) => local.manifest.live_dict_count(),
+            #[cfg(feature = "mesh")]
+            StoreMode::RemoteReader(remote) => remote.live_dicts.load().len(),
+        }
+    }
+
+    /// Updates the in-memory and persistent retention floor sequence.
+    pub fn set_retention_floor_seq(&self, floor: u64) -> Result<(), StoreError> {
+        let local = self.inner.require_local()?;
+        local.manifest.set_retention_floor_seq(floor)?;
+        self.inner
+            .read
+            .retention_floor_seq
+            .fetch_max(floor, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Creates a zero-copy hardlink branch of this online store into `target_dir`.
+    pub fn branch_to(
+        &self,
+        target_dir: &Path,
+        options: BranchOptions,
+    ) -> Result<BranchReport, SnapshotError> {
+        let Some(local) = self.inner.local() else {
+            return Err(SnapshotError::Unsupported(
+                "cannot branch from read-only remote-reader store".to_owned(),
+            ));
+        };
+        let min_seq = self.inner.load_last_seq().map(Sequence::get);
+        branch_from_manifest(
+            &local.config.data_dir,
+            &local.manifest,
+            target_dir,
+            options,
+            min_seq,
+        )
     }
 
     /// Returns point-in-time approximate byte usage across all five read caches.
@@ -716,6 +1020,34 @@ impl Store {
     /// Executes a filtered event query across hot WAL buffers and sealed columnar segments.
     pub fn query(&self, query: &Query) -> Result<Vec<StoredEvent>, StorageError> {
         <Self as JournalReader>::query(self, query)
+    }
+
+    /// Executes a composable boolean [`FilterQuery`] with bi-temporal view and execution budget.
+    pub fn query_filter(&self, query: &FilterQuery) -> Result<Vec<StoredEvent>, StorageError> {
+        <Self as JournalReader>::query_filter(self, query)
+    }
+
+    /// Executes a context-window search (`grep -C N`) returning merged per-stream windows.
+    pub fn search_context(&self, query: &ContextQuery) -> Result<Vec<ContextWindow>, StorageError> {
+        <Self as JournalReader>::search_context(self, query)
+    }
+
+    /// Computes a mergeable [`PartialAggregate`] monoid state for `query`.
+    pub fn aggregate_partial(
+        &self,
+        query: &AggregateQuery,
+    ) -> Result<PartialAggregate, StorageError> {
+        <Self as JournalReader>::aggregate_partial(self, query)
+    }
+
+    /// Executes a columnar pushdown aggregation and returns the finalized [`AggregateResult`].
+    pub fn aggregate(&self, query: &AggregateQuery) -> Result<AggregateResult, StorageError> {
+        <Self as JournalReader>::aggregate(self, query)
+    }
+
+    /// Traverses provenance links around `query.root` and returns a bounded [`LineageGraph`].
+    pub fn lineage(&self, query: &LineageQuery) -> Result<LineageGraph, StorageError> {
+        <Self as JournalReader>::lineage(self, query)
     }
 
     /// Returns up to `limit` newest events in `stream`, optionally strictly older than `before`.
@@ -743,13 +1075,32 @@ impl Store {
         <Self as JournalReader>::last(self)
     }
 
+    /// Attaches a custom `FileHash -> PackId` resolver hook used to maintain `segment_pack_refs`.
+    pub fn attach_pack_ref_resolver(&self, resolver: PackRefResolver) {
+        if let Some(local) = self.inner.local() {
+            *local.pack_ref_resolver.write() = Some(resolver);
+        }
+    }
+
+    /// Attaches a [`FileStore`] to automatically resolve `segment_pack_refs` on WAL seals and compactions.
+    #[cfg(feature = "files")]
+    pub fn attach_file_store(&self, files: FileStore) {
+        self.attach_pack_ref_resolver(Arc::new(move |hashes| {
+            files
+                .resolve_pack_ids_for_hashes(hashes)
+                .map_err(|err| err.to_string())
+        }));
+    }
+
     #[cfg(feature = "mesh")]
     pub fn attach_distributed(
         &self,
         storage: Arc<DistributedStorage>,
         runtime: tokio::runtime::Handle,
     ) {
-        *self.inner.distributed.write() = Some(DistributedStoreBridge { storage, runtime });
+        if let Some(local) = self.inner.local() {
+            *local.distributed.write() = Some(DistributedStoreBridge { storage, runtime });
+        }
     }
 
     #[cfg(feature = "mesh")]
@@ -766,16 +1117,16 @@ impl Store {
         self.inner.evict_local_segments(segments)
     }
 
-    pub fn state(&self) -> Arc<StateDb> {
-        Arc::clone(&self.inner.state)
+    pub fn state(&self) -> Option<Arc<StateDb>> {
+        self.inner.local().map(|l| Arc::clone(&l.state))
     }
 
-    pub fn manifest(&self) -> &ManifestDb {
-        &self.inner.manifest
+    pub fn manifest(&self) -> Option<&ManifestDb> {
+        self.inner.manifest_opt()
     }
 
-    pub fn manifest_arc(&self) -> Arc<ManifestDb> {
-        Arc::clone(&self.inner.manifest)
+    pub fn manifest_arc(&self) -> Option<Arc<ManifestDb>> {
+        self.inner.local().map(|l| Arc::clone(&l.manifest))
     }
 
     pub fn wal_origin_hwms(&self) -> HashMap<NodeId, Sequence> {
@@ -783,19 +1134,25 @@ impl Store {
     }
 
     pub fn snapshot(&self) -> Result<ManifestSnapshot, StoreError> {
-        Ok(self.inner.manifest.snapshot()?)
+        match &self.inner.mode {
+            StoreMode::Local(local) => Ok(local.manifest.snapshot()?),
+            #[cfg(feature = "mesh")]
+            StoreMode::RemoteReader(remote) => Ok((**remote.current_snapshot.load()).clone()),
+        }
     }
 
     pub fn set_writer_epoch(&self, epoch: u64) {
-        self.inner.write.writer_epoch.store(epoch, Ordering::SeqCst);
+        if let Some(local) = self.inner.local() {
+            local.write.writer_epoch.store(epoch, Ordering::SeqCst);
+        }
     }
 
     pub fn writer_epoch(&self) -> u64 {
         self.inner.writer_epoch()
     }
 
-    pub fn acquire_lease(&self, seg_id: SegmentId) -> SegmentLease {
-        self.inner.leases.acquire(seg_id)
+    pub fn acquire_lease(&self, seg_id: SegmentId) -> Option<SegmentLease> {
+        self.inner.local().map(|l| l.leases.acquire(seg_id))
     }
 
     /// Rotates and seals unsealed WAL files into immutable L0 segment files.
@@ -815,31 +1172,140 @@ impl Store {
 }
 
 impl StoreInner {
-    pub(super) fn writer_epoch(&self) -> u64 {
-        self.write.writer_epoch.load(Ordering::SeqCst)
+    #[inline]
+    #[cfg_attr(not(feature = "mesh"), allow(clippy::unnecessary_wraps))]
+    fn local(&self) -> Option<&LocalWriteHandle> {
+        match &self.mode {
+            StoreMode::Local(local) => Some(local),
+            #[cfg(feature = "mesh")]
+            StoreMode::RemoteReader(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn require_local(&self) -> Result<&LocalWriteHandle, StoreError> {
+        self.local().ok_or(StoreError::ReadOnly)
+    }
+
+    pub(super) fn resolve_pack_refs(
+        local: &LocalWriteHandle,
+        hashes: &[FileHash],
+    ) -> Result<Vec<PackId>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resolver = local.pack_ref_resolver.read().clone();
+        let Some(resolve) = resolver else {
+            return Ok(Vec::new());
+        };
+        resolve(hashes).map_err(|msg| StoreError::Io(io::Error::other(msg)))
+    }
+
+    #[inline]
+    pub(super) fn manifest_opt(&self) -> Option<&ManifestDb> {
+        self.local().map(|l| l.manifest.as_ref())
+    }
+
+    #[inline]
+    pub(super) fn state_opt(&self) -> Option<&StateDb> {
+        self.local().map(|l| l.state.as_ref())
+    }
+
+    pub(crate) fn writer_epoch(&self) -> u64 {
+        self.local()
+            .map_or(0, |l| l.write.writer_epoch.load(Ordering::SeqCst))
     }
 
     #[cfg(feature = "mesh")]
     pub(super) fn distributed_storage(
         &self,
     ) -> Option<(Arc<DistributedStorage>, tokio::runtime::Handle)> {
-        let guard = self.distributed.read();
-        guard
-            .as_ref()
-            .map(|bridge| (Arc::clone(&bridge.storage), bridge.runtime.clone()))
+        match &self.mode {
+            StoreMode::Local(local) => {
+                let guard = local.distributed.read();
+                guard
+                    .as_ref()
+                    .map(|bridge| (Arc::clone(&bridge.storage), bridge.runtime.clone()))
+            }
+            StoreMode::RemoteReader(remote) => {
+                Some((Arc::clone(&remote.storage), remote.runtime.clone()))
+            }
+        }
+    }
+
+    #[cfg(feature = "mesh")]
+    async fn refresh_remote_now(&self) -> Result<bool, StoreError> {
+        let StoreMode::RemoteReader(remote) = &self.mode else {
+            return Ok(false);
+        };
+        let _guard = remote.refresh_lock.lock().await;
+        let prev_etag = remote.latest_etag.lock().clone();
+        let cur_gen = remote.current_generation.load(Ordering::Acquire);
+        let Some(fetched) = fetch_remote_snapshot_bundle(
+            &remote.storage,
+            &remote.config.latest_key,
+            prev_etag.as_deref(),
+            Some(cur_gen),
+            remote.config.snapshot_public_key.as_ref(),
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+
+        let new_ids = fetched.catalog.segment_ids();
+        let new_last_seq = fetched
+            .snapshot
+            .max_assigned_seq
+            .unwrap_or_else(|| fetched.catalog.max_seq().map_or(0, Sequence::get));
+        let new_floor = fetched.snapshot.retention_floor_seq.unwrap_or(0);
+        let new_gen = fetched.snapshot.generation;
+        let new_packs = fetched.snapshot.packs.len();
+        let new_dicts = fetched.snapshot.dicts.clone();
+
+        let prev_catalog = self.read.catalog.swap(Arc::new(fetched.catalog));
+        self.read.last_seq.store(new_last_seq, Ordering::Release);
+        self.read
+            .retention_floor_seq
+            .store(new_floor, Ordering::Release);
+        remote.live_dicts.store(Arc::new(new_dicts));
+        remote.live_pack_count.store(new_packs, Ordering::Release);
+        remote.current_snapshot.store(Arc::new(fetched.snapshot));
+        remote.current_generation.store(new_gen, Ordering::Release);
+        *remote.latest_etag.lock() = fetched.etag;
+
+        let mut retired_ids: HashSet<SegmentId, FastBuildHasher> =
+            HashSet::with_hasher(FastBuildHasher);
+        prev_catalog.for_each_segment(|entry| {
+            if !new_ids.contains(&entry.meta.seg_id) {
+                retired_ids.insert(entry.meta.seg_id);
+            }
+            true
+        });
+        drop(prev_catalog);
+        if !retired_ids.is_empty() {
+            self.evict_segment_id_set(&retired_ids);
+        }
+        Ok(true)
     }
 
     fn evict_local_segment(&self, seg_id: SegmentId, rel_path: &str) -> bool {
+        let Some(local) = self.local() else {
+            return false;
+        };
         let _ = self.rebuild_catalog_from_manifest();
         self.evict_segment_id_caches(seg_id);
-        let abs_path = self.config.data_dir.join(rel_path);
+        let abs_path = local.config.data_dir.join(rel_path);
         if !abs_path.exists() {
             return false;
         }
-        self.leases.retire(seg_id, abs_path)
+        local.leases.retire(seg_id, abs_path)
     }
 
     fn evict_local_segments(&self, segments: &[(SegmentId, String)]) -> usize {
+        let Some(local) = self.local() else {
+            return 0;
+        };
         if segments.is_empty() {
             return 0;
         }
@@ -848,22 +1314,12 @@ impl StoreInner {
             HashSet::with_capacity_and_hasher(segments.len(), FastBuildHasher);
         for (seg_id, _) in segments {
             set.insert(*seg_id);
-            self.read.readers.remove(*seg_id, hash_seg_id(*seg_id));
         }
-        self.read.blocks.remove_where(|(id, _)| set.contains(&id));
-        self.read
-            .posting_pages
-            .remove_where(|(id, _, _)| set.contains(&id));
-        self.read
-            .ingested_pages
-            .remove_where(|(id, _)| set.contains(&id));
-        self.read
-            .key_filters
-            .remove_where(|(id, _)| set.contains(&id));
+        self.evict_segment_id_set(&set);
         let mut retired = 0usize;
         for (seg_id, rel_path) in segments {
-            let abs_path = self.config.data_dir.join(rel_path);
-            if abs_path.exists() && self.leases.retire(*seg_id, abs_path) {
+            let abs_path = local.config.data_dir.join(rel_path);
+            if abs_path.exists() && local.leases.retire(*seg_id, abs_path) {
                 retired += 1;
             }
         }
@@ -872,7 +1328,7 @@ impl StoreInner {
 
     fn wal_origin_hwms(&self) -> HashMap<NodeId, Sequence> {
         let mut hwms: HashMap<NodeId, Sequence> = HashMap::new();
-        let hot = self.write.hot.load();
+        let hot = self.capture_hot_snapshot();
         hot.for_each_entry(|_, event| {
             if let Some(origin) = event.origin {
                 hwms.entry(origin.node)
@@ -885,19 +1341,20 @@ impl StoreInner {
     }
 
     pub(super) fn rebuild_catalog_from_manifest(&self) -> Result<(), StoreError> {
+        let local = self.require_local()?;
         let prev = {
-            let _catalog_guard = self.catalog_mu.lock();
-            let live_metas = self.manifest.live_segments_unordered()?;
+            let _catalog_guard = local.catalog_mu.lock();
+            let live_metas = local.manifest.live_segments_unordered()?;
             let hot_ids: Vec<SegmentId> = live_metas
                 .iter()
                 .filter(|meta| meta.bucket.is_none())
                 .map(|meta| meta.seg_id)
                 .collect();
-            let hot_filters = self.manifest.filter_blobs_for(&hot_ids)?;
+            let hot_filters = local.manifest.filter_blobs_for(&hot_ids)?;
             let next = Arc::new(LiveCatalog::from_boot_metas(
                 live_metas,
                 hot_filters,
-                &self.leases,
+                &local.leases,
             ));
             self.read.catalog.swap(next)
         };
@@ -907,30 +1364,68 @@ impl StoreInner {
 
     fn apply_catalog_delta_locked(
         &self,
+        local: &LocalWriteHandle,
         retired: &[SegmentMeta],
         added: Vec<(SegmentMeta, Option<SegmentFilter>)>,
     ) -> Arc<LiveCatalog> {
         let next = {
             let current = self.read.catalog.load();
-            Arc::new(current.apply_delta(retired, added, &self.leases))
+            Arc::new(current.apply_delta(retired, added, &local.leases))
         };
         self.read.catalog.swap(next)
     }
 
-    fn retire_catalog_entries(&self, retired: &[SegmentMeta], prev: Arc<LiveCatalog>) {
+    fn retire_catalog_entries(
+        local: &LocalWriteHandle,
+        retired: &[SegmentMeta],
+        prev: Arc<LiveCatalog>,
+    ) {
         for seg in retired {
-            let _ = self
+            let _ = local
                 .leases
-                .retire(seg.seg_id, self.config.data_dir.join(&seg.rel_path));
+                .retire(seg.seg_id, local.config.data_dir.join(&seg.rel_path));
             #[cfg(feature = "mesh")]
-            self.hydrated_cache.remove(seg.seg_id);
+            local.hydrated_cache.remove(seg.seg_id);
         }
         drop(prev);
     }
 
+    pub(crate) fn run_retention_under_catalog_lock(
+        &self,
+        local: &LocalWriteHandle,
+        run: impl FnOnce(Option<Sequence>) -> Result<(Vec<SegmentMeta>, u64, u64, usize), StoreError>,
+    ) -> Result<(usize, u64, u64, usize), StoreError> {
+        let (expired, old_floor, new_floor, queued, prev) = {
+            let catalog_guard = local.catalog_mu.lock();
+            let hot_min_seq = self.capture_hot_snapshot().min_seq;
+            let (expired, old_floor, new_floor, queued) = run(hot_min_seq)?;
+            if expired.is_empty() {
+                drop(catalog_guard);
+                return Ok((0, old_floor, new_floor, queued));
+            }
+            if new_floor > 0 {
+                self.read
+                    .retention_floor_seq
+                    .fetch_max(new_floor, Ordering::AcqRel);
+            }
+            let prev = self.apply_catalog_delta_locked(local, &expired, Vec::new());
+            drop(catalog_guard);
+            (expired, old_floor, new_floor, queued, prev)
+        };
+        let dropped = expired.len();
+        Self::retire_catalog_entries(local, &expired, prev);
+        self.evict_segment_caches(&expired);
+        Ok((dropped, old_floor, new_floor, queued))
+    }
+
     #[inline]
     fn load_last_seq(&self) -> Option<Sequence> {
-        NonZeroU64::new(self.write.last_seq.load(Ordering::Acquire)).map(Sequence::new)
+        NonZeroU64::new(self.read.last_seq.load(Ordering::Acquire)).map(Sequence::new)
+    }
+
+    #[inline]
+    pub(super) fn load_retention_floor(&self) -> Option<Sequence> {
+        NonZeroU64::new(self.read.retention_floor_seq.load(Ordering::Acquire)).map(Sequence::new)
     }
 
     fn evict_segment_id_caches(&self, seg_id: SegmentId) {
@@ -945,14 +1440,9 @@ impl StoreInner {
         self.read.key_filters.remove_where(|(id, _)| id == seg_id);
     }
 
-    fn evict_segment_caches(&self, retired: &[SegmentMeta]) {
-        let mut set: HashSet<SegmentId, FastBuildHasher> =
-            HashSet::with_capacity_and_hasher(retired.len(), FastBuildHasher);
-        for seg in retired {
-            set.insert(seg.seg_id);
-            self.read
-                .readers
-                .remove(seg.seg_id, hash_seg_id(seg.seg_id));
+    fn evict_segment_id_set(&self, set: &HashSet<SegmentId, FastBuildHasher>) {
+        for &seg_id in set {
+            self.read.readers.remove(seg_id, hash_seg_id(seg_id));
         }
         self.read.blocks.remove_where(|(id, _)| set.contains(&id));
         self.read
@@ -966,48 +1456,80 @@ impl StoreInner {
             .remove_where(|(id, _)| set.contains(&id));
     }
 
+    fn evict_segment_caches(&self, retired: &[SegmentMeta]) {
+        let mut set: HashSet<SegmentId, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(retired.len(), FastBuildHasher);
+        for seg in retired {
+            set.insert(seg.seg_id);
+        }
+        self.evict_segment_id_set(&set);
+    }
+
     fn open_segment(&self, meta: &SegmentMeta) -> Result<Arc<SegmentReader>, StoreError> {
         let hash = hash_seg_id(meta.seg_id);
         if let Some(cached) = self.read.readers.get(meta.seg_id, hash) {
             return Ok(cached);
         }
-        let _lease = self.leases.acquire(meta.seg_id);
-        let abs_path = self.config.data_dir.join(&meta.rel_path);
-        let reader = match SegmentReader::open_with_size(
-            &abs_path,
-            meta.size_bytes,
-            Arc::clone(&self.codecs),
-        ) {
-            Ok(reader) => reader,
-            Err(SegmentError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {
-                #[cfg(feature = "mesh")]
-                if let Some((storage, runtime)) = self.distributed_storage() {
-                    let key = ObjectKey::try_from(meta.rel_path.as_str()).map_err(|_| {
-                        StoreError::Io(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "invalid segment object key",
-                        ))
-                    })?;
-                    SegmentReader::open_remote(
-                        key,
-                        meta.size_bytes,
-                        storage,
-                        runtime,
-                        Arc::clone(&self.codecs),
-                    )?
-                } else {
-                    return Err(StoreError::Segment(SegmentError::Io(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("segment missing: {}", abs_path.display()),
-                    ))));
+        let reader = match &self.mode {
+            StoreMode::Local(local) => {
+                let _lease = local.leases.acquire(meta.seg_id);
+                let abs_path = local.config.data_dir.join(&meta.rel_path);
+                match SegmentReader::open_with_size(
+                    &abs_path,
+                    meta.size_bytes,
+                    Arc::clone(&self.codecs),
+                ) {
+                    Ok(reader) => reader,
+                    Err(SegmentError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {
+                        #[cfg(feature = "mesh")]
+                        if let Some((storage, runtime)) = self.distributed_storage() {
+                            let key =
+                                ObjectKey::try_from(meta.rel_path.as_str()).map_err(|_| {
+                                    StoreError::Io(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "invalid segment object key",
+                                    ))
+                                })?;
+                            SegmentReader::open_remote(
+                                key,
+                                meta.size_bytes,
+                                storage,
+                                runtime,
+                                Arc::clone(&self.codecs),
+                                None,
+                            )?
+                        } else {
+                            return Err(StoreError::Segment(SegmentError::Io(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("segment missing: {}", abs_path.display()),
+                            ))));
+                        }
+                        #[cfg(not(feature = "mesh"))]
+                        return Err(StoreError::Segment(SegmentError::Io(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("segment missing: {}", abs_path.display()),
+                        ))));
+                    }
+                    Err(err) => return Err(StoreError::Segment(err)),
                 }
-                #[cfg(not(feature = "mesh"))]
-                return Err(StoreError::Segment(SegmentError::Io(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("segment missing: {}", abs_path.display()),
-                ))));
             }
-            Err(err) => return Err(StoreError::Segment(err)),
+            #[cfg(feature = "mesh")]
+            StoreMode::RemoteReader(remote) => {
+                let key = ObjectKey::try_from(meta.rel_path.as_str()).map_err(|_| {
+                    StoreError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid segment object key",
+                    ))
+                })?;
+                SegmentReader::open_remote(
+                    key,
+                    meta.size_bytes,
+                    Arc::clone(&remote.storage),
+                    remote.runtime.clone(),
+                    Arc::clone(&self.codecs),
+                    Some(Arc::clone(&remote.fetch_sem)),
+                )?
+            }
         };
         let reader = Arc::new(reader);
         let bytes = reader.approx_bytes();
@@ -1021,14 +1543,15 @@ impl StoreInner {
         &self,
         meta: &SegmentMeta,
     ) -> Result<Arc<SegmentReader>, StoreError> {
+        let local = self.require_local()?;
         let hash = hash_seg_id(meta.seg_id);
         if let Some(cached) = self.read.readers.get(meta.seg_id, hash)
             && cached.is_local()
         {
             return Ok(cached);
         }
-        let _lease = self.leases.acquire(meta.seg_id);
-        let abs_path = self.config.data_dir.join(&meta.rel_path);
+        let _lease = local.leases.acquire(meta.seg_id);
+        let abs_path = local.config.data_dir.join(&meta.rel_path);
         match SegmentReader::open_with_size(&abs_path, meta.size_bytes, Arc::clone(&self.codecs)) {
             Ok(reader) => {
                 let reader = Arc::new(reader);
@@ -1041,7 +1564,7 @@ impl StoreInner {
             Err(SegmentError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {
                 #[cfg(feature = "mesh")]
                 if let Some((storage, runtime)) = self.distributed_storage() {
-                    let hydrated = self
+                    let hydrated = local
                         .hydrated_cache
                         .get_or_hydrate(meta, &storage, &runtime)?;
                     let reader = SegmentReader::open_with_size(
@@ -1165,14 +1688,15 @@ impl StoreInner {
 
     fn owned_write_options_for(
         &self,
+        local: &LocalWriteHandle,
         level: SegmentLevel,
         sync_file: bool,
         sync_parent_dir: bool,
     ) -> Arc<OwnedWriteOptions> {
         let (text_codec, fast_text_codec, zstd_level) = match level {
             SegmentLevel::L0 | SegmentLevel::L1 => (None, false, 1),
-            SegmentLevel::L2 => (Some(Arc::from(self.config.text_codec.as_str())), true, 3),
-            SegmentLevel::L3 => (Some(Arc::from(self.config.text_codec.as_str())), false, 3),
+            SegmentLevel::L2 => (Some(Arc::from(local.config.text_codec.as_str())), true, 3),
+            SegmentLevel::L3 => (Some(Arc::from(local.config.text_codec.as_str())), false, 3),
         };
         Arc::new(OwnedWriteOptions {
             codecs: Arc::clone(&self.codecs),
@@ -1180,13 +1704,114 @@ impl StoreInner {
             fast_text_codec,
             zstd_level,
             shapes: Arc::clone(&self.shapes),
-            block_events: self.config.block_events,
-            index: self.config.index,
+            block_events: local.config.block_events,
+            index: local.config.index,
             sync_file,
             sync_parent_dir,
-            boot_gen: self.boot_gen,
+            boot_gen: local.boot_gen,
         })
     }
+}
+
+#[cfg(feature = "mesh")]
+struct FetchedRemoteBundle {
+    snapshot: ManifestSnapshot,
+    catalog: LiveCatalog,
+    etag: Option<String>,
+}
+
+#[cfg(feature = "mesh")]
+async fn fetch_remote_snapshot_bundle(
+    storage: &Arc<DistributedStorage>,
+    latest_key_str: &str,
+    if_none_match: Option<&str>,
+    min_greater_than_gen: Option<u64>,
+    snapshot_public_key: Option<&[u8; 32]>,
+) -> Result<Option<FetchedRemoteBundle>, StoreError> {
+    let latest_key = ObjectKey::try_from(latest_key_str)
+        .map_err(|err| StoreError::Snapshot(SnapshotError::InvalidPath(err.to_string())))?;
+    let Some((latest_raw, etag)) = storage
+        .get_all_if_none_match(&latest_key, if_none_match)
+        .await
+        .map_err(SnapshotError::Object)?
+    else {
+        return Ok(None);
+    };
+    let pointer: LatestSnapshotPointer =
+        serde_json::from_slice(&latest_raw).map_err(SnapshotError::Json)?;
+    validate_latest_pointer_paths(&pointer)?;
+    if min_greater_than_gen.is_some_and(|cur| pointer.generation <= cur) {
+        return Ok(None);
+    }
+
+    let snap_key =
+        ObjectKey::try_from(pointer.snapshot_rel_path.as_str()).map_err(SnapshotError::Object)?;
+    let snap_raw = storage
+        .get_all_verified(&snap_key, pointer.snapshot_sha256)
+        .await
+        .map_err(SnapshotError::Object)?;
+
+    if let Some(pk) = snapshot_public_key {
+        let sig_rel = pointer
+            .sig_rel_path
+            .as_deref()
+            .ok_or(SnapshotError::MissingSignature)?;
+        let sig_key = ObjectKey::try_from(sig_rel).map_err(SnapshotError::Object)?;
+        let (sig_raw, _) = storage
+            .get_all_if_none_match(&sig_key, None)
+            .await
+            .map_err(SnapshotError::Object)?
+            .ok_or(SnapshotError::MissingSignature)?;
+        let sig: [u8; 64] = sig_raw.try_into().map_err(|_| {
+            SnapshotError::InvalidSignature("signature must be 64 bytes".to_owned())
+        })?;
+        verify_ed25519_snapshot_sig(pk, &pointer.snapshot_sha256, &sig)?;
+    }
+
+    let snapshot: ManifestSnapshot =
+        serde_json::from_slice(&snap_raw).map_err(SnapshotError::Json)?;
+    validate_snapshot_paths(&snapshot)?;
+    verify_pointer_matches_snapshot(&pointer, &snapshot, &pointer.snapshot_rel_path)?;
+    if min_greater_than_gen.is_some_and(|cur| snapshot.generation <= cur) {
+        return Ok(None);
+    }
+
+    let mut filter_map: HashMap<SegmentId, SegmentFilter> = HashMap::new();
+    if let Some(rel) = snapshot.filters_rel_path.as_deref() {
+        let sha = snapshot
+            .filters_sha256
+            .ok_or(SnapshotError::CorruptFilters(
+                "snapshot filters_rel_path missing required filters_sha256",
+            ))?;
+        let f_key = ObjectKey::try_from(rel).map_err(SnapshotError::Object)?;
+        let f_raw = storage
+            .get_all_verified(&f_key, sha)
+            .await
+            .map_err(SnapshotError::Object)?;
+        let blobs = decode_filters_zst(&f_raw, Some(sha))?;
+        filter_map.reserve(blobs.len());
+        for (seg_id, blob) in blobs {
+            if let Some(decoded) = SegmentFilter::decode(&blob) {
+                filter_map.insert(seg_id, decoded);
+            }
+        }
+    }
+
+    let items: Vec<(SegmentMeta, Option<SegmentFilter>)> = snapshot
+        .segments
+        .iter()
+        .cloned()
+        .map(|meta| {
+            let filter = filter_map.remove(&meta.seg_id);
+            (meta, filter)
+        })
+        .collect();
+    let catalog = LiveCatalog::from_hydrated_items(items, None);
+    Ok(Some(FetchedRemoteBundle {
+        snapshot,
+        catalog,
+        etag,
+    }))
 }
 
 fn sweep_orphan_wal_temps(wal_dir: &Path) {
@@ -1319,9 +1944,8 @@ fn segment_rel_path(level: SegmentLevel, bucket: Option<u8>, seg_id: SegmentId) 
     match (level, bucket) {
         (SegmentLevel::L0, _) => format!("blocks/L0/{:08}.eblk", seg_id.0),
         (SegmentLevel::L1, _) => format!("blocks/L1/{:08}.eblk", seg_id.0),
-        (SegmentLevel::L2, Some(b)) => format!("blocks/L2/b{b:02x}/{:08}.eblk", seg_id.0),
+        (SegmentLevel::L2, _) => format!("blocks/L2/{:08}.eblk", seg_id.0),
         (SegmentLevel::L3, Some(b)) => format!("blocks/L3/b{b:02x}/{:08}.eblk", seg_id.0),
-        (SegmentLevel::L2, None) => format!("blocks/L2/{:08}.eblk", seg_id.0),
         (SegmentLevel::L3, None) => format!("blocks/L3/{:08}.eblk", seg_id.0),
     }
 }
@@ -1334,4 +1958,70 @@ fn to_storage_err<E: std::error::Error + Send + Sync + 'static>(
         action,
         source: Box::new(source),
     }
+}
+
+#[cfg(feature = "mesh")]
+fn build_remote_read_hot(
+    cfg: &RemoteReaderConfig,
+    catalog: LiveCatalog,
+    last_seq: u64,
+    retention_floor: u64,
+) -> ReadHot {
+    ReadHot {
+        last_seq: AtomicU64::new(last_seq),
+        retention_floor_seq: AtomicU64::new(retention_floor),
+        empty_hot: Arc::new(HotState::default()),
+        catalog: ArcSwap::from_pointee(catalog),
+        readers: ShardedArcCache::with_capacity_and_bytes(
+            cfg.reader_cache_entries,
+            cfg.reader_cache_max_bytes,
+        ),
+        blocks: ShardedArcCache::with_capacity_and_bytes(
+            cfg.block_cache_entries,
+            cfg.block_cache_max_bytes,
+        ),
+        posting_pages: ShardedArcCache::with_capacity_and_bytes(
+            cfg.posting_page_cache_entries,
+            cfg.posting_page_cache_max_bytes,
+        ),
+        ingested_pages: ShardedArcCache::with_capacity_and_bytes(
+            cfg.ingested_page_cache_entries,
+            cfg.ingested_page_cache_max_bytes,
+        ),
+        key_filters: ShardedArcCache::with_capacity_and_bytes(
+            cfg.key_filter_cache_entries,
+            cfg.key_filter_cache_max_bytes,
+        ),
+    }
+}
+
+#[cfg(feature = "mesh")]
+fn spawn_remote_poll_loop(
+    inner: &Arc<StoreInner>,
+    runtime: &tokio::runtime::Handle,
+    poll_interval: std::time::Duration,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    if poll_interval.is_zero() {
+        return;
+    }
+    let weak = Arc::downgrade(inner);
+    runtime.spawn(async move {
+        let mut tick = tokio::time::interval(poll_interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let Some(strong) = weak.upgrade() else {
+                        break;
+                    };
+                    if let Err(error) = strong.refresh_remote_now().await {
+                        tracing::warn!(%error, "remote snapshot poll refresh failed");
+                    }
+                }
+                () = cancel.cancelled() => break,
+            }
+        }
+    });
 }

@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use kernel::{
     Codec, CodecError, CodecId, Codecs, FileHash, FileMeta, FileReader, Files, MediaHint, Raw,
     SavedFile, StorageError,
@@ -30,15 +32,17 @@ use crate::pack::{
 };
 #[cfg(feature = "mesh")]
 use crate::placement::{DistributedStorage, run_sync_bridge};
+use crate::pool::{PoolHandle, segment_pool};
 use crate::postings::{zstd_compress_tl, zstd_decompress_tl};
 use crate::wal::sync_dir;
 
 const DEFAULT_SHARD_COMPACT_TRIGGER: usize = 4;
 const MAX_SHARD_FLUSH_WORKERS: usize = 16;
 const SHARD_TIER_BUCKETS: usize = 32;
+const PREFETCH_DEPTH: usize = 4;
 const ZSTD_CODEC: CodecId = CodecId(1);
 const ZSTD_MIN_BYTES: usize = 128;
-const ZSTD_MEDIA_LEVEL: i32 = 1;
+const ZSTD_MEDIA_LEVEL: i32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct FileStoreConfig {
@@ -48,6 +52,7 @@ pub struct FileStoreConfig {
     pub chunk_size: usize,
     pub shard_compaction_trigger: usize,
     pub sync_per_blob: bool,
+    pub pack_epoch_ms: Option<i64>,
 }
 
 struct PackLeaseSlot {
@@ -64,23 +69,36 @@ pub struct PackLease {
     table: Arc<PackLeaseTable>,
 }
 
-#[derive(Default)]
 struct ShardState {
     loaded: bool,
-    tables: Vec<Arc<ShardTableReader>>,
+    tables: Arc<[Arc<ShardTableReader>]>,
     next_gen: u64,
+}
+
+impl Default for ShardState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            tables: Arc::from([]),
+            next_gen: 0,
+        }
+    }
 }
 
 struct ShardIndex {
     shards: Box<[RwLock<ShardState>; 256]>,
+    load_locks: Box<[Mutex<()>; 256]>,
     compact_locks: Box<[Mutex<()>; 256]>,
     data_dir: PathBuf,
     shard_compaction_trigger: usize,
     queued: [AtomicBool; 256],
+    live_packs: Option<Arc<ArcSwap<HashSet<PackId>>>>,
+    live_packs_mu: Mutex<()>,
 }
 
 struct ActivePackState {
     writer: Option<ActivePackWriter>,
+    opened_epoch: Option<i64>,
     next_pack_id: u64,
 }
 
@@ -111,12 +129,19 @@ pub struct FileStore {
     inner: Arc<FileStoreInner>,
 }
 
+struct PrefetchSlot {
+    chunk_idx: usize,
+    handle: PoolHandle,
+    rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+}
+
 struct ChunkedFileReader {
     store: FileStore,
     manifest: ChunkManifest,
     pos: u64,
     cached_chunk_idx: Option<usize>,
     cached_chunk: Vec<u8>,
+    prefetch: VecDeque<PrefetchSlot>,
 }
 
 impl FileStoreConfig {
@@ -128,6 +153,7 @@ impl FileStoreConfig {
             chunk_size: DEFAULT_CHUNK_SIZE,
             shard_compaction_trigger: DEFAULT_SHARD_COMPACT_TRIGGER,
             sync_per_blob: true,
+            pack_epoch_ms: None,
         }
     }
 }
@@ -336,8 +362,55 @@ impl FileStore {
             }
         }
 
-        let shard_index =
-            ShardIndex::new(config.data_dir.clone(), config.shard_compaction_trigger)?;
+        let (live_packs, manifest_live_ids, rebuild_shards) = if let Some(m) = &manifest {
+            let mut initial = HashSet::new();
+            let mut manifest_live = HashSet::new();
+            let live = m
+                .live_packs()
+                .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
+            for pack in live {
+                initial.insert(pack.pack_id);
+                manifest_live.insert(pack.pack_id);
+            }
+            let known = m
+                .known_pack_ids()
+                .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
+            for &(pack_id, _, _) in &newly_sealed {
+                initial.insert(pack_id);
+            }
+            for &(pack_id, _) in &sealed_on_disk {
+                if !known.contains(&pack_id) {
+                    initial.insert(pack_id);
+                }
+            }
+            if let Some(writer) = &recovered_writer {
+                initial.insert(writer.pack_id());
+            }
+            let dirty = m
+                .shard_index_dirty()
+                .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
+            let has_local_live = sealed_on_disk
+                .iter()
+                .any(|(id, _)| manifest_live.contains(id));
+            let rebuild = dirty || (has_local_live && !index_dir_has_shards(&index_dir));
+            if rebuild && index_dir.exists() {
+                let _ = fs::remove_dir_all(&index_dir);
+                fs::create_dir_all(&index_dir)?;
+            }
+            (
+                Some(Arc::new(ArcSwap::from_pointee(initial))),
+                manifest_live,
+                rebuild,
+            )
+        } else {
+            (None, HashSet::new(), false)
+        };
+
+        let shard_index = ShardIndex::new(
+            config.data_dir.clone(),
+            config.shard_compaction_trigger,
+            live_packs,
+        )?;
         let (tx, rx) = mpsc::channel::<u8>();
         let worker_index = Arc::clone(&shard_index);
         let compact_worker = thread::Builder::new()
@@ -350,6 +423,12 @@ impl FileStore {
             })
             .ok();
         let compact_tx = compact_worker.is_some().then_some(tx);
+        let initial_opened_epoch = recovered_writer.as_ref().and_then(|_| {
+            config
+                .pack_epoch_ms
+                .filter(|&v| v > 0)
+                .map(|em| now_epoch_ms().div_euclid(em))
+        });
 
         let store = Self {
             inner: Arc::new(FileStoreInner {
@@ -360,6 +439,7 @@ impl FileStore {
                 distributed,
                 active: Mutex::new(ActivePackState {
                     writer: recovered_writer,
+                    opened_epoch: initial_opened_epoch,
                     next_pack_id: max_pack_id.saturating_add(1).max(1),
                 }),
                 active_entries: RwLock::new(active_entries),
@@ -387,14 +467,23 @@ impl FileStore {
                 .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
             sealed_on_disk.sort_by_key(|(id, _)| *id);
             for (pack_id, sealed_path) in sealed_on_disk {
-                if flushed_ids.contains(&pack_id) || known.contains(&pack_id) {
+                if flushed_ids.contains(&pack_id) {
                     continue;
                 }
-                let (_, entries) = read_sealed_pack_footer(&sealed_path)?;
-                store.inner.flush_entries_to_shards(&entries)?;
-                store
-                    .inner
-                    .reconcile_manifest_pack(pack_id, &sealed_path, entries.len())?;
+                if !known.contains(&pack_id) {
+                    let (_, entries) = read_sealed_pack_footer(&sealed_path)?;
+                    store.inner.flush_entries_to_shards(&entries)?;
+                    store
+                        .inner
+                        .reconcile_manifest_pack(pack_id, &sealed_path, entries.len())?;
+                } else if rebuild_shards && manifest_live_ids.contains(&pack_id) {
+                    let (_, entries) = read_sealed_pack_footer(&sealed_path)?;
+                    store.inner.flush_entries_to_shards(&entries)?;
+                }
+            }
+            if rebuild_shards {
+                m.clear_shard_index_dirty()
+                    .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
             }
         }
 
@@ -431,6 +520,32 @@ impl FileStore {
         self.inner.lookup_location(hash)
     }
 
+    /// Returns the ID of the currently open unsealed active pack, if any.
+    pub fn active_pack_id(&self) -> Option<PackId> {
+        self.inner
+            .active
+            .lock()
+            .writer
+            .as_ref()
+            .map(ActivePackWriter::pack_id)
+    }
+
+    /// Seals the active pack if `pack_epoch_ms` is configured and `now_ms` crossed an epoch boundary.
+    pub fn seal_active_pack_if_epoch_changed(
+        &self,
+        now_ms: i64,
+    ) -> Result<Option<SealedPackSummary>, PackError> {
+        self.inner.seal_active_pack_if_epoch_changed(now_ms)
+    }
+
+    /// Resolves every pack ID backing `hashes`, expanding `FLAG_CHUNKED` manifests to member chunks.
+    pub fn resolve_pack_ids_for_hashes(
+        &self,
+        hashes: &[FileHash],
+    ) -> Result<Vec<PackId>, PackError> {
+        self.inner.resolve_pack_ids_for_hashes(hashes)
+    }
+
     pub fn seal_active_pack(&self) -> Result<Option<SealedPackSummary>, PackError> {
         self.inner.seal_active_pack()
     }
@@ -441,6 +556,11 @@ impl FileStore {
 
     pub fn evict_local_pack(&self, pack_id: PackId) -> bool {
         self.inner.evict_local_pack(pack_id)
+    }
+
+    /// Permanently removes a retired pack from live-pack index filtering, hot cache, and local disk.
+    pub fn evict_retired_pack(&self, pack_id: PackId) -> bool {
+        self.inner.evict_retired_pack(pack_id)
     }
 
     pub fn read_pack_entries(
@@ -459,13 +579,6 @@ impl FileStore {
         self.inner.read_packed_bytes(loc)
     }
 
-    pub fn write_replacement_pack(
-        &self,
-        records: &[(FileHash, u64, CodecId, u16, Vec<u8>)],
-    ) -> Result<Option<SealedPackSummary>, PackError> {
-        self.inner.write_replacement_pack(records)
-    }
-
     pub fn retire_pack(&self, pack_id: PackId) -> Result<bool, PackError> {
         if let Some(manifest) = &self.inner.manifest {
             let epoch = manifest
@@ -475,7 +588,7 @@ impl FileStore {
                 .retire_pack(epoch, pack_id)
                 .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
         }
-        Ok(self.inner.evict_local_pack(pack_id))
+        Ok(self.inner.evict_retired_pack(pack_id))
     }
 
     fn read_and_decode_blob(&self, loc: &BlobLocation) -> Result<Vec<u8>, PackError> {
@@ -484,7 +597,11 @@ impl FileStore {
 }
 
 impl ShardIndex {
-    fn new(data_dir: PathBuf, shard_compaction_trigger: usize) -> Result<Arc<Self>, PackError> {
+    fn new(
+        data_dir: PathBuf,
+        shard_compaction_trigger: usize,
+        live_packs: Option<Arc<ArcSwap<HashSet<PackId>>>>,
+    ) -> Result<Arc<Self>, PackError> {
         let shards_vec: Vec<RwLock<ShardState>> = (0..256)
             .map(|_| RwLock::new(ShardState::default()))
             .collect();
@@ -492,6 +609,11 @@ impl ShardIndex {
             .into_boxed_slice()
             .try_into()
             .map_err(|_| io::Error::other("shard array initialization failed"))?;
+        let load_locks_vec: Vec<Mutex<()>> = (0..256).map(|_| Mutex::new(())).collect();
+        let load_locks: Box<[Mutex<()>; 256]> = load_locks_vec
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| io::Error::other("shard load lock array initialization failed"))?;
         let locks_vec: Vec<Mutex<()>> = (0..256).map(|_| Mutex::new(())).collect();
         let compact_locks: Box<[Mutex<()>; 256]> = locks_vec
             .into_boxed_slice()
@@ -499,11 +621,42 @@ impl ShardIndex {
             .map_err(|_| io::Error::other("shard lock array initialization failed"))?;
         Ok(Arc::new(Self {
             shards,
+            load_locks,
             compact_locks,
             data_dir,
             shard_compaction_trigger,
             queued: std::array::from_fn(|_| AtomicBool::new(false)),
+            live_packs,
+            live_packs_mu: Mutex::new(()),
         }))
+    }
+
+    fn mark_pack_live(&self, pack_id: PackId) {
+        let Some(live_packs) = &self.live_packs else {
+            return;
+        };
+        let _guard = self.live_packs_mu.lock();
+        let current = live_packs.load();
+        if current.contains(&pack_id) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.insert(pack_id);
+        live_packs.store(Arc::new(next));
+    }
+
+    fn mark_pack_retired(&self, pack_id: PackId) {
+        let Some(live_packs) = &self.live_packs else {
+            return;
+        };
+        let _guard = self.live_packs_mu.lock();
+        let current = live_packs.load();
+        if !current.contains(&pack_id) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.remove(&pack_id);
+        live_packs.store(Arc::new(next));
     }
 
     fn shard_dir(&self, shard_idx: usize) -> PathBuf {
@@ -514,8 +667,8 @@ impl ShardIndex {
         if self.shards[shard_idx].read().loaded {
             return Ok(());
         }
-        let mut shard = self.shards[shard_idx].write();
-        if shard.loaded {
+        let _load_guard = self.load_locks[shard_idx].lock();
+        if self.shards[shard_idx].read().loaded {
             return Ok(());
         }
         let dir = self.shard_dir(shard_idx);
@@ -540,13 +693,10 @@ impl ShardIndex {
             }
         }
         found.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut max_gen = 0u64;
-        let mut tables = Vec::with_capacity(found.len());
-        for (gen_id, path) in found {
-            max_gen = max_gen.max(gen_id);
-            tables.push(Arc::new(ShardTableReader::open(path, gen_id)?));
-        }
-        shard.tables = tables;
+        let max_gen = found.first().map_or(0, |(gen_id, _)| *gen_id);
+        let tables = open_shard_tables(found)?;
+        let mut shard = self.shards[shard_idx].write();
+        shard.tables = Arc::from(tables);
         shard.next_gen = max_gen.saturating_add(1).max(1);
         shard.loaded = true;
         Ok(())
@@ -555,10 +705,14 @@ impl ShardIndex {
     fn lookup(&self, hash: &FileHash) -> Result<Option<BlobLocation>, PackError> {
         let shard_idx = usize::from(hash.as_bytes()[0]);
         self.ensure_shard_loaded(shard_idx)?;
-        let shard = self.shards[shard_idx].read();
+        let tables = Arc::clone(&self.shards[shard_idx].read().tables);
+        let live = self.live_packs.as_ref().map(|lp| lp.load());
         let mut best: Option<BlobLocation> = None;
-        for table in &shard.tables {
+        for table in tables.iter() {
             if let Some(loc) = table.lookup(hash)? {
+                if live.as_ref().is_some_and(|set| !set.contains(&loc.pack_id)) {
+                    continue;
+                }
                 match best {
                     None => best = Some(loc),
                     Some(cur) if loc.pack_id > cur.pack_id => best = Some(loc),
@@ -602,9 +756,13 @@ impl ShardIndex {
             }
         };
         let mut shard = self.shards[shard_idx].write();
-        shard.tables.push(reader);
-        shard.tables.sort_by_key(|t| std::cmp::Reverse(t.gen_id()));
-        Ok(self.pick_compaction_tier(&shard.tables).is_some())
+        let mut updated = Vec::with_capacity(shard.tables.len() + 1);
+        updated.extend(shard.tables.iter().cloned());
+        updated.push(reader);
+        updated.sort_by_key(|t| std::cmp::Reverse(t.gen_id()));
+        let needs_compact = self.pick_compaction_tier(&updated).is_some();
+        shard.tables = Arc::from(updated);
+        Ok(needs_compact)
     }
 
     fn compact_shard_if_needed(&self, shard_idx: usize) -> Result<bool, PackError> {
@@ -635,13 +793,21 @@ impl ShardIndex {
             for table in &inputs {
                 merged.extend(table.read_all_entries()?);
             }
+            if let Some(live_packs) = &self.live_packs {
+                let live = live_packs.load();
+                merged.retain(|loc| live.contains(&loc.pack_id));
+            }
             let compact_path = dir.join(format!("t{compact_gen:016x}.idx"));
-            write_shard_table(&compact_path, &mut merged)?;
-            let compact_reader = match ShardTableReader::open(&compact_path, compact_gen) {
-                Ok(reader) => Arc::new(reader),
-                Err(err) => {
-                    let _ = fs::remove_file(&compact_path);
-                    return Err(err);
+            let compact_reader = if merged.is_empty() {
+                None
+            } else {
+                write_shard_table(&compact_path, &mut merged)?;
+                match ShardTableReader::open(&compact_path, compact_gen) {
+                    Ok(reader) => Some(Arc::new(reader)),
+                    Err(err) => {
+                        let _ = fs::remove_file(&compact_path);
+                        return Err(err);
+                    }
                 }
             };
 
@@ -655,20 +821,26 @@ impl ShardIndex {
                     .count();
                 if present != input_gens.len() {
                     drop(shard);
-                    let _ = fs::remove_file(&compact_path);
+                    if compact_reader.is_some() {
+                        let _ = fs::remove_file(&compact_path);
+                    }
                     continue;
                 }
                 let mut removed = Vec::with_capacity(inputs.len());
-                shard.tables.retain(|t| {
-                    if input_gens.contains(&t.gen_id()) {
-                        removed.push(t.path().to_path_buf());
-                        false
+                let mut updated =
+                    Vec::with_capacity(shard.tables.len().saturating_sub(inputs.len()) + 1);
+                for table in shard.tables.iter() {
+                    if input_gens.contains(&table.gen_id()) {
+                        removed.push(table.path().to_path_buf());
                     } else {
-                        true
+                        updated.push(Arc::clone(table));
                     }
-                });
-                shard.tables.push(compact_reader);
-                shard.tables.sort_by_key(|t| std::cmp::Reverse(t.gen_id()));
+                }
+                if let Some(reader) = compact_reader {
+                    updated.push(reader);
+                }
+                updated.sort_by_key(|t| std::cmp::Reverse(t.gen_id()));
+                shard.tables = Arc::from(updated);
                 removed
             };
             for old in old_paths {
@@ -752,6 +924,7 @@ impl FileStoreInner {
         let (writer, entries_snapshot) = {
             let mut active = self.active.lock();
             let Some(writer_ref) = active.writer.as_mut() else {
+                active.opened_epoch = None;
                 return Ok(None);
             };
             if writer_ref.entry_count() == 0 {
@@ -760,14 +933,17 @@ impl FileStoreInner {
                     drop(empty);
                     let _ = fs::remove_file(path);
                 }
+                active.opened_epoch = None;
                 return Ok(None);
             }
             if self.config.sync_per_blob {
                 writer_ref.sync_data_if_dirty()?;
             }
             let Some(writer) = active.writer.take() else {
+                active.opened_epoch = None;
                 return Ok(None);
             };
+            active.opened_epoch = None;
             let entries = writer.entries().to_vec();
             (writer, entries)
         };
@@ -895,62 +1071,6 @@ impl FileStoreInner {
         )))
     }
 
-    fn write_replacement_pack(
-        &self,
-        records: &[(FileHash, u64, CodecId, u16, Vec<u8>)],
-    ) -> Result<Option<SealedPackSummary>, PackError> {
-        if records.is_empty() {
-            return Ok(None);
-        }
-        let pack_id = {
-            let mut active = self.active.lock();
-            self.alloc_next_pack_id(&mut active)
-        };
-        let repl_path = self
-            .config
-            .data_dir
-            .join("files/packs")
-            .join(replacement_pack_filename(pack_id));
-        let mut writer = ActivePackWriter::create(&repl_path, pack_id, false)?;
-        for (hash, raw_size, codec, flags, packed) in records {
-            if let Err(err) = writer.append(*hash, *raw_size, *codec, *flags, packed) {
-                drop(writer);
-                let _ = fs::remove_file(&repl_path);
-                return Err(err);
-            }
-        }
-        let (summary, sorted_entries) = match writer.seal() {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = fs::remove_file(&repl_path);
-                return Err(err);
-            }
-        };
-        let sealed_rel = sealed_pack_rel_path(pack_id);
-        let sealed_abs = self.config.data_dir.join(&sealed_rel);
-        if let Err(err) = fs::rename(&repl_path, &sealed_abs) {
-            let _ = fs::remove_file(&repl_path);
-            return Err(PackError::Io(err));
-        }
-        if let Some(parent) = sealed_abs.parent() {
-            sync_dir(parent)?;
-        }
-        self.open_packs.remove(pack_id.0, splitmix64(pack_id.0));
-
-        self.flush_entries_to_shards(&sorted_entries)?;
-        for &entry in &sorted_entries {
-            self.hot_cache
-                .insert(entry.hash, hash_file_hash(&entry.hash), Arc::new(entry));
-        }
-
-        #[cfg(feature = "mesh")]
-        let replicas = self.replicate_sealed_pack(&sealed_rel, &sealed_abs, &summary)?;
-        #[cfg(not(feature = "mesh"))]
-        let replicas = REPLICA_BIT_LOCAL;
-        self.commit_manifest_pack(pack_id, sealed_rel, &summary, replicas)?;
-        Ok(Some(summary))
-    }
-
     fn evict_local_pack(&self, pack_id: PackId) -> bool {
         let sealed_abs = self.config.data_dir.join(sealed_pack_rel_path(pack_id));
         self.open_packs.remove(pack_id.0, splitmix64(pack_id.0));
@@ -958,6 +1078,68 @@ impl FileStoreInner {
             return false;
         }
         self.pack_leases.retire(pack_id, sealed_abs)
+    }
+
+    fn evict_retired_pack(&self, pack_id: PackId) -> bool {
+        self.shard_index.mark_pack_retired(pack_id);
+        self.hot_cache
+            .remove_where_value(|loc| loc.pack_id == pack_id);
+        self.active_entries
+            .write()
+            .retain(|_, loc| loc.pack_id != pack_id);
+        self.evict_local_pack(pack_id)
+    }
+
+    fn seal_active_pack_if_epoch_changed(
+        &self,
+        now_ms: i64,
+    ) -> Result<Option<SealedPackSummary>, PackError> {
+        let Some(epoch_ms) = self.config.pack_epoch_ms.filter(|&v| v > 0) else {
+            return Ok(None);
+        };
+        let cur_epoch = now_ms.div_euclid(epoch_ms);
+        let needs_rotate = {
+            let active = self.active.lock();
+            active.writer.is_some()
+                && active
+                    .opened_epoch
+                    .is_some_and(|opened| opened != cur_epoch)
+        };
+        if needs_rotate {
+            self.seal_active_pack()
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn resolve_pack_ids_for_hashes(&self, hashes: &[FileHash]) -> Result<Vec<PackId>, PackError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pack_ids: HashSet<PackId> = HashSet::new();
+        for hash in hashes {
+            let Some(loc) = self.lookup_location(hash)? else {
+                continue;
+            };
+            pack_ids.insert(loc.pack_id);
+            if loc.is_chunked() {
+                let raw = self.read_and_decode_blob(&loc)?;
+                let Some(manifest) = ChunkManifest::decode(&raw) else {
+                    return Err(PackError::Corrupt {
+                        path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
+                        reason: "malformed chunk manifest during pack ref resolution",
+                    });
+                };
+                for chunk in &manifest.chunks {
+                    if let Some(chunk_loc) = self.lookup_location(&chunk.hash)? {
+                        pack_ids.insert(chunk_loc.pack_id);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<PackId> = pack_ids.into_iter().collect();
+        out.sort_unstable();
+        Ok(out)
     }
 
     fn enqueue_shard_compaction(&self, shard_idx: u8) {
@@ -1087,11 +1269,21 @@ impl FileStoreInner {
         packed: &[u8],
         sync: bool,
     ) -> Result<BlobLocation, PackError> {
+        let cur_epoch = self
+            .config
+            .pack_epoch_ms
+            .filter(|&v| v > 0)
+            .map(|epoch_ms| now_epoch_ms().div_euclid(epoch_ms));
+        if cur_epoch.is_some() {
+            let _ = self.seal_active_pack_if_epoch_changed(now_epoch_ms())?;
+        }
+        let data_crc = crc32c::crc32c(packed);
         let should_seal;
         let loc = {
             let mut active = self.active.lock();
             if active.writer.is_none() {
                 let pack_id = self.alloc_next_pack_id(&mut active);
+                self.shard_index.mark_pack_live(pack_id);
                 let path = self
                     .config
                     .data_dir
@@ -1102,11 +1294,13 @@ impl FileStoreInner {
                     pack_id,
                     self.config.sync_per_blob,
                 )?);
+                active.opened_epoch = cur_epoch;
             }
             let Some(writer) = active.writer.as_mut() else {
                 return Err(PackError::Io(io::Error::other("active pack unavailable")));
             };
-            let loc = writer.append_with_sync(hash, raw_size, codec, flags, packed, sync)?;
+            let loc = writer
+                .append_with_sync_crc(hash, raw_size, codec, flags, packed, data_crc, sync)?;
             should_seal = writer.size_bytes() >= self.config.pack_target_bytes;
             self.active_entries.write().insert(hash, loc);
             self.hot_cache
@@ -1261,7 +1455,12 @@ impl FileStoreInner {
             .map_err(PackError::Codec)
     }
 
-    fn pack_blob_bytes(&self, raw: &[u8], hint: MediaHint) -> (CodecId, Vec<u8>) {
+    fn pack_blob_bytes<'a>(
+        &self,
+        raw: &'a [u8],
+        hint: MediaHint,
+        skip_compress: bool,
+    ) -> (CodecId, Cow<'a, [u8]>) {
         let is_jpeg = raw.len() >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff;
         if (hint == MediaHint::Photo || (hint == MediaHint::Auto && is_jpeg))
             && let Some(photo) = self
@@ -1271,17 +1470,19 @@ impl FileStoreInner {
             && let Ok(packed) = photo.encode(raw)
             && packed.len() < raw.len()
         {
-            return (photo.id(), packed);
+            return (photo.id(), Cow::Owned(packed));
         }
-        if hint != MediaHint::Raw
+        if !skip_compress
+            && hint != MediaHint::Raw
             && raw.len() >= ZSTD_MIN_BYTES
             && !looks_precompressed(raw)
+            && !looks_incompressible_probe(raw)
             && let Some(packed) = zstd_compress_tl(raw, ZSTD_MEDIA_LEVEL)
             && packed.len() < raw.len()
         {
-            return (ZSTD_CODEC, packed);
+            return (ZSTD_CODEC, Cow::Owned(packed));
         }
-        (Raw.id(), raw.to_vec())
+        (Raw.id(), Cow::Borrowed(raw))
     }
 
     fn put_small_blob(&self, raw: &[u8], hint: MediaHint) -> Result<SavedFile, PackError> {
@@ -1296,7 +1497,7 @@ impl FileStoreInner {
                 is_new: false,
             });
         }
-        let (codec, packed) = self.pack_blob_bytes(raw, hint);
+        let (codec, packed) = self.pack_blob_bytes(raw, hint, false);
         let loc = self.append_record(hash, raw.len() as u64, codec, 0, &packed)?;
         Ok(SavedFile {
             hash,
@@ -1312,6 +1513,7 @@ impl FileStoreInner {
         hint: MediaHint,
     ) -> Result<SavedFile, PackError> {
         let chunk_size = self.config.chunk_size.max(4_096);
+        let precompressed_container = looks_precompressed(&initial);
         let mut whole_hasher = Sha256::new();
         let mut total_size = 0u64;
         let mut total_packed = 0u64;
@@ -1322,7 +1524,7 @@ impl FileStoreInner {
             let slice = &initial[offset..offset + chunk_size];
             whole_hasher.update(slice);
             total_size += slice.len() as u64;
-            let (chunk_ref, packed_len) = self.store_chunk(slice, hint)?;
+            let (chunk_ref, packed_len) = self.store_chunk(slice, hint, precompressed_container)?;
             total_packed += packed_len;
             chunks.push(chunk_ref);
             offset += chunk_size;
@@ -1344,7 +1546,7 @@ impl FileStoreInner {
             let slice = &buf[..valid];
             whole_hasher.update(slice);
             total_size += slice.len() as u64;
-            let (chunk_ref, packed_len) = self.store_chunk(slice, hint)?;
+            let (chunk_ref, packed_len) = self.store_chunk(slice, hint, precompressed_container)?;
             total_packed += packed_len;
             chunks.push(chunk_ref);
             if valid < chunk_size {
@@ -1384,7 +1586,12 @@ impl FileStoreInner {
         })
     }
 
-    fn store_chunk(&self, chunk: &[u8], hint: MediaHint) -> Result<(ChunkRef, u64), PackError> {
+    fn store_chunk(
+        &self,
+        chunk: &[u8],
+        hint: MediaHint,
+        skip_compress: bool,
+    ) -> Result<(ChunkRef, u64), PackError> {
         let hash = FileHash::of(chunk);
         let raw_len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
         if let Some(existing) = self.lookup_location(&hash)?
@@ -1397,7 +1604,7 @@ impl FileStoreInner {
             MediaHint::Photo => MediaHint::Auto,
             other => other,
         };
-        let (codec, packed) = self.pack_blob_bytes(chunk, chunk_hint);
+        let (codec, packed) = self.pack_blob_bytes(chunk, chunk_hint, skip_compress);
         let loc = self.append_record_with_sync(
             hash,
             chunk.len() as u64,
@@ -1481,6 +1688,7 @@ impl Files for FileStore {
                 pos: 0,
                 cached_chunk_idx: None,
                 cached_chunk: Vec::new(),
+                prefetch: VecDeque::with_capacity(PREFETCH_DEPTH),
             };
             return Ok(Some(FileReader::new(loc.to_file_meta(), Box::new(reader))));
         }
@@ -1497,6 +1705,86 @@ impl Files for FileStore {
     }
 }
 
+impl ChunkedFileReader {
+    fn clear_prefetch(&mut self) {
+        for slot in &self.prefetch {
+            slot.handle.cancel();
+        }
+        while let Some(slot) = self.prefetch.pop_front() {
+            let _ = slot.handle.cancel_and_join();
+        }
+    }
+
+    fn load_chunk(&mut self, chunk_idx: usize) -> io::Result<()> {
+        while let Some(front) = self.prefetch.front() {
+            if front.chunk_idx < chunk_idx {
+                if let Some(stale) = self.prefetch.pop_front() {
+                    let _ = stale.handle.cancel_and_join();
+                }
+            } else {
+                break;
+            }
+        }
+        let decoded = if self
+            .prefetch
+            .front()
+            .is_some_and(|slot| slot.chunk_idx == chunk_idx)
+        {
+            if let Some(slot) = self.prefetch.pop_front() {
+                match slot.rx.recv() {
+                    Ok(res) => res?,
+                    Err(_) => read_chunk_sync(&self.store, &self.manifest, chunk_idx)?,
+                }
+            } else {
+                read_chunk_sync(&self.store, &self.manifest, chunk_idx)?
+            }
+        } else {
+            self.clear_prefetch();
+            read_chunk_sync(&self.store, &self.manifest, chunk_idx)?
+        };
+        self.cached_chunk = decoded;
+        self.cached_chunk_idx = Some(chunk_idx);
+        self.schedule_prefetch(chunk_idx);
+        Ok(())
+    }
+
+    fn schedule_prefetch(&mut self, current_idx: usize) {
+        let next_start = self
+            .prefetch
+            .back()
+            .map_or(current_idx.saturating_add(1), |slot| {
+                slot.chunk_idx.saturating_add(1)
+            });
+        let target_end = current_idx
+            .saturating_add(1 + PREFETCH_DEPTH)
+            .min(self.manifest.chunks.len());
+        for idx in next_start..target_end {
+            let chunk_ref = self.manifest.chunks[idx];
+            let store = self.store.clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let handle = segment_pool().spawn_background(move |cancel| {
+                if cancel.load(Ordering::Acquire) {
+                    return false;
+                }
+                let res = read_chunk_ref_sync(&store, chunk_ref);
+                let _ = tx.send(res);
+                true
+            });
+            self.prefetch.push_back(PrefetchSlot {
+                chunk_idx: idx,
+                handle,
+                rx,
+            });
+        }
+    }
+}
+
+impl Drop for ChunkedFileReader {
+    fn drop(&mut self) {
+        self.clear_prefetch();
+    }
+}
+
 impl Read for ChunkedFileReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || self.pos >= self.manifest.raw_size {
@@ -1507,30 +1795,7 @@ impl Read for ChunkedFileReader {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk index overflow"))?;
         let chunk_offset = usize::try_from(self.pos % chunk_size).unwrap_or(0);
         if self.cached_chunk_idx != Some(chunk_idx) {
-            let chunk_ref = self
-                .manifest
-                .chunks
-                .get(chunk_idx)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing chunk"))?;
-            let loc = self
-                .store
-                .lookup_location(&chunk_ref.hash)
-                .map_err(|err| io::Error::other(err.to_string()))?
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "chunk missing from index")
-                })?;
-            let decoded = self
-                .store
-                .read_and_decode_blob(&loc)
-                .map_err(|err| io::Error::other(err.to_string()))?;
-            if decoded.len() != chunk_ref.raw_len as usize {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "chunk size mismatch",
-                ));
-            }
-            self.cached_chunk = decoded;
-            self.cached_chunk_idx = Some(chunk_idx);
+            self.load_chunk(chunk_idx)?;
         }
         let avail = self.cached_chunk.get(chunk_offset..).unwrap_or(&[]);
         if avail.is_empty() {
@@ -1557,9 +1822,71 @@ impl Seek for ChunkedFileReader {
                 .checked_add_signed(delta)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before start"))?,
         };
-        self.pos = next;
+        if next != self.pos {
+            let chunk_size = u64::from(self.manifest.chunk_size);
+            let next_chunk = usize::try_from(next / chunk_size).ok();
+            let sequential_in_chunk = next > self.pos && next_chunk == self.cached_chunk_idx;
+            if !sequential_in_chunk {
+                self.clear_prefetch();
+            }
+            self.pos = next;
+        }
         Ok(self.pos)
     }
+}
+
+fn open_shard_tables(found: Vec<(u64, PathBuf)>) -> Result<Vec<Arc<ShardTableReader>>, PackError> {
+    if found.len() < 2 {
+        let mut tables = Vec::with_capacity(found.len());
+        for (gen_id, path) in found {
+            tables.push(Arc::new(ShardTableReader::open(path, gen_id)?));
+        }
+        return Ok(tables);
+    }
+    let found = Arc::new(found);
+    let found_ref = Arc::clone(&found);
+    let workers = crate::pool::effective_threads(MAX_SHARD_FLUSH_WORKERS).min(found.len());
+    let opened = segment_pool()
+        .run_collect(found.len(), workers, move |idx| {
+            let (gen_id, ref path) = found_ref[idx];
+            ShardTableReader::open(path.clone(), gen_id).map(Arc::new)
+        })
+        .map_err(|_| PackError::Io(io::Error::other("shard table load worker panicked")))?;
+    let mut tables = Vec::with_capacity(opened.len());
+    for res in opened {
+        tables.push(res?);
+    }
+    Ok(tables)
+}
+
+fn read_chunk_sync(
+    store: &FileStore,
+    manifest: &ChunkManifest,
+    chunk_idx: usize,
+) -> io::Result<Vec<u8>> {
+    let chunk_ref = manifest
+        .chunks
+        .get(chunk_idx)
+        .copied()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing chunk"))?;
+    read_chunk_ref_sync(store, chunk_ref)
+}
+
+fn read_chunk_ref_sync(store: &FileStore, chunk_ref: ChunkRef) -> io::Result<Vec<u8>> {
+    let loc = store
+        .lookup_location(&chunk_ref.hash)
+        .map_err(|err| io::Error::other(err.to_string()))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk missing from index"))?;
+    let decoded = store
+        .read_and_decode_blob(&loc)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    if decoded.len() != chunk_ref.raw_len as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chunk size mismatch",
+        ));
+    }
+    Ok(decoded)
 }
 
 fn read_full_chunk(reader: &mut dyn Read, buf: &mut [u8]) -> Result<usize, io::Error> {
@@ -1583,16 +1910,71 @@ fn looks_precompressed(bytes: &[u8]) -> bool {
         || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
         || bytes.starts_with(&[0x1f, 0x8b])
         || bytes.starts_with(b"PK\x03\x04")
-        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+        || bytes.starts_with(b"OggS")
+        || bytes.starts_with(b"fLaC")
+        || bytes.starts_with(b"ID3")
+        || (bytes[0] == 0xff && matches!(bytes[1], 0xfb | 0xfa | 0xf3 | 0xf2))
+        || bytes.starts_with(&[0x04, 0x22, 0x4d, 0x18])
+        || (bytes.starts_with(b"BZh") && matches!(bytes[3], b'1'..=b'9'))
+        || (bytes.len() >= 6
+            && (bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00])
+                || bytes.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])
+                || bytes.starts_with(b"Rar!\x1a\x07")
+                || bytes.starts_with(b"GIF87a")
+                || bytes.starts_with(b"GIF89a")))
         || (bytes.len() >= 8 && &bytes[4..8] == b"ftyp")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+fn looks_incompressible_probe(raw: &[u8]) -> bool {
+    const PROBE_MIN_RAW: usize = 64 << 10;
+    const PROBE_BYTES: usize = 16 << 10;
+    const PROBE_SLICES: usize = 8;
+    const PROBE_SLICE_LEN: usize = PROBE_BYTES / PROBE_SLICES;
+    const PROBE_SAVINGS_LIMIT: usize = PROBE_BYTES - (PROBE_BYTES / 32);
+
+    if raw.len() < PROBE_MIN_RAW {
+        return false;
+    }
+    let mut sample = [0u8; PROBE_BYTES];
+    let step = (raw.len() - PROBE_SLICE_LEN) / (PROBE_SLICES - 1);
+    for i in 0..PROBE_SLICES {
+        let src_start = i * step;
+        let dst_start = i * PROBE_SLICE_LEN;
+        sample[dst_start..dst_start + PROBE_SLICE_LEN]
+            .copy_from_slice(&raw[src_start..src_start + PROBE_SLICE_LEN]);
+    }
+    zstd_compress_tl(&sample, 1).is_none_or(|packed| packed.len() >= PROBE_SAVINGS_LIMIT)
+}
+
+fn index_dir_has_shards(index_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(index_dir) else {
+        return false;
+    };
+    for sub in entries.flatten() {
+        let sub_path = sub.path();
+        if !sub_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&sub_path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if file
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn active_pack_filename(pack_id: PackId) -> String {
     format!("p{:016x}.pack.active", pack_id.0)
-}
-
-fn replacement_pack_filename(pack_id: PackId) -> String {
-    format!("p{:016x}.pack.repl.tmp", pack_id.0)
 }
 
 fn sealed_pack_filename(pack_id: PackId) -> String {
@@ -1820,7 +2202,7 @@ mod tests {
             .collect();
         let (chunk_ref, _) = store
             .inner
-            .store_chunk(&chunk_payload, MediaHint::Raw)
+            .store_chunk(&chunk_payload, MediaHint::Raw, false)
             .unwrap();
         {
             let active = store.inner.active.lock();
@@ -1891,7 +2273,7 @@ mod tests {
             .collect();
         let (chunk_ref, _) = store
             .inner
-            .store_chunk(&dirty_chunk, MediaHint::Raw)
+            .store_chunk(&dirty_chunk, MediaHint::Raw, false)
             .unwrap();
         {
             let active = store.inner.active.lock();
@@ -2086,5 +2468,143 @@ mod tests {
         let got_b = reopened.get_bytes(&saved_b.hash).unwrap().unwrap();
         assert_eq!(got_b.bytes, payload_b);
         assert!(!tmp_b.exists());
+    }
+
+    #[test]
+    fn precompressed_magic_strided_probe_and_chunk0_propagation_skip_recompression() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = FileStoreConfig::new(dir.path());
+        cfg.large_blob_threshold = 8_192;
+        cfg.chunk_size = 4_096;
+        cfg.sync_per_blob = false;
+        let store = FileStore::open(cfg, Arc::new(Codecs::default())).unwrap();
+
+        // Expanded precompressed magics are detected.
+        for magic in [
+            b"\xff\xd8\xff\xe0xxxx".as_slice(),
+            b"\x89PNG\r\n\x1a\n",
+            b"\x28\xb5\x2f\xfdxxxx",
+            b"\x1f\x8b\x08\x00xxxx",
+            b"PK\x03\x04xxxx",
+            b"RIFF\x00\x00\x00\x00WEBP",
+            b"\x00\x00\x00\x18ftypmp42",
+            b"\x1a\x45\xdf\xa3xxxx",
+            b"OggSxxxx",
+            b"fLaCxxxx",
+            b"ID3\x04xxxx",
+            b"\xff\xfb\x90\x00xxxx",
+            b"\xfd7zXZ\x00xx",
+            b"BZh9xxxx",
+            b"\x04\x22\x4d\x18xxxx",
+            b"\x37\x7a\xbc\xaf\x27\x1c",
+            b"Rar!\x1a\x07\x01\x00",
+            b"GIF89axx",
+        ] {
+            assert!(
+                looks_precompressed(magic),
+                "expected magic match for {magic:?}"
+            );
+        }
+        assert!(!looks_precompressed(b"plain text log payload"));
+        assert!(!looks_precompressed(&[0xff, 0xff, 0xff, 0xff]));
+
+        // 16 KiB strided probe identifies pseudo-random >= 64 KiB payloads as incompressible
+        // while allowing compressible >= 64 KiB payloads to use Zstd.
+        let mut random_big = vec![0u8; 80 << 10];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for chunk in random_big.chunks_exact_mut(8) {
+            state = splitmix64(state.wrapping_add(1));
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        assert!(looks_incompressible_probe(&random_big));
+        let (codec_rand, cow_rand) =
+            store
+                .inner
+                .pack_blob_bytes(&random_big, MediaHint::Auto, false);
+        assert_eq!(codec_rand, Raw.id());
+        assert!(matches!(cow_rand, Cow::Borrowed(_)));
+
+        let comp_big = b"compressible structured log payload repeated ".repeat(2_000);
+        assert!(!looks_incompressible_probe(&comp_big));
+        let (codec_comp, cow_comp) = store
+            .inner
+            .pack_blob_bytes(&comp_big, MediaHint::Auto, false);
+        assert_eq!(codec_comp, ZSTD_CODEC);
+        assert!(matches!(cow_comp, Cow::Owned(_)));
+        assert!(cow_comp.len() < comp_big.len());
+
+        // Chunk-0 precompressed container header propagates skip_compress to later chunks
+        // even when later chunks contain repetitive compressible bytes.
+        let mut fake_mp4 = vec![b'A'; 16_384];
+        fake_mp4[0..8].copy_from_slice(b"\x00\x00\x00\x18ftyp");
+        let saved = store
+            .put_stream(&mut Cursor::new(&fake_mp4), MediaHint::Auto)
+            .unwrap();
+        let manifest_loc = store.lookup_location(&saved.hash).unwrap().unwrap();
+        assert!(manifest_loc.is_chunked());
+        let manifest_raw = store.read_decoded_entry(&manifest_loc).unwrap();
+        let manifest = ChunkManifest::decode(&manifest_raw).unwrap();
+        assert_eq!(manifest.chunks.len(), 4);
+        for chunk_ref in &manifest.chunks {
+            let chunk_loc = store.lookup_location(&chunk_ref.hash).unwrap().unwrap();
+            assert_eq!(chunk_loc.codec, Raw.id());
+        }
+        let mut restored = Vec::new();
+        store
+            .open(&saved.hash)
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut restored)
+            .unwrap();
+        assert_eq!(restored, fake_mp4);
+    }
+
+    #[test]
+    fn chunked_file_reader_qd4_prefetch_and_non_sequential_seek_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = FileStoreConfig::new(dir.path());
+        cfg.large_blob_threshold = 8_192;
+        cfg.chunk_size = 4_096;
+        cfg.sync_per_blob = false;
+        let store = FileStore::open(cfg, Arc::new(Codecs::default())).unwrap();
+
+        // 10 chunks (40 KiB) so QD=4 prefetch queues ahead across multiple waves.
+        let payload: Vec<u8> = (0..40_960usize)
+            .map(|i| u8::try_from((i * 131 + (i >> 8)) & 0xff).unwrap())
+            .collect();
+        let saved = store
+            .put_stream(&mut Cursor::new(&payload), MediaHint::Raw)
+            .unwrap();
+        let _ = store.seal_active_pack().unwrap();
+
+        // Full sequential read exercises QD=4 prefetch across all 10 chunks.
+        let mut reader = store.open(&saved.hash).unwrap().unwrap();
+        let mut sequential = Vec::new();
+        reader.read_to_end(&mut sequential).unwrap();
+        assert_eq!(sequential, payload);
+
+        // Non-sequential seeks (jump forward, backward, stream_position, end-relative) stay exact.
+        let mut buf = [0u8; 512];
+        assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..], &payload[..512]);
+        // Same-position seek preserves position.
+        assert_eq!(reader.stream_position().unwrap(), 512);
+        // Forward jump across chunks.
+        assert_eq!(reader.seek(SeekFrom::Start(30_000)).unwrap(), 30_000);
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..], &payload[30_000..30_512]);
+        // Backward jump to an earlier chunk.
+        assert_eq!(reader.seek(SeekFrom::Start(5_000)).unwrap(), 5_000);
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..], &payload[5_000..5_512]);
+        // End-relative seek.
+        assert_eq!(reader.seek(SeekFrom::End(-512)).unwrap(), 40_448);
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..], &payload[40_448..40_960]);
+        // Drop reader with active prefetches in flight (must clean up cleanly).
+        assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
+        reader.read_exact(&mut buf).unwrap();
+        drop(reader);
     }
 }

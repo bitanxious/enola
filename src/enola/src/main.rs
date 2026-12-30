@@ -1,9 +1,11 @@
 #[cfg(feature = "mesh")]
 use std::collections::{HashMap, VecDeque};
 use std::env;
-#[cfg(any(feature = "files", feature = "mesh"))]
+#[cfg(any(feature = "files", feature = "mesh", feature = "export-parquet"))]
 use std::fs;
 use std::fs::File;
+#[cfg(feature = "export-parquet")]
+use std::fs::OpenOptions;
 #[cfg(feature = "mesh")]
 use std::io::Read as _;
 use std::io::{self, BufRead, BufReader, BufWriter, Write as _};
@@ -18,7 +20,7 @@ use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "mesh")]
 use bus::{
     BusClient, BusServer, EmitStream, HelloOptions, NodePublicKey, NodeSecret, ObjectHandler,
-    PeerRole, RelayReceiverConfig, RelaySender, RelaySenderConfig,
+    PeerRole, RelayReceiverConfig, RelaySender, RelaySenderConfig, ScatterClient, ScatterConfig,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 #[cfg(feature = "files")]
@@ -32,36 +34,44 @@ use enola::http_client::{HttpClient, HttpClientConfig, HttpIngestParams};
 use enola::maintenance::{MaintenanceDeps, MaintenanceRunner};
 use enola::metrics::{MetricsServerHandle, MetricsSource};
 use enola::ops::{
-    DataDirLock, build_codecs, export_snapshot, load_or_create_local_node_id, restore_from_dir,
-    verify_data_dir,
+    DataDirLock, branch_data_dir, build_codecs, create_snapshot_bundle, export_snapshot,
+    load_or_create_local_node_id, parse_hex_32, restore_from_dir, verify_data_dir,
+    verify_snapshot_bundle_ops, verify_snapshot_chain_ops,
 };
 #[cfg(all(feature = "mesh", feature = "chat-codecs"))]
-use enola::ops::{DistributedDictFetcher, register_active_dict_distributed};
+use enola::ops::{DictCatalogSource, DistributedDictFetcher, register_active_dict_distributed};
 #[cfg(feature = "chat-codecs")]
 use enola::ops::{build_codecs_with_dicts, register_active_dict, train_dict_hardened};
 #[cfg(feature = "mesh")]
-use enola::ops::{build_distributed_storage, restore_from_snapshot, scoped_local_object_handler};
+use enola::ops::{
+    build_distributed_storage, publish_snapshot_bundle_ops, restore_from_snapshot,
+    scoped_local_object_handler, sync_data_dir,
+};
 #[cfg(feature = "files")]
 use enola::shapes::parse_file_hash_hex;
 #[cfg(all(feature = "files", feature = "mesh"))]
 use kernel::FileHash;
-#[cfg(feature = "mesh")]
-use kernel::{Capabilities, Draft, Manifest, NodeId, Payload, StartPosition};
 use kernel::{
-    Cursor, Event, Files, InstanceName, JournalReader, JournalWriter, Kernel, Key, Kind,
-    MAX_PAYLOAD_BYTES, MemoryFiles, MemoryJournal, MemoryState, Query, Registry, Sequence, State,
+    AggregateQuery, AggregateSpec, BiTemporalView, ContextQuery, ContextWindow, Cursor,
+    DistinctField, Event, Files, FilterExpr, FilterQuery, GroupField, InstanceName, JournalReader,
+    JournalWriter, Kernel, Key, Kind, LineageDirection, LineageQuery, MAX_PAYLOAD_BYTES,
+    MemoryFiles, MemoryJournal, MemoryState, Query, QueryBudget, Registry, Sequence, State,
     StoredEvent, Stream, StreamId, Timestamp,
 };
+#[cfg(feature = "mesh")]
+use kernel::{Capabilities, Draft, Manifest, NodeId, Payload, StartPosition};
 #[cfg(all(feature = "files", feature = "mesh"))]
 use sha2::{Digest, Sha256};
+use store::{BranchOptions, Store, StoreConfig};
 #[cfg(feature = "mesh")]
 use store::{
-    CloudflareR2Backend, ColdOffloadPolicy, DistributedStorage, ObjectBackend, TierEngine,
-    TieringPolicy,
+    CloudflareR2Backend, ColdOffloadPolicy, DEFAULT_LATEST_SNAPSHOT_KEY, DistributedStorage,
+    ObjectBackend, RemoteReaderConfig, SyncOptions, TierEngine, TieringPolicy,
 };
+#[cfg(feature = "export-parquet")]
+use store::{DEFAULT_EXPORT_BATCH_ROWS, DEFAULT_EXPORT_ZSTD_LEVEL, ExportOptions};
 #[cfg(feature = "files")]
 use store::{FileStore, FileStoreConfig, ManifestDb, PartitionSpec};
-use store::{Store, StoreConfig};
 #[cfg(feature = "mesh")]
 use tokio::time::timeout;
 use tracing_subscriber::EnvFilter;
@@ -190,6 +200,82 @@ struct ServeArgs {
     #[cfg(feature = "mesh")]
     #[arg(long)]
     key: Option<PathBuf>,
+    #[cfg(feature = "mesh")]
+    #[arg(long)]
+    remote_snapshot: Option<String>,
+    #[cfg(feature = "mesh")]
+    #[arg(long, default_value_t = 30)]
+    remote_poll_secs: u64,
+    #[cfg(feature = "mesh")]
+    #[arg(long)]
+    snapshot_public_key: Option<NodePublicKey>,
+}
+
+#[derive(Debug, Subcommand)]
+enum SnapshotAction {
+    /// Creates a versioned snapshot bundle (or a legacy single-file snapshot with --legacy-file).
+    Create {
+        #[arg(short, long)]
+        data: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
+        #[arg(long)]
+        prev_snapshot: Option<String>,
+        #[arg(long)]
+        legacy_file: bool,
+    },
+    /// Verifies a snapshot bundle (or a full hash-linked chain under --chain-dir).
+    Verify {
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        #[arg(long)]
+        public_key: Option<String>,
+        #[arg(long)]
+        chain_dir: Option<PathBuf>,
+    },
+    /// Publishes a versioned snapshot bundle directly to the configured remote object store.
+    #[cfg(feature = "mesh")]
+    Publish {
+        #[arg(short, long)]
+        data: PathBuf,
+        #[arg(short, long)]
+        config: PathBuf,
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
+        #[arg(long)]
+        prev_snapshot: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct BranchArgs {
+    #[arg(short, long)]
+    source: PathBuf,
+    #[arg(short, long)]
+    target: PathBuf,
+    #[arg(long)]
+    allow_cross_device_copy: bool,
+    #[arg(long)]
+    hybrid_readonly_remote: bool,
+    #[arg(long)]
+    force: bool,
+}
+
+#[cfg(feature = "mesh")]
+#[derive(Debug, Args)]
+struct SyncArgs {
+    #[arg(short, long)]
+    target: PathBuf,
+    #[arg(short, long)]
+    config: PathBuf,
+    #[arg(long, default_value = DEFAULT_LATEST_SNAPSHOT_KEY)]
+    remote_snapshot: String,
+    #[arg(long)]
+    public_key: Option<String>,
+    #[arg(long, default_value_t = 8)]
+    concurrency: usize,
 }
 
 #[cfg(feature = "mesh")]
@@ -259,6 +345,32 @@ struct IngestArgs {
     plain_text: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum AggregateOpArg {
+    #[default]
+    Count,
+    GroupBy,
+    TimeHistogram,
+    TopK,
+    CountDistinct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum AggregateFieldArg {
+    Stream,
+    Source,
+    Kind,
+    Sender,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum LineageDirectionArg {
+    #[default]
+    Descendants,
+    Ancestors,
+    Both,
+}
+
 #[derive(Debug, Args)]
 struct QueryArgs {
     #[command(flatten)]
@@ -268,11 +380,17 @@ struct QueryArgs {
     #[arg(long)]
     stream: Option<String>,
     #[arg(long)]
+    stream_prefix: Option<String>,
+    #[arg(long)]
     kind: Option<String>,
     #[arg(long)]
     sender: Option<i64>,
     #[arg(long)]
     text: Option<String>,
+    #[arg(long)]
+    regex: Option<String>,
+    #[arg(long)]
+    regex_ci: bool,
     #[arg(long)]
     since: Option<String>,
     #[arg(long)]
@@ -282,11 +400,87 @@ struct QueryArgs {
     #[arg(long)]
     ingested_until: Option<String>,
     #[arg(long)]
+    as_of_ingested: Option<String>,
+    #[arg(long = "final")]
+    final_view: bool,
+    #[arg(long)]
     parent: Option<String>,
+    #[arg(short = 'C', long, default_value_t = 0)]
+    context: usize,
+    #[arg(short = 'B', long, default_value_t = 0)]
+    before: usize,
+    #[arg(short = 'A', long, default_value_t = 0)]
+    after: usize,
+    #[arg(long)]
+    filter_json: Option<String>,
     #[arg(long, default_value_t = 100)]
     limit: usize,
     #[arg(long, value_enum, default_value_t = QueryOutputFormat::Jsonl)]
     format: QueryOutputFormat,
+}
+
+#[derive(Debug, Args)]
+struct AggregateArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[arg(long, value_enum, default_value_t = AggregateOpArg::Count)]
+    op: AggregateOpArg,
+    #[arg(long, value_enum)]
+    field: Option<AggregateFieldArg>,
+    #[arg(long)]
+    bucket_ms: Option<i64>,
+    #[arg(long)]
+    k: Option<usize>,
+    #[arg(long)]
+    source: Option<String>,
+    #[arg(long)]
+    stream: Option<String>,
+    #[arg(long)]
+    stream_prefix: Option<String>,
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long)]
+    sender: Option<i64>,
+    #[arg(long)]
+    text: Option<String>,
+    #[arg(long)]
+    regex: Option<String>,
+    #[arg(long)]
+    regex_ci: bool,
+    #[arg(long)]
+    since: Option<String>,
+    #[arg(long)]
+    until: Option<String>,
+    #[arg(long)]
+    ingested_since: Option<String>,
+    #[arg(long)]
+    ingested_until: Option<String>,
+    #[arg(long)]
+    as_of_ingested: Option<String>,
+    #[arg(long = "final")]
+    final_view: bool,
+    #[arg(long)]
+    parent: Option<String>,
+    #[arg(long)]
+    filter_json: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct LineageArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    /// Origin formatted as `<32-hex-node>:<sequence>`.
+    origin: String,
+    #[arg(long, value_enum, default_value_t = LineageDirectionArg::Descendants)]
+    direction: LineageDirectionArg,
+    #[arg(long, default_value_t = kernel::DEFAULT_LINEAGE_MAX_DEPTH)]
+    max_depth: usize,
+    #[arg(long, default_value_t = kernel::DEFAULT_LINEAGE_MAX_NODES)]
+    max_nodes: usize,
+    #[arg(long, default_value_t = kernel::DEFAULT_LINEAGE_TIMEOUT_MS)]
+    timeout_ms: u64,
+    #[arg(long)]
+    include_payload: bool,
 }
 
 #[derive(Debug, Args)]
@@ -341,11 +535,51 @@ struct GetFileArgs {
     output: PathBuf,
 }
 
+#[cfg(feature = "export-parquet")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum ExportFormatArg {
+    #[default]
+    Parquet,
+}
+
+#[cfg(feature = "export-parquet")]
+#[derive(Debug, Args)]
+struct ExportArgs {
+    #[arg(short, long)]
+    data: PathBuf,
+    #[arg(short, long)]
+    output: PathBuf,
+    #[arg(long, value_enum, default_value_t = ExportFormatArg::Parquet)]
+    format: ExportFormatArg,
+    #[arg(long)]
+    source: Option<String>,
+    #[arg(long)]
+    stream: Option<String>,
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long)]
+    since: Option<String>,
+    #[arg(long)]
+    until: Option<String>,
+    #[arg(long = "final")]
+    final_view: bool,
+    #[arg(long)]
+    as_of_ingested: Option<String>,
+    #[arg(long)]
+    include_payload_text: bool,
+    #[arg(long, default_value_t = DEFAULT_EXPORT_ZSTD_LEVEL)]
+    zstd_level: i32,
+    #[arg(long, default_value_t = DEFAULT_EXPORT_BATCH_ROWS)]
+    batch_rows: usize,
+}
+
 #[derive(Debug, Subcommand)]
 enum Action {
     Serve(ServeArgs),
     Ingest(IngestArgs),
     Query(QueryArgs),
+    Aggregate(AggregateArgs),
+    Lineage(LineageArgs),
     Streams {
         #[command(flatten)]
         target: TargetArgs,
@@ -367,11 +601,14 @@ enum Action {
         data: PathBuf,
     },
     Snapshot {
-        #[arg(short, long)]
-        data: PathBuf,
-        #[arg(short, long)]
-        output: PathBuf,
+        #[command(subcommand)]
+        action: SnapshotAction,
     },
+    Branch(BranchArgs),
+    #[cfg(feature = "export-parquet")]
+    Export(ExportArgs),
+    #[cfg(feature = "mesh")]
+    Sync(SyncArgs),
     Restore(RestoreArgs),
     #[cfg(feature = "chat-codecs")]
     TrainDict {
@@ -540,6 +777,12 @@ fn action_config_path(action: &Action) -> Option<&Path> {
         Action::Serve(args) => args.config.as_deref(),
         Action::Compact { config, .. } => config.as_deref(),
         #[cfg(feature = "mesh")]
+        Action::Snapshot {
+            action: SnapshotAction::Publish { config, .. },
+        } => Some(config.as_path()),
+        #[cfg(feature = "mesh")]
+        Action::Sync(args) => Some(args.config.as_path()),
+        #[cfg(feature = "mesh")]
         Action::Tier(args) => args.config.as_deref(),
         #[cfg(feature = "mesh")]
         Action::Restore(args) => args.config.as_deref(),
@@ -552,6 +795,8 @@ async fn dispatch_cli(action: Action, effective_blocking_cap: usize) -> Result<(
         Action::Serve(args) => serve(&args, effective_blocking_cap).await,
         Action::Ingest(args) => run_ingest(&args).await,
         Action::Query(args) => run_query(&args).await,
+        Action::Aggregate(args) => run_aggregate(&args).await,
+        Action::Lineage(args) => run_lineage(&args).await,
         Action::Streams { target } => run_streams(&target).await,
         Action::Latest(args) => run_latest(&args).await,
         Action::Find(args) => run_find(&args).await,
@@ -561,7 +806,12 @@ async fn dispatch_cli(action: Action, effective_blocking_cap: usize) -> Result<(
         Action::GetFile(args) => run_get_file(&args).await,
         Action::Compact { data, config } => compact_store(&data, config.as_deref()),
         Action::Verify { data } => run_verify(&data),
-        Action::Snapshot { data, output } => run_snapshot(&data, &output),
+        Action::Snapshot { action } => run_snapshot_action(&action).await,
+        Action::Branch(args) => run_branch(&args),
+        #[cfg(feature = "export-parquet")]
+        Action::Export(args) => run_export(&args),
+        #[cfg(feature = "mesh")]
+        Action::Sync(args) => run_sync(&args).await,
         #[cfg(feature = "mesh")]
         Action::Restore(args) => run_restore(&args).await,
         #[cfg(not(feature = "mesh"))]
@@ -637,15 +887,301 @@ fn run_verify(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_snapshot(data_dir: &Path, output: &Path) -> Result<()> {
-    let snap = export_snapshot(data_dir, output)?;
+#[cfg(feature = "export-parquet")]
+fn run_export(args: &ExportArgs) -> Result<()> {
+    let ExportFormatArg::Parquet = args.format;
+    let (source_arg, stream_arg) = match (&args.source, &args.stream) {
+        (None, Some(combined)) if combined.contains('/') => {
+            let mut parts = combined.splitn(2, '/');
+            (parts.next(), parts.next())
+        }
+        (src, st) => (src.as_deref(), st.as_deref()),
+    };
+    let flat = parse_flat_query(
+        source_arg,
+        stream_arg,
+        args.kind.as_deref(),
+        None,
+        None,
+        args.since.as_deref(),
+        args.until.as_deref(),
+        None,
+        None,
+        None,
+        0,
+    )?;
+    let as_of_ingested = args
+        .as_of_ingested
+        .as_deref()
+        .map(parse_timestamp_str)
+        .transpose()
+        .map_err(|err| anyhow!("invalid --as-of-ingested: {err}"))?;
+    let opts = ExportOptions {
+        filter: FilterExpr::from_query(&flat),
+        view: BiTemporalView {
+            as_of_ingested,
+            final_view: args.final_view,
+        },
+        include_payload_text: args.include_payload_text,
+        zstd_level: args.zstd_level,
+        batch_rows: args.batch_rows,
+    };
+
+    let (_lock, store) = open_local_store(&args.data)?;
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let file_name = args
+        .output
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("invalid --output path {}", args.output.display()))?;
+    let tmp_path = args
+        .output
+        .with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+
+    let export_res = (|| -> Result<store::ExportReport> {
+        let mut tmp_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+        let report = store
+            .export_parquet(&opts, &mut tmp_file)
+            .context("parquet export failed")?;
+        tmp_file
+            .sync_all()
+            .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
+        Ok(report)
+    })();
+
+    let report = match export_res {
+        Ok(rep) => rep,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if let Err(err) = fs::rename(&tmp_path, &args.output) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("failed to publish {}", args.output.display()));
+    }
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
     println!(
-        "generation={} segments={} packs={} dicts={} output={}",
-        snap.generation,
-        snap.segments.len(),
-        snap.packs.len(),
-        snap.dicts.len(),
-        output.display()
+        "rows={} row_groups={} output={}",
+        report.rows_exported,
+        report.row_groups,
+        args.output.display()
+    );
+    Ok(())
+}
+
+#[cfg_attr(not(feature = "mesh"), allow(clippy::unused_async))]
+async fn run_snapshot_action(action: &SnapshotAction) -> Result<()> {
+    match action {
+        SnapshotAction::Create {
+            data,
+            output,
+            sign_key,
+            prev_snapshot,
+            legacy_file,
+        } => run_snapshot_create(
+            data,
+            output,
+            sign_key.as_deref(),
+            prev_snapshot.as_deref(),
+            *legacy_file,
+        ),
+        SnapshotAction::Verify {
+            bundle,
+            public_key,
+            chain_dir,
+        } => run_snapshot_verify(
+            bundle.as_deref(),
+            public_key.as_deref(),
+            chain_dir.as_deref(),
+        ),
+        #[cfg(feature = "mesh")]
+        SnapshotAction::Publish {
+            data,
+            config,
+            sign_key,
+            prev_snapshot,
+        } => {
+            run_snapshot_publish(data, config, sign_key.as_deref(), prev_snapshot.as_deref()).await
+        }
+    }
+}
+
+fn run_snapshot_create(
+    data: &Path,
+    output: &Path,
+    sign_key: Option<&Path>,
+    prev_snapshot: Option<&str>,
+    legacy_file: bool,
+) -> Result<()> {
+    if legacy_file {
+        let snap = export_snapshot(data, output)?;
+        println!(
+            "generation={} segments={} packs={} dicts={} output={}",
+            snap.generation,
+            snap.segments.len(),
+            snap.packs.len(),
+            snap.dicts.len(),
+            output.display()
+        );
+        return Ok(());
+    }
+    let prev_sha = prev_snapshot
+        .map(parse_hex_32)
+        .transpose()
+        .context("invalid --prev-snapshot sha256 hex")?;
+    let report = create_snapshot_bundle(data, output, sign_key, prev_sha)?;
+    println!(
+        "generation={} epoch={} segments={} packs={} dicts={} filters={} signed={} snapshot={}",
+        report.generation,
+        report.epoch,
+        report.segments,
+        report.packs,
+        report.dicts,
+        report.filters,
+        report.signed,
+        report.snapshot_path.display()
+    );
+    Ok(())
+}
+
+fn run_snapshot_verify(
+    bundle: Option<&Path>,
+    public_key: Option<&str>,
+    chain_dir: Option<&Path>,
+) -> Result<()> {
+    let pk = public_key
+        .map(parse_hex_32)
+        .transpose()
+        .context("invalid --public-key ed25519 hex")?;
+    if let Some(dir) = chain_dir {
+        let reports = verify_snapshot_chain_ops(dir, pk.as_ref())?;
+        println!(
+            "verified_chain={} first_generation={} last_generation={}",
+            reports.len(),
+            reports.first().map_or(0, |r| r.generation),
+            reports.last().map_or(0, |r| r.generation),
+        );
+        return Ok(());
+    }
+    let bundle_path =
+        bundle.ok_or_else(|| anyhow!("snapshot verify requires --bundle or --chain-dir"))?;
+    let report = verify_snapshot_bundle_ops(bundle_path, pk.as_ref())?;
+    println!(
+        "verified=true generation={} epoch={} segments={} packs={} dicts={} filters={} signed={}",
+        report.generation,
+        report.epoch,
+        report.segments,
+        report.packs,
+        report.dicts,
+        report.filters,
+        report.signed
+    );
+    Ok(())
+}
+
+#[cfg(feature = "mesh")]
+async fn run_snapshot_publish(
+    data: &Path,
+    config: &Path,
+    sign_key: Option<&Path>,
+    prev_snapshot: Option<&str>,
+) -> Result<()> {
+    let cfg = NodeConfig::load(config)?;
+    let r2_cfg = cfg
+        .build_r2_config()?
+        .ok_or_else(|| anyhow!("snapshot publish requires [r2] section in config"))?;
+    let backend: Arc<dyn ObjectBackend> =
+        Arc::new(CloudflareR2Backend::new(r2_cfg).context("failed to initialize r2 backend")?);
+    let prev_sha = prev_snapshot
+        .map(parse_hex_32)
+        .transpose()
+        .context("invalid --prev-snapshot sha256 hex")?;
+    let ptr = publish_snapshot_bundle_ops(data, &backend, sign_key, prev_sha).await?;
+    println!(
+        "published=true generation={} epoch={} path={} signed={}",
+        ptr.generation,
+        ptr.epoch,
+        ptr.snapshot_rel_path,
+        ptr.sig_rel_path.is_some()
+    );
+    Ok(())
+}
+
+fn run_branch(args: &BranchArgs) -> Result<()> {
+    let report = branch_data_dir(
+        &args.source,
+        &args.target,
+        BranchOptions {
+            allow_cross_device_copy: args.allow_cross_device_copy,
+            hybrid_readonly_remote: args.hybrid_readonly_remote,
+            force: args.force,
+        },
+    )?;
+    println!(
+        "generation={} max_seq={} segs_linked={} segs_copied={} segs_remote={} packs_linked={} dicts_linked={} delete_remote={}",
+        report.generation,
+        report.max_assigned_seq,
+        report.segments_linked,
+        report.segments_copied,
+        report.segments_remote_only,
+        report.packs_linked,
+        report.dicts_linked,
+        report.delete_remote_allowed
+    );
+    Ok(())
+}
+
+#[cfg(feature = "mesh")]
+async fn run_sync(args: &SyncArgs) -> Result<()> {
+    let cfg = NodeConfig::load(&args.config)?;
+    let r2_cfg = cfg
+        .build_r2_config()?
+        .ok_or_else(|| anyhow!("sync requires [r2] section in config"))?;
+    let backend: Arc<dyn ObjectBackend> =
+        Arc::new(CloudflareR2Backend::new(r2_cfg).context("failed to initialize r2 backend")?);
+    let pk = args
+        .public_key
+        .as_deref()
+        .map(parse_hex_32)
+        .transpose()
+        .context("invalid --public-key ed25519 hex")?;
+    let report = sync_data_dir(
+        backend,
+        &args.target,
+        SyncOptions {
+            latest_key: args.remote_snapshot.clone(),
+            snapshot_public_key: pk,
+            concurrency: args.concurrency.clamp(1, 32),
+            delete_remote_allowed: false,
+        },
+    )
+    .await?;
+    println!(
+        "from_generation={} to_generation={} downloaded={} bytes={} reused={} removed={}",
+        report
+            .from_generation
+            .map_or_else(|| "none".to_owned(), |g| g.to_string()),
+        report.to_generation,
+        report.objects_downloaded,
+        report.bytes_downloaded,
+        report.objects_reused,
+        report.objects_removed
     );
     Ok(())
 }
@@ -728,6 +1264,9 @@ fn run_tier(args: &TierArgs) -> Result<()> {
         None
     };
     let distributed = build_distributed_storage(&cfg, &args.data, secret.as_ref())?;
+    let manifest = store
+        .manifest_arc()
+        .ok_or_else(|| anyhow!("tiering requires local store manifest"))?;
     let rt = tokio::runtime::Handle::current();
     if let Some(dist) = &distributed {
         store.attach_distributed(Arc::clone(dist), rt.clone());
@@ -735,7 +1274,7 @@ fn run_tier(args: &TierArgs) -> Result<()> {
         if let Some(ds) = &dict_store {
             ds.set_fetcher(Arc::new(DistributedDictFetcher::new(
                 Arc::clone(dist),
-                store.manifest_arc(),
+                Arc::clone(&manifest),
                 rt.clone(),
             )));
         }
@@ -754,7 +1293,7 @@ fn run_tier(args: &TierArgs) -> Result<()> {
         FileStore::open_distributed(
             cfg.to_file_store_config(&args.data),
             codecs,
-            Some(store.manifest_arc()),
+            Some(Arc::clone(&manifest)),
             Arc::clone(dist),
             rt.clone(),
         )
@@ -763,7 +1302,7 @@ fn run_tier(args: &TierArgs) -> Result<()> {
         FileStore::open_with_manifest(
             cfg.to_file_store_config(&args.data),
             codecs,
-            store.manifest_arc(),
+            Arc::clone(&manifest),
         )
         .with_context(|| format!("failed to open file store at {}", args.data.display()))?
     };
@@ -779,7 +1318,7 @@ fn run_tier(args: &TierArgs) -> Result<()> {
             })
             .or(cfg.tiering.cold_offload),
     };
-    let mut engine = TierEngine::new(Some(Arc::clone(&store)), Some(files), store.manifest_arc());
+    let mut engine = TierEngine::new(Some(Arc::clone(&store)), Some(files), manifest);
     if let Some(dist) = distributed {
         engine = engine.with_distributed(dist, rt);
     }
@@ -815,9 +1354,14 @@ fn open_local_store(data_dir: &Path) -> Result<(DataDirLock, Store)> {
 fn open_local_file_store(data_dir: &Path) -> Result<(DataDirLock, FileStore)> {
     let lock = DataDirLock::acquire(data_dir)?;
     let codecs = Arc::new(build_codecs(Some(data_dir))?);
+    let manifest_path = data_dir.join("manifest.db");
     let manifest = Arc::new(
-        ManifestDb::open(&data_dir.join("manifest.db"), PartitionSpec::default(), 1)
-            .with_context(|| format!("failed to open manifest at {}", data_dir.display()))?,
+        if manifest_path.exists() {
+            ManifestDb::open_existing(&manifest_path)
+        } else {
+            ManifestDb::open(&manifest_path, PartitionSpec::default(), 1)
+        }
+        .with_context(|| format!("failed to open manifest at {}", data_dir.display()))?,
     );
     let files = FileStore::open_with_manifest(FileStoreConfig::new(data_dir), codecs, manifest)
         .with_context(|| format!("failed to open file store at {}", data_dir.display()))?;
@@ -1453,70 +1997,150 @@ fn is_blank_ascii_bytes(bytes: &[u8]) -> bool {
         .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
-async fn run_query(args: &QueryArgs) -> Result<()> {
-    let source = args
-        .source
-        .as_deref()
+#[allow(clippy::too_many_arguments)]
+fn build_cli_filter_and_view(
+    base_query: &Query,
+    stream_prefix: Option<&str>,
+    regex: Option<&str>,
+    regex_ci: bool,
+    as_of_ingested: Option<&str>,
+    final_view: bool,
+    filter_json: Option<&str>,
+) -> Result<(Option<FilterExpr>, BiTemporalView)> {
+    let mut items = Vec::new();
+    if let Some(expr) = FilterExpr::from_query(base_query) {
+        items.push(expr);
+    }
+    if let Some(prefix) = stream_prefix {
+        let src = base_query
+            .source
+            .clone()
+            .or_else(|| base_query.stream.as_ref().map(|s| s.source.clone()))
+            .ok_or_else(|| anyhow!("--source is required when --stream-prefix is specified"))?;
+        items.push(FilterExpr::StreamPrefix {
+            source: src,
+            prefix: prefix.to_owned(),
+        });
+    }
+    if let Some(pattern) = regex {
+        items.push(FilterExpr::TextRegex {
+            pattern: pattern.to_owned(),
+            case_insensitive: regex_ci,
+        });
+    }
+    if let Some(raw_json) = filter_json {
+        let parsed: FilterExpr =
+            serde_json::from_str(raw_json).context("invalid --filter-json expression")?;
+        items.push(parsed);
+    }
+    let as_of = as_of_ingested
+        .map(|s| parse_timestamp_str(s).map_err(|e| anyhow!("{e}")))
+        .transpose()?;
+    let filter = FilterExpr::and_all(items);
+    if let Some(ref expr) = filter {
+        expr.validate().map_err(|e| anyhow!("{e}"))?;
+    }
+    Ok((
+        filter,
+        BiTemporalView {
+            as_of_ingested: as_of,
+            final_view,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_flat_query(
+    source_raw: Option<&str>,
+    stream_raw: Option<&str>,
+    kind_raw: Option<&str>,
+    sender: Option<i64>,
+    text: Option<&str>,
+    since_raw: Option<&str>,
+    until_raw: Option<&str>,
+    ingested_since_raw: Option<&str>,
+    ingested_until_raw: Option<&str>,
+    parent_raw: Option<&str>,
+    limit: usize,
+) -> Result<Query> {
+    let source = source_raw
         .map(|s| InstanceName::try_from(s).map_err(|e| anyhow!("invalid --source: {e}")))
         .transpose()?;
-    let stream = match &args.stream {
+    let stream = match stream_raw {
         None => None,
         Some(raw) => {
             let src = source
                 .clone()
                 .ok_or_else(|| anyhow!("--source is required when --stream is specified"))?;
-            let st =
-                Stream::try_from(raw.as_str()).map_err(|e| anyhow!("invalid --stream: {e}"))?;
+            let st = Stream::try_from(raw).map_err(|e| anyhow!("invalid --stream: {e}"))?;
             Some(StreamId {
                 source: src,
                 stream: st,
             })
         }
     };
-    let kind = args
-        .kind
-        .as_deref()
+    let kind = kind_raw
         .map(|k| Kind::try_from(k).map_err(|e| anyhow!("invalid --kind: {e}")))
         .transpose()?;
-    let since = args
-        .since
-        .as_deref()
+    let since = since_raw
         .map(|s| parse_timestamp_str(s).map_err(|e| anyhow!("{e}")))
         .transpose()?;
-    let until = args
-        .until
-        .as_deref()
+    let until = until_raw
         .map(|s| parse_timestamp_str(s).map_err(|e| anyhow!("{e}")))
         .transpose()?;
-    let ingested_since = args
-        .ingested_since
-        .as_deref()
+    let ingested_since = ingested_since_raw
         .map(|s| parse_timestamp_str(s).map_err(|e| anyhow!("{e}")))
         .transpose()?;
-    let ingested_until = args
-        .ingested_until
-        .as_deref()
+    let ingested_until = ingested_until_raw
         .map(|s| parse_timestamp_str(s).map_err(|e| anyhow!("{e}")))
         .transpose()?;
-    let parent = args
-        .parent
-        .as_deref()
+    let parent = parent_raw
         .map(|p| parse_origin_str(p).map_err(|e| anyhow!("{e}")))
         .transpose()?;
-
-    let query = Query {
+    Ok(Query {
         source,
         stream,
         kind,
-        sender: args.sender,
-        text: args.text.clone(),
+        sender,
+        text: text.map(str::to_owned),
         since,
         until,
         ingested_since,
         ingested_until,
         parent,
-        limit: args.limit,
-    };
+        limit,
+    })
+}
+
+async fn run_query(args: &QueryArgs) -> Result<()> {
+    let query = parse_flat_query(
+        args.source.as_deref(),
+        args.stream.as_deref(),
+        args.kind.as_deref(),
+        args.sender,
+        args.text.as_deref(),
+        args.since.as_deref(),
+        args.until.as_deref(),
+        args.ingested_since.as_deref(),
+        args.ingested_until.as_deref(),
+        args.parent.as_deref(),
+        args.limit,
+    )?;
+
+    let before = args.before.max(args.context);
+    let after = args.after.max(args.context);
+    let use_extended = args.regex.is_some()
+        || args.regex_ci
+        || args.stream_prefix.is_some()
+        || args.as_of_ingested.is_some()
+        || args.final_view
+        || args.filter_json.is_some()
+        || before > 0
+        || after > 0;
+
+    if use_extended {
+        return run_extended_query(args, &query, before, after).await;
+    }
 
     let events = match args.target.resolve()? {
         ResolvedTarget::Local(data_dir) => {
@@ -1537,6 +2161,253 @@ async fn run_query(args: &QueryArgs) -> Result<()> {
         }
     };
     print_events(&events, args.format)
+}
+
+async fn run_extended_query(
+    args: &QueryArgs,
+    query: &Query,
+    before: usize,
+    after: usize,
+) -> Result<()> {
+    let (filter, view) = build_cli_filter_and_view(
+        query,
+        args.stream_prefix.as_deref(),
+        args.regex.as_deref(),
+        args.regex_ci,
+        args.as_of_ingested.as_deref(),
+        args.final_view,
+        args.filter_json.as_deref(),
+    )?;
+    let fq = FilterQuery {
+        filter,
+        view,
+        limit: args.limit,
+        budget: QueryBudget::default(),
+        allowed_sources: None,
+    };
+    if before > 0 || after > 0 {
+        let cq = ContextQuery {
+            query: fq,
+            before,
+            after,
+            max_total_rows: kernel::DEFAULT_CONTEXT_MAX_TOTAL_ROWS,
+        };
+        cq.validate().map_err(|e| anyhow!("{e}"))?;
+        let windows = match args.target.resolve()? {
+            ResolvedTarget::Local(data_dir) => {
+                let (_lock, store) = open_local_store(&data_dir)?;
+                store.search_context(&cq).context("context search failed")?
+            }
+            ResolvedTarget::Http(cfg) => {
+                let client = HttpClient::new(cfg)?;
+                client
+                    .search_context(&cq)
+                    .await
+                    .context("context search failed")?
+            }
+            #[cfg(feature = "mesh")]
+            ResolvedTarget::Mesh(_) => {
+                return Err(anyhow!("context search is supported over --data or --url"));
+            }
+        };
+        return print_context_windows(&windows, args.format);
+    }
+    let events = match args.target.resolve()? {
+        ResolvedTarget::Local(data_dir) => {
+            let (_lock, store) = open_local_store(&data_dir)?;
+            store.query_filter(&fq).context("filter query failed")?
+        }
+        ResolvedTarget::Http(cfg) => {
+            let client = HttpClient::new(cfg)?;
+            client
+                .search_events(&fq)
+                .await
+                .context("filter query failed")?
+        }
+        #[cfg(feature = "mesh")]
+        ResolvedTarget::Mesh(_) => {
+            return Err(anyhow!(
+                "extended filter queries are supported over --data or --url"
+            ));
+        }
+    };
+    print_events(&events, args.format)
+}
+
+fn print_context_windows(windows: &[ContextWindow], format: QueryOutputFormat) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    for (idx, win) in windows.iter().enumerate() {
+        if idx > 0 {
+            writeln!(out, "--")?;
+        }
+        for (row_idx, ev) in win.events.iter().enumerate() {
+            let marker = if win.hit_indices.contains(&row_idx) {
+                ":"
+            } else {
+                "-"
+            };
+            match format {
+                QueryOutputFormat::Jsonl => {
+                    write!(out, "{marker}")?;
+                    write_stored_event_json(&mut out, ev, false, false)?;
+                    writeln!(out)?;
+                }
+                QueryOutputFormat::Pretty => {
+                    let mut raw = Vec::new();
+                    write_stored_event_json(&mut raw, ev, false, true)?;
+                    let val: serde_json::Value = serde_json::from_slice(&raw)?;
+                    writeln!(out, "{marker} {}", serde_json::to_string_pretty(&val)?)?;
+                }
+            }
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+async fn run_aggregate(args: &AggregateArgs) -> Result<()> {
+    let spec = match args.op {
+        AggregateOpArg::Count => AggregateSpec::Count,
+        AggregateOpArg::GroupBy => {
+            let f = args
+                .field
+                .ok_or_else(|| anyhow!("--field is required for --op group-by"))?;
+            AggregateSpec::GroupBy {
+                field: to_group_field(f),
+            }
+        }
+        AggregateOpArg::TimeHistogram => {
+            let bucket_ms = args
+                .bucket_ms
+                .ok_or_else(|| anyhow!("--bucket-ms is required for --op time-histogram"))?;
+            AggregateSpec::TimeHistogram { bucket_ms }
+        }
+        AggregateOpArg::TopK => {
+            let f = args
+                .field
+                .ok_or_else(|| anyhow!("--field is required for --op top-k"))?;
+            let k = args
+                .k
+                .ok_or_else(|| anyhow!("--k is required for --op top-k"))?;
+            AggregateSpec::TopK {
+                field: to_group_field(f),
+                k,
+            }
+        }
+        AggregateOpArg::CountDistinct => {
+            let f = args
+                .field
+                .ok_or_else(|| anyhow!("--field is required for --op count-distinct"))?;
+            AggregateSpec::CountDistinct {
+                field: to_distinct_field(f),
+            }
+        }
+    };
+    let base = parse_flat_query(
+        args.source.as_deref(),
+        args.stream.as_deref(),
+        args.kind.as_deref(),
+        args.sender,
+        args.text.as_deref(),
+        args.since.as_deref(),
+        args.until.as_deref(),
+        args.ingested_since.as_deref(),
+        args.ingested_until.as_deref(),
+        args.parent.as_deref(),
+        0,
+    )?;
+    let (filter, view) = build_cli_filter_and_view(
+        &base,
+        args.stream_prefix.as_deref(),
+        args.regex.as_deref(),
+        args.regex_ci,
+        args.as_of_ingested.as_deref(),
+        args.final_view,
+        args.filter_json.as_deref(),
+    )?;
+    let agg_query = AggregateQuery {
+        spec,
+        filter,
+        view,
+        budget: QueryBudget::default(),
+        allowed_sources: None,
+    };
+    agg_query.validate().map_err(|e| anyhow!("{e}"))?;
+
+    let result = match args.target.resolve()? {
+        ResolvedTarget::Local(data_dir) => {
+            let (_lock, store) = open_local_store(&data_dir)?;
+            store.aggregate(&agg_query).context("aggregate failed")?
+        }
+        ResolvedTarget::Http(cfg) => {
+            let client = HttpClient::new(cfg)?;
+            client
+                .aggregate_events(&agg_query)
+                .await
+                .context("aggregate failed")?
+        }
+        #[cfg(feature = "mesh")]
+        ResolvedTarget::Mesh(_) => {
+            return Err(anyhow!("aggregate is supported over --data or --url"));
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+async fn run_lineage(args: &LineageArgs) -> Result<()> {
+    let root = parse_origin_str(&args.origin).map_err(|e| anyhow!("{e}"))?;
+    let direction = match args.direction {
+        LineageDirectionArg::Descendants => LineageDirection::Descendants,
+        LineageDirectionArg::Ancestors => LineageDirection::Ancestors,
+        LineageDirectionArg::Both => LineageDirection::Both,
+    };
+    let query = LineageQuery {
+        root,
+        direction,
+        max_depth: args.max_depth,
+        max_nodes: args.max_nodes,
+        timeout_ms: args.timeout_ms,
+        include_payload: args.include_payload,
+        allowed_sources: None,
+    };
+    query.validate().map_err(|e| anyhow!("{e}"))?;
+
+    let graph = match args.target.resolve()? {
+        ResolvedTarget::Local(data_dir) => {
+            let (_lock, store) = open_local_store(&data_dir)?;
+            store.lineage(&query).context("lineage failed")?
+        }
+        ResolvedTarget::Http(cfg) => {
+            let client = HttpClient::new(cfg)?;
+            client.lineage(&query).await.context("lineage failed")?
+        }
+        #[cfg(feature = "mesh")]
+        ResolvedTarget::Mesh(_) => {
+            return Err(anyhow!("lineage is supported over --data or --url"));
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&graph)?);
+    Ok(())
+}
+
+const fn to_group_field(arg: AggregateFieldArg) -> GroupField {
+    match arg {
+        AggregateFieldArg::Stream => GroupField::Stream,
+        AggregateFieldArg::Source => GroupField::Source,
+        AggregateFieldArg::Kind => GroupField::Kind,
+        AggregateFieldArg::Sender => GroupField::Sender,
+    }
+}
+
+const fn to_distinct_field(arg: AggregateFieldArg) -> DistinctField {
+    match arg {
+        AggregateFieldArg::Stream => DistinctField::Stream,
+        AggregateFieldArg::Source => DistinctField::Source,
+        AggregateFieldArg::Kind => DistinctField::Kind,
+        AggregateFieldArg::Sender => DistinctField::Sender,
+    }
 }
 
 async fn run_streams(target: &TargetArgs) -> Result<()> {
@@ -1960,7 +2831,10 @@ fn compact_store(data_dir: &Path, config_path: Option<&Path>) -> Result<()> {
         "segments={} unsealed={} generation={}",
         health.sealed_segments,
         health.unsealed_events,
-        store.manifest().generation().unwrap_or(0)
+        store
+            .manifest()
+            .and_then(|m| m.generation().ok())
+            .unwrap_or(0)
     );
     Ok(())
 }
@@ -1968,6 +2842,12 @@ fn compact_store(data_dir: &Path, config_path: Option<&Path>) -> Result<()> {
 fn resolve_serve_config(args: &ServeArgs) -> Result<NodeConfig> {
     if args.memory && args.data.is_some() {
         return Err(anyhow!("--memory and --data are mutually exclusive"));
+    }
+    #[cfg(feature = "mesh")]
+    if args.remote_snapshot.is_some() && (args.memory || args.data.is_some()) {
+        return Err(anyhow!(
+            "--remote-snapshot is mutually exclusive with --memory and --data"
+        ));
     }
     if args.no_http && args.http.is_some() {
         return Err(anyhow!("--no-http and --http are mutually exclusive"));
@@ -1977,7 +2857,11 @@ fn resolve_serve_config(args: &ServeArgs) -> Result<NodeConfig> {
         Some(path) => NodeConfig::load_unvalidated(path)?,
         None => NodeConfig::default(),
     };
-    if args.memory {
+    #[cfg(feature = "mesh")]
+    let is_remote_reader = args.remote_snapshot.is_some();
+    #[cfg(not(feature = "mesh"))]
+    let is_remote_reader = false;
+    if args.memory || is_remote_reader {
         cfg.node.data_dir = None;
     } else if let Some(dir) = &args.data {
         cfg.node.data_dir = Some(dir.clone());
@@ -2036,6 +2920,7 @@ async fn serve(args: &ServeArgs, effective_blocking_cap: usize) -> Result<()> {
         let needs_mesh_identity = cfg.node.listen.is_some()
             || cfg.node.key_path.is_some()
             || !cfg.cluster.storage_peers.is_empty()
+            || !cfg.cluster.shards.is_empty()
             || !cfg.relay.targets.is_empty();
         if needs_mesh_identity {
             let key_path = cfg
@@ -2075,10 +2960,18 @@ async fn serve(args: &ServeArgs, effective_blocking_cap: usize) -> Result<()> {
     for shape in cfg.build_json_shapes() {
         registry.register_shape(shape);
     }
-    #[cfg_attr(not(feature = "mesh"), allow(unused_mut))]
     let mut kernel_cfg = cfg.to_kernel_config();
     #[cfg(feature = "mesh")]
-    if let Some(sec_ref) = &secret {
+    let is_remote_reader = args.remote_snapshot.is_some();
+    #[cfg(not(feature = "mesh"))]
+    let is_remote_reader = false;
+    if !is_remote_reader && !cfg.rules.is_empty() {
+        let shapes_snapshot = registry.shapes().to_vec();
+        enola::rules::register_rules(&cfg.rules, &shapes_snapshot, &mut registry, &mut kernel_cfg)
+            .context("failed to register declarative rules")?;
+    }
+    #[cfg(feature = "mesh")]
+    if !is_remote_reader && let Some(sec_ref) = &secret {
         for target in &cfg.relay.targets {
             let endpoints: Vec<_> = target
                 .endpoints
@@ -2126,7 +3019,76 @@ async fn serve(args: &ServeArgs, effective_blocking_cap: usize) -> Result<()> {
 
     #[cfg(feature = "mesh")]
     let rt = tokio::runtime::Handle::current();
-    let opened = if let Some(dir) = data_dir.as_deref() {
+    #[cfg(feature = "mesh")]
+    let opened = if let Some(remote_key) = &args.remote_snapshot {
+        let r2_cfg = cfg
+            .build_r2_config()?
+            .ok_or_else(|| anyhow!("--remote-snapshot requires [r2] section in config"))?;
+        let r2_backend: Arc<dyn ObjectBackend> =
+            Arc::new(CloudflareR2Backend::new(r2_cfg).context("failed to initialize r2 backend")?);
+        let peers = if cfg.cluster.storage_peers.is_empty() {
+            Vec::new()
+        } else {
+            let sec = secret.as_ref().ok_or_else(|| {
+                anyhow!("node key is required when cluster.storagePeers is configured")
+            })?;
+            cfg.build_peer_targets(sec)
+        };
+        let storage = Arc::new(DistributedStorage::new(
+            None,
+            peers,
+            Some(r2_backend),
+            None,
+            cfg.build_placement_policy(),
+        ));
+        let mut reader_cfg = RemoteReaderConfig::default();
+        reader_cfg.latest_key.clone_from(remote_key);
+        reader_cfg.poll_interval = Duration::from_secs(args.remote_poll_secs.max(1));
+        reader_cfg.snapshot_public_key = args.snapshot_public_key.map(|k| *k.as_bytes());
+        reader_cfg.reader_cache_entries = cfg.storage.reader_cache_entries;
+        reader_cfg.block_cache_entries = cfg.storage.block_cache_entries;
+        reader_cfg.posting_page_cache_entries = cfg.storage.posting_page_cache_entries;
+        reader_cfg.ingested_page_cache_entries = cfg.storage.ingested_page_cache_entries;
+        reader_cfg.key_filter_cache_entries = cfg.storage.key_filter_cache_entries;
+        reader_cfg.reader_cache_max_bytes = cfg.storage.reader_cache_max_bytes;
+        reader_cfg.block_cache_max_bytes = cfg.storage.block_cache_max_bytes;
+        reader_cfg.posting_page_cache_max_bytes = cfg.storage.posting_page_cache_max_bytes;
+        reader_cfg.ingested_page_cache_max_bytes = cfg.storage.ingested_page_cache_max_bytes;
+        reader_cfg.key_filter_cache_max_bytes = cfg.storage.key_filter_cache_max_bytes;
+
+        let store = Arc::new(
+            Store::open_remote_reader(
+                reader_cfg,
+                Arc::clone(&storage),
+                rt.clone(),
+                Arc::clone(&codecs),
+                registry.shapes().to_vec(),
+            )
+            .await
+            .context("failed to open stateless remote snapshot reader")?,
+        );
+        #[cfg(feature = "chat-codecs")]
+        if let Some(ds) = &dict_store
+            && let Some(live_dicts) = store.live_dicts_arc()
+        {
+            ds.set_fetcher(Arc::new(DistributedDictFetcher::from_source(
+                Arc::clone(&storage),
+                DictCatalogSource::Snapshot(live_dicts),
+                rt.clone(),
+            )));
+        }
+        OpenedStorage {
+            writer: Arc::clone(&store) as Arc<dyn JournalWriter>,
+            reader: Arc::clone(&store) as Arc<dyn JournalReader>,
+            state: Arc::new(MemoryState::default()) as Arc<dyn State>,
+            files: Arc::new(MemoryFiles::default()) as Arc<dyn Files>,
+            store: Some(store),
+            file_store: None,
+            distributed: Some(storage),
+            objects: None,
+            wal_hwms: HashMap::new(),
+        }
+    } else if let Some(dir) = data_dir.as_deref() {
         let store = Arc::new(
             Store::open(
                 cfg.to_store_config(dir),
@@ -2135,21 +3097,25 @@ async fn serve(args: &ServeArgs, effective_blocking_cap: usize) -> Result<()> {
             )
             .with_context(|| format!("failed to open store at {}", dir.display()))?,
         );
-        #[cfg(feature = "mesh")]
+        let manifest = store
+            .manifest_arc()
+            .ok_or_else(|| anyhow!("local store missing manifest"))?;
+        let state_db = store
+            .state()
+            .ok_or_else(|| anyhow!("local store missing state database"))?;
         let distributed = build_distributed_storage(&cfg, dir, secret.as_ref())?;
-        #[cfg(feature = "mesh")]
         if let Some(dist) = &distributed {
             store.attach_distributed(Arc::clone(dist), rt.clone());
             #[cfg(feature = "chat-codecs")]
             if let Some(ds) = &dict_store {
                 ds.set_fetcher(Arc::new(DistributedDictFetcher::new(
                     Arc::clone(dist),
-                    store.manifest_arc(),
+                    Arc::clone(&manifest),
                     rt.clone(),
                 )));
             }
         }
-        #[cfg(all(feature = "mesh", feature = "chat-codecs"))]
+        #[cfg(feature = "chat-codecs")]
         if let Some(dict_id) = active_dict {
             register_active_dict_distributed(
                 &store,
@@ -2159,44 +3125,78 @@ async fn serve(args: &ServeArgs, effective_blocking_cap: usize) -> Result<()> {
                 Some(&rt),
             )?;
         }
-        #[cfg(all(not(feature = "mesh"), feature = "chat-codecs"))]
+        let file_store = if let Some(dist) = &distributed {
+            FileStore::open_distributed(
+                cfg.to_file_store_config(dir),
+                codecs,
+                Some(Arc::clone(&manifest)),
+                Arc::clone(dist),
+                rt.clone(),
+            )
+            .with_context(|| format!("failed to open file store at {}", dir.display()))?
+        } else {
+            FileStore::open_with_manifest(cfg.to_file_store_config(dir), codecs, manifest)
+                .with_context(|| format!("failed to open file store at {}", dir.display()))?
+        };
+        store.attach_file_store(file_store.clone());
+        let objects: Arc<dyn ObjectHandler> = scoped_local_object_handler(dir)?;
+        let wal_hwms = store.wal_origin_hwms();
+        let state = state_db as Arc<dyn State>;
+        let files: Arc<dyn Files> = Arc::new(file_store.clone());
+        OpenedStorage {
+            writer: Arc::clone(&store) as Arc<dyn JournalWriter>,
+            reader: Arc::clone(&store) as Arc<dyn JournalReader>,
+            state,
+            files,
+            store: Some(store),
+            file_store: Some(file_store),
+            distributed,
+            objects: Some(objects),
+            wal_hwms,
+        }
+    } else {
+        let journal = Arc::new(MemoryJournal::default());
+        OpenedStorage {
+            writer: Arc::clone(&journal) as Arc<dyn JournalWriter>,
+            reader: journal as Arc<dyn JournalReader>,
+            state: Arc::new(MemoryState::default()) as Arc<dyn State>,
+            files: Arc::new(MemoryFiles::default()) as Arc<dyn Files>,
+            store: None,
+            file_store: None,
+            distributed: None,
+            objects: None,
+            wal_hwms: HashMap::new(),
+        }
+    };
+
+    #[cfg(not(feature = "mesh"))]
+    let opened = if let Some(dir) = data_dir.as_deref() {
+        let store = Arc::new(
+            Store::open(
+                cfg.to_store_config(dir),
+                Arc::clone(&codecs),
+                registry.shapes().to_vec(),
+            )
+            .with_context(|| format!("failed to open store at {}", dir.display()))?,
+        );
+        #[cfg(feature = "chat-codecs")]
         if let Some(dict_id) = active_dict {
             register_active_dict(&store, dir, dict_id)?;
         }
         #[cfg(feature = "files")]
         let file_store = {
-            #[cfg(feature = "mesh")]
-            let opened_fs = if let Some(dist) = &distributed {
-                FileStore::open_distributed(
-                    cfg.to_file_store_config(dir),
-                    codecs,
-                    Some(store.manifest_arc()),
-                    Arc::clone(dist),
-                    rt.clone(),
-                )
-                .with_context(|| format!("failed to open file store at {}", dir.display()))?
-            } else {
-                FileStore::open_with_manifest(
-                    cfg.to_file_store_config(dir),
-                    codecs,
-                    store.manifest_arc(),
-                )
-                .with_context(|| format!("failed to open file store at {}", dir.display()))?
-            };
-            #[cfg(not(feature = "mesh"))]
-            let opened_fs = FileStore::open_with_manifest(
-                cfg.to_file_store_config(dir),
-                codecs,
-                store.manifest_arc(),
-            )
-            .with_context(|| format!("failed to open file store at {}", dir.display()))?;
-            opened_fs
+            let manifest = store
+                .manifest_arc()
+                .ok_or_else(|| anyhow!("local store missing manifest"))?;
+            let fs = FileStore::open_with_manifest(cfg.to_file_store_config(dir), codecs, manifest)
+                .with_context(|| format!("failed to open file store at {}", dir.display()))?;
+            store.attach_file_store(fs.clone());
+            fs
         };
-        #[cfg(feature = "mesh")]
-        let objects: Arc<dyn ObjectHandler> = scoped_local_object_handler(dir)?;
-        #[cfg(feature = "mesh")]
-        let wal_hwms = store.wal_origin_hwms();
-        let state = store.state() as Arc<dyn State>;
+        let state = store
+            .state()
+            .ok_or_else(|| anyhow!("local store missing state database"))?
+            as Arc<dyn State>;
         #[cfg(feature = "files")]
         let files: Arc<dyn Files> = Arc::new(file_store.clone());
         #[cfg(not(feature = "files"))]
@@ -2209,12 +3209,6 @@ async fn serve(args: &ServeArgs, effective_blocking_cap: usize) -> Result<()> {
             store: Some(store),
             #[cfg(feature = "files")]
             file_store: Some(file_store),
-            #[cfg(feature = "mesh")]
-            distributed,
-            #[cfg(feature = "mesh")]
-            objects: Some(objects),
-            #[cfg(feature = "mesh")]
-            wal_hwms,
         }
     } else {
         let journal = Arc::new(MemoryJournal::default());
@@ -2226,12 +3220,6 @@ async fn serve(args: &ServeArgs, effective_blocking_cap: usize) -> Result<()> {
             store: None,
             #[cfg(feature = "files")]
             file_store: None,
-            #[cfg(feature = "mesh")]
-            distributed: None,
-            #[cfg(feature = "mesh")]
-            objects: None,
-            #[cfg(feature = "mesh")]
-            wal_hwms: HashMap::new(),
         }
     };
 
@@ -2282,6 +3270,18 @@ async fn serve(args: &ServeArgs, effective_blocking_cap: usize) -> Result<()> {
 
     let api_handle = if let Some(api_section) = &cfg.api {
         let mut api_cfg = ApiServerConfig::from_section(api_section, api_tls, api_tokens);
+        #[cfg(feature = "mesh")]
+        if let Some(shard_map) = cfg.build_shard_map()? {
+            let scatter_cfg = ScatterConfig {
+                policy: cfg.cluster.scatter_policy,
+                timeout: Duration::from_secs(cfg.cluster.scatter_timeout_secs.max(1)),
+                hedge_delay: Duration::from_millis(cfg.cluster.scatter_hedge_delay_ms),
+                client_node_id: node_id,
+                client_secret: secret.clone(),
+                local_node: Some((node_id, Arc::clone(handle.client().journal()))),
+            };
+            api_cfg.scatter = Some(Arc::new(ScatterClient::new(shard_map, scatter_cfg)));
+        }
         if let Some(configured) =
             api_cfg.clamp_uploads_for_blocking_cap(effective_blocking_cap, bus_enabled)
         {
@@ -2458,6 +3458,12 @@ capabilities = ["emit"]
             listen: None,
             #[cfg(feature = "mesh")]
             key: None,
+            #[cfg(feature = "mesh")]
+            remote_snapshot: None,
+            #[cfg(feature = "mesh")]
+            remote_poll_secs: 30,
+            #[cfg(feature = "mesh")]
+            snapshot_public_key: None,
         };
         assert!(resolve_serve_config(&base_args).is_err());
 
@@ -2482,6 +3488,12 @@ capabilities = ["emit"]
             listen: None,
             #[cfg(feature = "mesh")]
             key: None,
+            #[cfg(feature = "mesh")]
+            remote_snapshot: None,
+            #[cfg(feature = "mesh")]
+            remote_poll_secs: 30,
+            #[cfg(feature = "mesh")]
+            snapshot_public_key: None,
         };
         assert!(resolve_serve_config(&no_http_args).unwrap().api.is_none());
 
@@ -2499,6 +3511,12 @@ capabilities = ["emit"]
             listen: None,
             #[cfg(feature = "mesh")]
             key: None,
+            #[cfg(feature = "mesh")]
+            remote_snapshot: None,
+            #[cfg(feature = "mesh")]
+            remote_poll_secs: 30,
+            #[cfg(feature = "mesh")]
+            snapshot_public_key: None,
         };
         let resolved_loopback = resolve_serve_config(&loopback_override).unwrap();
         assert_eq!(resolved_loopback.api.unwrap().listen, DEFAULT_HTTP_BIND);

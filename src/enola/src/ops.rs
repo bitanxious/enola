@@ -1,13 +1,14 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(feature = "mesh", feature = "chat-codecs"))]
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
+use arc_swap::ArcSwap;
 #[cfg(feature = "mesh")]
 use bus::NodeSecret;
 #[cfg(all(feature = "mesh", feature = "chat-codecs"))]
@@ -15,26 +16,34 @@ use codec::DictFetcher;
 #[cfg(feature = "chat-codecs")]
 use codec::{DictId, DictStore, TrainConfig, train_chat_dict};
 use kernel::{Codecs, NodeId};
+use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
+use store::{
+    BranchOptions, BranchReport, ManifestDb, ManifestSnapshot, REPLICA_BIT_LOCAL, SegmentReader,
+    SnapshotBundleReport, SnapshotError, branch_from_data_dir, ensure_no_symlink_under,
+    hash_file_path_streaming, read_regular_file_under, snapshot_signature_digest_from_sha,
+    validate_snapshot_paths, verify_snapshot_bundle_with, verify_snapshot_chain_with,
+    write_file_atomic_under, write_snapshot_bundle,
+};
 #[cfg(feature = "mesh")]
 use store::{
-    CloudflareR2Backend, DiskReadCache, DistributedStorage, LocalFsBackend, LocalObjectHandler,
-    ObjectBackend, ObjectKey,
+    CloudflareR2Backend, DiskReadCache, DistributedStorage, LatestSnapshotPointer, LocalFsBackend,
+    LocalObjectHandler, ObjectBackend, ObjectKey, SNAPSHOT_BLOCK_PREFIX, SNAPSHOT_DICT_PREFIX,
+    SNAPSHOT_PACK_PREFIX, SyncOptions, SyncReport, publish_snapshot_bundle, sync_snapshot_delta,
 };
 #[cfg(feature = "chat-codecs")]
 use store::{DictMeta, Store};
 #[cfg(feature = "files")]
 use store::{FileStore, FileStoreConfig, ShardTableReader, read_sealed_pack_footer};
-use store::{
-    ManifestDb, ManifestSnapshot, REPLICA_BIT_LOCAL, SegmentReader, hash_file_path_streaming,
-};
+pub use store::{validate_snapshot_rel_path, write_file_atomic};
 
 #[cfg(feature = "mesh")]
 use crate::config::NodeConfig;
+use crate::http::decode_hex_bytes_into;
 
-const SNAPSHOT_DICT_PREFIX: &str = "dicts/";
-const SNAPSHOT_BLOCK_PREFIX: &str = "blocks/";
-const SNAPSHOT_PACK_PREFIX: &str = "files/packs/";
+const PKCS8_ED25519_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
 
 #[cfg(feature = "mesh")]
 pub const ALLOWED_OBJECT_PREFIXES: &[&str] = &[
@@ -43,7 +52,6 @@ pub const ALLOWED_OBJECT_PREFIXES: &[&str] = &[
     SNAPSHOT_DICT_PREFIX,
 ];
 
-const MAX_SNAPSHOT_REL_PATH_BYTES: usize = 512;
 #[cfg(feature = "chat-codecs")]
 const DEFAULT_DICT_CACHE: usize = 32;
 #[cfg(all(feature = "mesh", feature = "chat-codecs"))]
@@ -55,17 +63,21 @@ const MAX_SAMPLE_FILES: usize = 50_000;
 #[cfg(feature = "chat-codecs")]
 const MAX_SAMPLE_BYTES: usize = 256 << 20;
 
-static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
 pub struct DataDirLock {
     file: File,
     path: PathBuf,
 }
 
 #[cfg(all(feature = "mesh", feature = "chat-codecs"))]
+pub enum DictCatalogSource {
+    Manifest(Arc<ManifestDb>),
+    Snapshot(Arc<ArcSwap<Vec<DictMeta>>>),
+}
+
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
 pub struct DistributedDictFetcher {
     storage: Arc<DistributedStorage>,
-    manifest: Arc<ManifestDb>,
+    source: DictCatalogSource,
     runtime: tokio::runtime::Handle,
 }
 
@@ -130,9 +142,17 @@ impl DistributedDictFetcher {
         manifest: Arc<ManifestDb>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        Self::from_source(storage, DictCatalogSource::Manifest(manifest), runtime)
+    }
+
+    pub fn from_source(
+        storage: Arc<DistributedStorage>,
+        source: DictCatalogSource,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         Self {
             storage,
-            manifest,
+            source,
             runtime,
         }
     }
@@ -141,8 +161,16 @@ impl DistributedDictFetcher {
 #[cfg(all(feature = "mesh", feature = "chat-codecs"))]
 impl DictFetcher for DistributedDictFetcher {
     fn fetch(&self, id: DictId) -> Option<Vec<u8>> {
-        let dicts = self.manifest.live_dicts().ok()?;
-        let meta = dicts.into_iter().find(|d| d.dict_id == id.0)?;
+        let meta = match &self.source {
+            DictCatalogSource::Manifest(manifest) => manifest
+                .live_dicts()
+                .ok()?
+                .into_iter()
+                .find(|d| d.dict_id == id.0)?,
+            DictCatalogSource::Snapshot(dicts) => {
+                dicts.load().iter().find(|d| d.dict_id == id.0)?.clone()
+            }
+        };
         let key = ObjectKey::try_from(meta.rel_path.as_str()).ok()?;
         let sha = meta.sha256;
         let storage = Arc::clone(&self.storage);
@@ -303,20 +331,18 @@ pub fn build_codecs_with_dicts(
     active_dict: Option<DictId>,
 ) -> Result<(Codecs, Option<Arc<DictStore>>)> {
     let mut codecs = Codecs::default();
-    let dict_store = if let Some(dir) = data_dir {
+    let dicts = if let Some(dir) = data_dir {
         let dicts_dir = dir.join("dicts");
-        let dicts = Arc::new(
+        Arc::new(
             DictStore::open(&dicts_dir, DEFAULT_DICT_CACHE)
                 .with_context(|| format!("failed to open {}", dicts_dir.display()))?,
-        );
-        codec::register_with_dicts(&mut codecs, Arc::clone(&dicts), active_dict)
-            .context("failed to register exact codecs")?;
-        Some(dicts)
+        )
     } else {
-        codec::register(&mut codecs).context("failed to register exact codecs")?;
-        None
+        Arc::new(DictStore::in_memory(DEFAULT_DICT_CACHE))
     };
-    Ok((codecs, dict_store))
+    codec::register_with_dicts(&mut codecs, Arc::clone(&dicts), active_dict)
+        .context("failed to register exact codecs")?;
+    Ok((codecs, Some(dicts)))
 }
 
 #[cfg(feature = "chat-codecs")]
@@ -353,8 +379,10 @@ fn register_active_dict_inner(
 ) -> Result<()> {
     let rel_path = format!("dicts/{}", dict_id.filename());
     let abs_path = data_dir.join(&rel_path);
-    let existing = store
+    let manifest = store
         .manifest()
+        .ok_or_else(|| anyhow!("cannot register active dictionary on read-only store"))?;
+    let existing = manifest
         .live_dicts()
         .context("failed to read manifest dicts")?
         .into_iter()
@@ -414,8 +442,7 @@ fn register_active_dict_inner(
             replicas,
             created_at_ms,
         };
-        store
-            .manifest()
+        manifest
             .commit_dict(store.writer_epoch(), &meta)
             .context("failed to register active chat-2 dictionary in manifest")?;
     }
@@ -455,7 +482,7 @@ pub fn verify_data_dir(data_dir: &Path) -> Result<VerifyReport> {
             manifest_path.display()
         ));
     }
-    let manifest = ManifestDb::open(&manifest_path, store::PartitionSpec::default(), 1)
+    let manifest = ManifestDb::open_existing(&manifest_path)
         .with_context(|| format!("failed to open {}", manifest_path.display()))?;
     let mut report = VerifyReport::default();
 
@@ -584,204 +611,189 @@ pub fn verify_data_dir(data_dir: &Path) -> Result<VerifyReport> {
 }
 
 pub fn export_snapshot(data_dir: &Path, output: &Path) -> Result<ManifestSnapshot> {
-    let manifest = ManifestDb::open(
-        &data_dir.join("manifest.db"),
-        store::PartitionSpec::default(),
-        1,
-    )
-    .context("failed to open manifest database")?;
+    let manifest = ManifestDb::open_existing(data_dir.join("manifest.db"))
+        .context("failed to open manifest database")?;
     let snapshot = manifest.snapshot().context("failed to snapshot manifest")?;
     let json = serde_json::to_vec_pretty(&snapshot).context("failed to serialize snapshot")?;
     write_file_atomic(output, &json)?;
     Ok(snapshot)
 }
 
-/// Validates a snapshot relative path against traversal, prefix escape, drive prefixes, and control bytes.
-pub fn validate_snapshot_rel_path(rel_path: &str, expected_prefix: &str) -> Result<()> {
-    if !matches!(
-        expected_prefix,
-        SNAPSHOT_DICT_PREFIX | SNAPSHOT_BLOCK_PREFIX | SNAPSHOT_PACK_PREFIX
-    ) {
-        return Err(anyhow!("unsupported snapshot prefix {expected_prefix:?}"));
+/// Decodes a 64-character hexadecimal string into a 32-byte array.
+pub fn parse_hex_32(text: &str) -> Result<[u8; 32]> {
+    let trimmed = text.trim();
+    if trimmed.len() != 64 {
+        return Err(anyhow!("expected 64 hex characters"));
     }
-    if rel_path.is_empty() || rel_path.len() > MAX_SNAPSHOT_REL_PATH_BYTES {
-        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
-    }
-    if rel_path.starts_with('/')
-        || rel_path.ends_with('/')
-        || rel_path.contains("//")
-        || rel_path.contains('\\')
+    let mut out = [0u8; 32];
+    decode_hex_bytes_into(trimmed.as_bytes(), &mut out)
+        .ok_or_else(|| anyhow!("invalid hexadecimal character"))?;
+    Ok(out)
+}
+
+/// Loads a 32-byte hex Ed25519 signing seed from `path` (enforcing `0600` on Unix)
+/// and returns a reusable signer closure for snapshot bundles.
+pub fn load_ed25519_seed(path: &Path) -> Result<[u8; 32]> {
+    #[cfg(unix)]
     {
-        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)
+            .with_context(|| format!("failed to stat {}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(anyhow!(
+                "signing key {} has overly permissive mode {:04o}; expected 0600",
+                path.display(),
+                mode
+            ));
+        }
     }
-    if rel_path.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
-    }
-    let mut segments = rel_path.split('/');
-    let Some(first_seg) = segments.next() else {
-        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read signing key {}", path.display()))?;
+    parse_hex_32(&raw).with_context(|| format!("invalid ed25519 hex seed in {}", path.display()))
+}
+
+/// Signs `snapshot_json_sha256` with a 32-byte Ed25519 seed using `ring`.
+pub fn sign_snapshot_sha256_ring(
+    seed: &[u8; 32],
+    snapshot_json_sha256: &[u8; 32],
+) -> Result<[u8; 64], SnapshotError> {
+    let mut der = Vec::with_capacity(PKCS8_ED25519_PREFIX.len() + 32);
+    der.extend_from_slice(&PKCS8_ED25519_PREFIX);
+    der.extend_from_slice(seed);
+    let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+        .map_err(|_| SnapshotError::InvalidSignature("invalid ed25519 private key".to_owned()))?;
+    let digest = snapshot_signature_digest_from_sha(snapshot_json_sha256);
+    let sig = pair.sign(&digest);
+    sig.as_ref()
+        .try_into()
+        .map_err(|_| SnapshotError::InvalidSignature("invalid signature length".to_owned()))
+}
+
+/// Verifies an Ed25519 snapshot signature using `ring` (works even without `--features mesh`).
+pub fn verify_snapshot_sig_ring(
+    public_key: &[u8; 32],
+    snapshot_json_sha256: &[u8; 32],
+    signature: &[u8; 64],
+) -> Result<(), SnapshotError> {
+    let digest = snapshot_signature_digest_from_sha(snapshot_json_sha256);
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&digest, signature)
+        .map_err(|_| SnapshotError::InvalidSignature("ed25519 verification failed".to_owned()))
+}
+
+/// Creates a versioned snapshot bundle (`snapshots/gen-.../` + `latest.json`) from `data_dir`.
+pub fn create_snapshot_bundle(
+    data_dir: &Path,
+    output_root: &Path,
+    sign_key_path: Option<&Path>,
+    prev_checkpoint_sha256: Option<[u8; 32]>,
+) -> Result<SnapshotBundleReport> {
+    let manifest = ManifestDb::open_existing(data_dir.join("manifest.db"))
+        .context("failed to open manifest database")?;
+    let seed = sign_key_path.map(load_ed25519_seed).transpose()?;
+    let signer_closure;
+    let signer: Option<store::SnapshotSigner<'_>> = if let Some(key_bytes) = seed {
+        signer_closure = move |sha: &[u8; 32]| sign_snapshot_sha256_ring(&key_bytes, sha);
+        Some(&signer_closure)
+    } else {
+        None
     };
-    if first_seg.is_empty() || first_seg == "." || first_seg == ".." || first_seg.contains(':') {
-        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+    write_snapshot_bundle(&manifest, output_root, prev_checkpoint_sha256, signer)
+        .context("failed to write versioned snapshot bundle")
+}
+
+/// Verifies a snapshot bundle directory (or root) using pure-`ring` Ed25519 verification.
+pub fn verify_snapshot_bundle_ops(
+    bundle_or_root: &Path,
+    public_key: Option<&[u8; 32]>,
+) -> Result<SnapshotBundleReport> {
+    verify_snapshot_bundle_with(bundle_or_root, public_key, verify_snapshot_sig_ring)
+        .context("snapshot bundle verification failed")
+}
+
+/// Verifies a chain of versioned snapshot bundles under `chain_dir`.
+pub fn verify_snapshot_chain_ops(
+    chain_dir: &Path,
+    public_key: Option<&[u8; 32]>,
+) -> Result<Vec<SnapshotBundleReport>> {
+    verify_snapshot_chain_with(chain_dir, public_key, verify_snapshot_sig_ring)
+        .context("snapshot chain verification failed")
+}
+
+/// Publishes a versioned snapshot bundle directly to a remote [`ObjectBackend`].
+#[cfg(feature = "mesh")]
+pub async fn publish_snapshot_bundle_ops(
+    data_dir: &Path,
+    backend: &Arc<dyn ObjectBackend>,
+    sign_key_path: Option<&Path>,
+    prev_checkpoint_sha256: Option<[u8; 32]>,
+) -> Result<LatestSnapshotPointer> {
+    let manifest = ManifestDb::open_existing(data_dir.join("manifest.db"))
+        .context("failed to open manifest database")?;
+    let seed = sign_key_path.map(load_ed25519_seed).transpose()?;
+    let signer_closure;
+    let signer: Option<store::SnapshotSigner<'_>> = if let Some(key_bytes) = seed {
+        signer_closure = move |sha: &[u8; 32]| sign_snapshot_sha256_ring(&key_bytes, sha);
+        Some(&signer_closure)
+    } else {
+        None
+    };
+    publish_snapshot_bundle(&manifest, backend, prev_checkpoint_sha256, signer)
+        .await
+        .context("failed to publish snapshot bundle")
+}
+
+/// Creates a zero-copy archive branch from `src_dir` into `target_dir` while holding `target_dir/LOCK`.
+pub fn branch_data_dir(
+    src_dir: &Path,
+    target_dir: &Path,
+    options: BranchOptions,
+) -> Result<BranchReport> {
+    let _lock = DataDirLock::acquire(target_dir)?;
+    let report = branch_from_data_dir(src_dir, target_dir, options)
+        .context("failed to create zero-copy archive branch")?;
+    #[cfg(feature = "files")]
+    if report.packs_linked + report.packs_copied > 0 {
+        let codecs = Arc::new(build_codecs(Some(target_dir))?);
+        let manifest = Arc::new(
+            ManifestDb::open_existing(target_dir.join("manifest.db"))
+                .context("failed to reopen branched manifest")?,
+        );
+        let _files =
+            FileStore::open_with_manifest(FileStoreConfig::new(target_dir), codecs, manifest)
+                .context("failed to rebuild pack shard indices on branch")?;
     }
-    for segment in segments {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+    Ok(report)
+}
+
+/// Synchronizes `target_dir` to the newest remote snapshot via O(delta) object transfers.
+#[cfg(feature = "mesh")]
+pub async fn sync_data_dir(
+    backend: Arc<dyn ObjectBackend>,
+    target_dir: &Path,
+    options: SyncOptions,
+) -> Result<SyncReport> {
+    let _lock = DataDirLock::acquire(target_dir)?;
+    let report = sync_snapshot_delta(backend, target_dir, options)
+        .await
+        .context("failed to sync remote snapshot delta")?;
+    let manifest_path = target_dir.join("manifest.db");
+    if manifest_path.exists() {
+        let codecs = Arc::new(build_codecs(Some(target_dir))?);
+        let manifest = Arc::new(
+            ManifestDb::open_existing(&manifest_path)
+                .context("failed to reopen synced manifest")?,
+        );
+        if manifest.live_pack_count() > 0 {
+            let _files =
+                FileStore::open_with_manifest(FileStoreConfig::new(target_dir), codecs, manifest)
+                    .context("failed to rebuild pack shard indices after sync")?;
         }
     }
-    if !rel_path.starts_with(expected_prefix) || rel_path.len() <= expected_prefix.len() {
-        return Err(anyhow!(
-            "snapshot relative path {rel_path:?} must stay under {expected_prefix:?}"
-        ));
-    }
-    let path = Path::new(rel_path);
-    if path.components().next().is_none()
-        || !path.components().all(|c| matches!(c, Component::Normal(_)))
-    {
-        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
-    }
-    Ok(())
-}
-
-fn validate_snapshot_paths(snapshot: &ManifestSnapshot) -> Result<()> {
-    for dict in &snapshot.dicts {
-        validate_snapshot_rel_path(&dict.rel_path, SNAPSHOT_DICT_PREFIX)?;
-    }
-    for seg in &snapshot.segments {
-        validate_snapshot_rel_path(&seg.rel_path, SNAPSHOT_BLOCK_PREFIX)?;
-    }
-    for pack in &snapshot.packs {
-        validate_snapshot_rel_path(&pack.rel_path, SNAPSHOT_PACK_PREFIX)?;
-    }
-    Ok(())
-}
-
-fn ensure_no_symlink_under(root: &Path, path: &Path) -> Result<()> {
-    let rel = path
-        .strip_prefix(root)
-        .map_err(|_| anyhow!("path {} escapes root {}", path.display(), root.display()))?;
-    let mut cur = root.to_path_buf();
-    for component in rel.components() {
-        let Component::Normal(seg) = component else {
-            return Err(anyhow!(
-                "non-normal path component under {}: {}",
-                root.display(),
-                path.display()
-            ));
-        };
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(anyhow!("refusing to traverse symlink at {}", cur.display()));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to inspect {}", cur.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn create_dir_all_no_symlink(root: &Path, dir: &Path) -> Result<()> {
-    let rel = dir.strip_prefix(root).map_err(|_| {
-        anyhow!(
-            "directory {} escapes root {}",
-            dir.display(),
-            root.display()
-        )
-    })?;
-    let mut cur = root.to_path_buf();
-    for component in rel.components() {
-        let Component::Normal(seg) = component else {
-            return Err(anyhow!(
-                "non-normal directory component under {}: {}",
-                root.display(),
-                dir.display()
-            ));
-        };
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(anyhow!(
-                        "refusing to traverse symlink directory {}",
-                        cur.display()
-                    ));
-                }
-                if !meta.file_type().is_dir() {
-                    return Err(anyhow!("expected directory at {}", cur.display()));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
-                Ok(()) => {}
-                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
-                    let meta = fs::symlink_metadata(&cur)
-                        .with_context(|| format!("failed to inspect {}", cur.display()))?;
-                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                        return Err(anyhow!(
-                            "refusing to use non-directory or symlink at {}",
-                            cur.display()
-                        ));
-                    }
-                }
-                Err(create_err) => {
-                    return Err(create_err)
-                        .with_context(|| format!("failed to create {}", cur.display()));
-                }
-            },
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to inspect {}", cur.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn read_regular_file_under(root: &Path, rel_path: &str) -> Result<Vec<u8>> {
-    let abs = root.join(rel_path);
-    ensure_no_symlink_under(root, &abs)?;
-    let meta = fs::symlink_metadata(&abs)
-        .with_context(|| format!("failed to inspect {}", abs.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(anyhow!(
-            "refusing to read non-regular file {}",
-            abs.display()
-        ));
-    }
-    let mut file = File::open(&abs).with_context(|| format!("failed to open {}", abs.display()))?;
-    if !file
-        .metadata()
-        .with_context(|| format!("failed to stat {}", abs.display()))?
-        .file_type()
-        .is_file()
-    {
-        return Err(anyhow!(
-            "refusing to read non-regular file {}",
-            abs.display()
-        ));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.read_to_end(&mut bytes)
-        .with_context(|| format!("failed to read {}", abs.display()))?;
-    Ok(bytes)
-}
-
-fn write_file_atomic_under(root: &Path, rel_path: &str, bytes: &[u8]) -> Result<PathBuf> {
-    let abs = root.join(rel_path);
-    if let Some(parent) = abs.parent() {
-        create_dir_all_no_symlink(root, parent)?;
-    }
-    ensure_no_symlink_under(root, &abs)?;
-    if let Ok(meta) = fs::symlink_metadata(&abs)
-        && meta.file_type().is_dir()
-    {
-        return Err(anyhow!("refusing to overwrite directory {}", abs.display()));
-    }
-    write_file_atomic(&abs, bytes)?;
-    Ok(abs)
+    Ok(report)
 }
 
 fn prepare_restore_target(target_dir: &Path, force: bool) -> Result<PathBuf> {
@@ -1101,48 +1113,6 @@ fn collect_samples_bounded(
     Ok(())
 }
 
-pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(anyhow!(
-                "refusing to write atomically to symlink {}",
-                path.display()
-            ));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
-        }
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let pid = std::process::id();
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{stem}.{pid}.{seq}.tmp"));
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("failed to write {}", tmp.display()));
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("failed to rename {}", path.display()));
-    }
-    sync_parent_dir(path);
-    Ok(())
-}
-
 fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent()
@@ -1239,7 +1209,14 @@ mod tests {
                 "{bad:?} under {prefix:?}"
             );
         }
-        let oversized = format!("blocks/{}", "a".repeat(MAX_SNAPSHOT_REL_PATH_BYTES));
+        assert!(
+            validate_snapshot_rel_path(
+                "snapshots/gen-0000000000000001/snapshot.filters.zst",
+                "snapshots/"
+            )
+            .is_ok()
+        );
+        let oversized = format!("blocks/{}", "a".repeat(512));
         assert!(validate_snapshot_rel_path(&oversized, "blocks/").is_err());
     }
 

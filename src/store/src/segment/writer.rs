@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kernel::{
-    CodecId, Codecs, Event, Extracted, Key, Kind, NodeId, Sequence, Shape, StoredEvent, StreamId,
-    Timestamp,
+    CodecId, Codecs, Event, Extracted, FileHash, Key, Kind, NodeId, Sequence, Shape, StoredEvent,
+    StreamId, Timestamp,
 };
 #[cfg(not(feature = "mesh"))]
 use sha2::{Digest, Sha256};
@@ -22,11 +22,14 @@ use crate::index::{
     Bloom2048, Bloom4096, FastBuildHasher, Fuse8, INGESTED_BLOOM_MAX_BUCKETS,
     INGESTED_SHIFT_COARSE, INGESTED_SHIFT_FINE, decode_uvarint, encode_uvarint,
     for_each_folded_char, hash_i64_u64, hash_origin, ingested_coarse_hash, ingested_fine_hash,
-    pack_bigram, pack_trigram, pack_unigram, shortlex_cmp, zigzag_encode,
+    pack_bigram, pack_trigram_raw, pack_unigram, roll_trigram_raw, shortlex_cmp, splitmix64,
+    zigzag_encode,
 };
 use crate::pool::{PoolError, segment_pool};
 use crate::postings::{
-    BucketEncoded, IngestedBucket, encode_ingested_buckets_parallel,
+    BucketEncoded, FTS_PROMOTE_ROW_MAX, IngestedBucket, MINI_GROUP_BITS, MULTIGRAN_BUDGET_DEN,
+    MULTIGRAN_BUDGET_NUM, MULTIGRAN_MIN_BLOCKS, PostingGranularity, UNIVERSAL_DF_DEN,
+    UNIVERSAL_DF_NUM, delta_uvarint_byte_len, encode_ingested_buckets_parallel,
     encode_posting_buckets_parallel, encode_single_ingested_bucket, encode_single_posting_bucket,
     ordered_i64_to_u64, ordered_u64_to_i64, zstd_compress_tl_scratch,
 };
@@ -44,15 +47,17 @@ use super::format::{
     RAW_FLAG_UNIT_STRIDE_SEQ, SCRATCH_TRIM_BYTES, SEGMENT_MAGIC, SEQUENCE_STRIDE,
     SHORT_TERM_EPOCH_MAX_UNIQUE, SHORT_TERM_EPOCH_SLOTS, SectionRef, SegmentError, SegmentFilter,
     SegmentKeyRange, SegmentSummary, TRAILER_BYTES, TRAILER_FLAG_ADAPTIVE_KEY_FILTERS,
-    TRAILER_FLAG_COMPRESSED_META, WRITE_BUF_BYTES, ZSTD_CODEC, ZSTD_MIN_BYTES,
-    build_kinds_label_filter, build_sources_label_filter, compress_section,
+    TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER, TermFilter2048, TermFilter4096,
+    WRITE_BUF_BYTES, ZSTD_CODEC, ZSTD_MIN_BYTES, build_kinds_label_filter,
+    build_sources_label_filter, build_streams_label_filter, compress_section,
     encode_adaptive_key_filter_page, encode_block_page, encode_dicts, encode_directory,
-    encode_overlays, encode_sparse_dedups, encode_sparse_parents, expected_trailer_flags,
-    temp_path_for_boot,
+    encode_hot_index_dirs, encode_overlays, encode_sparse_dedups, encode_sparse_parents,
+    expected_trailer_flags, temp_path_for_boot,
 };
 
 thread_local! {
     static BLOCK_ENC_SCRATCH: RefCell<BlockEncoderScratch> = RefCell::new(BlockEncoderScratch::new());
+    static MSD_SORT_SCRATCH: RefCell<(Vec<u64>, Vec<u32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// Options controlling encoding, indexing, and durability when writing a segment file.
@@ -96,21 +101,16 @@ pub(super) struct PostingPairsSoa {
     pub(super) vals: Vec<u32>,
 }
 
-pub(super) enum AdaptivePairs {
-    Flat(PostingPairsSoa),
-    Bucketed(Box<[PostingPairsSoa; 256]>),
-}
-
-impl Default for AdaptivePairs {
-    fn default() -> Self {
-        Self::Flat(PostingPairsSoa::default())
-    }
-}
-
 #[derive(Default)]
-pub(super) struct IngestedSoa {
-    pub(super) times_u: Vec<u64>,
-    pub(super) docs: Vec<u32>,
+pub(super) struct ChunkedPairsSoa {
+    pub(super) chunks: Vec<PostingPairsSoa>,
+    pub(super) total_len: usize,
+}
+
+struct ScatteredChunk256 {
+    keys: Vec<u64>,
+    vals: Vec<u32>,
+    offsets: [usize; 257],
 }
 
 #[derive(Default)]
@@ -131,7 +131,6 @@ pub(super) struct BlockKeyFilterAcc {
     min_key: Vec<u8>,
     max_key: Vec<u8>,
     prev_key: Vec<u8>,
-    bloom: Bloom4096,
 }
 
 pub(super) struct SegmentIndexAcc {
@@ -142,18 +141,20 @@ pub(super) struct SegmentIndexAcc {
     pub(super) active_overlay_stream: Option<u32>,
     pub(super) active_stream_overlays: HashMap<Key, (u32, OverlayEntry), FastBuildHasher>,
     pub(super) finished_overlays: Vec<(u32, Key, OverlayEntry)>,
-    pub(super) fts_row_pairs: AdaptivePairs,
-    pub(super) fts_heavy_pairs: AdaptivePairs,
-    pub(super) sender_pairs: AdaptivePairs,
-    pub(super) parent_pairs: AdaptivePairs,
+    pub(super) fts_row_pairs: ChunkedPairsSoa,
+    pub(super) fts_mg_pairs: ChunkedPairsSoa,
+    pub(super) fts_heavy_pairs: ChunkedPairsSoa,
+    pub(super) sender_pairs: ChunkedPairsSoa,
+    pub(super) parent_pairs: ChunkedPairsSoa,
     pub(super) seq_pairs: PostingPairsSoa,
-    pub(super) ingested_rows: IngestedSoa,
+    pub(super) ingested_rows: ChunkedPairsSoa,
     pub(super) has_parents: bool,
     pub(super) fts_bloom: Bloom4096,
     pub(super) sender_bloom: Bloom2048,
     pub(super) parent_bloom: Bloom2048,
     pub(super) used_low_kinds: u64,
     pub(super) used_high_kinds: HashSet<u16, FastBuildHasher>,
+    pub(super) file_hashes: HashSet<FileHash, FastBuildHasher>,
     pub(super) ascii_chars: [u64; 2],
     pub(super) row_bits: u8,
 }
@@ -176,15 +177,148 @@ pub(super) struct BuiltBlock {
     pub(super) parent_bloom: Bloom2048,
     pub(super) bytes: Vec<u8>,
     pub(super) fts_row_pairs: PostingPairsSoa,
+    pub(super) fts_mg_pairs: PostingPairsSoa,
     pub(super) fts_heavy_pairs: PostingPairsSoa,
     pub(super) sender_pairs: PostingPairsSoa,
     pub(super) parent_pairs: PostingPairsSoa,
     pub(super) seq_strides: Vec<u64>,
-    pub(super) ingested_rows: IngestedSoa,
+    pub(super) ingested_rows: PostingPairsSoa,
     pub(super) overlays: Vec<(Key, u32, OverlayEntry)>,
     pub(super) low_kind_mask: u64,
     pub(super) high_kind_ids: Vec<u16>,
+    pub(super) file_hashes: Vec<FileHash>,
     pub(super) ascii_chars: [u64; 2],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BlockTermEntry {
+    pub(super) hashed: u64,
+    pub(super) count: u16,
+    pub(super) mg_mask: u16,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlockTermSlot {
+    key: u64,
+    epoch: u32,
+    id: u32,
+}
+
+pub(super) struct BlockTermEpochMap {
+    slots: Vec<BlockTermSlot>,
+    epoch: u32,
+    len: usize,
+}
+
+impl BlockTermEpochMap {
+    const INIT_SLOTS: usize = 4_096;
+    const MAX_RETAINED_SLOTS: usize = 65_536;
+
+    fn new() -> Self {
+        Self {
+            slots: vec![BlockTermSlot::default(); Self::INIT_SLOTS],
+            epoch: 1,
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.fill(BlockTermSlot::default());
+            self.epoch = 1;
+        }
+    }
+
+    fn trim(&mut self) {
+        if self.slots.len() > Self::MAX_RETAINED_SLOTS {
+            self.slots = vec![BlockTermSlot::default(); Self::INIT_SLOTS];
+            self.epoch = 1;
+            self.len = 0;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = self.slots.len().saturating_mul(2).max(Self::INIT_SLOTS);
+        let mask = new_cap - 1;
+        let shift = 64 - new_cap.trailing_zeros();
+        let mut next = vec![BlockTermSlot::default(); new_cap];
+        let cur_epoch = self.epoch;
+        for slot in &self.slots {
+            if slot.epoch != cur_epoch {
+                continue;
+            }
+            let mut idx =
+                usize::try_from(slot.key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift).unwrap_or(0);
+            while next[idx].epoch == 1 {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = BlockTermSlot {
+                key: slot.key,
+                epoch: 1,
+                id: slot.id,
+            };
+        }
+        self.slots = next;
+        self.epoch = 1;
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, packed: u64, next_id: u32) -> Result<u32, u32> {
+        if self.len.saturating_add(1).saturating_mul(5) > self.slots.len().saturating_mul(3) {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let shift = 64 - self.slots.len().trailing_zeros();
+        let mut idx =
+            usize::try_from(packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift).unwrap_or(0);
+        let cur_epoch = self.epoch;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.epoch != cur_epoch {
+                slot.key = packed;
+                slot.epoch = cur_epoch;
+                slot.id = next_id;
+                self.len += 1;
+                return Err(next_id);
+            }
+            if slot.key == packed {
+                return Ok(slot.id);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+pub(crate) struct StagedSegment {
+    file: File,
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    tmp_guard: TempPathGuard,
+    sync_file: bool,
+    sync_parent_dir: bool,
+    summary: SegmentSummary,
+}
+
+impl StagedSegment {
+    pub(crate) fn publish(mut self) -> Result<SegmentSummary, SegmentError> {
+        if self.sync_file {
+            self.file.sync_all()?;
+        }
+        drop(self.file);
+        fs::rename(&self.tmp_path, &self.final_path)?;
+        self.tmp_guard.disarm();
+        if self.sync_parent_dir
+            && let Some(parent) = self.final_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            sync_dir(parent)?;
+        }
+        Ok(self.summary)
+    }
 }
 
 pub(super) struct BlockEncoderScratch {
@@ -198,6 +332,7 @@ pub(super) struct BlockEncoderScratch {
     pub(super) dedup_items: Vec<(u16, [u8; 16])>,
     pub(super) seq_strides: Vec<u64>,
     pub(super) extracted: Extracted,
+    pub(super) file_hashes: Vec<FileHash>,
     pub(super) spans_norm: Vec<(Range<usize>, bool)>,
     pub(super) key_counts: HashMap<Key, (u32, OverlayEntry), FastBuildHasher>,
     pub(super) trigram_keys: [u64; 512],
@@ -207,14 +342,17 @@ pub(super) struct BlockEncoderScratch {
     pub(super) ascii_chars: [u64; 2],
     pub(super) folded_ascii_uni: [u64; 2],
     pub(super) ascii_bigrams: Box<[u64; 256]>,
+    pub(super) ascii_bigrams_multi: Box<[u64; 256]>,
+    pub(super) bigram_row: Box<[u16]>,
     pub(super) has_ascii_bigrams: bool,
     pub(super) short_keys: Box<[u64; SHORT_TERM_EPOCH_SLOTS]>,
     pub(super) short_epochs: Box<[u32; SHORT_TERM_EPOCH_SLOTS]>,
     pub(super) short_epoch: u32,
     pub(super) block_short_terms: Vec<u64>,
     pub(super) short_overflowed: bool,
-    pub(super) block_term_counts: HashMap<u64, u16, FastBuildHasher>,
-    pub(super) block_fts_raw: Vec<(u64, u32)>,
+    pub(super) block_term_ids: BlockTermEpochMap,
+    pub(super) block_terms: Vec<BlockTermEntry>,
+    pub(super) block_fts_raw: Vec<(u32, u32)>,
     pub(super) zstd_scratch: Vec<u8>,
     pub(super) frame_buf: Vec<u8>,
 }
@@ -281,7 +419,23 @@ pub(super) enum BlockRows<'a> {
     Slice(&'a [StoredEvent]),
 }
 
-type AdaptiveBucketSlot = parking_lot::Mutex<Option<(PostingPairsSoa, PostingPairsSoa)>>;
+type MultigranEmitSlot =
+    parking_lot::Mutex<Option<(FtsSortedBucket, Vec<(u64, PostingGranularity)>)>>;
+
+struct FtsSortedBucket {
+    rows: PostingPairsSoa,
+    mgs: PostingPairsSoa,
+    heavies: PostingPairsSoa,
+}
+
+struct MultigranCandidate {
+    tier: u8,
+    score: usize,
+    key: u64,
+    bucket_idx: u8,
+    extra_cost: usize,
+    target: PostingGranularity,
+}
 
 struct WrittenIndexes {
     overlays: SectionRef,
@@ -298,13 +452,27 @@ struct WrittenIndexes {
     parent_fuse: Option<Fuse8>,
 }
 
+#[derive(Default)]
+pub(super) struct EncodedIngestedParts {
+    pub(super) dir: Vec<u8>,
+    pub(super) body: Vec<u8>,
+    pub(super) bloom: Option<Bloom4096>,
+    pub(super) has_fine: bool,
+    pub(super) has_coarse: bool,
+}
+
 pub(super) struct IndexBlobs {
     pub(super) overlays: Vec<u8>,
-    pub(super) fts: Vec<u8>,
-    pub(super) senders: Vec<u8>,
-    pub(super) parents: Vec<u8>,
-    pub(super) seq_map: Vec<u8>,
-    pub(super) ingested: Vec<u8>,
+    pub(super) fts_dir: Vec<u8>,
+    pub(super) fts_body: Vec<u8>,
+    pub(super) senders_dir: Vec<u8>,
+    pub(super) senders_body: Vec<u8>,
+    pub(super) parents_dir: Vec<u8>,
+    pub(super) parents_body: Vec<u8>,
+    pub(super) seq_map_dir: Vec<u8>,
+    pub(super) seq_map_body: Vec<u8>,
+    pub(super) ingested_dir: Vec<u8>,
+    pub(super) ingested_body: Vec<u8>,
     pub(super) ingested_bloom: Option<Bloom4096>,
     pub(super) has_ingested_fine: bool,
     pub(super) has_ingested_coarse: bool,
@@ -313,8 +481,9 @@ pub(super) struct IndexBlobs {
     pub(super) parent_fuse: Option<Fuse8>,
 }
 
+#[derive(Clone)]
 pub(super) enum SortedPostingBuckets {
-    Single(BucketEncoded),
+    Single(Arc<BucketEncoded>),
     Partitioned(Arc<[BucketEncoded; 256]>),
 }
 
@@ -393,6 +562,13 @@ impl OwnedWriteOptions {
 }
 
 impl PostingPairsSoa {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            keys: Vec::with_capacity(cap),
+            vals: Vec::with_capacity(cap),
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.keys.len()
@@ -409,99 +585,45 @@ impl PostingPairsSoa {
         self.vals.push(val);
     }
 
-    fn extend_from_soa(&mut self, other: &Self) {
-        self.keys.extend_from_slice(&other.keys);
-        self.vals.extend_from_slice(&other.vals);
+    #[inline]
+    fn push_ingested(&mut self, ts_ms: i64, doc_id: u32) {
+        self.keys.push(ordered_i64_to_u64(ts_ms));
+        self.vals.push(doc_id);
     }
 }
 
-impl AdaptivePairs {
-    fn len(&self) -> usize {
-        match self {
-            Self::Flat(p) => p.len(),
-            Self::Bucketed(buckets) => buckets.iter().map(PostingPairsSoa::len).sum(),
-        }
-    }
-
-    fn extend_from_soa(&mut self, other: &PostingPairsSoa) {
-        if other.is_empty() {
-            return;
-        }
-        match self {
-            Self::Flat(flat) => {
-                if flat.len().saturating_add(other.len()) > RADIX_PARALLEL_MIN_LEN {
-                    let mut counts = [0usize; 256];
-                    for &k in &flat.keys {
-                        counts[(k >> 56) as usize] += 1;
-                    }
-                    for &k in &other.keys {
-                        counts[(k >> 56) as usize] += 1;
-                    }
-                    let mut buckets = alloc_256_pairs(&counts);
-                    for (&k, &v) in flat.keys.iter().zip(flat.vals.iter()) {
-                        buckets[(k >> 56) as usize].push(k, v);
-                    }
-                    for (&k, &v) in other.keys.iter().zip(other.vals.iter()) {
-                        buckets[(k >> 56) as usize].push(k, v);
-                    }
-                    *self = Self::Bucketed(buckets);
-                } else {
-                    flat.extend_from_soa(other);
-                }
-            }
-            Self::Bucketed(buckets) => {
-                for (&k, &v) in other.keys.iter().zip(other.vals.iter()) {
-                    buckets[(k >> 56) as usize].push(k, v);
-                }
-            }
-        }
-    }
-
-    fn into_buckets(self) -> Box<[PostingPairsSoa; 256]> {
-        match self {
-            Self::Bucketed(buckets) => buckets,
-            Self::Flat(flat) => {
-                let mut counts = [0usize; 256];
-                for &k in &flat.keys {
-                    counts[(k >> 56) as usize] += 1;
-                }
-                let mut buckets = alloc_256_pairs(&counts);
-                for (&k, &v) in flat.keys.iter().zip(flat.vals.iter()) {
-                    buckets[(k >> 56) as usize].push(k, v);
-                }
-                buckets
-            }
-        }
-    }
-}
-
-impl IngestedSoa {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            times_u: Vec::with_capacity(cap),
-            docs: Vec::with_capacity(cap),
-        }
-    }
-
+impl ChunkedPairsSoa {
     #[inline]
     fn len(&self) -> usize {
-        self.times_u.len()
+        self.total_len
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.times_u.is_empty()
+        self.total_len == 0
     }
 
     #[inline]
-    fn push(&mut self, ts_ms: i64, doc_id: u32) {
-        self.times_u.push(ordered_i64_to_u64(ts_ms));
-        self.docs.push(doc_id);
+    fn push_chunk(&mut self, chunk: PostingPairsSoa) {
+        if !chunk.is_empty() {
+            self.total_len = self.total_len.saturating_add(chunk.len());
+            self.chunks.push(chunk);
+        }
     }
 
-    fn extend_from_soa(&mut self, other: &Self) {
-        self.times_u.extend_from_slice(&other.times_u);
-        self.docs.extend_from_slice(&other.docs);
+    fn into_flat(mut self) -> PostingPairsSoa {
+        if self.chunks.is_empty() {
+            return PostingPairsSoa::default();
+        }
+        if self.chunks.len() == 1 {
+            return self.chunks.pop().unwrap_or_default();
+        }
+        let mut out = PostingPairsSoa::with_capacity(self.total_len);
+        for chunk in self.chunks {
+            out.keys.extend_from_slice(&chunk.keys);
+            out.vals.extend_from_slice(&chunk.vals);
+        }
+        out
     }
 }
 
@@ -556,7 +678,6 @@ impl BlockKeyFilterAcc {
         self.min_key.clear();
         self.max_key.clear();
         self.prev_key.clear();
-        self.bloom = Bloom4096::default();
     }
 
     fn trim(&mut self) {
@@ -565,31 +686,39 @@ impl BlockKeyFilterAcc {
         trim_vec(&mut self.prev_key);
     }
 
-    fn record(&mut self, kbytes: &[u8]) {
-        if self.key_count == 0 {
+    fn record(&mut self, kbytes: &[u8]) -> bool {
+        let strictly_greater = if self.key_count == 0 {
             self.min_key.extend_from_slice(kbytes);
             self.max_key.extend_from_slice(kbytes);
             self.prev_key.extend_from_slice(kbytes);
+            true
         } else {
-            if shortlex_cmp(kbytes, &self.min_key) == Ordering::Less {
-                self.min_key.clear();
-                self.min_key.extend_from_slice(kbytes);
-            }
-            if shortlex_cmp(kbytes, &self.max_key) == Ordering::Greater {
+            let prev_ord = shortlex_cmp(kbytes, &self.prev_key);
+            if prev_ord == Ordering::Greater && self.inversions == 0 {
                 self.max_key.clear();
                 self.max_key.extend_from_slice(kbytes);
-            }
-            if shortlex_cmp(kbytes, &self.prev_key) == Ordering::Less {
-                self.inversions = self.inversions.saturating_add(1);
+            } else {
+                if shortlex_cmp(kbytes, &self.min_key) == Ordering::Less {
+                    self.min_key.clear();
+                    self.min_key.extend_from_slice(kbytes);
+                }
+                if shortlex_cmp(kbytes, &self.max_key) == Ordering::Greater {
+                    self.max_key.clear();
+                    self.max_key.extend_from_slice(kbytes);
+                }
+                if prev_ord == Ordering::Less {
+                    self.inversions = self.inversions.saturating_add(1);
+                }
             }
             self.prev_key.clear();
             self.prev_key.extend_from_slice(kbytes);
-        }
+            prev_ord == Ordering::Greater
+        };
         self.key_count = self.key_count.saturating_add(1);
-        self.bloom.insert_bytes(kbytes);
+        strictly_greater
     }
 
-    fn finish(&self) -> BlockKeyFilter {
+    fn finish(&self, rows: BlockRows<'_>) -> BlockKeyFilter {
         if self.key_count == 0 {
             return BlockKeyFilter::Empty;
         }
@@ -603,7 +732,15 @@ impl BlockKeyFilterAcc {
                 max: self.max_key.as_slice().into(),
             };
         }
-        BlockKeyFilter::Bloom(Box::new(self.bloom))
+        let mut bloom = Bloom4096::default();
+        for row in 0..rows.len() {
+            if let Some((_, event)) = rows.get(row)
+                && let Some(key) = &event.key
+            {
+                bloom.insert_bytes_blocked2(key.as_bytes());
+            }
+        }
+        BlockKeyFilter::Bloom(Box::new(bloom))
     }
 }
 
@@ -654,6 +791,7 @@ impl BlockEncoderScratch {
             dedup_items: Vec::new(),
             seq_strides: Vec::new(),
             extracted: Extracted::default(),
+            file_hashes: Vec::new(),
             spans_norm: Vec::new(),
             key_counts: HashMap::with_hasher(FastBuildHasher),
             trigram_keys: [0u64; 512],
@@ -663,13 +801,16 @@ impl BlockEncoderScratch {
             ascii_chars: [0, 0],
             folded_ascii_uni: [0, 0],
             ascii_bigrams: Box::new([0u64; 256]),
+            ascii_bigrams_multi: Box::new([0u64; 256]),
+            bigram_row: vec![0u16; 16_384].into_boxed_slice(),
             has_ascii_bigrams: false,
             short_keys: Box::new([0u64; SHORT_TERM_EPOCH_SLOTS]),
             short_epochs: Box::new([0u32; SHORT_TERM_EPOCH_SLOTS]),
             short_epoch: 0,
             block_short_terms: Vec::new(),
             short_overflowed: false,
-            block_term_counts: HashMap::with_hasher(FastBuildHasher),
+            block_term_ids: BlockTermEpochMap::new(),
+            block_terms: Vec::new(),
             block_fts_raw: Vec::new(),
             zstd_scratch: Vec::new(),
             frame_buf: Vec::new(),
@@ -687,6 +828,7 @@ impl BlockEncoderScratch {
         self.dedup_items.clear();
         self.seq_strides.clear();
         self.extracted.clear();
+        self.file_hashes.clear();
         self.spans_norm.clear();
         self.key_counts.clear();
         self.row_trigrams.clear();
@@ -694,6 +836,7 @@ impl BlockEncoderScratch {
         self.folded_ascii_uni = [0, 0];
         if self.has_ascii_bigrams {
             self.ascii_bigrams.fill(0);
+            self.ascii_bigrams_multi.fill(0);
             self.has_ascii_bigrams = false;
         }
         self.block_short_terms.clear();
@@ -703,7 +846,8 @@ impl BlockEncoderScratch {
             self.short_epochs.fill(0);
             self.short_epoch = 1;
         }
-        self.block_term_counts.clear();
+        self.block_term_ids.clear();
+        self.block_terms.clear();
         self.block_fts_raw.clear();
         self.frame_buf.clear();
     }
@@ -717,18 +861,18 @@ impl BlockEncoderScratch {
         trim_vec(&mut self.parent_items);
         trim_vec(&mut self.dedup_items);
         trim_vec(&mut self.seq_strides);
+        trim_vec(&mut self.file_hashes);
         trim_vec(&mut self.spans_norm);
         trim_vec(&mut self.row_trigrams);
         trim_vec(&mut self.block_short_terms);
+        trim_vec(&mut self.block_terms);
         trim_vec(&mut self.block_fts_raw);
         trim_vec(&mut self.zstd_scratch);
         trim_vec(&mut self.frame_buf);
         if self.key_counts.capacity() > 65_536 {
             self.key_counts = HashMap::with_hasher(FastBuildHasher);
         }
-        if self.block_term_counts.capacity() > 65_536 {
-            self.block_term_counts = HashMap::with_hasher(FastBuildHasher);
-        }
+        self.block_term_ids.trim();
     }
 }
 
@@ -979,13 +1123,10 @@ impl HashedWriter {
         })
     }
 
-    pub(super) fn finish(mut self, sync_file: bool) -> Result<(u64, [u8; 32]), SegmentError> {
+    pub(super) fn finish_flushed(mut self) -> Result<(File, u64, [u8; 32]), SegmentError> {
         self.writer.flush()?;
         let file = self.writer.into_inner().map_err(io::Error::from)?;
-        if sync_file {
-            file.sync_all()?;
-        }
-        Ok((self.cursor, self.hasher.finalize()))
+        Ok((file, self.cursor, self.hasher.finalize()))
     }
 }
 
@@ -1004,18 +1145,20 @@ impl SegmentIndexAcc {
             active_overlay_stream: None,
             active_stream_overlays: HashMap::with_hasher(FastBuildHasher),
             finished_overlays: Vec::new(),
-            fts_row_pairs: AdaptivePairs::default(),
-            fts_heavy_pairs: AdaptivePairs::default(),
-            sender_pairs: AdaptivePairs::default(),
-            parent_pairs: AdaptivePairs::default(),
+            fts_row_pairs: ChunkedPairsSoa::default(),
+            fts_mg_pairs: ChunkedPairsSoa::default(),
+            fts_heavy_pairs: ChunkedPairsSoa::default(),
+            sender_pairs: ChunkedPairsSoa::default(),
+            parent_pairs: ChunkedPairsSoa::default(),
             seq_pairs: PostingPairsSoa::default(),
-            ingested_rows: IngestedSoa::default(),
+            ingested_rows: ChunkedPairsSoa::default(),
             has_parents: false,
             fts_bloom: Bloom4096::default(),
             sender_bloom: Bloom2048::default(),
             parent_bloom: Bloom2048::default(),
             used_low_kinds: 0,
             used_high_kinds: HashSet::with_hasher(FastBuildHasher),
+            file_hashes: HashSet::with_hasher(FastBuildHasher),
             ascii_chars: [0, 0],
             row_bits,
         }
@@ -1177,19 +1320,23 @@ impl SegmentIndexAcc {
         for kid in built.high_kind_ids {
             self.used_high_kinds.insert(kid);
         }
+        for fh in built.file_hashes {
+            self.file_hashes.insert(fh);
+        }
         self.ascii_chars[0] |= built.ascii_chars[0];
         self.ascii_chars[1] |= built.ascii_chars[1];
         self.fts_bloom.merge_or(&built.fts_bloom);
         self.sender_bloom.merge_or(&built.sender_bloom);
         self.parent_bloom.merge_or(&built.parent_bloom);
-        self.fts_row_pairs.extend_from_soa(&built.fts_row_pairs);
-        self.fts_heavy_pairs.extend_from_soa(&built.fts_heavy_pairs);
-        self.sender_pairs.extend_from_soa(&built.sender_pairs);
-        self.parent_pairs.extend_from_soa(&built.parent_pairs);
+        self.fts_row_pairs.push_chunk(built.fts_row_pairs);
+        self.fts_mg_pairs.push_chunk(built.fts_mg_pairs);
+        self.fts_heavy_pairs.push_chunk(built.fts_heavy_pairs);
+        self.sender_pairs.push_chunk(built.sender_pairs);
+        self.parent_pairs.push_chunk(built.parent_pairs);
         for stride in built.seq_strides {
             self.seq_pairs.push(stride, built.meta.block_id);
         }
-        self.ingested_rows.extend_from_soa(&built.ingested_rows);
+        self.ingested_rows.push_chunk(built.ingested_rows);
         let stream_idx = built.meta.stream_idx;
         debug_assert!(
             self.active_overlay_stream
@@ -1274,16 +1421,18 @@ pub(super) fn write_segment_from_arc_slice(
         HashMap::with_hasher(FastBuildHasher);
     let mut stream_counts: Vec<u32> = Vec::new();
     let mut event_stream_ids: Vec<u32> = Vec::with_capacity(events.len());
+    let mut intern_cache = InternCaches::default();
     for stored in events.iter() {
         let tmp_id = intern_temp_stream(
             &stored.event,
             &mut tmp_streams,
             &mut tmp_stream_ids,
             &mut stream_counts,
+            &mut intern_cache,
             path,
         )?;
         event_stream_ids.push(tmp_id);
-        intern_event_dicts(&mut acc.dicts, &stored.event, path)?;
+        intern_event_dicts(&mut acc.dicts, &stored.event, &mut intern_cache, path)?;
     }
 
     let (remap, stream_offsets) = sort_and_install_streams(&mut acc, tmp_streams, &stream_counts);
@@ -1401,6 +1550,15 @@ pub(crate) fn write_segment_from_wal_chunks(
     opts: &Arc<OwnedWriteOptions>,
     inner_workers: usize,
 ) -> Result<SegmentSummary, SegmentError> {
+    write_segment_from_wal_chunks_staged(path, frozen, opts, inner_workers)?.publish()
+}
+
+pub(crate) fn write_segment_from_wal_chunks_staged(
+    path: &Path,
+    frozen: Arc<WalFrozen>,
+    opts: &Arc<OwnedWriteOptions>,
+    inner_workers: usize,
+) -> Result<StagedSegment, SegmentError> {
     let mut total_events = 0usize;
     for chunk in &frozen.chunks {
         let chunk_events = chunk.events();
@@ -1435,39 +1593,47 @@ pub(crate) fn write_segment_from_wal_chunks(
     let max_blocks = 1usize << (32 - usize::from(row_bits));
     let mut acc = SegmentIndexAcc::new(row_bits);
 
-    let mut tmp_streams: Vec<Option<StreamId>> = Vec::new();
-    let mut tmp_stream_ids: HashMap<(&[u8], &[u8]), u32, FastBuildHasher> =
-        HashMap::with_hasher(FastBuildHasher);
-    let mut stream_counts: Vec<u32> = Vec::new();
-    let mut event_stream_ids: Vec<u32> = Vec::with_capacity(total_events);
-    for chunk in &frozen.chunks {
-        for ev in chunk.events() {
-            let tmp_id = intern_temp_stream(
-                ev,
-                &mut tmp_streams,
-                &mut tmp_stream_ids,
-                &mut stream_counts,
-                path,
-            )?;
-            event_stream_ids.push(tmp_id);
-            intern_event_dicts(&mut acc.dicts, ev, path)?;
-        }
-    }
-
-    let (remap, stream_offsets) = sort_and_install_streams(&mut acc, tmp_streams, &stream_counts);
-    let slots = partition_chunk_slots(
-        &frozen.chunks,
-        total_events,
-        &event_stream_ids,
-        &remap,
-        &stream_offsets,
-    );
+    let (stream_offsets, slots) =
+        if total_events >= 16_384 && inner_workers > 1 && frozen.chunks.len() >= 4 {
+            intern_and_partition_wal_parallel(path, &mut acc, &frozen, total_events, inner_workers)?
+        } else {
+            let mut tmp_streams: Vec<Option<StreamId>> = Vec::new();
+            let mut tmp_stream_ids: HashMap<(&[u8], &[u8]), u32, FastBuildHasher> =
+                HashMap::with_hasher(FastBuildHasher);
+            let mut stream_counts: Vec<u32> = Vec::new();
+            let mut event_stream_ids: Vec<u32> = Vec::with_capacity(total_events);
+            let mut intern_cache = InternCaches::default();
+            for chunk in &frozen.chunks {
+                for ev in chunk.events() {
+                    let tmp_id = intern_temp_stream(
+                        ev,
+                        &mut tmp_streams,
+                        &mut tmp_stream_ids,
+                        &mut stream_counts,
+                        &mut intern_cache,
+                        path,
+                    )?;
+                    event_stream_ids.push(tmp_id);
+                    intern_event_dicts(&mut acc.dicts, ev, &mut intern_cache, path)?;
+                }
+            }
+            let (remap, stream_offsets) =
+                sort_and_install_streams(&mut acc, tmp_streams, &stream_counts);
+            let slots = partition_chunk_slots(
+                &frozen.chunks,
+                total_events,
+                &event_stream_ids,
+                &remap,
+                &stream_offsets,
+            );
+            (stream_offsets, slots)
+        };
     let specs = build_work_specs(path, &stream_offsets, block_cap, max_blocks)?;
     let source = Arc::new(OwnedBlockSource::Chunks {
         frozen,
         slots: Arc::from(slots),
     });
-    write_segment_from_source(
+    write_segment_from_source_staged(
         path,
         &mut acc,
         &source,
@@ -1476,6 +1642,261 @@ pub(crate) fn write_segment_from_wal_chunks(
         opts,
         inner_workers,
     )
+}
+
+struct LocalWalIntern {
+    streams: Vec<StreamId>,
+    offsets: Vec<usize>,
+    slots: Vec<EventSlot>,
+    first_keys: Vec<(i64, Sequence)>,
+    last_keys: Vec<(i64, Sequence)>,
+    needs_sort: Vec<bool>,
+    kinds: Vec<Kind>,
+    nodes: Vec<NodeId>,
+}
+
+fn split_wal_chunk_ranges(
+    chunks: &[WalChunk],
+    total_events: usize,
+    max_parts: usize,
+) -> Vec<Range<usize>> {
+    let parts = max_parts.clamp(1, chunks.len().max(1));
+    let target = total_events.div_ceil(parts).max(1);
+    let mut ranges = Vec::with_capacity(parts);
+    let mut start = 0usize;
+    while start < chunks.len() {
+        let mut acc = 0usize;
+        let mut end = start;
+        while end < chunks.len() && (end == start || acc + chunks[end].events().len() <= target) {
+            acc += chunks[end].events().len();
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+fn intern_wal_chunk_range(
+    chunks: &[WalChunk],
+    range: Range<usize>,
+    path: &Path,
+) -> Result<LocalWalIntern, SegmentError> {
+    let local_events: usize = chunks[range.clone()].iter().map(|c| c.events().len()).sum();
+    let mut tmp_streams: Vec<Option<StreamId>> = Vec::new();
+    let mut tmp_stream_ids: HashMap<(&[u8], &[u8]), u32, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut counts: Vec<u32> = Vec::new();
+    let mut local_sids: Vec<u32> = Vec::with_capacity(local_events);
+    let mut local_dicts = WriteDicts::new();
+    let mut cache = InternCaches::default();
+
+    for chunk in &chunks[range.clone()] {
+        for ev in chunk.events() {
+            let sid = intern_temp_stream(
+                ev,
+                &mut tmp_streams,
+                &mut tmp_stream_ids,
+                &mut counts,
+                &mut cache,
+                path,
+            )?;
+            local_sids.push(sid);
+            intern_event_dicts(&mut local_dicts, ev, &mut cache, path)?;
+        }
+    }
+
+    let num_streams = tmp_streams.len();
+    let mut offsets = Vec::with_capacity(num_streams + 1);
+    let mut acc_off = 0usize;
+    offsets.push(0);
+    for &c in &counts {
+        acc_off += c as usize;
+        offsets.push(acc_off);
+    }
+
+    let mut cursors = offsets[..num_streams].to_vec();
+    let mut first_keys = vec![(i64::MIN, Sequence::FIRST); num_streams];
+    let mut last_keys = vec![(i64::MIN, Sequence::FIRST); num_streams];
+    let mut has_prev = vec![false; num_streams];
+    let mut needs_sort = vec![false; num_streams];
+    let mut slots = vec![
+        EventSlot {
+            at_ms: 0,
+            chunk_idx: 0,
+            row_idx: 0,
+        };
+        local_events
+    ];
+
+    let mut flat_idx = 0usize;
+    for (rel_idx, chunk) in chunks[range.clone()].iter().enumerate() {
+        let chunk_u32 = u32::try_from(range.start + rel_idx).unwrap_or(u32::MAX);
+        for (row_idx, ev) in chunk.events().iter().enumerate() {
+            let sid = local_sids[flat_idx] as usize;
+            let at_ms = ev.at.as_millis();
+            let seq = chunk.first_seq.plus(row_idx as u64);
+            if has_prev[sid] {
+                let (prev_at, prev_seq) = last_keys[sid];
+                if at_ms < prev_at || (at_ms == prev_at && seq < prev_seq) {
+                    needs_sort[sid] = true;
+                }
+            } else {
+                has_prev[sid] = true;
+                first_keys[sid] = (at_ms, seq);
+            }
+            last_keys[sid] = (at_ms, seq);
+            let dst = cursors[sid];
+            slots[dst] = EventSlot {
+                at_ms,
+                chunk_idx: chunk_u32,
+                row_idx: u32::try_from(row_idx).unwrap_or(u32::MAX),
+            };
+            cursors[sid] = dst + 1;
+            flat_idx += 1;
+        }
+    }
+
+    let streams = tmp_streams.into_iter().flatten().collect();
+    Ok(LocalWalIntern {
+        streams,
+        offsets,
+        slots,
+        first_keys,
+        last_keys,
+        needs_sort,
+        kinds: local_dicts.kinds,
+        nodes: local_dicts.nodes,
+    })
+}
+
+fn intern_and_partition_wal_parallel(
+    path: &Path,
+    acc: &mut SegmentIndexAcc,
+    frozen: &Arc<WalFrozen>,
+    total_events: usize,
+    inner_workers: usize,
+) -> Result<(Vec<usize>, Vec<EventSlot>), SegmentError> {
+    let workers = inner_workers.clamp(1, 32);
+    let ranges: Arc<[Range<usize>]> = Arc::from(split_wal_chunk_ranges(
+        &frozen.chunks,
+        total_events,
+        workers,
+    ));
+    let num_parts = ranges.len();
+    let frozen_ref = Arc::clone(frozen);
+    let ranges_ref = Arc::clone(&ranges);
+    let path_arc: Arc<Path> = Arc::from(path);
+    let results = segment_pool()
+        .run_collect(num_parts, num_parts, move |idx| {
+            intern_wal_chunk_range(&frozen_ref.chunks, ranges_ref[idx].clone(), &path_arc)
+        })
+        .map_err(|err| pool_err(path, err))?;
+    let mut locals = Vec::with_capacity(results.len());
+    for res in results {
+        locals.push(res?);
+    }
+    merge_parallel_wal_intern(path, acc, &frozen.chunks, total_events, &mut locals)
+}
+
+fn merge_parallel_wal_intern(
+    path: &Path,
+    acc: &mut SegmentIndexAcc,
+    chunks: &[WalChunk],
+    total_events: usize,
+    locals: &mut [LocalWalIntern],
+) -> Result<(Vec<usize>, Vec<EventSlot>), SegmentError> {
+    for local in locals.iter() {
+        for kind in &local.kinds {
+            let _ = acc.dicts.intern_kind(kind, path)?;
+        }
+        for &node in &local.nodes {
+            let _ = acc.dicts.intern_node(node, path)?;
+        }
+    }
+
+    let mut global_streams: Vec<Option<StreamId>> = Vec::new();
+    let mut stream_ids: HashMap<(&str, &str), u32, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut stream_parts: Vec<Vec<(u16, u32)>> = Vec::new();
+    for (w_idx, local) in locals.iter().enumerate() {
+        let w_u16 = u16::try_from(w_idx).unwrap_or(u16::MAX);
+        for (l_sid, stream) in local.streams.iter().enumerate() {
+            let l_u32 = u32::try_from(l_sid).unwrap_or(u32::MAX);
+            let key = (stream.source.as_ref(), stream.stream.as_ref());
+            if let Some(&gid) = stream_ids.get(&key) {
+                stream_parts[gid as usize].push((w_u16, l_u32));
+            } else {
+                let gid =
+                    u32::try_from(global_streams.len()).map_err(|_| SegmentError::Corrupt {
+                        path: path.to_path_buf(),
+                        reason: "stream dictionary exceeded u32 capacity",
+                    })?;
+                global_streams.push(Some(stream.clone()));
+                stream_ids.insert(key, gid);
+                let mut parts = Vec::with_capacity(locals.len());
+                parts.push((w_u16, l_u32));
+                stream_parts.push(parts);
+            }
+        }
+    }
+
+    let num_streams = global_streams.len();
+    let mut perm: Vec<u32> = (0..u32::try_from(num_streams).unwrap_or(u32::MAX)).collect();
+    perm.sort_unstable_by(|&a, &b| global_streams[a as usize].cmp(&global_streams[b as usize]));
+
+    let monotonic_chunks = chunks_have_monotonic_sequences(chunks);
+    let mut stream_offsets = Vec::with_capacity(num_streams + 1);
+    let mut slots = Vec::with_capacity(total_events);
+    acc.dicts.streams.reserve(num_streams);
+    stream_offsets.push(0);
+
+    for &old_id in &perm {
+        if let Some(sid) = global_streams[old_id as usize].take() {
+            acc.dicts.streams.push(sid);
+        }
+        let start = slots.len();
+        let mut prev_last: Option<(i64, Sequence)> = None;
+        let mut needs_sort = false;
+        for &(w_u16, l_u32) in &stream_parts[old_id as usize] {
+            let local = &locals[usize::from(w_u16)];
+            let ls = l_u32 as usize;
+            let s = local.offsets[ls];
+            let e = local.offsets[ls + 1];
+            if s == e {
+                continue;
+            }
+            if local.needs_sort[ls] {
+                needs_sort = true;
+            }
+            if let Some((prev_at, prev_seq)) = prev_last {
+                let (first_at, first_seq) = local.first_keys[ls];
+                if first_at < prev_at || (first_at == prev_at && first_seq < prev_seq) {
+                    needs_sort = true;
+                }
+            }
+            prev_last = Some(local.last_keys[ls]);
+            slots.extend_from_slice(&local.slots[s..e]);
+        }
+        if needs_sort {
+            let slice = &mut slots[start..];
+            if monotonic_chunks {
+                slice.sort_unstable_by_key(|s| (s.at_ms, s.chunk_idx, s.row_idx));
+            } else {
+                slice.sort_unstable_by_key(|s| {
+                    let chunk = &chunks[s.chunk_idx as usize];
+                    (
+                        s.at_ms,
+                        chunk.first_seq.plus(u64::from(s.row_idx)),
+                        s.chunk_idx,
+                        s.row_idx,
+                    )
+                });
+            }
+        }
+        stream_offsets.push(slots.len());
+    }
+    Ok((stream_offsets, slots))
 }
 
 fn partition_chunk_slots(
@@ -1549,16 +1970,33 @@ fn partition_chunk_slots(
     slots
 }
 
+#[derive(Default)]
+struct InternCaches<'a> {
+    stream: Option<(&'a [u8], &'a [u8], u32)>,
+    kind: Option<&'a str>,
+    origin_node: Option<NodeId>,
+    parent_node: Option<NodeId>,
+}
+
 fn intern_temp_stream<'a>(
     ev: &'a Event,
     tmp_streams: &mut Vec<Option<StreamId>>,
     tmp_stream_ids: &mut HashMap<(&'a [u8], &'a [u8]), u32, FastBuildHasher>,
     stream_counts: &mut Vec<u32>,
+    cache: &mut InternCaches<'a>,
     path: &Path,
 ) -> Result<u32, SegmentError> {
     let key = (ev.source.as_bytes(), ev.stream.as_bytes());
+    if let Some((ls, lst, id)) = cache.stream
+        && ls == key.0
+        && lst == key.1
+    {
+        stream_counts[id as usize] = stream_counts[id as usize].saturating_add(1);
+        return Ok(id);
+    }
     if let Some(&id) = tmp_stream_ids.get(&key) {
         stream_counts[id as usize] = stream_counts[id as usize].saturating_add(1);
+        cache.stream = Some((key.0, key.1, id));
         return Ok(id);
     }
     let id = u32::try_from(tmp_streams.len()).map_err(|_| SegmentError::Corrupt {
@@ -1568,16 +2006,32 @@ fn intern_temp_stream<'a>(
     tmp_streams.push(Some(StreamId::of(ev)));
     tmp_stream_ids.insert(key, id);
     stream_counts.push(1);
+    cache.stream = Some((key.0, key.1, id));
     Ok(id)
 }
 
-fn intern_event_dicts(dicts: &mut WriteDicts, ev: &Event, path: &Path) -> Result<(), SegmentError> {
-    let _ = dicts.intern_kind(&ev.kind, path)?;
-    if let Some(origin) = ev.origin {
-        let _ = dicts.intern_node(origin.node, path)?;
+fn intern_event_dicts<'a>(
+    dicts: &mut WriteDicts,
+    ev: &'a Event,
+    cache: &mut InternCaches<'a>,
+    path: &Path,
+) -> Result<(), SegmentError> {
+    let kind_str = ev.kind.as_ref();
+    if cache.kind != Some(kind_str) {
+        let _ = dicts.intern_kind(&ev.kind, path)?;
+        cache.kind = Some(kind_str);
     }
-    if let Some(parent) = ev.parent {
+    if let Some(origin) = ev.origin
+        && cache.origin_node != Some(origin.node)
+    {
+        let _ = dicts.intern_node(origin.node, path)?;
+        cache.origin_node = Some(origin.node);
+    }
+    if let Some(parent) = ev.parent
+        && cache.parent_node != Some(parent.node)
+    {
         let _ = dicts.intern_node(parent.node, path)?;
+        cache.parent_node = Some(parent.node);
     }
     Ok(())
 }
@@ -1632,6 +2086,19 @@ fn write_segment_from_source(
     opts: &Arc<OwnedWriteOptions>,
     inner_workers: usize,
 ) -> Result<SegmentSummary, SegmentError> {
+    write_segment_from_source_staged(path, acc, source, specs, row_bits, opts, inner_workers)?
+        .publish()
+}
+
+fn write_segment_from_source_staged(
+    path: &Path,
+    acc: &mut SegmentIndexAcc,
+    source: &Arc<OwnedBlockSource>,
+    specs: &[WorkSpanSpec],
+    row_bits: u8,
+    opts: &Arc<OwnedWriteOptions>,
+    inner_workers: usize,
+) -> Result<StagedSegment, SegmentError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1639,7 +2106,7 @@ fn write_segment_from_source(
     }
     let snap = Arc::new(acc.dicts.snapshot());
     let tmp_path = temp_path_for_boot(path, opts.boot_gen);
-    let mut tmp_guard = TempPathGuard::new(tmp_path.clone());
+    let tmp_guard = TempPathGuard::new(tmp_path.clone());
     let mut out = HashedWriter::create(&tmp_path)?;
     out.write_all(SEGMENT_MAGIC)?;
     let mut bounds = empty_bounds();
@@ -1655,16 +2122,16 @@ fn write_segment_from_source(
     }
 
     let blobs = build_fresh_index_blobs(path, acc, opts, inner_workers)?;
-    let summary = finish_segment_file(out, acc, &bounds, opts, blobs)?;
-    fs::rename(&tmp_path, path)?;
-    tmp_guard.disarm();
-    if opts.sync_parent_dir
-        && let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        sync_dir(parent)?;
-    }
-    Ok(summary)
+    let (file, summary) = finish_segment_file_staged(out, acc, &bounds, opts, blobs)?;
+    Ok(StagedSegment {
+        file,
+        tmp_path,
+        final_path: path.to_path_buf(),
+        tmp_guard,
+        sync_file: opts.sync_file,
+        sync_parent_dir: opts.sync_parent_dir,
+        summary,
+    })
 }
 
 pub(super) fn default_inner_workers() -> usize {
@@ -1896,10 +2363,15 @@ pub(super) fn build_single_block_tl(
         let mut fts_bloom = Bloom4096::default();
         let mut sender_bloom = Bloom2048::default();
         let mut parent_bloom = Bloom2048::default();
-        let mut sender_pairs = PostingPairsSoa::default();
+        let mut sender_pairs = if opts.index.sender_enabled {
+            PostingPairsSoa::with_capacity(rows.len())
+        } else {
+            PostingPairsSoa::default()
+        };
         let mut parent_pairs = PostingPairsSoa::default();
-        let mut ingested_rows = IngestedSoa::with_capacity(rows.len());
+        let mut ingested_rows = PostingPairsSoa::with_capacity(rows.len());
         let mut any_heavy_fts = false;
+        let mut track_key_counts = !is_single_block_stream;
 
         let mut prev_origin_seq = 0u64;
         let (mut prev_seq, mut prev_at, mut prev_ingested) = (
@@ -1971,12 +2443,15 @@ pub(super) fn build_single_block_tl(
                 }
                 prev_ingested = ing_ms;
             }
-            ingested_rows.push(ing_ms, doc_id);
+            ingested_rows.push_ingested(ing_ms, doc_id);
 
             if !all_keys_empty {
                 record_row_key_fast(
+                    row,
                     sequence,
                     event,
+                    rows,
+                    &mut track_key_counts,
                     &mut scratch.key_filter,
                     &mut scratch.cols.keys,
                     &mut scratch.key_counts,
@@ -1998,6 +2473,8 @@ pub(super) fn build_single_block_tl(
             );
             record_row_payload_fast(
                 row,
+                row_u16,
+                row_bits,
                 doc_id,
                 event,
                 opts,
@@ -2024,14 +2501,23 @@ pub(super) fn build_single_block_tl(
         let seq_strides = scratch.seq_strides.clone();
         let overlays = finalize_block_overlays(&mut scratch.key_counts, is_single_block_stream);
 
-        let (fts_row_pairs, mut fts_heavy_pairs) = finalize_block_fts_pairs(
+        let (mut fts_row_pairs, fts_mg_pairs, mut fts_heavy_pairs) = finalize_block_fts_pairs(
             block_id,
+            row_bits,
+            rows.len(),
             &scratch.block_fts_raw,
-            &scratch.block_term_counts,
+            &scratch.block_terms,
             any_heavy_fts,
         );
         if opts.index.fts_enabled {
-            append_block_short_terms(block_id, scratch, &mut fts_heavy_pairs, &mut fts_bloom);
+            append_block_short_terms(
+                block_id,
+                row_bits,
+                scratch,
+                &mut fts_row_pairs,
+                &mut fts_heavy_pairs,
+                &mut fts_bloom,
+            );
         }
         let ascii_chars = scratch.ascii_chars;
 
@@ -2044,7 +2530,7 @@ pub(super) fn build_single_block_tl(
         scratch.cols.parents = encode_sparse_parents(&scratch.parent_items);
         scratch.cols.dedups = encode_sparse_dedups(&scratch.dedup_items);
 
-        let key_filter = scratch.key_filter.finish();
+        let key_filter = scratch.key_filter.finish(rows);
         let kind_mask = scratch.cols.kind_mask;
         let low_kind_mask = scratch.cols.low_kind_mask;
         let high_kind_ids = if scratch.cols.high_kind_ids.is_empty() {
@@ -2056,6 +2542,13 @@ pub(super) fn build_single_block_tl(
         };
         let has_parents = scratch.cols.col_flags & RAW_FLAG_HAS_PARENTS != 0;
         let has_dedups = scratch.cols.col_flags & RAW_FLAG_HAS_DEDUPS != 0;
+        let file_hashes = if scratch.file_hashes.is_empty() {
+            Vec::new()
+        } else {
+            scratch.file_hashes.sort_unstable();
+            scratch.file_hashes.dedup();
+            scratch.file_hashes.clone()
+        };
 
         frame_block_columns_into(
             &scratch.cols,
@@ -2091,6 +2584,7 @@ pub(super) fn build_single_block_tl(
             parent_bloom,
             bytes,
             fts_row_pairs,
+            fts_mg_pairs,
             fts_heavy_pairs,
             sender_pairs,
             parent_pairs,
@@ -2099,6 +2593,7 @@ pub(super) fn build_single_block_tl(
             overlays,
             low_kind_mask,
             high_kind_ids,
+            file_hashes,
             ascii_chars,
         })
     })
@@ -2106,35 +2601,70 @@ pub(super) fn build_single_block_tl(
 
 fn finalize_block_fts_pairs(
     block_id: u32,
-    raw_pairs: &[(u64, u32)],
-    term_counts: &HashMap<u64, u16, FastBuildHasher>,
+    row_bits: u8,
+    row_count: usize,
+    raw_pairs: &[(u32, u32)],
+    block_terms: &[BlockTermEntry],
     any_heavy: bool,
-) -> (PostingPairsSoa, PostingPairsSoa) {
-    let mut kept_rows = PostingPairsSoa::default();
+) -> (PostingPairsSoa, PostingPairsSoa, PostingPairsSoa) {
+    let mut mg_pairs = PostingPairsSoa::default();
     let mut heavy_pairs = PostingPairsSoa::default();
     if !any_heavy {
-        kept_rows.keys.reserve(raw_pairs.len());
-        kept_rows.vals.reserve(raw_pairs.len());
-        for &(term, doc_id) in raw_pairs {
-            kept_rows.push(term, doc_id);
+        let mut kept_rows = PostingPairsSoa::with_capacity(raw_pairs.len());
+        for &(term_id, doc_id) in raw_pairs {
+            kept_rows.push(block_terms[term_id as usize].hashed, doc_id);
         }
-        return (kept_rows, heavy_pairs);
+        return (kept_rows, mg_pairs, heavy_pairs);
     }
-    for (&term, &count) in term_counts {
-        if usize::from(count) > FTS_ROW_LEVEL_MAX {
-            heavy_pairs.push(term, block_id);
+    let kept_cap: usize = block_terms
+        .iter()
+        .map(|entry| {
+            let count = usize::from(entry.count);
+            if count <= FTS_ROW_LEVEL_MAX { count } else { 0 }
+        })
+        .sum();
+    let mut kept_rows = PostingPairsSoa::with_capacity(kept_cap);
+    for &(term_id, doc_id) in raw_pairs {
+        let entry = block_terms[term_id as usize];
+        if usize::from(entry.count) <= FTS_ROW_LEVEL_MAX {
+            kept_rows.push(entry.hashed, doc_id);
         }
     }
-    for &(term, doc_id) in raw_pairs {
-        if term_counts
-            .get(&term)
-            .copied()
-            .is_none_or(|c| usize::from(c) <= FTS_ROW_LEVEL_MAX)
-        {
-            kept_rows.push(term, doc_id);
+    let track_mg = row_bits > MINI_GROUP_BITS;
+    let active_mg_count = if track_mg {
+        row_count
+            .div_ceil(1usize << (row_bits - MINI_GROUP_BITS))
+            .min(16)
+    } else {
+        0
+    };
+    let full_mg_mask: u16 = if active_mg_count >= 16 {
+        u16::MAX
+    } else if active_mg_count == 0 {
+        0
+    } else {
+        (1u16 << active_mg_count) - 1
+    };
+    let mg_base = block_id << MINI_GROUP_BITS;
+    for entry in block_terms {
+        if usize::from(entry.count) > FTS_ROW_LEVEL_MAX {
+            if track_mg {
+                let mut mask = entry.mg_mask;
+                if active_mg_count <= 1 || (mask & full_mg_mask) == full_mg_mask {
+                    heavy_pairs.push(entry.hashed, block_id);
+                } else {
+                    while mask != 0 {
+                        let g = mask.trailing_zeros();
+                        mask &= mask - 1;
+                        mg_pairs.push(entry.hashed, mg_base | g);
+                    }
+                }
+            } else {
+                heavy_pairs.push(entry.hashed, block_id);
+            }
         }
     }
-    (kept_rows, heavy_pairs)
+    (kept_rows, mg_pairs, heavy_pairs)
 }
 
 fn finalize_block_overlays(
@@ -2155,22 +2685,13 @@ fn finalize_block_overlays(
     }
 }
 
-fn record_row_key_fast(
+fn insert_key_count(
+    key: &Key,
     sequence: Sequence,
     event: &Event,
-    key_filter: &mut BlockKeyFilterAcc,
-    col_keys: &mut Vec<u8>,
     key_counts: &mut HashMap<Key, (u32, OverlayEntry), FastBuildHasher>,
 ) {
-    let Some(key) = &event.key else {
-        encode_uvarint(0, col_keys);
-        return;
-    };
-    let kbytes = key.as_bytes();
-    key_filter.record(kbytes);
-    encode_uvarint(kbytes.len() as u64, col_keys);
-    col_keys.extend_from_slice(kbytes);
-    let deleted = event.kind.as_bytes().ends_with(b"deleted");
+    let deleted = event.kind.is_tombstone();
     if let Some((count, entry)) = key_counts.get_mut(key) {
         *count = count.saturating_add(1);
         if sequence >= entry.latest_seq {
@@ -2191,6 +2712,41 @@ fn record_row_key_fast(
             ),
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_row_key_fast(
+    row: usize,
+    sequence: Sequence,
+    event: &Event,
+    rows: BlockRows<'_>,
+    track_key_counts: &mut bool,
+    key_filter: &mut BlockKeyFilterAcc,
+    col_keys: &mut Vec<u8>,
+    key_counts: &mut HashMap<Key, (u32, OverlayEntry), FastBuildHasher>,
+) {
+    let Some(key) = &event.key else {
+        encode_uvarint(0, col_keys);
+        return;
+    };
+    let kbytes = key.as_bytes();
+    let strictly_greater = key_filter.record(kbytes);
+    encode_uvarint(kbytes.len() as u64, col_keys);
+    col_keys.extend_from_slice(kbytes);
+    if !*track_key_counts {
+        if strictly_greater && !event.kind.is_tombstone() {
+            return;
+        }
+        *track_key_counts = true;
+        for prev_row in 0..row {
+            if let Some((prev_seq, prev_ev)) = rows.get(prev_row)
+                && let Some(prev_key) = &prev_ev.key
+            {
+                insert_key_count(prev_key, prev_seq, prev_ev, key_counts);
+            }
+        }
+    }
+    insert_key_count(key, sequence, event, key_counts);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2241,7 +2797,7 @@ fn record_row_provenance_fast(
 
 #[inline]
 fn push_trigram_epoch(
-    h: u64,
+    packed: u64,
     keys: &mut [u64; 512],
     epochs: &mut [u32; 512],
     epoch: u32,
@@ -2249,23 +2805,23 @@ fn push_trigram_epoch(
     overflowed: &mut bool,
 ) {
     if *overflowed {
-        row_trigrams.push(h);
+        row_trigrams.push(packed);
         return;
     }
-    let mut slot = usize::try_from(h & 511).unwrap_or(0);
+    let mut slot = usize::try_from(packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55).unwrap_or(0);
     loop {
         if epochs[slot] != epoch {
             if row_trigrams.len() < 256 {
-                keys[slot] = h;
+                keys[slot] = packed;
                 epochs[slot] = epoch;
-                row_trigrams.push(h);
+                row_trigrams.push(packed);
             } else {
                 *overflowed = true;
-                row_trigrams.push(h);
+                row_trigrams.push(packed);
             }
             return;
         }
-        if keys[slot] == h {
+        if keys[slot] == packed {
             return;
         }
         slot = (slot + 1) & 511;
@@ -2278,9 +2834,20 @@ fn set_ascii_bit(mask: &mut [u64; 2], b: u8) {
 }
 
 #[inline]
-fn set_ascii_bigram(bigrams: &mut [u64; 256], a: u8, b: u8) {
+fn record_ascii_bigram(scratch: &mut BlockEncoderScratch, a: u8, b: u8, row: u16) {
     let idx = (usize::from(a) << 7) | usize::from(b);
-    bigrams[idx >> 6] |= 1u64 << (idx & 63);
+    let w = idx >> 6;
+    let bit = 1u64 << (idx & 63);
+    if (scratch.ascii_bigrams_multi[w] & bit) != 0 {
+        return;
+    }
+    if (scratch.ascii_bigrams[w] & bit) == 0 {
+        scratch.ascii_bigrams[w] |= bit;
+        scratch.has_ascii_bigrams = true;
+        scratch.bigram_row[idx] = row;
+    } else if scratch.bigram_row[idx] != row {
+        scratch.ascii_bigrams_multi[w] |= bit;
+    }
 }
 
 #[inline]
@@ -2319,10 +2886,15 @@ fn push_short_epoch(
 
 fn append_block_short_terms(
     block_id: u32,
+    row_bits: u8,
     scratch: &mut BlockEncoderScratch,
+    row_pairs: &mut PostingPairsSoa,
     heavy_pairs: &mut PostingPairsSoa,
     fts_bloom: &mut Bloom4096,
 ) {
+    scratch.folded_ascii_uni[0] |= scratch.ascii_chars[0];
+    scratch.folded_ascii_uni[1] |= scratch.ascii_chars[1];
+    scratch.ascii_chars = scratch.folded_ascii_uni;
     for word_idx in 0..2usize {
         let mut word = scratch.folded_ascii_uni[word_idx];
         while word != 0 {
@@ -2335,17 +2907,25 @@ fn append_block_short_terms(
         }
     }
     if scratch.has_ascii_bigrams {
+        let doc_base = block_id << row_bits;
         for word_idx in 0..256usize {
             let mut word = scratch.ascii_bigrams[word_idx];
+            let multi = scratch.ascii_bigrams_multi[word_idx];
             while word != 0 {
                 let bit = word.trailing_zeros() as usize;
+                let bit_mask = 1u64 << bit;
                 word &= word - 1;
                 let idx = (word_idx << 6) | bit;
                 let a = u8::try_from(idx >> 7).unwrap_or(0);
                 let b = u8::try_from(idx & 0x7f).unwrap_or(0);
                 let h = pack_bigram(char::from(a), char::from(b));
                 fts_bloom.insert_bit_u64(h);
-                heavy_pairs.push(h, block_id);
+                if (multi & bit_mask) == 0 {
+                    let doc_id = doc_base | u32::from(scratch.bigram_row[idx]);
+                    row_pairs.push(h, doc_id);
+                } else {
+                    heavy_pairs.push(h, block_id);
+                }
             }
         }
     }
@@ -2362,10 +2942,15 @@ fn append_block_short_terms(
 }
 
 #[inline]
-fn record_folded_bigram(scratch: &mut BlockEncoderScratch, short_epoch: u32, a: char, b: char) {
+fn record_folded_bigram(
+    scratch: &mut BlockEncoderScratch,
+    short_epoch: u32,
+    row: u16,
+    a: char,
+    b: char,
+) {
     if a.is_ascii() && b.is_ascii() {
-        set_ascii_bigram(&mut scratch.ascii_bigrams, a as u8, b as u8);
-        scratch.has_ascii_bigrams = true;
+        record_ascii_bigram(scratch, a as u8, b as u8, row);
     } else {
         push_short_epoch(
             pack_bigram(a, b),
@@ -2378,36 +2963,47 @@ fn record_folded_bigram(scratch: &mut BlockEncoderScratch, short_epoch: u32, a: 
     }
 }
 
-fn extract_non_ascii_span_terms_epoch(
-    text_slice: &[u8],
+fn extract_raw_binary_ascii_terms_epoch(
+    bytes: &[u8],
+    row: u16,
     scratch: &mut BlockEncoderScratch,
     epoch: u32,
     overflowed: &mut bool,
 ) {
+    let mut start = None;
+    for (idx, &raw) in bytes.iter().enumerate() {
+        if raw < 0x80 {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            extract_span_terms_epoch(&bytes[s..idx], true, row, scratch, epoch, overflowed);
+        }
+    }
+    if let Some(s) = start {
+        extract_span_terms_epoch(&bytes[s..], true, row, scratch, epoch, overflowed);
+    }
+}
+
+fn extract_non_ascii_span_terms_epoch(
+    text_slice: &[u8],
+    row: u16,
+    scratch: &mut BlockEncoderScratch,
+    epoch: u32,
+    overflowed: &mut bool,
+) {
+    let Ok(text_str) = std::str::from_utf8(text_slice) else {
+        extract_raw_binary_ascii_terms_epoch(text_slice, row, scratch, epoch, overflowed);
+        return;
+    };
     for &raw in text_slice {
         if raw < 0x80 {
             set_ascii_bit(&mut scratch.ascii_chars, raw.to_ascii_lowercase());
         }
     }
-    let Ok(text_str) = std::str::from_utf8(text_slice) else {
-        let mut prev_ascii: Option<u8> = None;
-        for &raw in text_slice {
-            if raw < 0x80 {
-                let b = raw.to_ascii_lowercase();
-                set_ascii_bit(&mut scratch.folded_ascii_uni, b);
-                if let Some(a) = prev_ascii {
-                    set_ascii_bigram(&mut scratch.ascii_bigrams, a, b);
-                    scratch.has_ascii_bigrams = true;
-                }
-                prev_ascii = Some(b);
-            } else {
-                prev_ascii = None;
-            }
-        }
-        return;
-    };
     let short_epoch = scratch.short_epoch;
-    let (mut c0, mut c1) = ('\0', '\0');
+    let mut prev = '\0';
+    let mut p = 0u64;
     let mut count = 0usize;
     for_each_folded_char(text_str, |ch| {
         if ch.is_ascii() {
@@ -2423,23 +3019,27 @@ fn extract_non_ascii_span_terms_epoch(
             );
         }
         match count {
-            0 => c0 = ch,
+            0 => {
+                p = (ch as u64) << 42;
+                prev = ch;
+            }
             1 => {
-                record_folded_bigram(scratch, short_epoch, c0, ch);
-                c1 = ch;
+                record_folded_bigram(scratch, short_epoch, row, prev, ch);
+                p = roll_trigram_raw(p, ch);
+                prev = ch;
             }
             _ => {
-                record_folded_bigram(scratch, short_epoch, c1, ch);
+                record_folded_bigram(scratch, short_epoch, row, prev, ch);
+                p = roll_trigram_raw(p, ch);
                 push_trigram_epoch(
-                    pack_trigram(c0, c1, ch),
+                    p,
                     &mut scratch.trigram_keys,
                     &mut scratch.trigram_epochs,
                     epoch,
                     &mut scratch.row_trigrams,
                     overflowed,
                 );
-                c0 = c1;
-                c1 = ch;
+                prev = ch;
             }
         }
         count += 1;
@@ -2449,43 +3049,55 @@ fn extract_non_ascii_span_terms_epoch(
 pub(super) fn extract_span_terms_epoch(
     text_slice: &[u8],
     is_ascii: bool,
+    row: u16,
     scratch: &mut BlockEncoderScratch,
     epoch: u32,
     overflowed: &mut bool,
 ) {
     if !is_ascii {
-        extract_non_ascii_span_terms_epoch(text_slice, scratch, epoch, overflowed);
+        extract_non_ascii_span_terms_epoch(text_slice, row, scratch, epoch, overflowed);
         return;
     }
     if text_slice.is_empty() {
         return;
     }
-    let mut a = text_slice[0].to_ascii_lowercase();
+    let a = text_slice[0].to_ascii_lowercase();
     set_ascii_bit(&mut scratch.ascii_chars, a);
-    set_ascii_bit(&mut scratch.folded_ascii_uni, a);
     if text_slice.len() == 1 {
         return;
     }
     let mut b = text_slice[1].to_ascii_lowercase();
     set_ascii_bit(&mut scratch.ascii_chars, b);
-    set_ascii_bit(&mut scratch.folded_ascii_uni, b);
-    set_ascii_bigram(&mut scratch.ascii_bigrams, a, b);
-    scratch.has_ascii_bigrams = true;
-    for &raw in &text_slice[2..] {
+    record_ascii_bigram(scratch, a, b, row);
+    if text_slice.len() == 2 {
+        return;
+    }
+    let c0 = text_slice[2].to_ascii_lowercase();
+    set_ascii_bit(&mut scratch.ascii_chars, c0);
+    record_ascii_bigram(scratch, b, c0, row);
+    let mut p = pack_trigram_raw(char::from(a), char::from(b), char::from(c0));
+    push_trigram_epoch(
+        p,
+        &mut scratch.trigram_keys,
+        &mut scratch.trigram_epochs,
+        epoch,
+        &mut scratch.row_trigrams,
+        overflowed,
+    );
+    b = c0;
+    for &raw in &text_slice[3..] {
         let c = raw.to_ascii_lowercase();
         set_ascii_bit(&mut scratch.ascii_chars, c);
-        set_ascii_bit(&mut scratch.folded_ascii_uni, c);
-        set_ascii_bigram(&mut scratch.ascii_bigrams, b, c);
-        let h = pack_trigram(char::from(a), char::from(b), char::from(c));
+        record_ascii_bigram(scratch, b, c, row);
+        p = roll_trigram_raw(p, char::from(c));
         push_trigram_epoch(
-            h,
+            p,
             &mut scratch.trigram_keys,
             &mut scratch.trigram_epochs,
             epoch,
             &mut scratch.row_trigrams,
             overflowed,
         );
-        a = b;
         b = c;
     }
 }
@@ -2510,6 +3122,8 @@ fn flush_single_span_cuts_to_legacy(prior_rows: usize, scratch: &mut BlockEncode
 #[allow(clippy::too_many_arguments)]
 fn record_row_payload_fast(
     row: usize,
+    row_u16: u16,
+    row_bits: u8,
     doc_id: u32,
     event: &Event,
     opts: &OwnedWriteOptions,
@@ -2528,6 +3142,11 @@ fn record_row_payload_fast(
             matched_shape = true;
             break;
         }
+    }
+    if !scratch.extracted.file_hashes.is_empty() {
+        scratch
+            .file_hashes
+            .extend_from_slice(&scratch.extracted.file_hashes);
     }
     if opts.index.sender_enabled
         && let Some(sender) = scratch.extracted.sender
@@ -2553,7 +3172,11 @@ fn record_row_payload_fast(
 
     scratch.row_trigrams.clear();
     let mut overflowed = false;
-    let epoch = if opts.index.fts_enabled && !scratch.spans_norm.is_empty() {
+    let index_raw_binary = opts.index.fts_enabled
+        && !matched_shape
+        && scratch.spans_norm.is_empty()
+        && !payload.is_empty();
+    let epoch = if opts.index.fts_enabled && (!scratch.spans_norm.is_empty() || index_raw_binary) {
         scratch.trigram_epoch = scratch.trigram_epoch.wrapping_add(1);
         if scratch.trigram_epoch == 0 {
             scratch.trigram_epochs.fill(0);
@@ -2577,7 +3200,14 @@ fn record_row_payload_fast(
         let text_slice = &payload[span_start..span_end];
         scratch.cols.text.extend_from_slice(text_slice);
         if opts.index.fts_enabled {
-            extract_span_terms_epoch(text_slice, is_ascii, scratch, epoch, &mut overflowed);
+            extract_span_terms_epoch(
+                text_slice,
+                is_ascii,
+                row_u16,
+                scratch,
+                epoch,
+                &mut overflowed,
+            );
         }
         if scratch.all_single_span {
             encode_uvarint((span_start - prev_pos) as u64, &mut scratch.cuts_gaps);
@@ -2590,22 +3220,66 @@ fn record_row_payload_fast(
         prev_pos = span_end;
     }
     scratch.cols.rest.extend_from_slice(&payload[prev_pos..]);
+    if index_raw_binary {
+        extract_raw_binary_ascii_terms_epoch(payload, row_u16, scratch, epoch, &mut overflowed);
+    }
 
-    if !scratch.row_trigrams.is_empty() {
-        if overflowed {
-            scratch.row_trigrams.sort_unstable();
-            scratch.row_trigrams.dedup();
-        }
-        for &term in &scratch.row_trigrams {
-            let count = scratch.block_term_counts.entry(term).or_insert(0);
-            *count = count.saturating_add(1);
-            if *count == 1 {
-                fts_bloom.insert_bit_u64(term);
+    record_row_trigrams_into_block(
+        row,
+        row_bits,
+        doc_id,
+        overflowed,
+        scratch,
+        fts_bloom,
+        any_heavy_fts,
+    );
+}
+
+fn record_row_trigrams_into_block(
+    row: usize,
+    row_bits: u8,
+    doc_id: u32,
+    overflowed: bool,
+    scratch: &mut BlockEncoderScratch,
+    fts_bloom: &mut Bloom4096,
+    any_heavy_fts: &mut bool,
+) {
+    if scratch.row_trigrams.is_empty() {
+        return;
+    }
+    if overflowed {
+        scratch.row_trigrams.sort_unstable();
+        scratch.row_trigrams.dedup();
+    }
+    let mg_bit = if row_bits > MINI_GROUP_BITS {
+        1u16 << ((row >> (row_bits - MINI_GROUP_BITS)) & 0xf)
+    } else {
+        0u16
+    };
+    for &packed in &scratch.row_trigrams {
+        let Ok(next_id) = u32::try_from(scratch.block_terms.len()) else {
+            continue;
+        };
+        match scratch.block_term_ids.get_or_insert(packed, next_id) {
+            Ok(id) => {
+                let entry = &mut scratch.block_terms[id as usize];
+                entry.count = entry.count.saturating_add(1);
+                entry.mg_mask |= mg_bit;
+                if usize::from(entry.count) <= FTS_ROW_LEVEL_MAX {
+                    scratch.block_fts_raw.push((id, doc_id));
+                } else {
+                    *any_heavy_fts = true;
+                }
             }
-            if usize::from(*count) <= FTS_ROW_LEVEL_MAX {
-                scratch.block_fts_raw.push((term, doc_id));
-            } else {
-                *any_heavy_fts = true;
+            Err(id) => {
+                let hashed = splitmix64(packed);
+                fts_bloom.insert_bit_u64(hashed);
+                scratch.block_terms.push(BlockTermEntry {
+                    hashed,
+                    count: 1,
+                    mg_mask: mg_bit,
+                });
+                scratch.block_fts_raw.push((id, doc_id));
             }
         }
     }
@@ -2812,19 +3486,6 @@ pub(super) fn pool_err(path: &Path, _err: PoolError) -> SegmentError {
     }
 }
 
-fn alloc_256_pairs(counts: &[usize; 256]) -> Box<[PostingPairsSoa; 256]> {
-    let mut vec = Vec::with_capacity(256);
-    for &c in counts {
-        vec.push(PostingPairsSoa {
-            keys: Vec::with_capacity(c),
-            vals: Vec::with_capacity(c),
-        });
-    }
-    vec.into_boxed_slice()
-        .try_into()
-        .unwrap_or_else(|_| Box::new(std::array::from_fn(|_| PostingPairsSoa::default())))
-}
-
 fn insertion_sort_soa(keys: &mut [u64], vals: &mut [u32]) {
     for i in 1..keys.len() {
         let k = keys[i];
@@ -2859,9 +3520,25 @@ fn sort_soa_msd(keys: &mut [u64], vals: &mut [u32], top_byte: usize) {
     }
     let high_byte = usize::try_from(or_diff.ilog2() / 8).unwrap_or(7);
     let start_byte = high_byte.min(top_byte.min(7));
-    let mut buf_k = vec![0u64; n];
-    let mut buf_v = vec![0u32; n];
-    msd_scatter_pass(keys, vals, &mut buf_k, &mut buf_v, start_byte, false);
+    MSD_SORT_SCRATCH.with(|cell| {
+        let (buf_k, buf_v) = &mut *cell.borrow_mut();
+        if buf_k.len() < n {
+            buf_k.resize(n, 0);
+        }
+        if buf_v.len() < n {
+            buf_v.resize(n, 0);
+        }
+        msd_scatter_pass(
+            keys,
+            vals,
+            &mut buf_k[..n],
+            &mut buf_v[..n],
+            start_byte,
+            false,
+        );
+        trim_vec(buf_k);
+        trim_vec(buf_v);
+    });
 }
 
 fn msd_recurse(
@@ -2913,12 +3590,25 @@ fn msd_scatter_pass(
     active_byte: usize,
     in_scratch: bool,
 ) {
-    let n = src_k.len();
     let shift = active_byte * 8;
     let mut counts = [0usize; 256];
     for &k in src_k.iter() {
         counts[((k >> shift) & 0xff) as usize] += 1;
     }
+    msd_scatter_with_counts(src_k, src_v, dst_k, dst_v, &counts, active_byte, in_scratch);
+}
+
+fn msd_scatter_with_counts(
+    src_k: &mut [u64],
+    src_v: &mut [u32],
+    dst_k: &mut [u64],
+    dst_v: &mut [u32],
+    counts: &[usize; 256],
+    active_byte: usize,
+    in_scratch: bool,
+) {
+    let n = src_k.len();
+    let shift = active_byte * 8;
     let first_b = ((src_k[0] >> shift) & 0xff) as usize;
     if counts[first_b] == n {
         if active_byte == 0 {
@@ -2958,7 +3648,7 @@ fn msd_scatter_pass(
 
     let next_byte = active_byte - 1;
     let mut start = 0usize;
-    for &cnt in &counts {
+    for &cnt in counts {
         if cnt == 0 {
             continue;
         }
@@ -2988,126 +3678,754 @@ fn msd_scatter_pass(
     }
 }
 
-fn partition_soa_range(
-    keys: &[u64],
-    vals: &[u32],
-    min_k: u64,
-    shift: u32,
-) -> [PostingPairsSoa; 256] {
-    let mut counts = [0usize; 256];
-    for &k in keys {
-        counts[(((k - min_k) >> shift) & 0xff) as usize] += 1;
+fn encode_sorted_bucket_row(keys: &[u64], vals: &[u32]) -> BucketEncoded {
+    let mut out = BucketEncoded::with_capacity(keys.len() / 2, keys.len().saturating_mul(2));
+    let mut idx = 0usize;
+    while idx < keys.len() {
+        let key = keys[idx];
+        let mut end = idx + 1;
+        while end < keys.len() && keys[end] == key {
+            end += 1;
+        }
+        out.push_delta_ids(key, PostingGranularity::Row, &vals[idx..end]);
+        idx = end;
     }
-    let mut buckets: [PostingPairsSoa; 256] = std::array::from_fn(|b| PostingPairsSoa {
-        keys: Vec::with_capacity(counts[b]),
-        vals: Vec::with_capacity(counts[b]),
-    });
-    for idx in 0..keys.len() {
-        let k = keys[idx];
-        let b = (((k - min_k) >> shift) & 0xff) as usize;
-        buckets[b].push(k, vals[idx]);
-    }
-    buckets
+    out
 }
 
-fn encode_sorted_bucket_adaptive(
-    row_keys: &[u64],
+fn for_each_fts_key_run(
+    bucket: &FtsSortedBucket,
+    mut visit: impl FnMut(u64, &[u32], &[u32], &[u32]),
+) {
+    let (rk, rv) = (&bucket.rows.keys, &bucket.rows.vals);
+    let (mk, mv) = (&bucket.mgs.keys, &bucket.mgs.vals);
+    let (hk, hv) = (&bucket.heavies.keys, &bucket.heavies.vals);
+    if mk.is_empty() && hk.is_empty() {
+        let mut ri = 0usize;
+        while ri < rk.len() {
+            let key = rk[ri];
+            let r_start = ri;
+            ri += 1;
+            while ri < rk.len() && rk[ri] == key {
+                ri += 1;
+            }
+            visit(key, &rv[r_start..ri], &[], &[]);
+        }
+        return;
+    }
+    let (mut ri, mut mi, mut hi) = (0usize, 0usize, 0usize);
+    while ri < rk.len() || mi < mk.len() || hi < hk.len() {
+        let mut key = u64::MAX;
+        if ri < rk.len() {
+            key = key.min(rk[ri]);
+        }
+        if mi < mk.len() {
+            key = key.min(mk[mi]);
+        }
+        if hi < hk.len() {
+            key = key.min(hk[hi]);
+        }
+        let r_start = ri;
+        while ri < rk.len() && rk[ri] == key {
+            ri += 1;
+        }
+        let m_start = mi;
+        while mi < mk.len() && mk[mi] == key {
+            mi += 1;
+        }
+        let h_start = hi;
+        while hi < hk.len() && hk[hi] == key {
+            hi += 1;
+        }
+        visit(key, &rv[r_start..ri], &mv[m_start..mi], &hv[h_start..hi]);
+    }
+}
+
+fn collect_term_block_ids(
     row_vals: &[u32],
-    heavy_keys: &[u64],
+    mg_vals: &[u32],
     heavy_vals: &[u32],
     row_bits: u8,
-    adaptive: bool,
-) -> BucketEncoded {
-    let mut out = BucketEncoded::default();
-    let mut merged_bids: Vec<u32> = Vec::new();
-    let (mut ri, mut hi) = (0usize, 0usize);
-
-    while ri < row_keys.len() || hi < heavy_keys.len() {
-        let take_row =
-            hi == heavy_keys.len() || (ri < row_keys.len() && row_keys[ri] < heavy_keys[hi]);
-        let take_heavy =
-            ri == row_keys.len() || (hi < heavy_keys.len() && heavy_keys[hi] < row_keys[ri]);
-
-        if take_row {
-            let key = row_keys[ri];
-            let mut r_end = ri + 1;
-            while r_end < row_keys.len() && row_keys[r_end] == key {
-                r_end += 1;
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    if mg_vals.is_empty() && heavy_vals.is_empty() {
+        let mut prev = u32::MAX;
+        for &d in row_vals {
+            let b = d >> row_bits;
+            if out.is_empty() || b != prev {
+                out.push(b);
+                prev = b;
             }
-            let run = &row_vals[ri..r_end];
-            if !adaptive || run.len() <= FTS_ROW_LEVEL_MAX {
-                out.push_delta_ids(key, true, run);
-            } else {
-                merged_bids.clear();
-                let mut last = u32::MAX;
-                for &doc_id in run {
-                    let bid = doc_id >> row_bits;
-                    if merged_bids.is_empty() || bid != last {
-                        merged_bids.push(bid);
-                        last = bid;
-                    }
-                }
-                out.push_delta_ids(key, false, &merged_bids);
+        }
+        return;
+    }
+    if row_vals.is_empty() && mg_vals.is_empty() {
+        let mut prev = u32::MAX;
+        for &b in heavy_vals {
+            if out.is_empty() || b != prev {
+                out.push(b);
+                prev = b;
             }
-            ri = r_end;
-        } else if take_heavy {
-            let key = heavy_keys[hi];
-            let mut h_end = hi + 1;
-            while h_end < heavy_keys.len() && heavy_keys[h_end] == key {
-                h_end += 1;
-            }
-            out.push_delta_ids(key, false, &heavy_vals[hi..h_end]);
-            hi = h_end;
+        }
+        return;
+    }
+    let (mut ri, mut mi, mut hi) = (0usize, 0usize, 0usize);
+    while ri < row_vals.len() || mi < mg_vals.len() || hi < heavy_vals.len() {
+        let ra = row_vals.get(ri).map_or(u32::MAX, |&d| d >> row_bits);
+        let ma = mg_vals.get(mi).map_or(u32::MAX, |&m| m >> MINI_GROUP_BITS);
+        let ha = heavy_vals.get(hi).copied().unwrap_or(u32::MAX);
+        let pick = ra.min(ma).min(ha);
+        if ri < row_vals.len() && ra == pick {
+            ri += 1;
+        } else if mi < mg_vals.len() && ma == pick {
+            mi += 1;
         } else {
-            let key = row_keys[ri];
-            let mut r_end = ri + 1;
-            while r_end < row_keys.len() && row_keys[r_end] == key {
-                r_end += 1;
+            hi += 1;
+        }
+        if out.last() != Some(&pick) {
+            out.push(pick);
+        }
+    }
+}
+
+fn collect_term_mg_ids(
+    row_vals: &[u32],
+    mg_vals: &[u32],
+    heavy_vals: &[u32],
+    row_bits: u8,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let mini_shift = row_bits.saturating_sub(MINI_GROUP_BITS);
+    if mg_vals.is_empty() && heavy_vals.is_empty() {
+        let mut prev = u32::MAX;
+        for &d in row_vals {
+            let m = d >> mini_shift;
+            if out.is_empty() || m != prev {
+                out.push(m);
+                prev = m;
             }
-            let mut h_end = hi + 1;
-            while h_end < heavy_keys.len() && heavy_keys[h_end] == key {
-                h_end += 1;
+        }
+        return;
+    }
+    let (mut ri, mut mi, mut hi, mut hg) = (0usize, 0usize, 0usize, 0u32);
+    while ri < row_vals.len() || mi < mg_vals.len() || hi < heavy_vals.len() {
+        let ra = row_vals.get(ri).map_or(u32::MAX, |&d| d >> mini_shift);
+        let ma = mg_vals.get(mi).copied().unwrap_or(u32::MAX);
+        let ha = heavy_vals
+            .get(hi)
+            .map_or(u32::MAX, |&b| (b << MINI_GROUP_BITS) | hg);
+        let pick = ra.min(ma).min(ha);
+        if ri < row_vals.len() && ra == pick {
+            ri += 1;
+        } else if mi < mg_vals.len() && ma == pick {
+            mi += 1;
+        } else {
+            hg += 1;
+            if hg >= 16 {
+                hg = 0;
+                hi += 1;
             }
-            merged_bids.clear();
-            let (mut a, mut b) = (ri, hi);
-            let mut last = u32::MAX;
-            while a < r_end && b < h_end {
-                let ba = row_vals[a] >> row_bits;
-                let bb = heavy_vals[b];
-                let pick = if ba <= bb {
-                    a += 1;
-                    ba
-                } else {
-                    b += 1;
-                    bb
-                };
-                if merged_bids.is_empty() || pick != last {
-                    merged_bids.push(pick);
-                    last = pick;
+        }
+        if out.last() != Some(&pick) {
+            out.push(pick);
+        }
+    }
+}
+
+#[inline]
+const fn is_universal_df(block_df: usize, total_blocks: usize) -> bool {
+    total_blocks >= MULTIGRAN_MIN_BLOCKS
+        && block_df.saturating_mul(UNIVERSAL_DF_DEN)
+            >= total_blocks.saturating_mul(UNIVERSAL_DF_NUM)
+}
+
+fn analyze_fts_bucket_multigran(
+    bucket: &FtsSortedBucket,
+    bucket_idx: u8,
+    row_bits: u8,
+    total_blocks: usize,
+) -> (usize, Vec<MultigranCandidate>) {
+    let mut saved_raw = 0usize;
+    let mut candidates = Vec::new();
+    let mut block_ids = Vec::new();
+    let mut mg_ids = Vec::new();
+    let can_mg = row_bits > MINI_GROUP_BITS;
+    let small_row_can_be_universal = is_universal_df(FTS_ROW_LEVEL_MAX, total_blocks);
+
+    for_each_fts_key_run(bucket, |key, row_vals, mg_vals, heavy_vals| {
+        let only_rows = mg_vals.is_empty() && heavy_vals.is_empty();
+        if only_rows && row_vals.len() <= FTS_ROW_LEVEL_MAX {
+            if small_row_can_be_universal && is_universal_df(row_vals.len(), total_blocks) {
+                collect_term_block_ids(row_vals, &[], &[], row_bits, &mut block_ids);
+                if is_universal_df(block_ids.len(), total_blocks) {
+                    saved_raw = saved_raw.saturating_add(delta_uvarint_byte_len(&block_ids));
                 }
             }
-            while a < r_end {
-                let ba = row_vals[a] >> row_bits;
-                a += 1;
-                if merged_bids.is_empty() || ba != last {
-                    merged_bids.push(ba);
-                    last = ba;
+            return;
+        }
+        collect_term_block_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut block_ids);
+        let block_df = block_ids.len();
+        if block_df == 0 {
+            return;
+        }
+        if is_universal_df(block_df, total_blocks) {
+            saved_raw = saved_raw.saturating_add(delta_uvarint_byte_len(&block_ids));
+            return;
+        }
+        if only_rows && row_vals.len() > FTS_ROW_LEVEL_MAX && row_vals.len() <= FTS_PROMOTE_ROW_MAX
+        {
+            let block_bytes = delta_uvarint_byte_len(&block_ids);
+            let row_bytes = delta_uvarint_byte_len(row_vals);
+            let extra_cost = row_bytes.saturating_sub(block_bytes).max(1);
+            candidates.push(MultigranCandidate {
+                tier: 0,
+                score: row_vals.len(),
+                key,
+                bucket_idx,
+                extra_cost,
+                target: PostingGranularity::Row,
+            });
+            return;
+        }
+        if can_mg && heavy_vals.len().saturating_mul(2) < block_df {
+            collect_term_mg_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut mg_ids);
+            let mg_count = mg_ids.len();
+            if mg_count < block_df.saturating_mul(8) {
+                let block_bytes = delta_uvarint_byte_len(&block_ids);
+                let mg_bytes = delta_uvarint_byte_len(&mg_ids);
+                let extra_cost = mg_bytes.saturating_sub(block_bytes).max(1);
+                let score = mg_count.saturating_mul(100) / block_df;
+                candidates.push(MultigranCandidate {
+                    tier: 1,
+                    score,
+                    key,
+                    bucket_idx,
+                    extra_cost,
+                    target: PostingGranularity::MiniGroup16,
+                });
+            }
+        }
+    });
+    (saved_raw, candidates)
+}
+
+fn emit_fts_bucket_multigran(
+    bucket: &FtsSortedBucket,
+    promoted: &[(u64, PostingGranularity)],
+    row_bits: u8,
+    total_blocks: usize,
+) -> BucketEncoded {
+    let est_keys = (bucket.rows.len() / 2)
+        .saturating_add(bucket.mgs.len() / 4)
+        .saturating_add(bucket.heavies.len() / 4);
+    let est_payload = bucket
+        .rows
+        .len()
+        .saturating_mul(2)
+        .saturating_add(bucket.mgs.len())
+        .saturating_add(bucket.heavies.len());
+    let mut out = BucketEncoded::with_capacity(est_keys, est_payload);
+    let mut block_ids = Vec::new();
+    let mut mg_ids = Vec::new();
+    let mut p_idx = 0usize;
+    let small_row_can_be_universal = is_universal_df(FTS_ROW_LEVEL_MAX, total_blocks);
+
+    for_each_fts_key_run(bucket, |key, row_vals, mg_vals, heavy_vals| {
+        while p_idx < promoted.len() && promoted[p_idx].0 < key {
+            p_idx += 1;
+        }
+        if let Some(&(_, target)) = promoted.get(p_idx).filter(|&&(pk, _)| pk == key) {
+            match target {
+                PostingGranularity::Row => {
+                    out.push_delta_ids(key, PostingGranularity::Row, row_vals);
+                }
+                PostingGranularity::MiniGroup16 => {
+                    collect_term_mg_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut mg_ids);
+                    out.push_delta_ids(key, PostingGranularity::MiniGroup16, &mg_ids);
+                }
+                PostingGranularity::Block | PostingGranularity::Universal => {}
+            }
+            return;
+        }
+        let only_rows = mg_vals.is_empty() && heavy_vals.is_empty();
+        if only_rows && row_vals.len() <= FTS_ROW_LEVEL_MAX {
+            if small_row_can_be_universal && is_universal_df(row_vals.len(), total_blocks) {
+                collect_term_block_ids(row_vals, &[], &[], row_bits, &mut block_ids);
+                if is_universal_df(block_ids.len(), total_blocks) {
+                    out.push_delta_ids(key, PostingGranularity::Universal, &[]);
+                    return;
                 }
             }
-            while b < h_end {
-                let bb = heavy_vals[b];
-                b += 1;
-                if merged_bids.is_empty() || bb != last {
-                    merged_bids.push(bb);
-                    last = bb;
-                }
+            out.push_delta_ids(key, PostingGranularity::Row, row_vals);
+            return;
+        }
+        collect_term_block_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut block_ids);
+        if is_universal_df(block_ids.len(), total_blocks) {
+            out.push_delta_ids(key, PostingGranularity::Universal, &[]);
+        } else {
+            out.push_delta_ids(key, PostingGranularity::Block, &block_ids);
+        }
+    });
+    out
+}
+
+fn encode_fts_bucket_simple(
+    bucket: &FtsSortedBucket,
+    row_bits: u8,
+    preserve_promotable: bool,
+) -> BucketEncoded {
+    let est_keys = (bucket.rows.len() / 2)
+        .saturating_add(bucket.mgs.len() / 4)
+        .saturating_add(bucket.heavies.len() / 4);
+    let est_payload = bucket
+        .rows
+        .len()
+        .saturating_mul(2)
+        .saturating_add(bucket.mgs.len())
+        .saturating_add(bucket.heavies.len());
+    let mut out = BucketEncoded::with_capacity(est_keys, est_payload);
+    let mut block_ids = Vec::new();
+    let mut mg_ids = Vec::new();
+    let can_mg = preserve_promotable && row_bits > MINI_GROUP_BITS;
+    let row_cap = if preserve_promotable {
+        FTS_PROMOTE_ROW_MAX
+    } else {
+        FTS_ROW_LEVEL_MAX
+    };
+
+    for_each_fts_key_run(bucket, |key, row_vals, mg_vals, heavy_vals| {
+        if mg_vals.is_empty() && heavy_vals.is_empty() && row_vals.len() <= row_cap {
+            out.push_delta_ids(key, PostingGranularity::Row, row_vals);
+            return;
+        }
+        collect_term_block_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut block_ids);
+        if can_mg && heavy_vals.len().saturating_mul(2) < block_ids.len() {
+            collect_term_mg_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut mg_ids);
+            if mg_ids.len() < block_ids.len().saturating_mul(8) {
+                out.push_delta_ids(key, PostingGranularity::MiniGroup16, &mg_ids);
+                return;
             }
-            out.push_delta_ids(key, false, &merged_bids);
-            ri = r_end;
-            hi = h_end;
+        }
+        out.push_delta_ids(key, PostingGranularity::Block, &block_ids);
+    });
+    out
+}
+
+fn select_multigran_promotions(
+    saved_raw: usize,
+    mut candidates: Vec<MultigranCandidate>,
+    num_buckets: usize,
+) -> Vec<Vec<(u64, PostingGranularity)>> {
+    let mut promoted = vec![Vec::new(); num_buckets];
+    let budget = saved_raw.saturating_mul(MULTIGRAN_BUDGET_NUM) / MULTIGRAN_BUDGET_DEN;
+    if budget == 0 || candidates.is_empty() {
+        return promoted;
+    }
+    candidates.sort_unstable_by_key(|c| (c.tier, c.score, c.key));
+    let mut spent = 0usize;
+    for cand in candidates {
+        if spent.saturating_add(cand.extra_cost) <= budget {
+            spent += cand.extra_cost;
+            let b_idx = usize::from(cand.bucket_idx).min(num_buckets - 1);
+            promoted[b_idx].push((cand.key, cand.target));
+        }
+    }
+    for list in &mut promoted {
+        list.sort_unstable_by_key(|&(k, _)| k);
+    }
+    promoted
+}
+
+fn scatter_chunks_256(chunks: &[PostingPairsSoa]) -> ScatteredChunk256 {
+    let mut counts = [0usize; 256];
+    for chunk in chunks {
+        for &k in &chunk.keys {
+            counts[(k >> 56) as usize] += 1;
+        }
+    }
+    let mut offsets = [0usize; 257];
+    let mut total = 0usize;
+    for b in 0..256 {
+        offsets[b] = total;
+        total += counts[b];
+    }
+    offsets[256] = total;
+    let mut keys = vec![0u64; total];
+    let mut vals = vec![0u32; total];
+    let mut write_pos = [0usize; 256];
+    write_pos.copy_from_slice(&offsets[..256]);
+    for chunk in chunks {
+        for (&k, &v) in chunk.keys.iter().zip(chunk.vals.iter()) {
+            let b = (k >> 56) as usize;
+            let pos = write_pos[b];
+            write_pos[b] = pos + 1;
+            keys[pos] = k;
+            vals[pos] = v;
+        }
+    }
+    ScatteredChunk256 {
+        keys,
+        vals,
+        offsets,
+    }
+}
+
+fn scatter_chunks_range_256(
+    chunks: &[PostingPairsSoa],
+    min_k: u64,
+    shift: u32,
+) -> ScatteredChunk256 {
+    let mut counts = [0usize; 256];
+    for chunk in chunks {
+        for &k in &chunk.keys {
+            counts[(((k - min_k) >> shift) & 0xff) as usize] += 1;
+        }
+    }
+    let mut offsets = [0usize; 257];
+    let mut total = 0usize;
+    for b in 0..256 {
+        offsets[b] = total;
+        total += counts[b];
+    }
+    offsets[256] = total;
+    let mut keys = vec![0u64; total];
+    let mut vals = vec![0u32; total];
+    let mut write_pos = [0usize; 256];
+    write_pos.copy_from_slice(&offsets[..256]);
+    for chunk in chunks {
+        for (&k, &v) in chunk.keys.iter().zip(chunk.vals.iter()) {
+            let b = (((k - min_k) >> shift) & 0xff) as usize;
+            let pos = write_pos[b];
+            write_pos[b] = pos + 1;
+            keys[pos] = k;
+            vals[pos] = v;
+        }
+    }
+    ScatteredChunk256 {
+        keys,
+        vals,
+        offsets,
+    }
+}
+
+fn split_chunk_ranges_by_len(
+    chunks: &[PostingPairsSoa],
+    total_len: usize,
+    max_parts: usize,
+) -> Vec<Range<usize>> {
+    let parts = max_parts.clamp(1, chunks.len().max(1));
+    let target = total_len.div_ceil(parts).max(1);
+    let mut ranges = Vec::with_capacity(parts);
+    let mut start = 0usize;
+    while start < chunks.len() {
+        let mut acc = 0usize;
+        let mut end = start;
+        while end < chunks.len() && (end == start || acc + chunks[end].len() <= target) {
+            acc += chunks[end].len();
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+fn parallel_partition_chunks_256(
+    path: &Path,
+    chunked: ChunkedPairsSoa,
+    inner_workers: usize,
+) -> Result<Arc<[ScatteredChunk256]>, SegmentError> {
+    if chunked.is_empty() {
+        return Ok(Arc::from(Vec::new()));
+    }
+    let total = chunked.len();
+    let workers = inner_workers.clamp(1, 32);
+    if workers <= 1 || total < RADIX_PARALLEL_MIN_LEN || chunked.chunks.len() <= 1 {
+        return Ok(Arc::from(vec![scatter_chunks_256(&chunked.chunks)]));
+    }
+    let ranges: Arc<[Range<usize>]> =
+        Arc::from(split_chunk_ranges_by_len(&chunked.chunks, total, workers));
+    let num_parts = ranges.len();
+    let shared: Arc<[PostingPairsSoa]> = Arc::from(chunked.chunks);
+    let shared_ref = Arc::clone(&shared);
+    let ranges_ref = Arc::clone(&ranges);
+    let parts = segment_pool()
+        .run_collect(num_parts, num_parts, move |c| {
+            let r = ranges_ref[c].clone();
+            scatter_chunks_256(&shared_ref[r])
+        })
+        .map_err(|err| pool_err(path, err))?;
+    Ok(Arc::from(parts))
+}
+
+fn parallel_partition_chunks_range_256(
+    path: &Path,
+    chunked: ChunkedPairsSoa,
+    min_k: u64,
+    shift: u32,
+    inner_workers: usize,
+) -> Result<Arc<[ScatteredChunk256]>, SegmentError> {
+    if chunked.is_empty() {
+        return Ok(Arc::from(Vec::new()));
+    }
+    let total = chunked.len();
+    let workers = inner_workers.clamp(1, 32);
+    if workers <= 1 || total < RADIX_PARALLEL_MIN_LEN || chunked.chunks.len() <= 1 {
+        return Ok(Arc::from(vec![scatter_chunks_range_256(
+            &chunked.chunks,
+            min_k,
+            shift,
+        )]));
+    }
+    let ranges: Arc<[Range<usize>]> =
+        Arc::from(split_chunk_ranges_by_len(&chunked.chunks, total, workers));
+    let num_parts = ranges.len();
+    let shared: Arc<[PostingPairsSoa]> = Arc::from(chunked.chunks);
+    let shared_ref = Arc::clone(&shared);
+    let ranges_ref = Arc::clone(&ranges);
+    let parts = segment_pool()
+        .run_collect(num_parts, num_parts, move |c| {
+            let r = ranges_ref[c].clone();
+            scatter_chunks_range_256(&shared_ref[r], min_k, shift)
+        })
+        .map_err(|err| pool_err(path, err))?;
+    Ok(Arc::from(parts))
+}
+
+fn gather_and_sort_bucket_top6(chunks: &[ScatteredChunk256], bucket_idx: usize) -> PostingPairsSoa {
+    let total: usize = chunks
+        .iter()
+        .map(|c| c.offsets[bucket_idx + 1] - c.offsets[bucket_idx])
+        .sum();
+    if total == 0 {
+        return PostingPairsSoa::default();
+    }
+    if total <= 48 {
+        let mut out = gather_bucket_from_scattered(chunks, bucket_idx);
+        insertion_sort_soa(&mut out.keys, &mut out.vals);
+        return out;
+    }
+    let mut out = PostingPairsSoa {
+        keys: vec![0u64; total],
+        vals: vec![0u32; total],
+    };
+    MSD_SORT_SCRATCH.with(|cell| {
+        let (buf_k, buf_v) = &mut *cell.borrow_mut();
+        if buf_k.len() < total {
+            buf_k.resize(total, 0);
+        }
+        if buf_v.len() < total {
+            buf_v.resize(total, 0);
+        }
+        let mut counts = [0usize; 256];
+        let mut pos = 0usize;
+        for chunk in chunks {
+            let s = chunk.offsets[bucket_idx];
+            let e = chunk.offsets[bucket_idx + 1];
+            let len = e - s;
+            if len > 0 {
+                let src_k = &chunk.keys[s..e];
+                buf_k[pos..pos + len].copy_from_slice(src_k);
+                buf_v[pos..pos + len].copy_from_slice(&chunk.vals[s..e]);
+                for &k in src_k {
+                    counts[((k >> 48) & 0xff) as usize] += 1;
+                }
+                pos += len;
+            }
+        }
+        msd_scatter_with_counts(
+            &mut buf_k[..total],
+            &mut buf_v[..total],
+            &mut out.keys,
+            &mut out.vals,
+            &counts,
+            6,
+            true,
+        );
+        trim_vec(buf_k);
+        trim_vec(buf_v);
+    });
+    out
+}
+
+fn gather_bucket_from_scattered(
+    chunks: &[ScatteredChunk256],
+    bucket_idx: usize,
+) -> PostingPairsSoa {
+    let total: usize = chunks
+        .iter()
+        .map(|c| c.offsets[bucket_idx + 1] - c.offsets[bucket_idx])
+        .sum();
+    if total == 0 {
+        return PostingPairsSoa::default();
+    }
+    let mut out = PostingPairsSoa::with_capacity(total);
+    for chunk in chunks {
+        let s = chunk.offsets[bucket_idx];
+        let e = chunk.offsets[bucket_idx + 1];
+        if s < e {
+            out.keys.extend_from_slice(&chunk.keys[s..e]);
+            out.vals.extend_from_slice(&chunk.vals[s..e]);
         }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sort_fts_postings_multigran(
+    path: &Path,
+    row_pairs: &mut ChunkedPairsSoa,
+    mg_pairs: &mut ChunkedPairsSoa,
+    heavy_pairs: &mut ChunkedPairsSoa,
+    row_bits: u8,
+    multigran_total_blocks: Option<usize>,
+    inner_workers: usize,
+) -> Result<Option<SortedPostingBuckets>, SegmentError> {
+    let rows_chunked = std::mem::take(row_pairs);
+    let mgs_chunked = std::mem::take(mg_pairs);
+    let heavies_chunked = std::mem::take(heavy_pairs);
+    let total = rows_chunked.len() + mgs_chunked.len() + heavies_chunked.len();
+    if total == 0 {
+        return Ok(None);
+    }
+    let run_multigran = multigran_total_blocks.filter(|&tb| tb >= MULTIGRAN_MIN_BLOCKS);
+    let preserve_promotable = multigran_total_blocks.is_none();
+
+    if total < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1 {
+        let mut rows = rows_chunked.into_flat();
+        let mut mgs = mgs_chunked.into_flat();
+        let mut heavies = heavies_chunked.into_flat();
+        sort_fts_bucket_msd(&mut rows, &mut mgs, &mut heavies, 7);
+        let sorted = FtsSortedBucket { rows, mgs, heavies };
+        let encoded = if let Some(total_blocks) = run_multigran {
+            let (saved_raw, candidates) =
+                analyze_fts_bucket_multigran(&sorted, 0, row_bits, total_blocks);
+            let promoted = select_multigran_promotions(saved_raw, candidates, 1);
+            emit_fts_bucket_multigran(&sorted, &promoted[0], row_bits, total_blocks)
+        } else {
+            encode_fts_bucket_simple(&sorted, row_bits, preserve_promotable)
+        };
+        return Ok(Some(SortedPostingBuckets::Single(Arc::new(encoded))));
+    }
+
+    let row_chunks = parallel_partition_chunks_256(path, rows_chunked, inner_workers)?;
+    let mg_chunks = parallel_partition_chunks_256(path, mgs_chunked, inner_workers)?;
+    let heavy_chunks = parallel_partition_chunks_256(path, heavies_chunked, inner_workers)?;
+
+    let vec_buckets = if let Some(total_blocks) = run_multigran {
+        sort_fts_buckets_multigran_partitioned(
+            path,
+            row_chunks,
+            mg_chunks,
+            heavy_chunks,
+            row_bits,
+            total_blocks,
+            inner_workers,
+        )?
+    } else {
+        sort_fts_buckets_simple_partitioned(
+            path,
+            row_chunks,
+            mg_chunks,
+            heavy_chunks,
+            row_bits,
+            preserve_promotable,
+            inner_workers,
+        )?
+    };
+    let arr: [BucketEncoded; 256] = vec_buckets
+        .try_into()
+        .unwrap_or_else(|_| std::array::from_fn(|_| BucketEncoded::default()));
+    Ok(Some(SortedPostingBuckets::Partitioned(Arc::new(arr))))
+}
+
+#[inline]
+fn sort_fts_bucket_msd(
+    rows: &mut PostingPairsSoa,
+    mgs: &mut PostingPairsSoa,
+    heavies: &mut PostingPairsSoa,
+    byte_idx: usize,
+) {
+    sort_soa_msd(&mut rows.keys, &mut rows.vals, byte_idx);
+    sort_soa_msd(&mut mgs.keys, &mut mgs.vals, byte_idx);
+    sort_soa_msd(&mut heavies.keys, &mut heavies.vals, byte_idx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sort_fts_buckets_multigran_partitioned(
+    path: &Path,
+    row_chunks: Arc<[ScatteredChunk256]>,
+    mg_chunks: Arc<[ScatteredChunk256]>,
+    heavy_chunks: Arc<[ScatteredChunk256]>,
+    row_bits: u8,
+    total_blocks: usize,
+    inner_workers: usize,
+) -> Result<Vec<BucketEncoded>, SegmentError> {
+    let sorted_buckets: Vec<(FtsSortedBucket, usize, Vec<MultigranCandidate>)> = segment_pool()
+        .run_collect(256, inner_workers, move |b| {
+            let rows = gather_and_sort_bucket_top6(&row_chunks, b);
+            let mgs = gather_and_sort_bucket_top6(&mg_chunks, b);
+            let heavies = gather_and_sort_bucket_top6(&heavy_chunks, b);
+            let bucket = FtsSortedBucket { rows, mgs, heavies };
+            let (saved, cands) = analyze_fts_bucket_multigran(
+                &bucket,
+                u8::try_from(b).unwrap_or(0),
+                row_bits,
+                total_blocks,
+            );
+            (bucket, saved, cands)
+        })
+        .map_err(|err| pool_err(path, err))?;
+
+    let mut total_saved = 0usize;
+    let mut all_cands = Vec::new();
+    let mut raw_buckets = Vec::with_capacity(256);
+    for (bucket, saved, cands) in sorted_buckets {
+        total_saved = total_saved.saturating_add(saved);
+        all_cands.extend(cands);
+        raw_buckets.push(bucket);
+    }
+    let promoted = select_multigran_promotions(total_saved, all_cands, 256);
+
+    let emit_slots: Arc<[MultigranEmitSlot]> = Arc::from(
+        raw_buckets
+            .into_iter()
+            .zip(promoted)
+            .map(|pair| parking_lot::Mutex::new(Some(pair)))
+            .collect::<Vec<_>>(),
+    );
+    let emit_ref = Arc::clone(&emit_slots);
+    segment_pool()
+        .run_collect(256, inner_workers, move |b| {
+            let Some((bucket, promo)) = emit_ref[b].lock().take() else {
+                return BucketEncoded::default();
+            };
+            emit_fts_bucket_multigran(&bucket, &promo, row_bits, total_blocks)
+        })
+        .map_err(|err| pool_err(path, err))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sort_fts_buckets_simple_partitioned(
+    path: &Path,
+    row_chunks: Arc<[ScatteredChunk256]>,
+    mg_chunks: Arc<[ScatteredChunk256]>,
+    heavy_chunks: Arc<[ScatteredChunk256]>,
+    row_bits: u8,
+    preserve_promotable: bool,
+    inner_workers: usize,
+) -> Result<Vec<BucketEncoded>, SegmentError> {
+    segment_pool()
+        .run_collect(256, inner_workers, move |b| {
+            let rows = gather_and_sort_bucket_top6(&row_chunks, b);
+            let mgs = gather_and_sort_bucket_top6(&mg_chunks, b);
+            let heavies = gather_and_sort_bucket_top6(&heavy_chunks, b);
+            let bucket = FtsSortedBucket { rows, mgs, heavies };
+            encode_fts_bucket_simple(&bucket, row_bits, preserve_promotable)
+        })
+        .map_err(|err| pool_err(path, err))
 }
 
 fn encode_sorted_bucket_block(keys: &[u64], vals: &[u32]) -> BucketEncoded {
@@ -3119,94 +4437,35 @@ fn encode_sorted_bucket_block(keys: &[u64], vals: &[u32]) -> BucketEncoded {
         while end < keys.len() && keys[end] == key {
             end += 1;
         }
-        out.push_delta_ids(key, false, &vals[idx..end]);
+        out.push_delta_ids(key, PostingGranularity::Block, &vals[idx..end]);
         idx = end;
     }
     out
 }
 
-fn sort_adaptive_postings_soa(
+fn sort_row_postings_soa(
     path: &Path,
-    row_pairs: &mut AdaptivePairs,
-    heavy_pairs: Option<&mut AdaptivePairs>,
-    row_bits: u8,
-    adaptive: bool,
+    row_pairs: &mut ChunkedPairsSoa,
     inner_workers: usize,
 ) -> Result<Option<SortedPostingBuckets>, SegmentError> {
-    let taken_rows = std::mem::take(row_pairs);
-    let taken_heavy = heavy_pairs.map(std::mem::take).unwrap_or_default();
-    let total = taken_rows.len() + taken_heavy.len();
+    let chunked = std::mem::take(row_pairs);
+    let total = chunked.len();
     if total == 0 {
         return Ok(None);
     }
-    let any_bucketed = matches!(taken_rows, AdaptivePairs::Bucketed(_))
-        || matches!(taken_heavy, AdaptivePairs::Bucketed(_));
-    if !any_bucketed && (total < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1) {
-        let (AdaptivePairs::Flat(mut rows), AdaptivePairs::Flat(mut heavy)) =
-            (taken_rows, taken_heavy)
-        else {
-            return Ok(None);
-        };
+    if total < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1 {
+        let mut rows = chunked.into_flat();
         sort_soa_msd(&mut rows.keys, &mut rows.vals, 7);
-        sort_soa_msd(&mut heavy.keys, &mut heavy.vals, 7);
-        let bucket = encode_sorted_bucket_adaptive(
-            &rows.keys,
-            &rows.vals,
-            &heavy.keys,
-            &heavy.vals,
-            row_bits,
-            adaptive,
-        );
-        return Ok(Some(SortedPostingBuckets::Single(bucket)));
+        return Ok(Some(SortedPostingBuckets::Single(Arc::new(
+            encode_sorted_bucket_row(&rows.keys, &rows.vals),
+        ))));
     }
 
-    let row_parts = taken_rows.into_buckets();
-    let heavy_parts = taken_heavy.into_buckets();
-    let row_slice: Box<[PostingPairsSoa]> = row_parts;
-    let heavy_slice: Box<[PostingPairsSoa]> = heavy_parts;
-    if inner_workers <= 1 {
-        let mut encoded = Vec::with_capacity(256);
-        for (mut rows, mut heavy) in row_slice.into_iter().zip(heavy_slice) {
-            sort_soa_msd(&mut rows.keys, &mut rows.vals, 6);
-            sort_soa_msd(&mut heavy.keys, &mut heavy.vals, 6);
-            encoded.push(encode_sorted_bucket_adaptive(
-                &rows.keys,
-                &rows.vals,
-                &heavy.keys,
-                &heavy.vals,
-                row_bits,
-                adaptive,
-            ));
-        }
-        let arr: [BucketEncoded; 256] = encoded
-            .try_into()
-            .unwrap_or_else(|_| std::array::from_fn(|_| BucketEncoded::default()));
-        return Ok(Some(SortedPostingBuckets::Partitioned(Arc::new(arr))));
-    }
-
-    let parts: Arc<[AdaptiveBucketSlot]> = Arc::from(
-        row_slice
-            .into_iter()
-            .zip(heavy_slice)
-            .map(|pair| parking_lot::Mutex::new(Some(pair)))
-            .collect::<Vec<_>>(),
-    );
-    let parts_ref = Arc::clone(&parts);
+    let row_chunks = parallel_partition_chunks_256(path, chunked, inner_workers)?;
     let vec_buckets = segment_pool()
         .run_collect(256, inner_workers, move |b| {
-            let Some((mut rows, mut heavy)) = parts_ref[b].lock().take() else {
-                return BucketEncoded::default();
-            };
-            sort_soa_msd(&mut rows.keys, &mut rows.vals, 6);
-            sort_soa_msd(&mut heavy.keys, &mut heavy.vals, 6);
-            encode_sorted_bucket_adaptive(
-                &rows.keys,
-                &rows.vals,
-                &heavy.keys,
-                &heavy.vals,
-                row_bits,
-                adaptive,
-            )
+            let bucket = gather_and_sort_bucket_top6(&row_chunks, b);
+            encode_sorted_bucket_row(&bucket.keys, &bucket.vals)
         })
         .map_err(|err| pool_err(path, err))?;
     let arr: [BucketEncoded; 256] = vec_buckets
@@ -3232,32 +4491,23 @@ fn sort_block_postings_soa(
     }
     if min_k == max_k {
         let mut bucket = BucketEncoded::default();
-        bucket.push_delta_ids(min_k, false, &pairs.vals);
+        bucket.push_delta_ids(min_k, PostingGranularity::Block, &pairs.vals);
         *pairs = PostingPairsSoa::default();
-        return Ok(Some(SortedPostingBuckets::Single(bucket)));
+        return Ok(Some(SortedPostingBuckets::Single(Arc::new(bucket))));
     }
     if pairs.len() < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1 {
         sort_soa_msd(&mut pairs.keys, &mut pairs.vals, 7);
         let bucket = encode_sorted_bucket_block(&pairs.keys, &pairs.vals);
         *pairs = PostingPairsSoa::default();
-        return Ok(Some(SortedPostingBuckets::Single(bucket)));
+        return Ok(Some(SortedPostingBuckets::Single(Arc::new(bucket))));
     }
 
     let shift = (64 - (max_k - min_k).leading_zeros()).saturating_sub(8);
-    let range_parts = partition_soa_range(&pairs.keys, &pairs.vals, min_k, shift);
-    *pairs = PostingPairsSoa::default();
-    let parts: Arc<[parking_lot::Mutex<Option<PostingPairsSoa>>]> = Arc::from(
-        range_parts
-            .into_iter()
-            .map(|p| parking_lot::Mutex::new(Some(p)))
-            .collect::<Vec<_>>(),
-    );
-    let parts_ref = Arc::clone(&parts);
+    let taken = std::mem::take(pairs);
+    let scattered = Arc::new(scatter_chunks_range_256(&[taken], min_k, shift));
     let vec_buckets = segment_pool()
         .run_collect(256, inner_workers, move |b| {
-            let Some(mut p) = parts_ref[b].lock().take() else {
-                return BucketEncoded::default();
-            };
+            let mut p = gather_bucket_from_scattered(std::slice::from_ref(&*scattered), b);
             sort_soa_msd(&mut p.keys, &mut p.vals, 7);
             encode_sorted_bucket_block(&p.keys, &p.vals)
         })
@@ -3270,50 +4520,43 @@ fn sort_block_postings_soa(
 
 fn sort_ingested_soa(
     path: &Path,
-    rows: &mut IngestedSoa,
+    rows: &mut ChunkedPairsSoa,
     inner_workers: usize,
 ) -> Result<Option<SortedIngestedBuckets>, SegmentError> {
-    if rows.is_empty() {
-        *rows = IngestedSoa::default();
+    let chunked = std::mem::take(rows);
+    if chunked.is_empty() {
         return Ok(None);
     }
-    let mut min_u = rows.times_u[0];
-    let mut max_u = min_u;
-    for &u in &rows.times_u {
-        min_u = min_u.min(u);
-        max_u = max_u.max(u);
+    let mut min_u = u64::MAX;
+    let mut max_u = 0u64;
+    for chunk in &chunked.chunks {
+        for &u in &chunk.keys {
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+        }
     }
     if min_u == max_u {
-        let bucket = IngestedBucket {
-            times_u: std::mem::take(&mut rows.times_u),
-            docs: std::mem::take(&mut rows.docs),
-        };
-        return Ok(Some(SortedIngestedBuckets::Single(bucket)));
+        let flat = chunked.into_flat();
+        return Ok(Some(SortedIngestedBuckets::Single(IngestedBucket {
+            times_u: flat.keys,
+            docs: flat.vals,
+        })));
     }
-    if rows.len() < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1 {
-        sort_soa_msd(&mut rows.times_u, &mut rows.docs, 7);
-        let bucket = IngestedBucket {
-            times_u: std::mem::take(&mut rows.times_u),
-            docs: std::mem::take(&mut rows.docs),
-        };
-        return Ok(Some(SortedIngestedBuckets::Single(bucket)));
+    if chunked.len() < RADIX_PARALLEL_MIN_LEN || inner_workers <= 1 {
+        let mut flat = chunked.into_flat();
+        sort_soa_msd(&mut flat.keys, &mut flat.vals, 7);
+        return Ok(Some(SortedIngestedBuckets::Single(IngestedBucket {
+            times_u: flat.keys,
+            docs: flat.vals,
+        })));
     }
 
     let shift = (64 - (max_u - min_u).leading_zeros()).saturating_sub(8);
-    let range_parts = partition_soa_range(&rows.times_u, &rows.docs, min_u, shift);
-    *rows = IngestedSoa::default();
-    let parts: Arc<[parking_lot::Mutex<Option<PostingPairsSoa>>]> = Arc::from(
-        range_parts
-            .into_iter()
-            .map(|p| parking_lot::Mutex::new(Some(p)))
-            .collect::<Vec<_>>(),
-    );
-    let parts_ref = Arc::clone(&parts);
+    let scattered =
+        parallel_partition_chunks_range_256(path, chunked, min_u, shift, inner_workers)?;
     let vec_buckets = segment_pool()
         .run_collect(256, inner_workers, move |b| {
-            let Some(mut p) = parts_ref[b].lock().take() else {
-                return IngestedBucket::default();
-            };
+            let mut p = gather_bucket_from_scattered(&scattered, b);
             sort_soa_msd(&mut p.keys, &mut p.vals, 7);
             IngestedBucket {
                 times_u: p.keys,
@@ -3332,9 +4575,9 @@ fn encode_sorted_posting_buckets(
     sorted: Option<SortedPostingBuckets>,
     zstd_level: i32,
     inner_workers: usize,
-) -> Result<Vec<u8>, SegmentError> {
+) -> Result<(Vec<u8>, Vec<u8>), SegmentError> {
     match sorted {
-        None => Ok(Vec::new()),
+        None => Ok((Vec::new(), Vec::new())),
         Some(SortedPostingBuckets::Single(bucket)) => {
             Ok(encode_single_posting_bucket(&bucket, zstd_level))
         }
@@ -3371,19 +4614,35 @@ fn encode_sorted_ingested_buckets(
     sorted: Option<SortedIngestedBuckets>,
     zstd_level: i32,
     inner_workers: usize,
-) -> Result<(Vec<u8>, Option<Bloom4096>, bool, bool), SegmentError> {
+) -> Result<EncodedIngestedParts, SegmentError> {
     let Some(sorted) = sorted else {
-        return Ok((Vec::new(), None, false, false));
+        return Ok(EncodedIngestedParts::default());
     };
     let (bloom, has_fine, has_coarse) = build_ingested_bloom_from_sorted(&sorted);
-    let bytes = match sorted {
+    let (dir, body) = match sorted {
         SortedIngestedBuckets::Single(bucket) => encode_single_ingested_bucket(&bucket, zstd_level),
         SortedIngestedBuckets::Partitioned(buckets) => {
             encode_ingested_buckets_parallel(buckets, zstd_level, inner_workers)
                 .map_err(|err| pool_err(path, err))?
         }
     };
-    Ok((bytes, bloom, has_fine, has_coarse))
+    Ok(EncodedIngestedParts {
+        dir,
+        body,
+        bloom,
+        has_fine,
+        has_coarse,
+    })
+}
+
+fn sorted_posting_key_count(sorted: Option<&SortedPostingBuckets>) -> usize {
+    match sorted {
+        None => 0,
+        Some(SortedPostingBuckets::Single(bucket)) => bucket.keys.len(),
+        Some(SortedPostingBuckets::Partitioned(buckets)) => {
+            buckets.iter().map(|b| b.keys.len()).sum()
+        }
+    }
 }
 
 pub(super) fn build_fuse8_from_sorted(
@@ -3396,18 +4655,15 @@ pub(super) fn build_fuse8_from_sorted(
             if bucket.keys.len() <= min_keys {
                 return None;
             }
-            Fuse8::build(&bucket.keys)
+            Fuse8::build_unique_slices(&[bucket.keys.as_slice()])
         }
         SortedPostingBuckets::Partitioned(buckets) => {
             let total: usize = buckets.iter().map(|b| b.keys.len()).sum();
             if total <= min_keys {
                 return None;
             }
-            let mut keys = Vec::with_capacity(total);
-            for bucket in buckets.iter() {
-                keys.extend_from_slice(&bucket.keys);
-            }
-            Fuse8::build(&keys)
+            let slices: [&[u64]; 256] = std::array::from_fn(|i| buckets[i].keys.as_slice());
+            Fuse8::build_unique_slices(&slices)
         }
     }
 }
@@ -3416,6 +4672,7 @@ pub(super) fn sort_fresh_index_buckets(
     path: &Path,
     acc: &mut SegmentIndexAcc,
     opts: &OwnedWriteOptions,
+    multigran_total_blocks: Option<usize>,
     inner_workers: usize,
 ) -> Result<FreshSortedBuckets, SegmentError> {
     acc.flush_active_stream_overlays();
@@ -3424,38 +4681,25 @@ pub(super) fn sort_fresh_index_buckets(
     let overlays = build_overlays_section(&acc.finished_overlays, zstd_level);
 
     let fts_sorted = if opts.index.fts_enabled {
-        sort_adaptive_postings_soa(
+        sort_fts_postings_multigran(
             path,
             &mut acc.fts_row_pairs,
-            Some(&mut acc.fts_heavy_pairs),
+            &mut acc.fts_mg_pairs,
+            &mut acc.fts_heavy_pairs,
             row_bits,
-            true,
+            multigran_total_blocks,
             inner_workers,
         )?
     } else {
         None
     };
     let sender_sorted = if opts.index.sender_enabled {
-        sort_adaptive_postings_soa(
-            path,
-            &mut acc.sender_pairs,
-            None,
-            row_bits,
-            false,
-            inner_workers,
-        )?
+        sort_row_postings_soa(path, &mut acc.sender_pairs, inner_workers)?
     } else {
         None
     };
     let parent_sorted = if acc.has_parents {
-        sort_adaptive_postings_soa(
-            path,
-            &mut acc.parent_pairs,
-            None,
-            row_bits,
-            false,
-            inner_workers,
-        )?
+        sort_row_postings_soa(path, &mut acc.parent_pairs, inner_workers)?
     } else {
         None
     };
@@ -3472,36 +4716,101 @@ pub(super) fn sort_fresh_index_buckets(
     })
 }
 
+struct BuiltFuse8Filters {
+    fts: Option<Fuse8>,
+    sender: Option<Fuse8>,
+    parent: Option<Fuse8>,
+}
+
+fn build_fresh_fuse8_filters(
+    path: &Path,
+    sorted: &FreshSortedBuckets,
+    inner_workers: usize,
+) -> Result<BuiltFuse8Filters, SegmentError> {
+    let needs_fts = sorted_posting_key_count(sorted.fts_sorted.as_ref()) > FUSE8_FTS_MIN_KEYS;
+    let needs_sender =
+        sorted_posting_key_count(sorted.sender_sorted.as_ref()) > FUSE8_SENDER_MIN_KEYS;
+    let needs_parent =
+        sorted_posting_key_count(sorted.parent_sorted.as_ref()) > FUSE8_PARENT_MIN_KEYS;
+    let active = usize::from(needs_fts) + usize::from(needs_sender) + usize::from(needs_parent);
+    if inner_workers <= 1 || active < 2 {
+        return Ok(BuiltFuse8Filters {
+            fts: build_fuse8_from_sorted(sorted.fts_sorted.as_ref(), FUSE8_FTS_MIN_KEYS),
+            sender: build_fuse8_from_sorted(sorted.sender_sorted.as_ref(), FUSE8_SENDER_MIN_KEYS),
+            parent: build_fuse8_from_sorted(sorted.parent_sorted.as_ref(), FUSE8_PARENT_MIN_KEYS),
+        });
+    }
+
+    let mut jobs: Vec<(u8, SortedPostingBuckets, usize)> = Vec::with_capacity(active);
+    if needs_fts && let Some(b) = sorted.fts_sorted.clone() {
+        jobs.push((0, b, FUSE8_FTS_MIN_KEYS));
+    }
+    if needs_sender && let Some(b) = sorted.sender_sorted.clone() {
+        jobs.push((1, b, FUSE8_SENDER_MIN_KEYS));
+    }
+    if needs_parent && let Some(b) = sorted.parent_sorted.clone() {
+        jobs.push((2, b, FUSE8_PARENT_MIN_KEYS));
+    }
+    let count = jobs.len();
+    let jobs_arc: Arc<[(u8, SortedPostingBuckets, usize)]> = Arc::from(jobs);
+    let jobs_ref = Arc::clone(&jobs_arc);
+    let built = segment_pool()
+        .run_collect(count, inner_workers.min(count), move |idx| {
+            let (tag, ref buckets, min_keys) = jobs_ref[idx];
+            (tag, build_fuse8_from_sorted(Some(buckets), min_keys))
+        })
+        .map_err(|err| pool_err(path, err))?;
+    let mut out = BuiltFuse8Filters {
+        fts: None,
+        sender: None,
+        parent: None,
+    };
+    for (tag, fuse) in built {
+        match tag {
+            0 => out.fts = fuse,
+            1 => out.sender = fuse,
+            _ => out.parent = fuse,
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn build_fresh_index_blobs(
     path: &Path,
     acc: &mut SegmentIndexAcc,
     opts: &OwnedWriteOptions,
     inner_workers: usize,
 ) -> Result<IndexBlobs, SegmentError> {
-    let sorted = sort_fresh_index_buckets(path, acc, opts, inner_workers)?;
+    let total_blocks = acc.blocks.len();
+    let sorted = sort_fresh_index_buckets(path, acc, opts, Some(total_blocks), inner_workers)?;
     let zstd_level = opts.zstd_level;
-    let fts_fuse = build_fuse8_from_sorted(sorted.fts_sorted.as_ref(), FUSE8_FTS_MIN_KEYS);
-    let sender_fuse = build_fuse8_from_sorted(sorted.sender_sorted.as_ref(), FUSE8_SENDER_MIN_KEYS);
-    let parent_fuse = build_fuse8_from_sorted(sorted.parent_sorted.as_ref(), FUSE8_PARENT_MIN_KEYS);
-    let fts = encode_sorted_posting_buckets(path, sorted.fts_sorted, zstd_level, inner_workers)?;
-    let senders =
+    let fuses = build_fresh_fuse8_filters(path, &sorted, inner_workers)?;
+    let (fts_fuse, sender_fuse, parent_fuse) = (fuses.fts, fuses.sender, fuses.parent);
+    let (fts_dir, fts_body) =
+        encode_sorted_posting_buckets(path, sorted.fts_sorted, zstd_level, inner_workers)?;
+    let (senders_dir, senders_body) =
         encode_sorted_posting_buckets(path, sorted.sender_sorted, zstd_level, inner_workers)?;
-    let parents =
+    let (parents_dir, parents_body) =
         encode_sorted_posting_buckets(path, sorted.parent_sorted, zstd_level, inner_workers)?;
-    let seq_map =
+    let (seq_map_dir, seq_map_body) =
         encode_sorted_posting_buckets(path, sorted.seq_sorted, zstd_level, inner_workers)?;
-    let (ingested, ingested_bloom, has_ingested_fine, has_ingested_coarse) =
+    let ingested =
         encode_sorted_ingested_buckets(path, sorted.ing_sorted, zstd_level, inner_workers)?;
     Ok(IndexBlobs {
         overlays: sorted.overlays,
-        fts,
-        senders,
-        parents,
-        seq_map,
-        ingested,
-        ingested_bloom,
-        has_ingested_fine,
-        has_ingested_coarse,
+        fts_dir,
+        fts_body,
+        senders_dir,
+        senders_body,
+        parents_dir,
+        parents_body,
+        seq_map_dir,
+        seq_map_body,
+        ingested_dir: ingested.dir,
+        ingested_body: ingested.body,
+        ingested_bloom: ingested.bloom,
+        has_ingested_fine: ingested.has_fine,
+        has_ingested_coarse: ingested.has_coarse,
         fts_fuse,
         sender_fuse,
         parent_fuse,
@@ -3513,11 +4822,11 @@ fn write_segment_indexes(
     blobs: IndexBlobs,
 ) -> Result<WrittenIndexes, SegmentError> {
     let overlays = out.write_section(&blobs.overlays)?;
-    let fts = out.write_section(&blobs.fts)?;
-    let senders = out.write_section(&blobs.senders)?;
-    let parents = out.write_section(&blobs.parents)?;
-    let seq_map = out.write_section(&blobs.seq_map)?;
-    let ingested_index = out.write_section(&blobs.ingested)?;
+    let fts = out.write_section(&blobs.fts_body)?;
+    let senders = out.write_section(&blobs.senders_body)?;
+    let parents = out.write_section(&blobs.parents_body)?;
+    let seq_map = out.write_section(&blobs.seq_map_body)?;
+    let ingested_index = out.write_section(&blobs.ingested_body)?;
 
     Ok(WrittenIndexes {
         overlays,
@@ -3535,14 +4844,35 @@ fn write_segment_indexes(
     })
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn finish_segment_file(
-    mut out: HashedWriter,
+    out: HashedWriter,
     acc: &SegmentIndexAcc,
     bounds: &SegmentBounds,
     opts: &OwnedWriteOptions,
     blobs: IndexBlobs,
 ) -> Result<SegmentSummary, SegmentError> {
+    let (file, summary) = finish_segment_file_staged(out, acc, bounds, opts, blobs)?;
+    if opts.sync_file {
+        file.sync_all()?;
+    }
+    Ok(summary)
+}
+
+#[allow(clippy::too_many_lines)]
+fn finish_segment_file_staged(
+    mut out: HashedWriter,
+    acc: &SegmentIndexAcc,
+    bounds: &SegmentBounds,
+    opts: &OwnedWriteOptions,
+    blobs: IndexBlobs,
+) -> Result<(File, SegmentSummary), SegmentError> {
+    let raw_hot_index_dirs = encode_hot_index_dirs([
+        &blobs.fts_dir,
+        &blobs.senders_dir,
+        &blobs.parents_dir,
+        &blobs.seq_map_dir,
+        &blobs.ingested_dir,
+    ]);
     let indexes = write_segment_indexes(&mut out, blobs)?;
     let page_count = acc.blocks.len().div_ceil(PAGE_BLOCKS);
 
@@ -3557,6 +4887,7 @@ pub(super) fn finish_segment_file(
     let raw_dicts = encode_dicts(&acc.dicts.streams, &acc.dicts.kinds, &acc.dicts.nodes);
 
     let raw_meta_total: usize = raw_dicts.len()
+        + raw_hot_index_dirs.len()
         + raw_block_pages.iter().map(Vec::len).sum::<usize>()
         + raw_key_filters.iter().map(Vec::len).sum::<usize>();
     let comp_key_filters: Vec<Vec<u8>> = raw_key_filters
@@ -3573,8 +4904,14 @@ pub(super) fn finish_segment_file(
         .iter()
         .map(|bp| compress_section(bp, opts.zstd_level))
         .collect();
+    let comp_hot_index_dirs = if raw_hot_index_dirs.is_empty() {
+        Vec::new()
+    } else {
+        compress_section(&raw_hot_index_dirs, opts.zstd_level)
+    };
     let comp_dicts = compress_section(&raw_dicts, opts.zstd_level);
     let comp_meta_total: usize = comp_dicts.len()
+        + comp_hot_index_dirs.len()
         + comp_block_pages.iter().map(Vec::len).sum::<usize>()
         + comp_key_filters.iter().map(Vec::len).sum::<usize>();
     let compress_meta = comp_meta_total < raw_meta_total;
@@ -3589,7 +4926,6 @@ pub(super) fn finish_segment_file(
         key_filter_refs.push(out.write_section(kf)?);
     }
 
-    let tail_start = out.cursor;
     let bp_to_write = if compress_meta {
         &comp_block_pages
     } else {
@@ -3614,30 +4950,47 @@ pub(super) fn finish_segment_file(
             });
         }
     }
-    let dicts_ref = out.write_section(if compress_meta {
-        &comp_dicts
-    } else {
-        &raw_dicts
-    })?;
 
     let kinds =
         build_kinds_label_filter(&acc.dicts.kinds, acc.used_low_kinds, &acc.used_high_kinds);
     let sources = build_sources_label_filter(&acc.dicts.streams);
+    let streams = build_streams_label_filter(&acc.dicts.streams);
+    let has_fts = indexes.fts.len > 0;
+    let has_senders = indexes.senders.len > 0;
+    let fts = if let Some(fuse) = indexes.fts_fuse {
+        TermFilter4096::Fuse(fuse)
+    } else if has_fts {
+        TermFilter4096::Bloom(Box::new(acc.fts_bloom))
+    } else {
+        TermFilter4096::None
+    };
+    let senders = if let Some(fuse) = indexes.sender_fuse {
+        TermFilter2048::Fuse(fuse)
+    } else if has_senders {
+        TermFilter2048::Bloom(Box::new(acc.sender_bloom))
+    } else {
+        TermFilter2048::None
+    };
+    let parents = if let Some(fuse) = indexes.parent_fuse {
+        TermFilter2048::Fuse(fuse)
+    } else if acc.has_parents {
+        TermFilter2048::Bloom(Box::new(acc.parent_bloom))
+    } else {
+        TermFilter2048::None
+    };
     let filter = SegmentFilter {
         has_parents: acc.has_parents,
-        has_fts: indexes.fts.len > 0,
-        has_senders: indexes.senders.len > 0,
+        has_fts,
+        has_senders,
         has_ingested_fine: indexes.has_ingested_fine,
         has_ingested_coarse: indexes.has_ingested_coarse,
-        fts_bloom: acc.fts_bloom,
-        sender_bloom: acc.sender_bloom,
-        parent_bloom: acc.parent_bloom,
-        ingested_bloom: indexes.ingested_bloom,
+        fts,
+        senders,
+        parents,
+        ingested_bloom: indexes.ingested_bloom.map(Box::new),
         kinds,
         sources,
-        fts_fuse: indexes.fts_fuse,
-        sender_fuse: indexes.sender_fuse,
-        parent_fuse: indexes.parent_fuse,
+        streams,
         has_short_text: opts.index.fts_enabled,
         ascii_chars: if opts.index.fts_enabled {
             acc.ascii_chars
@@ -3647,7 +5000,23 @@ pub(super) fn finish_segment_file(
         key_range: acc.key_range.finish(),
     };
     let filter_blob = filter.encode();
-    let mut trailer_flags = expected_trailer_flags(opts.index) | TRAILER_FLAG_ADAPTIVE_KEY_FILTERS;
+    let filter_ref = out.write_section(&filter_blob)?;
+
+    let tail_start = out.cursor;
+    let index_dirs_ref = out.write_section(if compress_meta {
+        &comp_hot_index_dirs
+    } else {
+        &raw_hot_index_dirs
+    })?;
+    let dicts_ref = out.write_section(if compress_meta {
+        &comp_dicts
+    } else {
+        &raw_dicts
+    })?;
+
+    let mut trailer_flags = expected_trailer_flags(opts.index)
+        | TRAILER_FLAG_ADAPTIVE_KEY_FILTERS
+        | TRAILER_FLAG_DETACHED_FILTER;
     if compress_meta {
         trailer_flags |= TRAILER_FLAG_COMPRESSED_META;
     }
@@ -3663,8 +5032,8 @@ pub(super) fn finish_segment_file(
         latest_at: bounds.latest_at,
         earliest_ingested_at: bounds.earliest_ingested,
         latest_ingested_at: bounds.latest_ingested,
-        filter_span: (0, 0),
-        filter_crc32c: 0,
+        filter_span: (filter_ref.offset, filter_ref.len),
+        filter_crc32c: filter_ref.crc32c,
         has_short_text: filter.has_short_text,
         ascii_chars: filter.ascii_chars,
         pages,
@@ -3675,8 +5044,9 @@ pub(super) fn finish_segment_file(
         parents: indexes.parents,
         seq_map: indexes.seq_map,
         ingested_index: indexes.ingested_index,
+        index_dirs: index_dirs_ref,
     };
-    let dir_ref = out.write_section(&encode_directory(&dir, &filter_blob))?;
+    let dir_ref = out.write_section(&encode_directory(&dir, &[]))?;
     let tail_len = u32::try_from(out.cursor.saturating_sub(tail_start) + TRAILER_BYTES as u64)
         .unwrap_or(u32::MAX);
 
@@ -3688,28 +5058,34 @@ pub(super) fn finish_segment_file(
     trailer[20..24].copy_from_slice(&trailer_flags.to_be_bytes());
     trailer[24..32].copy_from_slice(SEGMENT_MAGIC);
     out.write_all(&trailer)?;
-    let (size_bytes, sha256) = out.finish(opts.sync_file)?;
+    let (file, size_bytes, sha256) = out.finish_flushed()?;
 
-    Ok(SegmentSummary {
-        event_count: bounds.event_count,
-        block_count: dir.block_count,
-        min_seq: bounds.min_seq,
-        max_seq: bounds.max_seq,
-        earliest_at: bounds.earliest_at,
-        latest_at: bounds.latest_at,
-        earliest_ingested_at: bounds.earliest_ingested,
-        latest_ingested_at: bounds.latest_ingested,
-        size_bytes,
-        sha256,
-        filter,
-        filter_blob,
-    })
+    let mut referenced_file_hashes: Vec<FileHash> = acc.file_hashes.iter().copied().collect();
+    referenced_file_hashes.sort_unstable();
+
+    Ok((
+        file,
+        SegmentSummary {
+            event_count: bounds.event_count,
+            block_count: dir.block_count,
+            min_seq: bounds.min_seq,
+            max_seq: bounds.max_seq,
+            earliest_at: bounds.earliest_at,
+            latest_at: bounds.latest_at,
+            earliest_ingested_at: bounds.earliest_ingested,
+            latest_ingested_at: bounds.latest_ingested,
+            size_bytes,
+            sha256,
+            filter,
+            filter_blob,
+            referenced_file_hashes,
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::splitmix64;
 
     fn assert_msd_matches_stable_reference(mut pairs: Vec<(u64, u32)>, top_byte: usize) {
         let mut expected = pairs.clone();
@@ -3779,8 +5155,8 @@ mod tests {
             .collect();
         assert_msd_matches_stable_reference(pre_bucketed, 6);
 
-        // AdaptivePairs promotion from Flat -> Bucketed preserves sorted posting order and stability.
-        let mut adaptive = AdaptivePairs::default();
+        // Parallel 256-bucket partition + fused gather/sort preserves sorted posting order and strict stability.
+        let mut chunked = ChunkedPairsSoa::default();
         let mut reference = Vec::new();
         for batch_idx in 0..20u32 {
             let mut soa = PostingPairsSoa::default();
@@ -3790,15 +5166,14 @@ mod tests {
                 soa.push(k, doc);
                 reference.push((k, doc));
             }
-            adaptive.extend_from_soa(&soa);
+            chunked.push_chunk(soa);
         }
-        assert!(matches!(adaptive, AdaptivePairs::Bucketed(_)));
         reference.sort_by_key(|&(k, _)| k);
-        let mut buckets = adaptive.into_buckets();
+        let chunks = parallel_partition_chunks_256(Path::new("test"), chunked, 4).unwrap();
         let mut flattened = Vec::with_capacity(reference.len());
-        for b in buckets.iter_mut() {
-            sort_soa_msd(&mut b.keys, &mut b.vals, 6);
-            flattened.extend(b.keys.iter().copied().zip(b.vals.iter().copied()));
+        for b in 0..256 {
+            let bucket = gather_and_sort_bucket_top6(&chunks, b);
+            flattened.extend(bucket.keys.iter().copied().zip(bucket.vals.iter().copied()));
         }
         assert_eq!(flattened, reference);
     }

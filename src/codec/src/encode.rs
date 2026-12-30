@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 
-use crate::model::{Code, Encoder, MAX_COPY, Node, number_code};
-use crate::table::{AFTER_COPY, BITS, DISTANCE, LENGTH, RARE, write_varint};
+use crate::model::{
+    Code, Encoder, MAX_COPY, PRUNED_COPY_LENGTHS, UNUSABLE_COST_Q10, UNUSABLE_Q10, number_code,
+};
+use crate::table::{AFTER_COPY, BITS, DISTANCE, GROUPS, LENGTH, RARE, write_varint};
 
 pub(crate) const LANES: usize = 8;
 pub(crate) const CLASS_BITS: usize = 5;
@@ -16,19 +18,20 @@ const GOOD_MATCH: usize = 128;
 const MIN_MATCH: usize = 3;
 const MAX_DISTANCE: usize = (1 << 18) - 1;
 const MAX_MATCHES_PER_POS: usize = 8;
-const PRUNED_COPY_LENGTHS: &[u32] = &[3, 4, 5, 6, 8, 12, 16, 24, 32];
 const NOWHERE: u32 = u32::MAX;
 const WAYS: usize = 2;
 const FROM_MASK: u32 = (1 << 25) - 1;
 const SLOT_SHIFT: u32 = 25;
 const CLASS_SHIFT: u32 = 26;
+const PLAN_CLASS_SHIFT: u32 = 27;
+const PLAN_SYMBOL_MASK: u32 = (1 << PLAN_CLASS_SHIFT) - 1;
 const FAST_HASH_BITS: u32 = 12;
 const FAST_SETS: usize = 1 << FAST_HASH_BITS;
 const FAST_WAYS: usize = 4;
 const FAST_MIN_MATCH: usize = 4;
 const FAST_LAZY_THRESHOLD: usize = 16;
-const FAST_INIT_BITS: f32 = 24.0;
-const FAST_INIT_BYTES: f32 = 8.0;
+const FAST_INIT_COST_Q10: u64 = 24 * 1024;
+const FAST_INIT_BYTES: u64 = 8;
 const SCRATCH_RETENTION_BLOCK: usize = 1 << 16;
 
 thread_local! {
@@ -44,7 +47,7 @@ struct BitWriter {
 
 #[derive(Default)]
 struct Plan {
-    symbols: Vec<(usize, u32)>,
+    symbols: Vec<u32>,
     extra: BitWriter,
 }
 
@@ -62,15 +65,15 @@ pub(crate) struct Step {
     pub(crate) class: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Way {
-    cost: f32,
+    cost: u32,
     from_and_slot: u32,
     phrase: u32,
     distance: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ways([Way; WAYS]);
 
 struct EncodeScratch {
@@ -190,7 +193,7 @@ impl EncodeScratch {
 
 impl Way {
     const NONE: Self = Self {
-        cost: f32::MAX,
+        cost: u32::MAX,
         from_and_slot: 0,
         phrase: 0,
         distance: 0,
@@ -198,7 +201,7 @@ impl Way {
 
     #[inline(always)]
     const fn new(
-        cost: f32,
+        cost: u32,
         class: usize,
         from: usize,
         slot: usize,
@@ -218,7 +221,7 @@ impl Way {
 
     #[inline(always)]
     const fn exists(&self) -> bool {
-        self.cost < f32::MAX
+        self.cost < u32::MAX
     }
 
     #[inline(always)]
@@ -238,6 +241,7 @@ impl Way {
 }
 
 impl Ways {
+    #[inline(always)]
     fn offer(&mut self, new: Way) {
         let [first, second] = &mut self.0;
         if new.cost >= second.cost && new.cost >= first.cost {
@@ -255,10 +259,15 @@ impl Ways {
         }
     }
 
-    fn cheapest(&self, price: impl Fn(usize) -> f32) -> (f32, usize) {
-        let mut best = (f32::MAX, 0);
+    #[inline(always)]
+    fn cheapest(&self, row: &[u16; GROUPS]) -> (u32, usize) {
+        let mut best = (u32::MAX, 0);
         for (index, way) in self.0.iter().take_while(|way| way.exists()).enumerate() {
-            let cost = way.cost + price(way.class());
+            let edge = row[way.class()];
+            if edge == UNUSABLE_Q10 {
+                continue;
+            }
+            let cost = way.cost.saturating_add(u32::from(edge));
             if cost < best.0 {
                 best = (cost, index);
             }
@@ -282,6 +291,18 @@ impl Encoder {
 
     pub(crate) fn encode_tiled_fast(&self, block: &[u8]) -> Option<Vec<u8>> {
         self.run_with_scratch(block, true, true)
+    }
+
+    pub(crate) fn split_into_steps(&self, block: &[u8], out: &mut Vec<Step>) -> Option<()> {
+        ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let result = self.split_into(block, &mut scratch).map(|()| {
+                out.clear();
+                out.extend_from_slice(&scratch.path);
+            });
+            scratch.trim_if_huge();
+            result
+        })
     }
 
     fn run_with_scratch(&self, block: &[u8], tiled: bool, fast: bool) -> Option<Vec<u8>> {
@@ -310,14 +331,20 @@ impl Encoder {
         scratch.plan.extra.clear();
         for &step in &scratch.path {
             if self.code(step.class, step.phrase).is_some() {
-                scratch.plan.symbols.push((step.class, step.phrase));
+                scratch
+                    .plan
+                    .symbols
+                    .push(pack_plan_symbol(step.class, step.phrase));
             } else {
                 let home = self.homes[step.phrase as usize];
                 let symbol = self.symbols[home as usize];
                 self.code(step.class, self.escape())?;
                 self.code(RARE, home)?;
-                scratch.plan.symbols.push((step.class, self.escape()));
-                scratch.plan.symbols.push((RARE, home));
+                scratch
+                    .plan
+                    .symbols
+                    .push(pack_plan_symbol(step.class, self.escape()));
+                scratch.plan.symbols.push(pack_plan_symbol(RARE, home));
                 scratch
                     .plan
                     .extra
@@ -346,7 +373,7 @@ impl Encoder {
         let (code, bits) = number_code(value);
         let symbol = (first + code) as u32;
         self.code(class, symbol)?;
-        plan.symbols.push((class, symbol));
+        plan.symbols.push(pack_plan_symbol(class, symbol));
         plan.extra.put(value & ((1 << bits) - 1), bits);
         Some(())
     }
@@ -358,15 +385,18 @@ impl Encoder {
         scratch.words.clear();
         for index in (0..each).rev() {
             for lane in (0..LANES).rev() {
-                let Some(&(class, symbol)) = symbols.get(lane * each + index) else {
+                let Some(&packed) = symbols.get(lane * each + index) else {
                     continue;
                 };
+                let (class, symbol) = unpack_plan_symbol(packed);
                 let code = self.code(class, symbol)?;
                 rans_step(&mut states[lane], code, &mut scratch.words);
             }
         }
         let classes = (1..LANES).fold(0u64, |classes, lane| {
-            let class = symbols.get(lane * each).map_or(0, |symbol| symbol.0);
+            let class = symbols
+                .get(lane * each)
+                .map_or(0, |&packed| unpack_plan_symbol(packed).0);
             classes | (class as u64) << (CLASS_BITS * (lane - 1))
         });
         let mut out =
@@ -402,9 +432,10 @@ impl Encoder {
             let depth = tile.len().div_ceil(LANES);
             for index in (0..depth).rev() {
                 for lane in (0..LANES).rev() {
-                    let Some(&(class, symbol)) = tile.get(lane * depth + index) else {
+                    let Some(&packed) = tile.get(lane * depth + index) else {
                         continue;
                     };
+                    let (class, symbol) = unpack_plan_symbol(packed);
                     let code = self.code(class, symbol)?;
                     rans_step(&mut states[lane], code, &mut scratch.words);
                 }
@@ -421,7 +452,9 @@ impl Encoder {
             let tile = &symbols[start..end];
             let depth = tile.len().div_ceil(LANES);
             let classes = (1..LANES).fold(0u64, |classes, lane| {
-                let class = tile.get(lane * depth).map_or(0, |symbol| symbol.0);
+                let class = tile
+                    .get(lane * depth)
+                    .map_or(0, |&packed| unpack_plan_symbol(packed).0);
                 classes | (class as u64) << (CLASS_BITS * (lane - 1))
             });
             out.extend(&classes.to_le_bytes()[..CLASS_BYTES]);
@@ -447,7 +480,7 @@ impl Encoder {
         scratch
             .reached
             .resize(block.len() + 1, Ways([Way::NONE; WAYS]));
-        scratch.reached[0].0[0].cost = 0.0;
+        scratch.reached[0].0[0].cost = 0;
         for at in 0..block.len() {
             self.try_phrases(block, at, &mut scratch.reached);
             let start = scratch.starts[at] as usize;
@@ -486,51 +519,62 @@ impl Encoder {
         let copy = self.copy();
         let mut at = 0usize;
         let mut class = 0usize;
-        let mut total_bits = FAST_INIT_BITS;
+        let mut total_cost_q10 = FAST_INIT_COST_Q10;
         let mut total_bytes = FAST_INIT_BYTES;
+        let mut pending_next: Option<(Step, u32)> = None;
         while at < block.len() {
-            let rate = total_bits / total_bytes;
-            let (step, step_cost, step_score) = self.best_fast_step(
-                block,
-                at,
-                class,
-                rate,
-                &scratch.fast_table,
-                &scratch.fast_gen,
-                gen_id,
-            )?;
+            let rate_q10 = (total_cost_q10 / total_bytes) as i64;
+            let (step, step_cost, step_score) =
+                if let Some((cached_step, cached_cost)) = pending_next.take() {
+                    let score = i64::from(cached_cost) - i64::from(cached_step.length) * rate_q10;
+                    (cached_step, cached_cost, score)
+                } else {
+                    self.best_fast_step(
+                        block,
+                        at,
+                        class,
+                        rate_q10,
+                        &scratch.fast_table,
+                        &scratch.fast_gen,
+                        gen_id,
+                    )?
+                };
             scratch.insert_fast_pos(block, at, gen_id);
             let step_len = step.length as usize;
             if step_len > 1
                 && step_len < FAST_LAZY_THRESHOLD
                 && at + 1 < block.len()
-                && let Some(p1) = self.trie.root(block[at]).and_then(Node::phrase)
+                && let Some(p1) = self.trie.root_phrase(block[at])
             {
-                let cost1 = self.costs[class * self.phrases + p1 as usize];
-                let class1 = usize::from(self.groups[p1 as usize]);
-                if let Some((next_step, next_cost, _)) = self.best_fast_step(
-                    block,
-                    at + 1,
-                    class1,
-                    rate,
-                    &scratch.fast_table,
-                    &scratch.fast_gen,
-                    gen_id,
-                ) {
-                    let combined_len = 1 + next_step.length as usize;
-                    let combined_score = (cost1 + next_cost) - (combined_len as f32) * rate;
-                    if combined_score < step_score {
-                        scratch.path.push(Step {
-                            phrase: p1,
-                            length: 1,
-                            distance: 0,
-                            class,
-                        });
-                        total_bits += cost1;
-                        total_bytes += 1.0;
-                        class = class1;
-                        at += 1;
-                        continue;
+                let raw_cost1 = self.costs[p1 as usize][class];
+                if raw_cost1 != UNUSABLE_Q10 {
+                    let cost1 = u32::from(raw_cost1);
+                    let class1 = usize::from(self.groups[p1 as usize]);
+                    if let Some((next_step, next_cost, _)) = self.best_fast_step(
+                        block,
+                        at + 1,
+                        class1,
+                        rate_q10,
+                        &scratch.fast_table,
+                        &scratch.fast_gen,
+                        gen_id,
+                    ) {
+                        let combined_len = 1 + i64::from(next_step.length);
+                        let combined_score = i64::from(cost1 + next_cost) - combined_len * rate_q10;
+                        if combined_score < step_score {
+                            scratch.path.push(Step {
+                                phrase: p1,
+                                length: 1,
+                                distance: 0,
+                                class,
+                            });
+                            total_cost_q10 += u64::from(cost1);
+                            total_bytes += 1;
+                            class = class1;
+                            at += 1;
+                            pending_next = Some((next_step, next_cost));
+                            continue;
+                        }
                     }
                 }
             }
@@ -549,8 +593,8 @@ impl Encoder {
                 }
             }
             scratch.path.push(step);
-            total_bits += step_cost;
-            total_bytes += step_len as f32;
+            total_cost_q10 += u64::from(step_cost);
+            total_bytes += step_len as u64;
             class = if step.phrase == copy {
                 AFTER_COPY
             } else {
@@ -567,52 +611,64 @@ impl Encoder {
         block: &[u8],
         at: usize,
         class: usize,
-        rate: f32,
+        rate_q10: i64,
         fast_table: &[[u32; FAST_WAYS]],
         fast_gen: &[u32],
         gen_id: u32,
-    ) -> Option<(Step, f32, f32)> {
-        let mut best = self.best_fast_phrase(block, at, class, rate);
+    ) -> Option<(Step, u32, i64)> {
+        let mut best = self.best_fast_phrase(block, at, class, rate_q10);
         if at + FAST_MIN_MATCH <= block.len() {
             let set = hash4(&block[at..]);
             if fast_gen[set] == gen_id {
                 let copy = self.copy();
-                let copy_base = self.costs[class * self.phrases + copy as usize];
-                let head = load_u32_ne(&block[at..]);
-                for &cand in &fast_table[set] {
-                    if cand == NOWHERE {
-                        break;
-                    }
-                    let from = cand as usize;
-                    let distance = at - from;
-                    if distance == 0 || distance > MAX_DISTANCE {
-                        continue;
-                    }
-                    if load_u32_ne(&block[from..]) != head {
-                        continue;
-                    }
-                    let len =
-                        common_prefix_len(&block[at..], &block[from..]).min(MAX_COPY as usize);
-                    let Some(&dist_cost) = self.distance_costs.get(number_code(distance as u32).0)
-                    else {
-                        continue;
-                    };
-                    let Some(&len_cost) = self.length_costs.get(number_code(len as u32).0) else {
-                        continue;
-                    };
-                    let cost = copy_base + dist_cost + len_cost;
-                    let score = cost - (len as f32) * rate;
-                    if best.is_none_or(|(_, _, best_score)| score < best_score) {
-                        best = Some((
-                            Step {
-                                phrase: copy,
-                                length: len as u32,
-                                distance: distance as u32,
-                                class,
-                            },
-                            cost,
-                            score,
-                        ));
+                let copy_raw = self.costs[copy as usize][class];
+                if copy_raw != UNUSABLE_Q10 {
+                    let copy_base = u32::from(copy_raw);
+                    let head = load_u32_ne(&block[at..]);
+                    for &cand in &fast_table[set] {
+                        if cand == NOWHERE {
+                            break;
+                        }
+                        let from = cand as usize;
+                        let distance = at - from;
+                        if distance == 0 || distance > MAX_DISTANCE {
+                            continue;
+                        }
+                        if load_u32_ne(&block[from..]) != head {
+                            continue;
+                        }
+                        let len =
+                            common_prefix_len(&block[at..], &block[from..]).min(MAX_COPY as usize);
+                        let Some(dist_cost) = self
+                            .distance_costs
+                            .get(number_code(distance as u32).0)
+                            .copied()
+                            .filter(|&c| c < UNUSABLE_COST_Q10)
+                        else {
+                            continue;
+                        };
+                        let Some(len_cost) = self
+                            .length_costs
+                            .get(number_code(len as u32).0)
+                            .copied()
+                            .filter(|&c| c < UNUSABLE_COST_Q10)
+                        else {
+                            continue;
+                        };
+                        let cost = copy_base + dist_cost + len_cost;
+                        let score = i64::from(cost) - (len as i64) * rate_q10;
+                        if best.is_none_or(|(_, _, best_score)| score < best_score) {
+                            best = Some((
+                                Step {
+                                    phrase: copy,
+                                    length: len as u32,
+                                    distance: distance as u32,
+                                    class,
+                                },
+                                cost,
+                                score,
+                            ));
+                        }
                     }
                 }
             }
@@ -625,26 +681,25 @@ impl Encoder {
         block: &[u8],
         at: usize,
         class: usize,
-        rate: f32,
-    ) -> Option<(Step, f32, f32)> {
-        let base_row = class * self.phrases;
-        let mut best = self
-            .trie
-            .root(block[at])
-            .and_then(Node::phrase)
-            .map(|phrase| {
-                let cost = self.costs[base_row + phrase as usize];
-                (
-                    Step {
-                        phrase,
-                        length: 1,
-                        distance: 0,
-                        class,
-                    },
-                    cost,
-                    cost - rate,
-                )
-            });
+        rate_q10: i64,
+    ) -> Option<(Step, u32, i64)> {
+        let mut best = self.trie.root_phrase(block[at]).and_then(|phrase| {
+            let raw = self.costs[phrase as usize][class];
+            if raw == UNUSABLE_Q10 {
+                return None;
+            }
+            let cost = u32::from(raw);
+            Some((
+                Step {
+                    phrase,
+                    length: 1,
+                    distance: 0,
+                    class,
+                },
+                cost,
+                i64::from(cost) - rate_q10,
+            ))
+        });
         let end = block.len().min(at + self.longest);
         if at + 2 > end {
             return best;
@@ -653,20 +708,23 @@ impl Encoder {
         for next in at + 2..=end {
             let Some(current) = node else { break };
             if let Some(phrase) = current.phrase() {
-                let len = next - at;
-                let cost = self.costs[base_row + phrase as usize];
-                let score = cost - (len as f32) * rate;
-                if best.is_none_or(|(_, _, best_score)| score < best_score) {
-                    best = Some((
-                        Step {
-                            phrase,
-                            length: len as u32,
-                            distance: 0,
-                            class,
-                        },
-                        cost,
-                        score,
-                    ));
+                let raw = self.costs[phrase as usize][class];
+                if raw != UNUSABLE_Q10 {
+                    let len = next - at;
+                    let cost = u32::from(raw);
+                    let score = i64::from(cost) - (len as i64) * rate_q10;
+                    if best.is_none_or(|(_, _, best_score)| score < best_score) {
+                        best = Some((
+                            Step {
+                                phrase,
+                                length: len as u32,
+                                distance: 0,
+                                class,
+                            },
+                            cost,
+                            score,
+                        ));
+                    }
                 }
             }
             if next < end {
@@ -678,17 +736,18 @@ impl Encoder {
 
     fn try_phrases(&self, block: &[u8], at: usize, reached: &mut [Ways]) {
         let here = reached[at];
-        if let Some(phrase) = self.trie.root(block[at]).and_then(Node::phrase) {
-            let (cost, slot) =
-                here.cheapest(|class| self.costs[class * self.phrases + phrase as usize]);
-            reached[at + 1].offer(Way::new(
-                cost,
-                usize::from(self.groups[phrase as usize]),
-                at,
-                slot,
-                phrase,
-                0,
-            ));
+        if let Some(phrase) = self.trie.root_phrase(block[at]) {
+            let (cost, slot) = here.cheapest(&self.costs[phrase as usize]);
+            if cost < u32::MAX {
+                reached[at + 1].offer(Way::new(
+                    cost,
+                    usize::from(self.groups[phrase as usize]),
+                    at,
+                    slot,
+                    phrase,
+                    0,
+                ));
+            }
         }
         let end = block.len().min(at + self.longest);
         if at + 2 > end {
@@ -698,16 +757,17 @@ impl Encoder {
         for next in at + 2..=end {
             let Some(current) = node else { break };
             if let Some(phrase) = current.phrase() {
-                let (cost, slot) =
-                    here.cheapest(|class| self.costs[class * self.phrases + phrase as usize]);
-                reached[next].offer(Way::new(
-                    cost,
-                    usize::from(self.groups[phrase as usize]),
-                    at,
-                    slot,
-                    phrase,
-                    0,
-                ));
+                let (cost, slot) = here.cheapest(&self.costs[phrase as usize]);
+                if cost < u32::MAX {
+                    reached[next].offer(Way::new(
+                        cost,
+                        usize::from(self.groups[phrase as usize]),
+                        at,
+                        slot,
+                        phrase,
+                        0,
+                    ));
+                }
             }
             if next < end {
                 node = self.trie.child(current, block[next]);
@@ -720,25 +780,32 @@ impl Encoder {
             return;
         }
         let copy = self.copy();
-        let (start, slot) =
-            reached[at].cheapest(|class| self.costs[class * self.phrases + copy as usize]);
+        let (start, slot) = reached[at].cheapest(&self.costs[copy as usize]);
+        if start == u32::MAX {
+            return;
+        }
         for &Match { length, distance } in matches {
-            let Some(&dist_cost) = self.distance_costs.get(number_code(distance).0) else {
+            let Some(dist_cost) = self
+                .distance_costs
+                .get(number_code(distance).0)
+                .copied()
+                .filter(|&c| c < UNUSABLE_COST_Q10)
+            else {
                 continue;
             };
-            let base = start + dist_cost;
+            let base = start.saturating_add(dist_cost);
             let capped = length.min(MAX_COPY);
             let mut emitted_capped = false;
-            for &cand in PRUNED_COPY_LENGTHS {
+            for (&cand, &len_cost) in PRUNED_COPY_LENGTHS.iter().zip(&self.pruned_len_costs) {
                 if cand > capped {
                     break;
                 }
                 if cand == capped {
                     emitted_capped = true;
                 }
-                if let Some(&len_cost) = self.length_costs.get(number_code(cand).0) {
+                if len_cost < UNUSABLE_COST_Q10 {
                     reached[at + cand as usize].offer(Way::new(
-                        base + len_cost,
+                        base.saturating_add(len_cost),
                         AFTER_COPY,
                         at,
                         slot,
@@ -749,10 +816,14 @@ impl Encoder {
             }
             if !emitted_capped
                 && capped >= MIN_MATCH as u32
-                && let Some(&len_cost) = self.length_costs.get(number_code(capped).0)
+                && let Some(len_cost) = self
+                    .length_costs
+                    .get(number_code(capped).0)
+                    .copied()
+                    .filter(|&c| c < UNUSABLE_COST_Q10)
             {
                 reached[at + capped as usize].offer(Way::new(
-                    base + len_cost,
+                    base.saturating_add(len_cost),
                     AFTER_COPY,
                     at,
                     slot,
@@ -765,12 +836,25 @@ impl Encoder {
 }
 
 #[inline(always)]
+const fn pack_plan_symbol(class: usize, symbol: u32) -> u32 {
+    ((class as u32) << PLAN_CLASS_SHIFT) | (symbol & PLAN_SYMBOL_MASK)
+}
+
+#[inline(always)]
+const fn unpack_plan_symbol(packed: u32) -> (usize, u32) {
+    (
+        (packed >> PLAN_CLASS_SHIFT) as usize,
+        packed & PLAN_SYMBOL_MASK,
+    )
+}
+
+#[inline(always)]
 fn rans_step(state: &mut u32, code: Code, words: &mut Vec<u16>) {
     if u64::from(*state) >= u64::from(code.frequency) << (32 - BITS) {
         words.push((*state & 0xffff) as u16);
         *state >>= 16;
     }
-    let q = ((u128::from(*state) * u128::from(code.rcp_mul)) >> code.rcp_shift) as u32;
+    let q = ((u128::from(*state) * u128::from(code.rcp_mul)) >> 63) as u32;
     let rem = *state - q * code.frequency;
     *state = (q << BITS) + rem + code.start;
 }
@@ -842,7 +926,8 @@ fn search(block: &[u8], at: usize, mut candidate: u32, previous: &[u32], matches
         }
         let promising = at + best < block.len()
             && block[from + best] == block[at + best]
-            && block[from] == block[at];
+            && block[from] == block[at]
+            && block[from + 1] == block[at + 1];
         if promising {
             let length = common_prefix_len(&block[at..], &block[from..]);
             if length > best {
@@ -927,7 +1012,7 @@ mod tests {
     fn way_and_ways_are_compact_and_round_trip_fields() {
         assert_eq!(std::mem::size_of::<Way>(), 16);
         assert_eq!(std::mem::size_of::<Ways>(), 32);
-        let way = Way::new(12.5, 18, MAX_BLOCK_BYTES, 1, 42, 999);
+        let way = Way::new(12_800, 18, MAX_BLOCK_BYTES, 1, 42, 999);
         assert!(way.exists());
         assert_eq!(way.class(), 18);
         assert_eq!(way.from(), MAX_BLOCK_BYTES);
@@ -939,9 +1024,9 @@ mod tests {
     #[test]
     fn the_two_cheapest_ways_of_different_classes_are_kept() {
         let mut ways = Ways([Way::NONE; WAYS]);
-        ways.offer(Way::new(5.0, 1, 0, 0, 1, 0));
-        ways.offer(Way::new(4.0, 1, 0, 0, 2, 0));
-        ways.offer(Way::new(6.0, 2, 0, 0, 3, 0));
+        ways.offer(Way::new(5_120, 1, 0, 0, 1, 0));
+        ways.offer(Way::new(4_096, 1, 0, 0, 2, 0));
+        ways.offer(Way::new(6_144, 2, 0, 0, 3, 0));
         assert_eq!(ways.0[0].phrase, 2);
         assert_eq!(ways.0[1].phrase, 3);
     }

@@ -61,7 +61,7 @@ async fn tiering_cold_offload_verifies_remote_and_preserves_reads() {
     let files = FileStore::open_distributed(
         FileStoreConfig::new(local_dir.path()),
         Arc::clone(&codecs),
-        Some(store.manifest_arc()),
+        Some(store.manifest_arc().unwrap()),
         Arc::clone(&storage),
         rt.clone(),
     )
@@ -74,6 +74,7 @@ async fn tiering_cold_offload_verifies_remote_and_preserves_reads() {
     let sealed_pack = files.seal_active_pack().unwrap().unwrap();
     store
         .manifest()
+        .unwrap()
         .set_pack_created_at_ms(sealed_pack.pack_id, 5 * ONE_DAY_MS)
         .unwrap();
 
@@ -108,7 +109,7 @@ async fn tiering_cold_offload_verifies_remote_and_preserves_reads() {
     }
     store.compact_all().unwrap();
 
-    let segs_before = store.manifest().live_segments().unwrap();
+    let segs_before = store.manifest().unwrap().live_segments().unwrap();
     assert!(!segs_before.is_empty());
     let l2_segs: Vec<_> = segs_before
         .iter()
@@ -119,7 +120,7 @@ async fn tiering_cold_offload_verifies_remote_and_preserves_reads() {
     let engine = TierEngine::new(
         Some(Arc::clone(&store)),
         Some(files.clone()),
-        store.manifest_arc(),
+        store.manifest_arc().unwrap(),
     )
     .with_distributed(Arc::clone(&storage), rt);
 
@@ -152,7 +153,7 @@ async fn tiering_cold_offload_verifies_remote_and_preserves_reads() {
         assert!(!local_dir.path().join(&seg.rel_path).exists());
     }
 
-    let packs_after = store.manifest().live_packs().unwrap();
+    let packs_after = store.manifest().unwrap().live_packs().unwrap();
     assert_eq!(packs_after[0].replicas & REPLICA_BIT_LOCAL, 0);
     assert_ne!(packs_after[0].replicas & REPLICA_BIT_R2, 0);
 
@@ -492,7 +493,7 @@ async fn offloaded_segment_queries_use_direct_range_reads_and_compaction_hydrate
     }
     store.compact_all().unwrap();
 
-    let live = store.manifest().live_segments().unwrap();
+    let live = store.manifest().unwrap().live_segments().unwrap();
     let l2_segs: Vec<_> = live
         .iter()
         .filter(|s| s.level == SegmentLevel::L2)
@@ -506,8 +507,12 @@ async fn offloaded_segment_queries_use_direct_range_reads_and_compaction_hydrate
         offloaded_seg.size_bytes
     );
 
-    let engine = TierEngine::new(Some(Arc::clone(&store)), None, store.manifest_arc())
-        .with_distributed(Arc::clone(&storage), rt);
+    let engine = TierEngine::new(
+        Some(Arc::clone(&store)),
+        None,
+        store.manifest_arc().unwrap(),
+    )
+    .with_distributed(Arc::clone(&storage), rt);
     let policy = TieringPolicy {
         enabled: true,
         cold_offload: Some(ColdOffloadPolicy {
@@ -603,7 +608,7 @@ async fn offloaded_segment_queries_use_direct_range_reads_and_compaction_hydrate
         counting_r2.get_all_calls.load(Ordering::SeqCst) >= 1,
         "compaction of offloaded segment should hydrate via open_segment_for_compaction"
     );
-    let live_after = store.manifest().live_segments().unwrap();
+    let live_after = store.manifest().unwrap().live_segments().unwrap();
     assert!(
         live_after.iter().any(|s| s.level == SegmentLevel::L3),
         "expected compacted L3 segment"
@@ -680,6 +685,7 @@ async fn parallel_cold_offload_bounds_concurrency_preserves_dry_run_and_batches_
 
     let l2_segs: Vec<_> = store
         .manifest()
+        .unwrap()
         .live_segments()
         .unwrap()
         .into_iter()
@@ -691,8 +697,12 @@ async fn parallel_cold_offload_bounds_concurrency_preserves_dry_run_and_batches_
         l2_segs.len()
     );
 
-    let engine = TierEngine::new(Some(Arc::clone(&store)), None, store.manifest_arc())
-        .with_distributed(Arc::clone(&storage), rt);
+    let engine = TierEngine::new(
+        Some(Arc::clone(&store)),
+        None,
+        store.manifest_arc().unwrap(),
+    )
+    .with_distributed(Arc::clone(&storage), rt);
     let policy = TieringPolicy {
         enabled: true,
         cold_offload: Some(ColdOffloadPolicy {
@@ -893,14 +903,19 @@ async fn corrupt_remote_replica_fails_over_without_poisoning_disk_read_cache() {
 
     let l2_seg = store
         .manifest()
+        .unwrap()
         .live_segments()
         .unwrap()
         .into_iter()
         .find(|s| s.level == SegmentLevel::L2)
         .unwrap();
 
-    let engine = TierEngine::new(Some(Arc::clone(&store)), None, store.manifest_arc())
-        .with_distributed(Arc::clone(&storage), rt.clone());
+    let engine = TierEngine::new(
+        Some(Arc::clone(&store)),
+        None,
+        store.manifest_arc().unwrap(),
+    )
+    .with_distributed(Arc::clone(&storage), rt.clone());
     let policy = TieringPolicy {
         enabled: true,
         cold_offload: Some(ColdOffloadPolicy {
@@ -1100,6 +1115,7 @@ async fn concurrent_compaction_deleting_candidate_during_cold_offload_is_skipped
 
     let l2_segs: Vec<_> = store
         .manifest()
+        .unwrap()
         .live_segments()
         .unwrap()
         .into_iter()
@@ -1133,8 +1149,12 @@ async fn concurrent_compaction_deleting_candidate_during_cold_offload_is_skipped
     let rt = tokio::runtime::Handle::current();
     store.attach_distributed(Arc::clone(&storage), rt.clone());
 
-    let engine = TierEngine::new(Some(Arc::clone(&store)), None, store.manifest_arc())
-        .with_distributed(storage, rt);
+    let engine = TierEngine::new(
+        Some(Arc::clone(&store)),
+        None,
+        store.manifest_arc().unwrap(),
+    )
+    .with_distributed(storage, rt);
     let policy = TieringPolicy {
         enabled: true,
         cold_offload: Some(ColdOffloadPolicy {
@@ -1180,7 +1200,13 @@ async fn sync_store_query_on_current_thread_runtime_with_remote_segment_returns_
         .unwrap();
     store.seal_wal().unwrap();
 
-    let seg = store.manifest().live_segments().unwrap().pop().unwrap();
+    let seg = store
+        .manifest()
+        .unwrap()
+        .live_segments()
+        .unwrap()
+        .pop()
+        .unwrap();
     let seg_abs = local_dir.path().join(&seg.rel_path);
     let r2_obj = Arc::new(LocalFsBackend::new(r2_dir.path()).unwrap()) as Arc<dyn ObjectBackend>;
     let seg_key = ObjectKey::try_from(seg.rel_path.as_str()).unwrap();
@@ -1191,6 +1217,7 @@ async fn sync_store_query_on_current_thread_runtime_with_remote_segment_returns_
     std::fs::remove_file(&seg_abs).unwrap();
     store
         .manifest()
+        .unwrap()
         .update_segment_replicas(seg.seg_id, REPLICA_BIT_R2)
         .unwrap();
 

@@ -28,7 +28,8 @@ const MAX_KEY_BYTES: usize = 512;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_IO_BUF_BYTES: usize = 64 << 10;
 const MAX_HTTP_BODY_BYTES: usize = 256 << 20;
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+pub(crate) use crate::manifest::hex_encode;
 
 /// Errors returned by object storage backends.
 #[derive(Debug, thiserror::Error)]
@@ -155,6 +156,22 @@ pub trait ObjectBackend: Send + Sync + 'static {
         &self,
         key: &ObjectKey,
     ) -> Result<(Vec<u8>, Option<String>), ObjectBackendError>;
+
+    /// Fetches `key` only when its entity tag differs from `etag`, returning `Ok(None)` when unchanged.
+    async fn get_if_none_match(
+        &self,
+        key: &ObjectKey,
+        etag: &str,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>, ObjectBackendError> {
+        let (bytes, cur_etag) = self.get_all(key).await?;
+        if cur_etag
+            .as_deref()
+            .is_some_and(|cur| strip_etag_quotes(cur) == strip_etag_quotes(etag))
+        {
+            return Ok(None);
+        }
+        Ok(Some((bytes, cur_etag)))
+    }
 
     async fn verify_sha256(
         &self,
@@ -636,15 +653,6 @@ fn validate_object_key(key: &str) -> Result<(), ObjectBackendError> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(char::from(HEX_LOWER[usize::from(byte >> 4)]));
-        out.push(char::from(HEX_LOWER[usize::from(byte & 0x0f)]));
-    }
-    out
 }
 
 fn strip_etag_quotes(etag: &str) -> &str {

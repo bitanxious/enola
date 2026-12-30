@@ -21,6 +21,7 @@
 *.lock
 !Cargo.lock
 !src/store/tests/fixtures/**
+!src/codec/tests/fixtures/**
 
 # Secrets and local environment overrides
 .env

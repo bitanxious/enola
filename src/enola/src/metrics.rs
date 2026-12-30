@@ -143,16 +143,8 @@ pub fn render_openmetrics(source: &MetricsSource) -> String {
             "enola_store_unsealed_events {}",
             health.unsealed_events
         );
-        let _ = writeln!(
-            out,
-            "enola_store_live_packs {}",
-            store.manifest().live_pack_count()
-        );
-        let _ = writeln!(
-            out,
-            "enola_store_live_dicts {}",
-            store.manifest().live_dict_count()
-        );
+        let _ = writeln!(out, "enola_store_live_packs {}", store.live_pack_count());
+        let _ = writeln!(out, "enola_store_live_dicts {}", store.live_dict_count());
     }
     let m = &source.maintenance;
     let _ = writeln!(

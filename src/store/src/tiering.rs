@@ -259,14 +259,18 @@ impl TierEngine {
                     sha256: pack.sha256,
                     replicas: pack.replicas,
                 }),
-                OffloadCandidate::Segment(seg) => self.store.as_ref().map(|store| OffloadJob {
-                    idx,
-                    rel_path: seg.rel_path.clone(),
-                    abs_path: store.data_dir().join(&seg.rel_path),
-                    size_bytes: seg.size_bytes,
-                    sha256: seg.sha256,
-                    replicas: seg.replicas,
-                }),
+                OffloadCandidate::Segment(seg) => self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.data_dir())
+                    .map(|data_dir| OffloadJob {
+                        idx,
+                        rel_path: seg.rel_path.clone(),
+                        abs_path: data_dir.join(&seg.rel_path),
+                        size_bytes: seg.size_bytes,
+                        sha256: seg.sha256,
+                        replicas: seg.replicas,
+                    }),
             })
             .collect();
 

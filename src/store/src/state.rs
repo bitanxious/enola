@@ -1,10 +1,11 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 
-use kernel::{Change, State, StorageError};
+use kernel::{Change, Sequence, State, StorageError};
 use parking_lot::{Condvar, Mutex};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -141,6 +142,39 @@ impl StateDb {
             reader: Mutex::new(reader),
             group_commit: Mutex::default(),
         })
+    }
+
+    /// Returns the minimum persisted subscriber cursor across all `position/*` state areas.
+    pub fn min_subscriber_position(&self) -> Result<Option<Sequence>, StorageError> {
+        let conn = self.reader.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT value FROM kv
+                 WHERE area > 'position/' AND area < 'position0' AND key = 'sequence'",
+            )
+            .map_err(|source| storage_err("prepare subscriber position query", source))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|source| storage_err("query subscriber positions", source))?;
+        let mut min_seq: Option<Sequence> = None;
+        for row in rows {
+            let value = row.map_err(|source| storage_err("read subscriber position", source))?;
+            let raw = <[u8; 8]>::try_from(value.as_slice())
+                .ok()
+                .and_then(|bytes| NonZeroU64::new(u64::from_be_bytes(bytes)))
+                .ok_or_else(|| {
+                    storage_err(
+                        "decode subscriber position",
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "malformed 8-byte subscriber sequence",
+                        ),
+                    )
+                })?;
+            let seq = Sequence::new(raw);
+            min_seq = Some(min_seq.map_or(seq, |cur| cur.min(seq)));
+        }
+        Ok(min_seq)
     }
 
     fn commit_leader_session(

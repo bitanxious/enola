@@ -18,7 +18,7 @@ pub const REPLICA_BIT_R2: u64 = 1 << 63;
 
 const HASH_BUF_BYTES: usize = 256 << 10;
 const SEG_ID_STRIDE: u64 = 1_024;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -84,6 +84,23 @@ const SCHEMA: &str = "
         replicas INTEGER NOT NULL DEFAULT 1,
         created_at_ms INTEGER NOT NULL DEFAULT 0
     );
+
+    CREATE TABLE IF NOT EXISTS segment_pack_refs (
+        seg_id INTEGER NOT NULL,
+        pack_id INTEGER NOT NULL,
+        PRIMARY KEY (seg_id, pack_id)
+    ) WITHOUT ROWID;
+
+    CREATE INDEX IF NOT EXISTS idx_segment_pack_refs_pack
+        ON segment_pack_refs(pack_id);
+
+    CREATE TABLE IF NOT EXISTS remote_delete_queue (
+        object_key TEXT PRIMARY KEY,
+        eligible_after_ms INTEGER NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE INDEX IF NOT EXISTS idx_remote_delete_eligible
+        ON remote_delete_queue(eligible_after_ms);
 ";
 const MIGRATE_SEGMENTS_V4_TO_V5: &str = "
     INSERT OR IGNORE INTO segment_filters (seg_id, filter_blob)
@@ -144,6 +161,8 @@ pub enum ManifestError {
     FencedEpoch { writer: u64, actual: u64 },
     #[error("lease conflict on partition {partition_id}")]
     LeaseConflict { partition_id: u16 },
+    #[error("remote deletions are disabled for this manifest")]
+    RemoteDeleteForbidden,
     #[error("corrupt manifest field: {0}")]
     Corrupt(&'static str),
 }
@@ -223,11 +242,32 @@ pub struct ManifestSnapshot {
     pub partition: PartitionSpec,
     pub epoch: u64,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_assigned_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_floor_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters_sha256: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_checkpoint_sha256: Option<[u8; 32]>,
     pub segments: Vec<SegmentMeta>,
     #[serde(default)]
     pub packs: Vec<PackMeta>,
     #[serde(default)]
     pub dicts: Vec<DictMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segment_pack_refs: Vec<(SegmentId, PackId)>,
+}
+
+/// Consistent point-in-time manifest snapshot paired with encoded segment filters and pack refs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotWithFilters {
+    pub snapshot: ManifestSnapshot,
+    pub segment_filters: Vec<(SegmentId, Vec<u8>)>,
+    pub segment_pack_refs: Vec<(SegmentId, PackId)>,
+    pub last_snapshot_sha256: Option<[u8; 32]>,
 }
 
 /// Boot recovery metadata atomically recorded when a [`Store`](crate::Store) opens a manifest.
@@ -236,6 +276,29 @@ pub struct BootState {
     pub was_clean: bool,
     pub boot_gen: u64,
     pub seg_id_floor: u64,
+}
+
+/// Output descriptor for a newly added segment inside [`ManifestDb::commit_compaction_with_refs`].
+pub struct CompactionAddEntry<'a> {
+    pub meta: &'a SegmentMeta,
+    pub filter_blob: &'a [u8],
+    pub explicit_pack_ids: &'a [PackId],
+    pub inherit_from: &'a [SegmentId],
+}
+
+/// Result of an atomic retention drop commit in [`ManifestDb::commit_retention_drop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionDropOutcome {
+    pub generation: u64,
+    pub queued_remote_deletes: usize,
+}
+
+/// Result of an atomic orphan pack retirement commit in [`ManifestDb::commit_pack_retirements`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackRetirementOutcome {
+    pub generation: u64,
+    pub retired_packs: usize,
+    pub queued_remote_deletes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -576,6 +639,28 @@ impl ManifestDb {
             live_dict_count: AtomicUsize::new(live_dict_count),
             pending_purges: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Opens an existing `manifest.db`, reading its stored [`PartitionSpec`] from `meta`.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self, ManifestError> {
+        let path = path.as_ref();
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let pid = get_meta_u64_optional(&conn, "partition_id")?.unwrap_or(0);
+        let b_start = get_meta_u64_optional(&conn, "bucket_start")?.unwrap_or(0);
+        let b_end = get_meta_u64_optional(&conn, "bucket_end")?.unwrap_or(u64::from(u8::MAX));
+        let partition = PartitionSpec {
+            partition_id: u16::try_from(pid)
+                .map_err(|_| ManifestError::Corrupt("invalid partition_id meta"))?,
+            bucket_start: u8::try_from(b_start)
+                .map_err(|_| ManifestError::Corrupt("invalid bucket_start meta"))?,
+            bucket_end: u8::try_from(b_end)
+                .map_err(|_| ManifestError::Corrupt("invalid bucket_end meta"))?,
+        };
+        drop(conn);
+        Self::open(path, partition, 1)
     }
 
     /// Atomically starts a [`Store`](crate::Store) boot session, advancing `boot_gen`,
@@ -955,6 +1040,19 @@ impl ManifestDb {
         writer_epoch: u64,
         entries: &[(u64, &SegmentMeta, &[u8])],
     ) -> Result<u64, ManifestError> {
+        let with_refs: Vec<(u64, &SegmentMeta, &[u8], &[PackId])> = entries
+            .iter()
+            .map(|&(wal_id, seg, filter)| (wal_id, seg, filter, &[][..]))
+            .collect();
+        self.commit_sealed_wal_batch_with_refs(writer_epoch, &with_refs)
+    }
+
+    /// Atomically commits sealed WAL segments along with their referenced pack IDs.
+    pub fn commit_sealed_wal_batch_with_refs(
+        &self,
+        writer_epoch: u64,
+        entries: &[(u64, &SegmentMeta, &[u8], &[PackId])],
+    ) -> Result<u64, ManifestError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_epoch(&tx, writer_epoch)?;
@@ -967,12 +1065,21 @@ impl ManifestDb {
         {
             let mut wal_stmt =
                 tx.prepare_cached("INSERT INTO wal_sealed (wal_id, seg_id) VALUES (?1, ?2)")?;
-            for &(wal_id, segment, filter_blob) in entries {
+            let mut ref_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO segment_pack_refs (seg_id, pack_id) VALUES (?1, ?2)",
+            )?;
+            for &(wal_id, segment, filter_blob, pack_ids) in entries {
                 wal_stmt.execute(params![
                     wal_id.cast_signed(),
                     segment.seg_id.0.cast_signed()
                 ])?;
                 insert_segment(&tx, segment, filter_blob)?;
+                for &pack_id in pack_ids {
+                    ref_stmt.execute(params![
+                        segment.seg_id.0.cast_signed(),
+                        pack_id.0.cast_signed()
+                    ])?;
+                }
                 max_seq_seen = max_seq_seen.max(segment.max_seq.get());
                 max_seg_id = max_seg_id.max(segment.seg_id.0);
             }
@@ -1002,6 +1109,26 @@ impl ManifestDb {
         retire: &[SegmentId],
         add: &[(&SegmentMeta, &[u8])],
     ) -> Result<u64, ManifestError> {
+        let entries: Vec<CompactionAddEntry<'_>> = add
+            .iter()
+            .map(|&(meta, filter_blob)| CompactionAddEntry {
+                meta,
+                filter_blob,
+                explicit_pack_ids: &[],
+                inherit_from: &[],
+            })
+            .collect();
+        self.commit_compaction_with_refs(writer_epoch, retire, &entries)
+    }
+
+    /// Atomically commits a compaction step, preserving exact per-output `segment_pack_refs`
+    /// (inherited from `inherit_from` and/or explicitly provided) before deleting retired rows.
+    pub fn commit_compaction_with_refs(
+        &self,
+        writer_epoch: u64,
+        retire: &[SegmentId],
+        add: &[CompactionAddEntry<'_>],
+    ) -> Result<u64, ManifestError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_epoch(&tx, writer_epoch)?;
@@ -1024,10 +1151,33 @@ impl ManifestDb {
                 del_filter_stmt.execute(params![old.0.cast_signed()])?;
             }
         }
-        for &(seg, filter_blob) in add {
-            insert_segment(&tx, seg, filter_blob)?;
-            max_added = max_added.max(seg.seg_id.0);
-            max_seq_seen = max_seq_seen.max(seg.max_seq.get());
+        {
+            let mut inherit_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO segment_pack_refs (seg_id, pack_id)
+                 SELECT ?1, pack_id FROM segment_pack_refs WHERE seg_id = ?2",
+            )?;
+            let mut explicit_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO segment_pack_refs (seg_id, pack_id) VALUES (?1, ?2)",
+            )?;
+            for entry in add {
+                insert_segment(&tx, entry.meta, entry.filter_blob)?;
+                let new_id = entry.meta.seg_id.0.cast_signed();
+                for &src_id in entry.inherit_from {
+                    inherit_stmt.execute(params![new_id, src_id.0.cast_signed()])?;
+                }
+                for &pack_id in entry.explicit_pack_ids {
+                    explicit_stmt.execute(params![new_id, pack_id.0.cast_signed()])?;
+                }
+                max_added = max_added.max(entry.meta.seg_id.0);
+                max_seq_seen = max_seq_seen.max(entry.meta.max_seq.get());
+            }
+        }
+        {
+            let mut del_ref_stmt =
+                tx.prepare_cached("DELETE FROM segment_pack_refs WHERE seg_id = ?1")?;
+            for &old in retire {
+                del_ref_stmt.execute(params![old.0.cast_signed()])?;
+            }
         }
         set_meta_u64(&tx, "max_assigned_seq", max_seq_seen)?;
         let next_id = self
@@ -1200,55 +1350,461 @@ impl ManifestDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let epoch = get_meta_u64(&tx, "epoch")?;
         let generation = get_meta_u64(&tx, "manifest_gen")?;
-        let mut segments = Vec::new();
-        {
-            let mut stmt = tx.prepare_cached(
-                "SELECT seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
-                        min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
-                        latest_ingested_at, replicas
-                 FROM segments
-                 WHERE live = 1
-                 ORDER BY level DESC, bucket ASC, seg_id ASC",
-            )?;
-            let rows = stmt.query_map([], row_to_segment)?;
-            for row in rows {
-                segments.push(row?);
-            }
-        }
-        let mut packs = Vec::new();
-        {
-            let mut stmt = tx.prepare_cached(
-                "SELECT pack_id, path, epoch, size_bytes, sha256, entry_count, replicas, created_at_ms
-                 FROM packs
-                 WHERE live = 1
-                 ORDER BY pack_id ASC",
-            )?;
-            let rows = stmt.query_map([], row_to_pack)?;
-            for row in rows {
-                packs.push(row?);
-            }
-        }
-        let mut dicts = Vec::new();
-        {
-            let mut stmt = tx.prepare_cached(
-                "SELECT dict_id, path, size_bytes, sha256, replicas, created_at_ms
-                 FROM dicts
-                 ORDER BY created_at_ms ASC, dict_id ASC",
-            )?;
-            let rows = stmt.query_map([], row_to_dict)?;
-            for row in rows {
-                dicts.push(row?);
-            }
-        }
+        let meta_max_seq = get_meta_u64_optional(&tx, "max_assigned_seq")?.unwrap_or(0);
+        let retention_floor = get_meta_u64_optional(&tx, "retention_floor_seq")?.unwrap_or(0);
+        let last_snapshot_sha256 = get_meta_sha256_optional(&tx, "last_snapshot_sha256")?;
+        let segments = query_live_segments(&tx)?;
+        let packs = query_live_packs(&tx)?;
+        let dicts = query_live_dicts(&tx)?;
+        let segment_pack_refs = query_live_segment_pack_refs(&tx)?;
         tx.commit()?;
+        let max_seg_seq = segments.iter().map(|s| s.max_seq.get()).max().unwrap_or(0);
+        let max_assigned = meta_max_seq.max(max_seg_seq);
         Ok(ManifestSnapshot {
             partition: self.partition,
             epoch,
             generation,
+            max_assigned_seq: Some(max_assigned),
+            retention_floor_seq: (retention_floor > 0).then_some(retention_floor),
+            filters_rel_path: None,
+            filters_sha256: None,
+            prev_checkpoint_sha256: last_snapshot_sha256,
             segments,
             packs,
             dicts,
+            segment_pack_refs,
         })
+    }
+
+    /// Reads a consistent point-in-time manifest snapshot along with segment filters and pack refs
+    /// inside a single `Deferred` `SQLite` read transaction.
+    pub fn snapshot_with_filters(&self) -> Result<SnapshotWithFilters, ManifestError> {
+        let mut conn = self.read_conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let epoch = get_meta_u64(&tx, "epoch")?;
+        let generation = get_meta_u64(&tx, "manifest_gen")?;
+        let meta_max_seq = get_meta_u64_optional(&tx, "max_assigned_seq")?.unwrap_or(0);
+        let retention_floor = get_meta_u64_optional(&tx, "retention_floor_seq")?.unwrap_or(0);
+        let last_snapshot_sha256 = get_meta_sha256_optional(&tx, "last_snapshot_sha256")?;
+        let segments = query_live_segments(&tx)?;
+        let packs = query_live_packs(&tx)?;
+        let dicts = query_live_dicts(&tx)?;
+        let mut segment_filters = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT f.seg_id, f.filter_blob
+                 FROM segment_filters f
+                 INNER JOIN segments s ON s.seg_id = f.seg_id
+                 WHERE s.live = 1 AND length(f.filter_blob) > 0
+                 ORDER BY f.seg_id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    SegmentId(row.get::<_, i64>(0)?.cast_unsigned()),
+                    row.get::<_, Vec<u8>>(1)?,
+                ))
+            })?;
+            for row in rows {
+                segment_filters.push(row?);
+            }
+        }
+        let segment_pack_refs = query_live_segment_pack_refs(&tx)?;
+        tx.commit()?;
+        let max_seg_seq = segments.iter().map(|s| s.max_seq.get()).max().unwrap_or(0);
+        let max_assigned = meta_max_seq.max(max_seg_seq);
+        let snapshot = ManifestSnapshot {
+            partition: self.partition,
+            epoch,
+            generation,
+            max_assigned_seq: Some(max_assigned),
+            retention_floor_seq: (retention_floor > 0).then_some(retention_floor),
+            filters_rel_path: None,
+            filters_sha256: None,
+            prev_checkpoint_sha256: last_snapshot_sha256,
+            segments,
+            packs,
+            dicts,
+            segment_pack_refs: segment_pack_refs.clone(),
+        };
+        Ok(SnapshotWithFilters {
+            snapshot,
+            segment_filters,
+            segment_pack_refs,
+            last_snapshot_sha256,
+        })
+    }
+
+    /// Replaces this manifest's tables and watermarks from `snapshot` inside a single `Immediate`
+    /// `SQLite` transaction (used by zero-copy branching and O(delta) snapshot sync).
+    pub fn seed_from_snapshot(
+        &self,
+        snapshot: &ManifestSnapshot,
+        filters: &[(SegmentId, Vec<u8>)],
+        pack_refs: &[(SegmentId, PackId)],
+        delete_remote_allowed: bool,
+    ) -> Result<(), ManifestError> {
+        if snapshot.partition != self.partition {
+            return Err(ManifestError::Corrupt("partition spec mismatch"));
+        }
+        let filter_map: HashMap<SegmentId, &[u8]> =
+            filters.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DELETE FROM segment_pack_refs;
+             DELETE FROM segment_filters;
+             DELETE FROM segments;
+             DELETE FROM wal_sealed;
+             DELETE FROM packs;
+             DELETE FROM dicts;
+             DELETE FROM remote_delete_queue;",
+        )?;
+
+        let mut max_seg_id = 0u64;
+        let mut max_seg_seq = 0u64;
+        for seg in &snapshot.segments {
+            let blob = filter_map.get(&seg.seg_id).copied().unwrap_or(&[]);
+            insert_segment(&tx, seg, blob)?;
+            max_seg_id = max_seg_id.max(seg.seg_id.0);
+            max_seg_seq = max_seg_seq.max(seg.max_seq.get());
+        }
+
+        let mut max_pack_id = 0u64;
+        {
+            let mut pack_stmt = tx.prepare_cached(
+                "INSERT INTO packs (
+                    pack_id, path, epoch, size_bytes, sha256, entry_count, replicas, created_at_ms, live
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+            )?;
+            for pack in &snapshot.packs {
+                pack_stmt.execute(params![
+                    pack.pack_id.0.cast_signed(),
+                    pack.rel_path,
+                    pack.epoch.cast_signed(),
+                    pack.size_bytes.cast_signed(),
+                    pack.sha256.as_slice(),
+                    i64::from(pack.entry_count),
+                    pack.replicas.cast_signed(),
+                    pack.created_at_ms,
+                ])?;
+                max_pack_id = max_pack_id.max(pack.pack_id.0);
+            }
+        }
+        {
+            let mut dict_stmt = tx.prepare_cached(
+                "INSERT INTO dicts (
+                    dict_id, path, size_bytes, sha256, replicas, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for dict in &snapshot.dicts {
+                dict_stmt.execute(params![
+                    dict.dict_id.as_slice(),
+                    dict.rel_path,
+                    dict.size_bytes.cast_signed(),
+                    dict.sha256.as_slice(),
+                    dict.replicas.cast_signed(),
+                    dict.created_at_ms,
+                ])?;
+            }
+        }
+        {
+            let mut ref_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO segment_pack_refs (seg_id, pack_id) VALUES (?1, ?2)",
+            )?;
+            for &(seg_id, pack_id) in pack_refs {
+                ref_stmt.execute(params![seg_id.0.cast_signed(), pack_id.0.cast_signed()])?;
+            }
+        }
+
+        let next_seg_id = max_seg_id.saturating_add(1).max(1);
+        let next_pack_id = max_pack_id.saturating_add(1).max(1);
+        let max_assigned = snapshot.max_assigned_seq.unwrap_or(0).max(max_seg_seq);
+        let retention_floor = snapshot.retention_floor_seq.unwrap_or(0);
+        set_meta_u64(&tx, "epoch", snapshot.epoch.max(1))?;
+        set_meta_u64(&tx, "manifest_gen", snapshot.generation)?;
+        set_meta_u64(&tx, "next_segment_id", next_seg_id)?;
+        set_meta_u64(&tx, "next_pack_id", next_pack_id)?;
+        set_meta_u64(&tx, "max_assigned_seq", max_assigned)?;
+        set_meta_u64(&tx, "retention_floor_seq", retention_floor)?;
+        set_meta_u64(&tx, "delete_remote", u64::from(delete_remote_allowed))?;
+        set_meta_u64(&tx, "clean_shutdown", 1)?;
+        set_meta_u64(
+            &tx,
+            "shard_index_dirty",
+            u64::from(!snapshot.packs.is_empty()),
+        )?;
+        if let Some(prev) = snapshot.prev_checkpoint_sha256 {
+            set_meta_str(&tx, "last_snapshot_sha256", &hex_encode(&prev))?;
+        }
+        tx.commit()?;
+
+        self.next_segment_id.store(next_seg_id, Ordering::Release);
+        self.seg_id_hi.store(next_seg_id, Ordering::Release);
+        self.next_pack_id.store(next_pack_id, Ordering::Release);
+        self.live_pack_count
+            .store(snapshot.packs.len(), Ordering::Release);
+        self.live_dict_count
+            .store(snapshot.dicts.len(), Ordering::Release);
+        Ok(())
+    }
+
+    pub fn retention_floor_seq(&self) -> Result<u64, ManifestError> {
+        let conn = self.read_conn.lock();
+        Ok(get_meta_u64_optional(&conn, "retention_floor_seq")?.unwrap_or(0))
+    }
+
+    pub fn set_retention_floor_seq(&self, floor: u64) -> Result<(), ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_meta_u64_optional(&tx, "retention_floor_seq")?.unwrap_or(0);
+        set_meta_u64(&tx, "retention_floor_seq", current.max(floor))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn last_snapshot_sha256(&self) -> Result<Option<[u8; 32]>, ManifestError> {
+        let conn = self.read_conn.lock();
+        get_meta_sha256_optional(&conn, "last_snapshot_sha256")
+    }
+
+    pub fn set_last_snapshot_sha256(&self, sha256: [u8; 32]) -> Result<(), ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        set_meta_str(&tx, "last_snapshot_sha256", &hex_encode(&sha256))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns whether this manifest is allowed to issue remote object deletions.
+    ///
+    /// Hybrid copy-on-write branches persist `meta["delete_remote"] = "0"` so they never delete
+    /// shared remote objects owned by the parent archive.
+    pub fn delete_remote_allowed(&self) -> Result<bool, ManifestError> {
+        let conn = self.read_conn.lock();
+        Ok(get_meta_u64_optional(&conn, "delete_remote")?.unwrap_or(1) != 0)
+    }
+
+    pub fn set_delete_remote_allowed(&self, allowed: bool) -> Result<(), ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        set_meta_u64(&tx, "delete_remote", u64::from(allowed))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns `true` when `manifest.db` was seeded from a snapshot with packs whose local
+    /// shard indices must be rebuilt on next [`FileStore`](crate::FileStore) open.
+    pub fn shard_index_dirty(&self) -> Result<bool, ManifestError> {
+        let conn = self.read_conn.lock();
+        Ok(get_meta_u64_optional(&conn, "shard_index_dirty")?.unwrap_or(0) != 0)
+    }
+
+    /// Clears the `shard_index_dirty` flag once local pack shard indices have been rebuilt.
+    pub fn clear_shard_index_dirty(&self) -> Result<(), ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        set_meta_u64(&tx, "shard_index_dirty", 0)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Enqueues a remote object key for deferred deletion once `now_ms >= eligible_after_ms`.
+    pub fn enqueue_remote_delete(
+        &self,
+        object_key: &str,
+        eligible_after_ms: i64,
+    ) -> Result<(), ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if get_meta_u64_optional(&tx, "delete_remote")?.unwrap_or(1) == 0 {
+            return Err(ManifestError::RemoteDeleteForbidden);
+        }
+        tx.execute(
+            "INSERT INTO remote_delete_queue (object_key, eligible_after_ms)
+             VALUES (?1, ?2)
+             ON CONFLICT(object_key) DO UPDATE
+             SET eligible_after_ms = MAX(remote_delete_queue.eligible_after_ms, excluded.eligible_after_ms)",
+            params![object_key, eligible_after_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns up to `limit` queued remote object keys whose grace delay has elapsed.
+    pub fn due_remote_deletes(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<String>, ManifestError> {
+        let conn = self.read_conn.lock();
+        if get_meta_u64_optional(&conn, "delete_remote")?.unwrap_or(1) == 0 {
+            return Ok(Vec::new());
+        }
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(
+            "SELECT object_key
+             FROM remote_delete_queue
+             WHERE eligible_after_ms <= ?1
+             ORDER BY eligible_after_ms ASC, object_key ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now_ms, lim], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn complete_remote_delete(&self, object_key: &str) -> Result<bool, ManifestError> {
+        let conn = self.conn.lock();
+        let removed = conn.execute(
+            "DELETE FROM remote_delete_queue WHERE object_key = ?1",
+            params![object_key],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Atomically retires expired segments, advances `retention_floor_seq` monotonically,
+    /// clears their `segment_pack_refs`, and enqueues remote object keys when allowed.
+    pub fn commit_retention_drop(
+        &self,
+        writer_epoch: u64,
+        expired_seg_ids: &[SegmentId],
+        new_floor_seq: u64,
+        remote_delete_keys: &[String],
+        eligible_after_ms: i64,
+    ) -> Result<RetentionDropOutcome, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_epoch(&tx, writer_epoch)?;
+        {
+            let mut retire_stmt =
+                tx.prepare_cached("UPDATE segments SET live = 0 WHERE seg_id = ?1 AND live = 1")?;
+            let mut del_filter_stmt =
+                tx.prepare_cached("DELETE FROM segment_filters WHERE seg_id = ?1")?;
+            let mut del_ref_stmt =
+                tx.prepare_cached("DELETE FROM segment_pack_refs WHERE seg_id = ?1")?;
+            for &seg_id in expired_seg_ids {
+                let id = seg_id.0.cast_signed();
+                retire_stmt.execute(params![id])?;
+                del_filter_stmt.execute(params![id])?;
+                del_ref_stmt.execute(params![id])?;
+            }
+        }
+        let current_floor = get_meta_u64_optional(&tx, "retention_floor_seq")?.unwrap_or(0);
+        let updated_floor = current_floor.max(new_floor_seq);
+        if updated_floor > current_floor {
+            set_meta_u64(&tx, "retention_floor_seq", updated_floor)?;
+        }
+        let mut queued_remote_deletes = 0usize;
+        let delete_allowed = get_meta_u64_optional(&tx, "delete_remote")?.unwrap_or(1) != 0;
+        if delete_allowed && !remote_delete_keys.is_empty() {
+            let mut queue_stmt = tx.prepare_cached(
+                "INSERT INTO remote_delete_queue (object_key, eligible_after_ms)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(object_key) DO UPDATE
+                 SET eligible_after_ms = MAX(remote_delete_queue.eligible_after_ms, excluded.eligible_after_ms)",
+            )?;
+            for key in remote_delete_keys {
+                queue_stmt.execute(params![key, eligible_after_ms])?;
+                queued_remote_deletes += 1;
+            }
+        }
+        let generation = bump_generation(&tx)?;
+        let drained_purges = self.drain_pending_purges_into_tx(&tx)?;
+        if let Err(err) = tx.commit() {
+            self.requeue_pending_purges(drained_purges);
+            return Err(ManifestError::Sqlite(err));
+        }
+        Ok(RetentionDropOutcome {
+            generation,
+            queued_remote_deletes,
+        })
+    }
+
+    /// Returns live sealed packs older than `grace_cutoff_ms` with zero `segment_pack_refs` rows.
+    pub fn find_orphan_packs(&self, grace_cutoff_ms: i64) -> Result<Vec<PackMeta>, ManifestError> {
+        let conn = self.read_conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT p.pack_id, p.path, p.epoch, p.size_bytes, p.sha256,
+                    p.entry_count, p.replicas, p.created_at_ms
+             FROM packs p
+             WHERE p.live = 1
+               AND p.created_at_ms <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM segment_pack_refs r WHERE r.pack_id = p.pack_id
+               )
+             ORDER BY p.pack_id ASC",
+        )?;
+        let rows = stmt.query_map(params![grace_cutoff_ms], row_to_pack)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically retires unreferenced packs and enqueues remote object keys when allowed.
+    pub fn commit_pack_retirements(
+        &self,
+        writer_epoch: u64,
+        pack_ids: &[PackId],
+        remote_delete_keys: &[String],
+        eligible_after_ms: i64,
+    ) -> Result<PackRetirementOutcome, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_epoch(&tx, writer_epoch)?;
+        let mut retired_packs = 0usize;
+        {
+            let mut retire_stmt =
+                tx.prepare_cached("UPDATE packs SET live = 0 WHERE pack_id = ?1 AND live = 1")?;
+            for &pack_id in pack_ids {
+                retired_packs += retire_stmt.execute(params![pack_id.0.cast_signed()])?;
+            }
+        }
+        let mut queued_remote_deletes = 0usize;
+        let delete_allowed = get_meta_u64_optional(&tx, "delete_remote")?.unwrap_or(1) != 0;
+        if delete_allowed && !remote_delete_keys.is_empty() {
+            let mut queue_stmt = tx.prepare_cached(
+                "INSERT INTO remote_delete_queue (object_key, eligible_after_ms)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(object_key) DO UPDATE
+                 SET eligible_after_ms = MAX(remote_delete_queue.eligible_after_ms, excluded.eligible_after_ms)",
+            )?;
+            for key in remote_delete_keys {
+                queue_stmt.execute(params![key, eligible_after_ms])?;
+                queued_remote_deletes += 1;
+            }
+        }
+        let generation = bump_generation(&tx)?;
+        tx.commit()?;
+        if retired_packs > 0 {
+            self.live_pack_count
+                .fetch_sub(retired_packs, Ordering::Release);
+        }
+        Ok(PackRetirementOutcome {
+            generation,
+            retired_packs,
+            queued_remote_deletes,
+        })
+    }
+
+    /// Returns all pack IDs currently referenced by `seg_id` in `segment_pack_refs`.
+    pub fn segment_pack_refs_for(&self, seg_id: SegmentId) -> Result<Vec<PackId>, ManifestError> {
+        let conn = self.read_conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT pack_id FROM segment_pack_refs WHERE seg_id = ?1 ORDER BY pack_id ASC",
+        )?;
+        let rows = stmt.query_map(params![seg_id.0.cast_signed()], |row| {
+            Ok(PackId(row.get::<_, i64>(0)?.cast_unsigned()))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     fn drain_pending_purges_into_tx(
@@ -1301,6 +1857,8 @@ fn init_meta(
         ("next_segment_id", "1".to_owned()),
         ("next_pack_id", "1".to_owned()),
         ("max_assigned_seq", "0".to_owned()),
+        ("retention_floor_seq", "0".to_owned()),
+        ("delete_remote", "1".to_owned()),
         ("clean_shutdown", "0".to_owned()),
         ("boot_gen", "0".to_owned()),
     ];
@@ -1354,12 +1912,135 @@ fn get_meta_u64_optional(conn: &Connection, key: &str) -> Result<Option<u64>, Ma
 }
 
 fn set_meta_u64(conn: &Connection, key: &str, value: u64) -> Result<(), ManifestError> {
+    set_meta_str(conn, key, &value.to_string())
+}
+
+fn set_meta_str(conn: &Connection, key: &str, value: &str) -> Result<(), ManifestError> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     )?;
-    stmt.execute(params![key, value.to_string()])?;
+    stmt.execute(params![key, value])?;
     Ok(())
+}
+
+fn get_meta_sha256_optional(
+    conn: &Connection,
+    key: &str,
+) -> Result<Option<[u8; 32]>, ManifestError> {
+    let mut stmt = conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
+    let Some(text) = stmt
+        .query_row(params![key], |row| row.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    decode_hex_32(&text)
+        .map(Some)
+        .ok_or(ManifestError::Corrupt("invalid sha256 meta entry"))
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
+    let trimmed = text.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(trimmed.as_bytes().chunks_exact(2)) {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            b'A'..=b'F' => pair[0] - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            b'A'..=b'F' => pair[1] - b'A' + 10,
+            _ => return None,
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn query_live_segments(conn: &Connection) -> Result<Vec<SegmentMeta>, ManifestError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
+                min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
+                latest_ingested_at, replicas
+         FROM segments
+         WHERE live = 1
+         ORDER BY level DESC, bucket ASC, seg_id ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_segment)?;
+    let mut segments = Vec::new();
+    for row in rows {
+        segments.push(row?);
+    }
+    Ok(segments)
+}
+
+fn query_live_packs(conn: &Connection) -> Result<Vec<PackMeta>, ManifestError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT pack_id, path, epoch, size_bytes, sha256, entry_count, replicas, created_at_ms
+         FROM packs
+         WHERE live = 1
+         ORDER BY pack_id ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_pack)?;
+    let mut packs = Vec::new();
+    for row in rows {
+        packs.push(row?);
+    }
+    Ok(packs)
+}
+
+fn query_live_dicts(conn: &Connection) -> Result<Vec<DictMeta>, ManifestError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT dict_id, path, size_bytes, sha256, replicas, created_at_ms
+         FROM dicts
+         ORDER BY created_at_ms ASC, dict_id ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_dict)?;
+    let mut dicts = Vec::new();
+    for row in rows {
+        dicts.push(row?);
+    }
+    Ok(dicts)
+}
+
+fn query_live_segment_pack_refs(
+    conn: &Connection,
+) -> Result<Vec<(SegmentId, PackId)>, ManifestError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.seg_id, r.pack_id
+         FROM segment_pack_refs r
+         INNER JOIN segments s ON s.seg_id = r.seg_id
+         WHERE s.live = 1
+         ORDER BY r.seg_id ASC, r.pack_id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            SegmentId(row.get::<_, i64>(0)?.cast_unsigned()),
+            PackId(row.get::<_, i64>(1)?.cast_unsigned()),
+        ))
+    })?;
+    let mut refs = Vec::new();
+    for row in rows {
+        refs.push(row?);
+    }
+    Ok(refs)
 }
 
 fn query_count_usize(conn: &Connection, sql: &str) -> Result<usize, ManifestError> {
@@ -1376,10 +2057,16 @@ fn delete_retired_segments(conn: &Connection, seg_ids: &[SegmentId]) -> Result<(
          WHERE seg_id = ?1
            AND NOT EXISTS (SELECT 1 FROM segments WHERE seg_id = ?1 AND live = 1)",
     )?;
+    let mut ref_stmt = conn.prepare_cached(
+        "DELETE FROM segment_pack_refs
+         WHERE seg_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM segments WHERE seg_id = ?1 AND live = 1)",
+    )?;
     for &seg_id in seg_ids {
         let id = seg_id.0.cast_signed();
         seg_stmt.execute(params![id])?;
         filter_stmt.execute(params![id])?;
+        ref_stmt.execute(params![id])?;
     }
     Ok(())
 }
@@ -1821,8 +2508,24 @@ mod tests {
             let version: i64 = raw
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 5);
+            assert_eq!(version, SCHEMA_VERSION);
             assert!(!table_has_column(&raw, "segments", "filter_blob").unwrap());
+            let pack_refs_exists: i64 = raw
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='segment_pack_refs'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(pack_refs_exists, 1);
+            let del_queue_exists: i64 = raw
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='remote_delete_queue'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(del_queue_exists, 1);
             let migrated_count: i64 = raw
                 .query_row("SELECT COUNT(*) FROM segment_filters", [], |row| row.get(0))
                 .unwrap();

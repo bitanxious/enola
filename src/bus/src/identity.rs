@@ -10,7 +10,7 @@ use kernel::{Capabilities, NodeId};
 use parking_lot::RwLock;
 use rcgen::{CertificateParams, DistinguishedName as RcgenDn, ExtendedKeyUsagePurpose, KeyPair};
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{Ed25519KeyPair, KeyPair as RingKeyPair};
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as RingKeyPair, UnparsedPublicKey};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -20,6 +20,7 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use x509_parser::parse_x509_certificate;
 
 const KEY_BYTES: usize = 32;
@@ -45,6 +46,8 @@ pub enum IdentityError {
     Certificate(String),
     #[error("failed to configure tls: {0}")]
     Tls(#[from] TlsError),
+    #[error("ed25519 signature verification failed")]
+    InvalidSignature,
 }
 
 pub struct NodeSecret([u8; KEY_BYTES]);
@@ -138,6 +141,18 @@ impl NodeSecret {
         Ok(self.public_key()?.node_id())
     }
 
+    /// Signs `SHA256(domain || payload)` using this node's Ed25519 private key.
+    pub fn sign_bytes(&self, domain: &[u8], payload: &[u8]) -> Result<[u8; 64], IdentityError> {
+        let der = self.pkcs8_der();
+        let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+            .map_err(|_| IdentityError::InvalidKey)?;
+        let digest = domain_digest(domain, payload);
+        let sig = pair.sign(&digest);
+        sig.as_ref()
+            .try_into()
+            .map_err(|_| IdentityError::InvalidKey)
+    }
+
     fn pkcs8_der(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(PKCS8_ED25519_PREFIX.len() + KEY_BYTES);
         out.extend_from_slice(&PKCS8_ED25519_PREFIX);
@@ -166,6 +181,26 @@ impl NodePublicKey {
     pub fn node_id(&self) -> NodeId {
         NodeId::from_public_key(&self.0)
     }
+
+    /// Verifies an Ed25519 signature over `SHA256(domain || payload)`.
+    pub fn verify_bytes(
+        &self,
+        domain: &[u8],
+        payload: &[u8],
+        sig: &[u8; 64],
+    ) -> Result<(), IdentityError> {
+        let digest = domain_digest(domain, payload);
+        UnparsedPublicKey::new(&ED25519, &self.0)
+            .verify(&digest, sig)
+            .map_err(|_| IdentityError::InvalidSignature)
+    }
+}
+
+fn domain_digest(domain: &[u8], payload: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(payload);
+    hasher.finalize().into()
 }
 
 impl From<[u8; KEY_BYTES]> for NodePublicKey {

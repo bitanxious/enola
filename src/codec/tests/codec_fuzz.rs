@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "builtin-chat-1")]
 use codec::Chat;
-use codec::{Chat2, DictStore, TrainConfig, train_chat_dict};
+use codec::{Chat2, DictStore, TrainConfig, Zstd, train_chat_dict};
 use kernel::Codec;
 
 const DEFAULT_SEED: u64 = 0xc0de_cf02_2026_0009;
@@ -450,5 +450,117 @@ fn fuzz_chat_chat2_and_dict_store_decoders_never_panic_or_oom() {
         let dict_input =
             build_dict_fuzz_input(&mut rng, &raw_v2_inner, &dict_v2, &valid_dict_v1, case);
         let _ = fuzz_dict_store.register_bytes(&dict_input);
+    }
+}
+
+#[test]
+fn prop_and_fuzz_decode_prefix_into_matches_full_decode_and_never_panics() {
+    let seed = fuzz_seed().wrapping_add(2);
+    let cases = fuzz_cases(DEFAULT_ROUNDTRIP_CASES).min(64);
+    let mut rng = SplitMix64::new(seed);
+
+    let dict_bytes = train_seed_dict();
+    let dicts = Arc::new(DictStore::in_memory(8));
+    let dict_id = dicts.register_bytes(&dict_bytes).unwrap();
+    let chat2 = Chat2::new(Arc::clone(&dicts), Some(dict_id));
+    let zstd = Zstd::default();
+    #[cfg(feature = "builtin-chat-1")]
+    let chat1 = Chat::first().unwrap();
+
+    let mut out = Vec::new();
+    for case in 0..cases {
+        let block = gen_payload_block(&mut rng, case);
+        let raw_size = block.len();
+        let prefixes = [
+            0usize,
+            1,
+            17,
+            4096,
+            raw_size.saturating_sub(1),
+            raw_size,
+            raw_size.saturating_add(37),
+        ];
+
+        let p_zstd = zstd.encode(&block).unwrap();
+        let p_chat2 = chat2.encode(&block).unwrap();
+        let p_chat2_fast = chat2.encode_fast(&block).unwrap();
+        #[cfg(feature = "builtin-chat-1")]
+        let p_chat1 = chat1.encode(&block).unwrap();
+
+        for prefix in prefixes {
+            let want = prefix.min(raw_size);
+
+            zstd.decode_prefix_into(&p_zstd, raw_size, prefix, &mut out)
+                .unwrap();
+            assert_eq!(
+                out,
+                &block[..want],
+                "zstd prefix mismatch case={case} prefix={prefix}"
+            );
+
+            chat2
+                .decode_prefix_into(&p_chat2, raw_size, prefix, &mut out)
+                .unwrap();
+            assert_eq!(
+                out,
+                &block[..want],
+                "chat2 prefix mismatch case={case} prefix={prefix}"
+            );
+
+            chat2
+                .decode_prefix_into(&p_chat2_fast, raw_size, prefix, &mut out)
+                .unwrap();
+            assert_eq!(
+                out,
+                &block[..want],
+                "chat2 fast prefix mismatch case={case} prefix={prefix}"
+            );
+
+            #[cfg(feature = "builtin-chat-1")]
+            {
+                chat1
+                    .decode_prefix_into(&p_chat1, raw_size, prefix, &mut out)
+                    .unwrap();
+                assert_eq!(
+                    out,
+                    &block[..want],
+                    "chat1 prefix mismatch case={case} prefix={prefix}"
+                );
+            }
+        }
+    }
+
+    // Corrupt prefix fuzz across Zstd, Chat2, and Chat1.
+    let sample_text = synthetic_chat_block(&mut rng, 18_000);
+    let valid_chat2_phrase = chat2.encode(&sample_text).unwrap();
+    assert_eq!(valid_chat2_phrase[0], 2);
+    let valid_zstd = zstd.encode(&sample_text).unwrap();
+    #[cfg(feature = "builtin-chat-1")]
+    let valid_chat1_phrase = chat1.encode(&sample_text).unwrap();
+
+    let corrupt_cases = fuzz_cases(DEFAULT_FUZZ_CASES);
+    for case in 0..corrupt_cases {
+        let (packed2, raw_sz) =
+            build_chat2_fuzz_input(&mut rng, &valid_chat2_phrase, sample_text.len(), case);
+        let prefix = match case % 6 {
+            0 => 0,
+            1 => 1,
+            2 => 17,
+            3 => 4096,
+            4 => raw_sz.saturating_sub(1),
+            _ => raw_sz,
+        };
+        let _ = chat2.decode_prefix_into(&packed2, raw_sz, prefix, &mut out);
+
+        let mut z_corrupt = valid_zstd.clone();
+        mutate_bytes(&mut rng, &mut z_corrupt);
+        let _ = zstd.decode_prefix_into(&z_corrupt, raw_sz, prefix, &mut out);
+
+        #[cfg(feature = "builtin-chat-1")]
+        {
+            let mut v1 = valid_chat1_phrase.clone();
+            mutate_bytes(&mut rng, &mut v1);
+            let _ = chat1.decode_prefix_into(&v1, raw_sz, prefix, &mut out);
+        }
     }
 }

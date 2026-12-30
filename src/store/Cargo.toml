@@ -16,21 +16,25 @@ mesh = [
     "dep:ring",
     "dep:rustls",
     "dep:rustls-pki-types",
-    "dep:serde_json",
     "dep:time",
     "dep:tokio",
     "dep:tokio-rustls",
+    "dep:tokio-util",
     "dep:tracing",
     "dep:webpki-roots",
 ]
+export-parquet = ["dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
 
 [dependencies]
 arc-swap = "1"
 crc32c = "0.6"
 kernel = { path = "../kernel" }
 parking_lot = "0.12"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "hybrid", "perf-literal", "unicode-case", "unicode-perl"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 store-simd = { path = "simd" }
 thiserror = "2"
@@ -41,12 +45,16 @@ bus = { path = "../bus", optional = true }
 ring = { version = "0.17", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 rustls-pki-types = { version = "1", optional = true }
-serde_json = { version = "1", optional = true }
 time = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
+tokio-util = { version = "0.7", optional = true }
 tracing = { version = "0.1", optional = true }
 webpki-roots = { version = "0.26", optional = true }
+
+arrow-array = { version = "55", default-features = false, optional = true }
+arrow-schema = { version = "55", default-features = false, optional = true }
+parquet = { version = "55", default-features = false, features = ["arrow", "zstd"], optional = true }
 
 [dev-dependencies]
 codec = { path = "../codec" }
@@ -59,3 +67,7 @@ required-features = ["mesh"]
 [[test]]
 name = "tiering"
 required-features = ["mesh"]
+
+[[test]]
+name = "export"
+required-features = ["export-parquet"]

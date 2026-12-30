@@ -13,7 +13,10 @@ use bus::{NodeSecret, PeerRole};
 use enola::config::NodeConfig;
 use enola::maintenance::MaintenanceStats;
 use enola::metrics::{MetricsServerHandle, MetricsSource};
-use enola::ops::{DataDirLock, build_codecs, export_snapshot, restore_from_dir, verify_data_dir};
+use enola::ops::{
+    DataDirLock, branch_data_dir, build_codecs, create_snapshot_bundle, export_snapshot,
+    restore_from_dir, verify_data_dir,
+};
 #[cfg(feature = "chat-codecs")]
 use enola::ops::{build_codecs_with_dicts, register_active_dict, train_dict_hardened};
 #[cfg(feature = "mesh")]
@@ -29,7 +32,10 @@ use kernel::{
 use kernel::{Files, MediaHint};
 #[cfg(feature = "mesh")]
 use store::LocalFsBackend;
-use store::{DictMeta, ManifestSnapshot, PartitionSpec, REPLICA_BIT_LOCAL, Store, StoreConfig};
+use store::{
+    BranchOptions, DictMeta, ManifestDb, ManifestSnapshot, PartitionSpec, REPLICA_BIT_LOCAL, Store,
+    StoreConfig,
+};
 #[cfg(feature = "files")]
 use store::{FileStore, FileStoreConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -467,7 +473,7 @@ async fn verify_snapshot_and_restore_recover_segments_and_packs_and_detect_bitro
         let files = FileStore::open_with_manifest(
             FileStoreConfig::new(src_dir.path()),
             Arc::clone(&codecs),
-            store.manifest_arc(),
+            store.manifest_arc().unwrap(),
         )
         .unwrap();
 
@@ -531,7 +537,7 @@ async fn verify_snapshot_and_restore_recover_segments_and_packs_and_detect_bitro
     let dst_files = FileStore::open_with_manifest(
         FileStoreConfig::new(dst_dir.path()),
         dst_codecs,
-        dst_store.manifest_arc(),
+        dst_store.manifest_arc().unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -598,9 +604,12 @@ fn active_chat2_dict_registers_verifies_snapshots_and_restores() {
     {
         let store = Store::open(cfg, codecs, Vec::new()).unwrap();
         register_active_dict(&store, src_dir.path(), dict_id).unwrap();
-        let gen_after_first = store.manifest().generation().unwrap();
+        let gen_after_first = store.manifest().unwrap().generation().unwrap();
         register_active_dict(&store, src_dir.path(), dict_id).unwrap();
-        assert_eq!(store.manifest().generation().unwrap(), gen_after_first);
+        assert_eq!(
+            store.manifest().unwrap().generation().unwrap(),
+            gen_after_first
+        );
 
         let missing_id = codec::DictId([0xaa; 8]);
         assert!(register_active_dict(&store, src_dir.path(), missing_id).is_err());
@@ -685,6 +694,11 @@ fn restore_from_dir_rejects_disallowed_prefixes_and_drive_paths() {
             partition: PartitionSpec::default(),
             generation: 1,
             epoch: 1,
+            max_assigned_seq: None,
+            retention_floor_seq: None,
+            filters_rel_path: None,
+            filters_sha256: None,
+            prev_checkpoint_sha256: None,
             segments: Vec::new(),
             packs: Vec::new(),
             dicts: vec![DictMeta {
@@ -695,6 +709,7 @@ fn restore_from_dir_rejects_disallowed_prefixes_and_drive_paths() {
                 replicas: REPLICA_BIT_LOCAL,
                 created_at_ms: 0,
             }],
+            segment_pack_refs: Vec::new(),
         };
         let snap_path = snap_dir.path().join("bad_dict.json");
         fs::write(&snap_path, serde_json::to_vec(&snap).unwrap()).unwrap();
@@ -1039,7 +1054,7 @@ fn verify_data_dir_reports_truncated_and_bitflipped_segments_packs_and_shards() 
         };
         store.append(&[ev]).unwrap();
         store.seal_wal().unwrap();
-        let seg_rel = store.manifest().live_segments().unwrap()[0]
+        let seg_rel = store.manifest().unwrap().live_segments().unwrap()[0]
             .rel_path
             .clone();
 
@@ -1048,7 +1063,7 @@ fn verify_data_dir_reports_truncated_and_bitflipped_segments_packs_and_shards() 
             let file_store = FileStore::open_with_manifest(
                 FileStoreConfig::new(base.path()),
                 Arc::clone(&codecs),
-                store.manifest_arc(),
+                store.manifest_arc().unwrap(),
             )
             .unwrap();
             file_store
@@ -1058,7 +1073,9 @@ fn verify_data_dir_reports_truncated_and_bitflipped_segments_packs_and_shards() 
                 .put_bytes(&b"verify-pack-zstd-blob-".repeat(16), MediaHint::Auto)
                 .unwrap();
             file_store.seal_active_pack().unwrap();
-            let pack_rel = store.manifest().live_packs().unwrap()[0].rel_path.clone();
+            let pack_rel = store.manifest().unwrap().live_packs().unwrap()[0]
+                .rel_path
+                .clone();
             drop(file_store);
             (pack_rel, find_first_idx_rel(base.path()))
         };
@@ -1115,4 +1132,61 @@ fn verify_data_dir_reports_truncated_and_bitflipped_segments_packs_and_shards() 
     }
     #[cfg(not(feature = "files"))]
     let () = pack_and_shard;
+}
+
+#[test]
+fn ops_commands_work_on_non_default_sharded_partition() {
+    let sharded_spec = PartitionSpec {
+        partition_id: 2,
+        bucket_start: 64,
+        bucket_end: 127,
+    };
+    let data_dir = tempfile::tempdir().unwrap();
+    let snap_file = tempfile::tempdir().unwrap().path().join("snapshot.json");
+    let bundle_dir = tempfile::tempdir().unwrap();
+    let branch_dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(build_codecs(Some(data_dir.path())).unwrap());
+
+    {
+        let mut cfg = StoreConfig::new(data_dir.path());
+        cfg.partition = sharded_spec;
+        let store = Store::open(cfg, Arc::clone(&codecs), Vec::new()).unwrap();
+        let ev = Event {
+            source: InstanceName::try_from("shard").unwrap(),
+            kind: Kind::try_from("msg").unwrap(),
+            version: 1,
+            stream: Stream::try_from("s1").unwrap(),
+            key: None,
+            at: Timestamp::from_millis(10_000),
+            ingested_at: Timestamp::from_millis(10_000),
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(b"sharded-payload".as_slice()),
+        };
+        store.append(&[ev]).unwrap();
+        store.seal_wal().unwrap();
+    }
+
+    let verified = verify_data_dir(data_dir.path()).unwrap();
+    assert!(
+        verified.errors.is_empty(),
+        "verify errors: {:?}",
+        verified.errors
+    );
+    assert_eq!(verified.segments_verified, 1);
+
+    let exported = export_snapshot(data_dir.path(), &snap_file).unwrap();
+    assert_eq!(exported.partition, sharded_spec);
+
+    let bundle = create_snapshot_bundle(data_dir.path(), bundle_dir.path(), None, None).unwrap();
+    assert_eq!(bundle.segments, 1);
+
+    let branched =
+        branch_data_dir(data_dir.path(), branch_dir.path(), BranchOptions::default()).unwrap();
+    assert_eq!(branched.segments_linked, 1);
+
+    let branched_manifest =
+        ManifestDb::open_existing(branch_dir.path().join("manifest.db")).unwrap();
+    assert_eq!(branched_manifest.partition(), sharded_spec);
 }

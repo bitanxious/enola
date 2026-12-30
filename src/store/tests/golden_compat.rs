@@ -431,13 +431,13 @@ fn golden_manifest_v4_migrates_to_v5_preserving_filters_and_queries() {
         assert_eq!(with_filters[0].1, pre_blob);
     }
 
-    // Confirm SQLite schema is now v5 without inline filter_blob column.
+    // Confirm SQLite schema is now v6 without inline filter_blob column.
     {
         let conn = Connection::open(&manifest_dst).unwrap();
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, 6);
         let mut stmt = conn.prepare("PRAGMA table_info(segments)").unwrap();
         let cols: Vec<String> = stmt
             .query_map([], |row| row.get(1))

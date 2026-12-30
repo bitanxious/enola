@@ -5,17 +5,19 @@ use std::fs::File;
 #[cfg(feature = "files")]
 use std::io::Read as _;
 use std::io::{self, BufRead};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use kernel::{
-    Cursor, Event, InstanceName, Key, Kind, Origin, Payload, Query, Sequence, StoredEvent, Stream,
-    StreamId, Timestamp,
+    AggregateQuery, AggregateResult, ContextQuery, ContextWindow, Cursor, Event, FilterQuery,
+    InstanceName, Key, Kind, LineageDirection, LineageGraph, LineageQuery, Origin, Payload, Query,
+    Sequence, StoredEvent, Stream, StreamId, Timestamp,
 };
 #[cfg(feature = "files")]
 use kernel::{FileHash, SavedFile};
@@ -44,9 +46,19 @@ const MAX_RESPONSE_HEADERS: usize = 128;
 const MAX_CONTINUE_RESPONSES: usize = 4;
 const MAX_TRAILER_BYTES: usize = 8 << 10;
 const MAX_BUFFERED_BODY_BYTES: usize = 128 << 20;
+const MAX_WEBHOOK_RESPONSE_BYTES: usize = 64 << 10;
 const MAX_INGEST_BATCH_BYTES: usize = 8 << 20;
 const STREAM_CHUNK_BYTES: usize = 64 << 10;
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+static DEFAULT_TLS_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+/// Response returned by [`post_json`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PostJsonResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
+}
 
 /// Connection settings for the Enola HTTP/1.1 API client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +205,34 @@ struct StoredEventDto {
 #[serde(rename_all = "camelCase")]
 struct EventsEnvelopeDto {
     events: Vec<StoredEventDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextWindowDto {
+    stream: StreamDto,
+    events: Vec<StoredEventDto>,
+    hit_indices: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowsEnvelopeDto {
+    windows: Vec<ContextWindowDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchRequestDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filter: Option<&'a kernel::FilterExpr>,
+    view: kernel::BiTemporalView,
+    limit: usize,
+    budget: kernel::QueryBudget,
+    before: usize,
+    after: usize,
+    max_total_rows: usize,
+    raw: bool,
 }
 
 #[derive(Deserialize)]
@@ -551,6 +591,127 @@ impl HttpClient {
             .collect()
     }
 
+    /// Executes a structured [`FilterQuery`] via `POST /v1/events/search`.
+    pub async fn search_events(&self, query: &FilterQuery) -> Result<Vec<StoredEvent>> {
+        let target = self.endpoint_path("/v1/events/search");
+        let req = SearchRequestDto {
+            filter: query.filter.as_ref(),
+            view: query.view,
+            limit: query.limit,
+            budget: query.budget,
+            before: 0,
+            after: 0,
+            max_total_rows: 0,
+            raw: true,
+        };
+        let body = serde_json::to_vec(&req).context("failed to encode search request")?;
+        let resp = self
+            .request_buffered(
+                "POST",
+                &target,
+                &[("Content-Type", "application/json")],
+                &body,
+            )
+            .await?;
+        check_status(&resp)?;
+        let env: EventsEnvelopeDto =
+            serde_json::from_slice(&resp.body).context("failed to parse search response")?;
+        env.events
+            .into_iter()
+            .map(StoredEventDto::into_stored_event)
+            .collect()
+    }
+
+    /// Executes a context-window [`ContextQuery`] via `POST /v1/events/search`.
+    pub async fn search_context(&self, query: &ContextQuery) -> Result<Vec<ContextWindow>> {
+        let target = self.endpoint_path("/v1/events/search");
+        let req = SearchRequestDto {
+            filter: query.query.filter.as_ref(),
+            view: query.query.view,
+            limit: query.query.limit,
+            budget: query.query.budget,
+            before: query.before,
+            after: query.after,
+            max_total_rows: query.max_total_rows,
+            raw: true,
+        };
+        let body = serde_json::to_vec(&req).context("failed to encode context search request")?;
+        let resp = self
+            .request_buffered(
+                "POST",
+                &target,
+                &[("Content-Type", "application/json")],
+                &body,
+            )
+            .await?;
+        check_status(&resp)?;
+        let env: WindowsEnvelopeDto = serde_json::from_slice(&resp.body)
+            .context("failed to parse context windows response")?;
+        env.windows
+            .into_iter()
+            .map(|win| {
+                let stream = StreamId {
+                    source: InstanceName::try_from(win.stream.source.as_str())
+                        .map_err(|e| anyhow!("invalid stream source: {e}"))?,
+                    stream: Stream::try_from(win.stream.stream.as_str())
+                        .map_err(|e| anyhow!("invalid stream name: {e}"))?,
+                };
+                let events = win
+                    .events
+                    .into_iter()
+                    .map(StoredEventDto::into_stored_event)
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(ContextWindow {
+                    stream,
+                    events,
+                    hit_indices: win.hit_indices,
+                })
+            })
+            .collect()
+    }
+
+    /// Executes an analytical [`AggregateQuery`] via `POST /v1/events/aggregate`.
+    pub async fn aggregate_events(&self, query: &AggregateQuery) -> Result<AggregateResult> {
+        let target = self.endpoint_path("/v1/events/aggregate");
+        let body = serde_json::to_vec(query).context("failed to encode aggregate request")?;
+        let resp = self
+            .request_buffered(
+                "POST",
+                &target,
+                &[("Content-Type", "application/json")],
+                &body,
+            )
+            .await?;
+        check_status(&resp)?;
+        serde_json::from_slice(&resp.body).context("failed to parse aggregate response")
+    }
+
+    /// Fetches a bounded provenance [`LineageGraph`] via `GET /v1/lineage/{origin}`.
+    pub async fn lineage(&self, query: &LineageQuery) -> Result<LineageGraph> {
+        let origin_seg = format!("{}:{}", query.root.node, query.root.sequence);
+        let path = format!("/v1/lineage/{}", percent_encode(&origin_seg));
+        let mut target = self.endpoint_path(&path);
+        let mut first = true;
+        let dir = match query.direction {
+            LineageDirection::Descendants => "descendants",
+            LineageDirection::Ancestors => "ancestors",
+            LineageDirection::Both => "both",
+        };
+        append_query_param(&mut target, &mut first, "direction", dir);
+        let depth_s = query.max_depth.to_string();
+        append_query_param(&mut target, &mut first, "maxDepth", &depth_s);
+        let nodes_s = query.max_nodes.to_string();
+        append_query_param(&mut target, &mut first, "maxNodes", &nodes_s);
+        let timeout_s = query.timeout_ms.to_string();
+        append_query_param(&mut target, &mut first, "timeoutMs", &timeout_s);
+        if query.include_payload {
+            append_query_param(&mut target, &mut first, "includePayload", "true");
+        }
+        let resp = self.request_buffered("GET", &target, &[], &[]).await?;
+        check_status(&resp)?;
+        serde_json::from_slice(&resp.body).context("failed to parse lineage response")
+    }
+
     /// Fetches node status via `GET /v1/status`.
     pub async fn status(&self) -> Result<HttpStatus> {
         let target = self.endpoint_path("/v1/status");
@@ -628,7 +789,7 @@ impl HttpClient {
             false,
             MAX_BUFFERED_BODY_BYTES,
             &mut body,
-            self.timeout,
+            Instant::now() + self.timeout,
         )
         .await?;
         let resp = BufferedResponse {
@@ -682,15 +843,21 @@ impl HttpClient {
                 false,
                 64 << 10,
                 &mut err_body,
-                self.timeout,
+                Instant::now() + self.timeout,
             )
             .await;
             return Err(format_http_error(head.status, &err_body));
         }
 
-        let written =
-            read_body_to_writer(&mut reader, &head, false, usize::MAX, writer, self.timeout)
-                .await?;
+        let written = read_body_to_writer(
+            &mut reader,
+            &head,
+            false,
+            usize::MAX,
+            writer,
+            Instant::now() + self.timeout,
+        )
+        .await?;
         writer.flush().context("failed flushing downloaded file")?;
         let raw_size = head.content_length.unwrap_or(written);
         let packed_size = find_header(&head.headers, "x-enola-packed-size")
@@ -802,7 +969,7 @@ impl HttpClient {
             method == "HEAD",
             MAX_BUFFERED_BODY_BYTES,
             &mut resp_body,
-            self.timeout,
+            Instant::now() + self.timeout,
         )
         .await?;
         Ok(BufferedResponse {
@@ -906,7 +1073,241 @@ fn build_tls_client_config(ca_cert: Option<&Path>) -> Result<Arc<ClientConfig>> 
     Ok(Arc::new(cfg))
 }
 
+fn default_tls_client_config() -> Result<Arc<ClientConfig>> {
+    if let Some(cfg) = DEFAULT_TLS_CLIENT_CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
+    let cfg = build_tls_client_config(None)?;
+    let _ = DEFAULT_TLS_CLIENT_CONFIG.set(Arc::clone(&cfg));
+    Ok(cfg)
+}
+
+fn remaining_budget(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| anyhow!("http request timed out"))
+}
+
+/// Validates an outbound webhook URL (supports `http://` / `https://` with optional path and query).
+pub(crate) fn validate_webhook_url(raw: &str) -> Result<()> {
+    let parsed = parse_webhook_url(raw)?;
+    if parsed.use_tls {
+        let _ = ServerName::try_from(parsed.host.clone())
+            .map_err(|err| anyhow!("invalid tls server name {:?}: {err}", parsed.host))?;
+    }
+    Ok(())
+}
+
+/// Returns `true` when `ip` belongs to loopback, private, link-local, metadata, or other
+/// non-public address ranges that outbound webhooks must block by default (SSRF guard).
+pub(crate) fn is_private_or_special_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_or_special_ipv4(v4),
+        IpAddr::V6(v6) => is_private_or_special_ipv6(v6),
+    }
+}
+
+const fn is_private_or_special_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || o[0] >= 240
+}
+
+const fn is_private_or_special_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_or_special_ipv4(v4);
+    }
+    let s = ip.segments();
+    // IPv4-compatible (::w.x.y.z) and NAT64 well-known prefix (64:ff9b::/96).
+    let is_v4_compat = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+    let is_nat64 =
+        s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+    if is_v4_compat || is_nat64 {
+        let embedded = Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        );
+        if is_private_or_special_ipv4(embedded) {
+            return true;
+        }
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+}
+
+/// Sends a lean JSON HTTP/1.1 `POST` request with SSRF IP validation and pinned-IP connection.
+pub(crate) async fn post_json(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    req_timeout: Duration,
+    allow_private_ips: bool,
+) -> Result<PostJsonResponse> {
+    let parsed = parse_webhook_url(url)?;
+    for (name, val) in extra_headers {
+        if name.is_empty() || name.contains(':') || has_crlf(name) || has_crlf(val) {
+            return Err(anyhow!("invalid outbound http header {name:?}"));
+        }
+    }
+
+    let deadline = Instant::now() + req_timeout.max(Duration::from_millis(100));
+    let addrs =
+        resolve_validated_addrs(&parsed.host, parsed.port, deadline, allow_private_ips).await?;
+    let mut stream = connect_validated_addrs(&parsed, &addrs, deadline).await?;
+
+    let mut head = String::with_capacity(256 + extra_headers.len() * 64);
+    let _ = write!(
+        head,
+        "POST {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n",
+        parsed.base_path,
+        parsed.host_header,
+        body.len(),
+    );
+    for (name, val) in extra_headers {
+        let _ = write!(head, "{name}: {val}\r\n");
+    }
+    head.push_str("\r\n");
+
+    timeout(
+        remaining_budget(deadline)?,
+        stream.write_all(head.as_bytes()),
+    )
+    .await
+    .map_err(|_| anyhow!("webhook request write timed out"))?
+    .context("failed to write webhook request headers")?;
+    if !body.is_empty() {
+        timeout(remaining_budget(deadline)?, stream.write_all(body))
+            .await
+            .map_err(|_| anyhow!("webhook body write timed out"))?
+            .context("failed to write webhook request body")?;
+    }
+    timeout(remaining_budget(deadline)?, stream.flush())
+        .await
+        .map_err(|_| anyhow!("webhook flush timed out"))?
+        .context("failed to flush webhook request")?;
+
+    let mut reader = BufReader::with_capacity(16 << 10, stream);
+    let resp_head = read_response_head(&mut reader, remaining_budget(deadline)?).await?;
+    let mut resp_body = Vec::new();
+    read_body_to_writer(
+        &mut reader,
+        &resp_head,
+        false,
+        MAX_WEBHOOK_RESPONSE_BYTES,
+        &mut resp_body,
+        deadline,
+    )
+    .await?;
+    Ok(PostJsonResponse {
+        status: resp_head.status,
+        body: resp_body,
+    })
+}
+
+async fn resolve_validated_addrs(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    allow_private_ips: bool,
+) -> Result<Vec<SocketAddr>> {
+    let resolved: Vec<SocketAddr> = timeout(
+        remaining_budget(deadline)?,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| anyhow!("webhook dns resolution timed out for {host}:{port}"))?
+    .with_context(|| format!("webhook dns resolution failed for {host}:{port}"))?
+    .collect();
+    if resolved.is_empty() {
+        return Err(anyhow!("webhook host {host} resolved to no addresses"));
+    }
+    if !allow_private_ips {
+        for addr in &resolved {
+            if is_private_or_special_ip(addr.ip()) {
+                return Err(anyhow!(
+                    "webhook target {host} resolved to blocked private or special ip {}",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+async fn connect_validated_addrs(
+    parsed: &ParsedUrl,
+    addrs: &[SocketAddr],
+    deadline: Instant,
+) -> Result<ClientStream> {
+    let mut last_err = None;
+    let mut tcp = None;
+    for &addr in addrs {
+        match timeout(remaining_budget(deadline)?, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                tcp = Some(stream);
+                break;
+            }
+            Ok(Err(err)) => last_err = Some(err.into()),
+            Err(_) => last_err = Some(anyhow!("timed out connecting to {addr}")),
+        }
+    }
+    let Some(tcp) = tcp else {
+        return Err(last_err
+            .unwrap_or_else(|| anyhow!("failed to connect to {}:{}", parsed.host, parsed.port)));
+    };
+    let _ = tcp.set_nodelay(true);
+    if !parsed.use_tls {
+        return Ok(ClientStream::Plain(tcp));
+    }
+    let tls_cfg = default_tls_client_config()?;
+    let connector = TlsConnector::from(tls_cfg);
+    let server_name = ServerName::try_from(parsed.host.clone())
+        .map_err(|err| anyhow!("invalid tls server name {:?}: {err}", parsed.host))?;
+    let tls = timeout(
+        remaining_budget(deadline)?,
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| anyhow!("webhook tls handshake timed out"))?
+    .context("webhook tls handshake failed")?;
+    Ok(ClientStream::Tls(Box::new(tls)))
+}
+
 fn parse_url(raw: &str) -> Result<ParsedUrl> {
+    let mut parsed = parse_url_inner(raw, false)?;
+    parsed.base_path = parsed.base_path.trim_end_matches('/').to_owned();
+    Ok(parsed)
+}
+
+fn parse_webhook_url(raw: &str) -> Result<ParsedUrl> {
+    let mut parsed = parse_url_inner(raw, true)?;
+    if parsed.base_path.is_empty() {
+        "/".clone_into(&mut parsed.base_path);
+    } else if parsed.base_path.starts_with('?') {
+        parsed.base_path.insert(0, '/');
+    }
+    Ok(parsed)
+}
+
+fn parse_url_inner(raw: &str, allow_query: bool) -> Result<ParsedUrl> {
     if raw
         .bytes()
         .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
@@ -915,7 +1316,10 @@ fn parse_url(raw: &str) -> Result<ParsedUrl> {
             "url cannot contain whitespace or control characters"
         ));
     }
-    if raw.contains('?') || raw.contains('#') {
+    if raw.contains('#') {
+        return Err(anyhow!("url cannot contain fragment"));
+    }
+    if !allow_query && raw.contains('?') {
         return Err(anyhow!("base url cannot contain query or fragment"));
     }
     let (use_tls, default_port, rest) = if let Some(r) = raw.strip_prefix("https://") {
@@ -927,7 +1331,8 @@ fn parse_url(raw: &str) -> Result<ParsedUrl> {
             "unsupported url {raw:?}; expected http:// or https://"
         ));
     };
-    let (authority, path_raw) = match rest.find('/') {
+    let split_idx = rest.find(|c| c == '/' || (allow_query && c == '?'));
+    let (authority, path_raw) = match split_idx {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
@@ -975,13 +1380,12 @@ fn parse_url(raw: &str) -> Result<ParsedUrl> {
         (authority.to_owned(), default_port, authority.to_owned())
     };
 
-    let base_path = path_raw.trim_end_matches('/').to_owned();
     Ok(ParsedUrl {
         use_tls,
         host,
         port,
         host_header,
-        base_path,
+        base_path: path_raw.to_owned(),
     })
 }
 
@@ -1074,92 +1478,126 @@ async fn read_body_to_writer<R: AsyncBufRead + Unpin, W: io::Write>(
     is_head_req: bool,
     max_bytes: usize,
     writer: &mut W,
-    wait: Duration,
+    deadline: Instant,
 ) -> Result<u64> {
     if is_head_req || head.status == 204 || head.status == 304 {
         return Ok(0);
     }
+    if head.is_chunked {
+        return read_chunked_body(reader, max_bytes, writer, deadline).await;
+    }
+    if let Some(content_length) = head.content_length {
+        return read_fixed_length_body(reader, content_length, max_bytes, writer, deadline).await;
+    }
+    read_eof_body(reader, max_bytes, writer, deadline).await
+}
+
+async fn read_chunked_body<R: AsyncBufRead + Unpin, W: io::Write>(
+    reader: &mut R,
+    max_bytes: usize,
+    writer: &mut W,
+    deadline: Instant,
+) -> Result<u64> {
     let mut total = 0u64;
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-    if head.is_chunked {
-        loop {
-            let size_line = read_line_bounded(reader, MAX_HEADER_LINE_BYTES, wait).await?;
-            let size_hex = size_line.split(';').next().map_or("", str::trim);
-            if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(anyhow!("malformed chunked response size"));
-            }
-            let mut remaining =
-                u64::from_str_radix(size_hex, 16).context("invalid chunk size in http response")?;
-            if remaining == 0 {
-                drain_trailers(reader, wait).await?;
-                break;
-            }
-            if total
-                .checked_add(remaining)
-                .is_none_or(|t| t > max_bytes as u64)
-            {
-                return Err(anyhow!("http response body exceeded size limit"));
-            }
-            while remaining > 0 {
-                let chunk_len =
-                    usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-                let n = timeout(wait, reader.read(&mut buf[..chunk_len]))
-                    .await
-                    .map_err(|_| anyhow!("http chunk read timed out"))?
-                    .context("http chunk read failed")?;
-                if n == 0 {
-                    return Err(anyhow!("unexpected eof in chunked response body"));
-                }
-                total = total.saturating_add(n as u64);
-                if total > max_bytes as u64 {
-                    return Err(anyhow!("http response body exceeded size limit"));
-                }
-                writer
-                    .write_all(&buf[..n])
-                    .context("failed writing response body")?;
-                remaining = remaining.saturating_sub(n as u64);
-            }
-            let mut crlf = [0u8; 2];
-            timeout(wait, reader.read_exact(&mut crlf))
-                .await
-                .map_err(|_| anyhow!("http chunk terminator timed out"))?
-                .context("truncated chunked response terminator")?;
-            if crlf != *b"\r\n" {
-                return Err(anyhow!("malformed chunked response terminator"));
-            }
+    loop {
+        let size_line = read_line_bounded(reader, MAX_HEADER_LINE_BYTES, deadline).await?;
+        let size_hex = size_line.split(';').next().map_or("", str::trim);
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(anyhow!("malformed chunked response size"));
         }
-        return Ok(total);
-    }
-
-    if let Some(mut remaining) = head.content_length {
-        if remaining > max_bytes as u64 {
+        let mut remaining =
+            u64::from_str_radix(size_hex, 16).context("invalid chunk size in http response")?;
+        if remaining == 0 {
+            drain_trailers(reader, deadline).await?;
+            return Ok(total);
+        }
+        if total
+            .checked_add(remaining)
+            .is_none_or(|t| t > max_bytes as u64)
+        {
             return Err(anyhow!("http response body exceeded size limit"));
         }
         while remaining > 0 {
             let chunk_len = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-            let n = timeout(wait, reader.read(&mut buf[..chunk_len]))
-                .await
-                .map_err(|_| anyhow!("http body read timed out"))?
-                .context("http body read failed")?;
+            let n = timeout(
+                remaining_budget(deadline)?,
+                reader.read(&mut buf[..chunk_len]),
+            )
+            .await
+            .map_err(|_| anyhow!("http chunk read timed out"))?
+            .context("http chunk read failed")?;
             if n == 0 {
-                return Err(anyhow!("unexpected eof in fixed-length response body"));
+                return Err(anyhow!("unexpected eof in chunked response body"));
+            }
+            total = total.saturating_add(n as u64);
+            if total > max_bytes as u64 {
+                return Err(anyhow!("http response body exceeded size limit"));
             }
             writer
                 .write_all(&buf[..n])
                 .context("failed writing response body")?;
-            total = total.saturating_add(n as u64);
             remaining = remaining.saturating_sub(n as u64);
         }
-        return Ok(total);
+        let mut crlf = [0u8; 2];
+        timeout(remaining_budget(deadline)?, reader.read_exact(&mut crlf))
+            .await
+            .map_err(|_| anyhow!("http chunk terminator timed out"))?
+            .context("truncated chunked response terminator")?;
+        if crlf != *b"\r\n" {
+            return Err(anyhow!("malformed chunked response terminator"));
+        }
     }
+}
 
+async fn read_fixed_length_body<R: AsyncBufRead + Unpin, W: io::Write>(
+    reader: &mut R,
+    mut remaining: u64,
+    max_bytes: usize,
+    writer: &mut W,
+    deadline: Instant,
+) -> Result<u64> {
+    if remaining > max_bytes as u64 {
+        return Err(anyhow!("http response body exceeded size limit"));
+    }
+    let mut total = 0u64;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    while remaining > 0 {
+        let chunk_len = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = timeout(
+            remaining_budget(deadline)?,
+            reader.read(&mut buf[..chunk_len]),
+        )
+        .await
+        .map_err(|_| anyhow!("http body read timed out"))?
+        .context("http body read failed")?;
+        if n == 0 {
+            return Err(anyhow!("unexpected eof in fixed-length response body"));
+        }
+        writer
+            .write_all(&buf[..n])
+            .context("failed writing response body")?;
+        total = total.saturating_add(n as u64);
+        remaining = remaining.saturating_sub(n as u64);
+    }
+    Ok(total)
+}
+
+async fn read_eof_body<R: AsyncBufRead + Unpin, W: io::Write>(
+    reader: &mut R,
+    max_bytes: usize,
+    writer: &mut W,
+    deadline: Instant,
+) -> Result<u64> {
+    let mut total = 0u64;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     loop {
-        let n = timeout(wait, reader.read(&mut buf))
+        let n = timeout(remaining_budget(deadline)?, reader.read(&mut buf))
             .await
             .map_err(|_| anyhow!("http body read timed out"))?
             .context("http body read failed")?;
         if n == 0 {
-            break;
+            return Ok(total);
         }
         total = total.saturating_add(n as u64);
         if total > max_bytes as u64 {
@@ -1169,7 +1607,6 @@ async fn read_body_to_writer<R: AsyncBufRead + Unpin, W: io::Write>(
             .write_all(&buf[..n])
             .context("failed writing response body")?;
     }
-    Ok(total)
 }
 
 async fn read_line_bounded_raw<R: AsyncBufRead + Unpin>(
@@ -1210,17 +1647,20 @@ async fn read_line_bounded_raw<R: AsyncBufRead + Unpin>(
 async fn read_line_bounded<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_len: usize,
-    wait: Duration,
+    deadline: Instant,
 ) -> Result<String> {
-    timeout(wait, read_line_bounded_raw(reader, max_len))
-        .await
-        .map_err(|_| anyhow!("http header read timed out"))?
+    timeout(
+        remaining_budget(deadline)?,
+        read_line_bounded_raw(reader, max_len),
+    )
+    .await
+    .map_err(|_| anyhow!("http header read timed out"))?
 }
 
-async fn drain_trailers<R: AsyncBufRead + Unpin>(reader: &mut R, wait: Duration) -> Result<()> {
+async fn drain_trailers<R: AsyncBufRead + Unpin>(reader: &mut R, deadline: Instant) -> Result<()> {
     let mut seen = 0usize;
     loop {
-        let line = read_line_bounded(reader, MAX_HEADER_LINE_BYTES, wait).await?;
+        let line = read_line_bounded(reader, MAX_HEADER_LINE_BYTES, deadline).await?;
         if line.is_empty() {
             return Ok(());
         }
@@ -1376,6 +1816,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn webhook_url_and_ssrf_ip_validation() {
+        assert!(validate_webhook_url("https://hooks.example.com/enola?token=abc").is_ok());
+        assert!(validate_webhook_url("http://127.0.0.1:9000/hook").is_ok());
+        assert!(validate_webhook_url("https://hooks.example.com?k=1").is_ok());
+        assert!(validate_webhook_url("https://hooks.example.com/hook#frag").is_err());
+        assert!(validate_webhook_url("ftp://hooks.example.com/hook").is_err());
+        assert!(validate_webhook_url("https://user@hooks.example.com/hook").is_err());
+
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::10.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_private_or_special_ip(ip), "expected blocked: {blocked}");
+        }
+        for public in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_private_or_special_ip(ip), "expected public: {public}");
+        }
+    }
+
+    #[test]
     fn parse_url_supports_ipv4_ipv6_https_and_base_paths() {
         let v4 = parse_url("http://127.0.0.1:8080").unwrap();
         assert!(!v4.use_tls);
@@ -1452,7 +1933,7 @@ mod tests {
             false,
             1024,
             &mut out,
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
         )
         .await
         .unwrap();
@@ -1471,7 +1952,7 @@ mod tests {
                 false,
                 1024,
                 &mut bad_out,
-                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(5),
             )
             .await
             .is_err()
@@ -1489,7 +1970,7 @@ mod tests {
             false,
             1024,
             &mut plus_out,
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
         )
         .await
         .unwrap_err()
@@ -1511,7 +1992,7 @@ mod tests {
             false,
             1024,
             &mut over_out,
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
         )
         .await
         .unwrap_err()
@@ -1689,9 +2170,16 @@ mod tests {
         let head = read_response_head(&mut r, wait).await.unwrap();
         let mut out = Vec::new();
         assert!(
-            read_body_to_writer(&mut r, &head, false, MAX_BODY, &mut out, wait)
-                .await
-                .is_err()
+            read_body_to_writer(
+                &mut r,
+                &head,
+                false,
+                MAX_BODY,
+                &mut out,
+                Instant::now() + wait
+            )
+            .await
+            .is_err()
         );
 
         let mut eof_flood = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
@@ -1700,9 +2188,16 @@ mod tests {
         let head = read_response_head(&mut r, wait).await.unwrap();
         let mut out = Vec::new();
         assert!(
-            read_body_to_writer(&mut r, &head, false, MAX_BODY, &mut out, wait)
-                .await
-                .is_err()
+            read_body_to_writer(
+                &mut r,
+                &head,
+                false,
+                MAX_BODY,
+                &mut out,
+                Instant::now() + wait
+            )
+            .await
+            .is_err()
         );
 
         // 2. Randomized mutations of valid responses & arbitrary random byte streams.
@@ -1732,9 +2227,15 @@ mod tests {
             if let Ok(head) = read_response_head(&mut reader, wait).await {
                 let mut out = Vec::new();
                 let is_head_req = case % 7 == 0;
-                if let Ok(written) =
-                    read_body_to_writer(&mut reader, &head, is_head_req, MAX_BODY, &mut out, wait)
-                        .await
+                if let Ok(written) = read_body_to_writer(
+                    &mut reader,
+                    &head,
+                    is_head_req,
+                    MAX_BODY,
+                    &mut out,
+                    Instant::now() + wait,
+                )
+                .await
                 {
                     assert!(
                         written <= MAX_BODY as u64 && out.len() <= MAX_BODY,
@@ -1744,5 +2245,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn post_json_enforces_total_deadline_against_slow_drip_webhook() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for mode in 0..2u8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = socket.read(&mut req_buf).await;
+                    if mode == 0 {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n")
+                            .await;
+                        let _ = socket.flush().await;
+                        for _ in 0..40 {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            if socket.write_all(b"x").await.is_err() {
+                                break;
+                            }
+                            let _ = socket.flush().await;
+                        }
+                    } else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                            .await;
+                        let _ = socket.flush().await;
+                        for _ in 0..40 {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            if socket.write_all(b"1\r\nx\r\n").await.is_err() {
+                                break;
+                            }
+                            let _ = socket.flush().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/hook");
+        for label in ["content-length", "chunked"] {
+            let started = Instant::now();
+            let err = post_json(&url, &[], b"{}", Duration::from_millis(300), true)
+                .await
+                .expect_err("slow-drip webhook must time out");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(900),
+                "{label} slow-drip took {elapsed:?} (err: {err})"
+            );
+        }
+        server.abort();
     }
 }

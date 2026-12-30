@@ -1,12 +1,14 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use kernel::{Codec, CodecError, CodecId};
 use zstd::bulk::Compressor;
 
 #[cfg(feature = "builtin-chat-1")]
 use crate::CHAT_1;
-use crate::general::decompress_zstd_bounded;
-use crate::model::{Decoder, Encoder, build};
+use crate::general::{decompress_zstd_bounded, decompress_zstd_prefix_into};
+use crate::model::{Decoder, Encoder, build_decoder, build_encoder};
 use crate::table::{Table, TableError, read_varint, write_varint};
 
 #[cfg(feature = "builtin-chat-1")]
@@ -29,8 +31,9 @@ pub(crate) enum Mode {
 pub struct Chat {
     id: CodecId,
     name: &'static str,
-    encoder: Encoder,
+    raw: Cow<'static, [u8]>,
     decoder: Decoder,
+    encoder: OnceLock<Option<Encoder>>,
 }
 
 impl TryFrom<u8> for Mode {
@@ -49,16 +52,26 @@ impl TryFrom<u8> for Mode {
 impl Chat {
     #[cfg(feature = "builtin-chat-1")]
     pub fn first() -> Result<Self, TableError> {
-        Self::with_table(CHAT_1, "chat-1", FIRST_TABLE)
+        Self::from_cow(CHAT_1, "chat-1", Cow::Borrowed(FIRST_TABLE))
     }
 
     pub fn with_table(id: CodecId, name: &'static str, table: &[u8]) -> Result<Self, TableError> {
-        let (encoder, decoder) = build(&Table::parse(table)?)?;
+        Self::from_cow(id, name, Cow::Owned(table.to_vec()))
+    }
+
+    fn from_cow(
+        id: CodecId,
+        name: &'static str,
+        raw: Cow<'static, [u8]>,
+    ) -> Result<Self, TableError> {
+        let table = Table::parse(&raw)?;
+        let decoder = build_decoder(&table)?;
         Ok(Self {
             id,
             name,
-            encoder,
+            raw,
             decoder,
+            encoder: OnceLock::new(),
         })
     }
 
@@ -66,11 +79,21 @@ impl Chat {
         self.decoder.memory()
     }
 
+    fn encoder(&self) -> Option<&Encoder> {
+        self.encoder
+            .get_or_init(|| {
+                let table = Table::parse(&self.raw).ok()?;
+                build_encoder(&table).ok()
+            })
+            .as_ref()
+    }
+
     fn phrases(&self, block: &[u8], fast: bool) -> Option<Vec<u8>> {
+        let encoder = self.encoder()?;
         let body = if fast {
-            self.encoder.encode_fast(block)?
+            encoder.encode_fast(block)?
         } else {
-            self.encoder.encode(block)?
+            encoder.encode(block)?
         };
         #[cfg(debug_assertions)]
         if self.decoder.decode(&body, block.len())? != block {
@@ -133,6 +156,49 @@ impl Codec for Chat {
         }
         Err(CodecError::Damaged("size does not match"))
     }
+
+    fn decode_prefix_into(
+        &self,
+        packed: &[u8],
+        raw_size: usize,
+        prefix_size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        if raw_size > MAX_BLOCK_BYTES {
+            out.clear();
+            return Err(CodecError::TooLarge(raw_size));
+        }
+        let want = prefix_size.min(raw_size);
+        if want >= raw_size {
+            let block = self.decode(packed, raw_size)?;
+            *out = block;
+            return Ok(());
+        }
+        let short = CodecError::Damaged("block is too short");
+        let (&mode, rest) = packed.split_first().ok_or_else(|| {
+            out.clear();
+            short
+        })?;
+        match Mode::try_from(mode)? {
+            Mode::Phrases => {
+                if want == 0 {
+                    out.clear();
+                    return Ok(());
+                }
+                if self
+                    .decoder
+                    .decode_prefix_into(rest, raw_size, want, out)
+                    .is_some()
+                {
+                    Ok(())
+                } else {
+                    out.clear();
+                    Err(CodecError::Damaged("phrase body"))
+                }
+            }
+            mode => decode_plain_prefix_into(mode, rest, raw_size, want, out),
+        }
+    }
 }
 
 pub(crate) fn encode_fallback_plain(block: &[u8]) -> Result<Vec<u8>, CodecError> {
@@ -183,6 +249,58 @@ pub(crate) fn decode_plain(
     Err(CodecError::Damaged("checksum does not match"))
 }
 
+pub(crate) fn decode_plain_prefix_into(
+    mode: Mode,
+    rest: &[u8],
+    expected_size: usize,
+    prefix_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    let want = prefix_size.min(expected_size);
+    if want >= expected_size {
+        let block = decode_plain(mode, rest, expected_size)?;
+        *out = block;
+        return Ok(());
+    }
+    let short = CodecError::Damaged("block is too short");
+    let (size, used) = read_varint(rest).ok_or_else(|| {
+        out.clear();
+        short.clone()
+    })?;
+    let (_checksum, body) = rest[used..]
+        .split_first_chunk::<CHECKSUM_BYTES>()
+        .ok_or_else(|| {
+            out.clear();
+            short
+        })?;
+    if size > MAX_BLOCK_BYTES {
+        out.clear();
+        return Err(CodecError::TooLarge(size));
+    }
+    if size != expected_size {
+        out.clear();
+        return Err(CodecError::Damaged("size does not match"));
+    }
+    if want == 0 {
+        out.clear();
+        return Ok(());
+    }
+    if mode == Mode::Zstd {
+        if decompress_zstd_prefix_into(body, size, want, out) {
+            return Ok(());
+        }
+        out.clear();
+        return Err(CodecError::Damaged("zstd body"));
+    }
+    if body.len() != size {
+        out.clear();
+        return Err(CodecError::Damaged("size does not match"));
+    }
+    out.clear();
+    out.extend_from_slice(&body[..want]);
+    Ok(())
+}
+
 pub(crate) fn compress_fallback(block: &[u8]) -> Result<Vec<u8>, CodecError> {
     let refused = |_| CodecError::Damaged("zstd refused the block");
     FALLBACK_COMPRESSOR.with(|cell| {
@@ -195,4 +313,24 @@ pub(crate) fn compress_fallback(block: &[u8]) -> Result<Vec<u8>, CodecError> {
         };
         compressor.compress(block).map_err(refused)
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::CHAT_1;
+
+    #[test]
+    fn chat_builds_decoder_only_until_first_encode() {
+        let table = include_bytes!("../tables/chat-1.bin");
+        let chat = Chat::with_table(CHAT_1, "chat-1", table).unwrap();
+        assert!(chat.encoder.get().is_none());
+        assert!(chat.decoder_memory() >= 608 * 1024);
+
+        let sample = b"hey is anyone here\nyeah whats up\n";
+        let packed = chat.encode(sample).unwrap();
+        assert!(chat.encoder.get().is_some());
+        assert_eq!(chat.decode(&packed, sample.len()).unwrap(), sample);
+    }
 }

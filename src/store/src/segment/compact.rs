@@ -12,11 +12,15 @@ use kernel::{CodecId, Key, NodeId, StoredEvent, StreamId};
 use crate::index::{BlockBloomProbe, Bloom2048, Bloom4096, FastBuildHasher, Fuse8, decode_uvarint};
 use crate::pool::segment_pool;
 use crate::postings::{
-    DecodedIngestedPage, DecodedPostingPage, DeltaIds, INGESTED_PAGE_ROWS, IngestedPageRef,
-    POSTING_PAGE_KEYS, PostingPageRef, RawPostingPageBuilder, assemble_ingested_section,
-    assemble_posting_section, build_raw_ingested_page, compress_raw_ingested_pages_batch,
-    compress_raw_posting_pages_batch, ordered_u64_to_i64,
+    DecodedIngestedPage, DecodedPostingPage, DeltaIds, FTS_PROMOTE_ROW_MAX, INGESTED_PAGE_ROWS,
+    IngestedPageMeta, MINI_GROUP_BITS, MULTIGRAN_BUDGET_DEN, MULTIGRAN_BUDGET_NUM,
+    MULTIGRAN_MIN_BLOCKS, POSTING_PAGE_KEYS, PostingGranularity, PostingPageMeta,
+    RawCompactPostingPage, RawPostingPageBuilder, UNIVERSAL_DF_DEN, UNIVERSAL_DF_NUM,
+    assemble_ingested_parts, assemble_posting_parts, build_raw_ingested_page,
+    compress_raw_ingested_pages_batch, compress_raw_posting_pages_batch, delta_uvarint_byte_len,
+    ordered_u64_to_i64,
 };
+use crate::retention::RetentionTimeBasis;
 use crate::wal::sync_dir;
 
 use super::format::{
@@ -30,12 +34,12 @@ use super::format::{
 };
 use super::reader::{KeyFilterPageCache, SegmentReader};
 use super::writer::{
-    BlockRows, BuiltBlock, DictSnapshot, HashedWriter, IndexBlobs, IngestedBloomBuilder,
-    OwnedBlockSource, OwnedWriteOptions, PassthroughKindInfo, SegmentBounds, SegmentIndexAcc,
-    SliceSlot, SortedIngestedBuckets, SortedPostingBuckets, TempPathGuard, WorkSpanSpec,
-    build_block_wave, build_fresh_index_blobs, build_single_block_tl, compute_row_bits,
-    empty_bounds, finish_segment_file, pack_column_into, pool_err, sort_fresh_index_buckets,
-    trim_vec,
+    BlockRows, BuiltBlock, DictSnapshot, EncodedIngestedParts, HashedWriter, IndexBlobs,
+    IngestedBloomBuilder, OwnedBlockSource, OwnedWriteOptions, PassthroughKindInfo, SegmentBounds,
+    SegmentIndexAcc, SliceSlot, SortedIngestedBuckets, SortedPostingBuckets, TempPathGuard,
+    WorkSpanSpec, build_block_wave, build_fresh_index_blobs, build_single_block_tl,
+    compute_row_bits, empty_bounds, finish_segment_file, pack_column_into, pool_err,
+    sort_fresh_index_buckets, trim_vec,
 };
 
 thread_local! {
@@ -53,6 +57,8 @@ pub(crate) struct CompactInput {
     pub reader: Arc<SegmentReader>,
     pub stream_indices: Option<Arc<[u32]>>,
     pub passthrough: PassthroughMode,
+    /// Optional `(basis, target_epoch, epoch_ms)` epoch filter (`ts.div_euclid(epoch_ms) == target_epoch`).
+    pub time_epoch_filter: Option<(RetentionTimeBasis, i64, i64)>,
 }
 
 struct ReaderDictRemap {
@@ -75,6 +81,7 @@ struct CompactDecodeScratch {
 struct PassthroughState<'a> {
     inputs: &'a [CompactInput],
     remaps: &'a [Vec<Option<u32>>],
+    pt_new_bids: &'a [Vec<u32>],
     has_passthrough: &'a [bool],
 }
 
@@ -133,11 +140,12 @@ struct FreshPostingCursor {
 struct PassthroughPostingCursor<'a> {
     reader: &'a SegmentReader,
     kind: PostingSectionKind,
-    pages: &'a [PostingPageRef],
+    pages: &'a [PostingPageMeta],
     page_idx: usize,
     page: Option<DecodedPostingPage>,
     entry_idx: usize,
     remap: &'a [Option<u32>],
+    pt_new_bids: &'a [u32],
 }
 
 struct FreshIngestedCursor {
@@ -148,7 +156,7 @@ struct FreshIngestedCursor {
 
 struct PassthroughIngestedCursor<'a> {
     reader: &'a SegmentReader,
-    pages: &'a [IngestedPageRef],
+    pages: &'a [IngestedPageMeta],
     page_idx: usize,
     page: Option<DecodedIngestedPage>,
     row_idx: usize,
@@ -159,7 +167,7 @@ struct PassthroughIngestedCursor<'a> {
 }
 
 struct MergeRun {
-    is_row_level: bool,
+    granularity: PostingGranularity,
     ids: Vec<u32>,
 }
 
@@ -267,12 +275,12 @@ impl FreshPostingCursor {
         }
     }
 
-    fn current(&self) -> Option<(u64, bool, &[u8])> {
+    fn current(&self) -> Option<(u64, PostingGranularity, &[u8])> {
         match &self.buckets {
             SortedPostingBuckets::Single(b) => {
                 let &key = b.keys.get(self.entry_idx)?;
-                let is_row = b.is_row_level[self.entry_idx];
-                Some((key, is_row, b.entry_bytes(self.entry_idx)))
+                let granularity = b.granularities[self.entry_idx];
+                Some((key, granularity, b.entry_bytes(self.entry_idx)))
             }
             SortedPostingBuckets::Partitioned(arr) => {
                 if self.bucket_idx >= 256 {
@@ -280,8 +288,8 @@ impl FreshPostingCursor {
                 }
                 let b = &arr[self.bucket_idx];
                 let &key = b.keys.get(self.entry_idx)?;
-                let is_row = b.is_row_level[self.entry_idx];
-                Some((key, is_row, b.entry_bytes(self.entry_idx)))
+                let granularity = b.granularities[self.entry_idx];
+                Some((key, granularity, b.entry_bytes(self.entry_idx)))
             }
         }
     }
@@ -297,6 +305,7 @@ impl<'a> PassthroughPostingCursor<'a> {
         reader: &'a SegmentReader,
         kind: PostingSectionKind,
         remap: &'a [Option<u32>],
+        pt_new_bids: &'a [u32],
     ) -> Result<Option<Self>, SegmentError> {
         let Some(dir) = reader.posting_dir(kind)? else {
             return Ok(None);
@@ -312,6 +321,7 @@ impl<'a> PassthroughPostingCursor<'a> {
             page: None,
             entry_idx: 0,
             remap,
+            pt_new_bids,
         };
         cursor.load_next_nonempty_page()?;
         Ok(cursor.page.is_some().then_some(cursor))
@@ -337,24 +347,58 @@ impl<'a> PassthroughPostingCursor<'a> {
         page.entry(self.entry_idx).map(|e| e.key)
     }
 
-    fn remap_current_into(&self, row_bits: u8, row_mask: u32, out: &mut Vec<u32>) -> Option<bool> {
+    fn remap_current_into(
+        &self,
+        row_bits: u8,
+        row_mask: u32,
+        out: &mut Vec<u32>,
+    ) -> Option<PostingGranularity> {
         out.clear();
         let entry = self.page.as_ref()?.entry(self.entry_idx)?;
-        if entry.is_row_level {
-            for old_doc in DeltaIds::new(entry.bytes) {
-                let old_bid = (old_doc >> row_bits) as usize;
-                if let Some(Some(new_bid)) = self.remap.get(old_bid) {
-                    out.push((new_bid << row_bits) | (old_doc & row_mask));
-                }
+        match entry.granularity {
+            PostingGranularity::Row => {
+                DeltaIds::new(entry.bytes).decode_into(out);
+                out.retain_mut(|doc| {
+                    let old_bid = (*doc >> row_bits) as usize;
+                    if let Some(Some(new_bid)) = self.remap.get(old_bid) {
+                        *doc = (new_bid << row_bits) | (*doc & row_mask);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                Some(PostingGranularity::Row)
             }
-        } else {
-            for old_bid in DeltaIds::new(entry.bytes) {
-                if let Some(Some(new_bid)) = self.remap.get(old_bid as usize) {
-                    out.push(*new_bid);
-                }
+            PostingGranularity::Block => {
+                DeltaIds::new(entry.bytes).decode_into(out);
+                out.retain_mut(|bid| {
+                    if let Some(Some(new_bid)) = self.remap.get(*bid as usize) {
+                        *bid = *new_bid;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                Some(PostingGranularity::Block)
+            }
+            PostingGranularity::MiniGroup16 => {
+                DeltaIds::new(entry.bytes).decode_into(out);
+                out.retain_mut(|gid| {
+                    let old_bid = (*gid >> MINI_GROUP_BITS) as usize;
+                    if let Some(Some(new_bid)) = self.remap.get(old_bid) {
+                        *gid = (new_bid << MINI_GROUP_BITS) | (*gid & 0xf);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                Some(PostingGranularity::MiniGroup16)
+            }
+            PostingGranularity::Universal => {
+                out.extend_from_slice(self.pt_new_bids);
+                Some(PostingGranularity::Block)
             }
         }
-        Some(entry.is_row_level)
     }
 
     fn advance(&mut self) -> Result<(), SegmentError> {
@@ -1088,8 +1132,7 @@ fn apply_wave_results(
 
 fn block_may_have_deleted(reader: &SegmentReader, meta: &BlockMeta) -> bool {
     reader.kinds().iter().enumerate().any(|(idx, kind)| {
-        u16::try_from(idx)
-            .is_ok_and(|kid| meta.may_contain_kind(kid) && kind.as_bytes().ends_with(b"deleted"))
+        u16::try_from(idx).is_ok_and(|kid| meta.may_contain_kind(kid) && kind.is_tombstone())
     })
 }
 
@@ -1122,8 +1165,9 @@ fn finalize_single_reader_overlays(
             continue;
         }
         let probe = BlockBloomProbe::for_bytes(key.as_bytes());
+        let blocked2 = reader.has_blocked_bloom2();
         for (r_idx, orig_meta, key_filter) in &tracker.cur_passthrough {
-            if *r_idx != p_r_idx || !key_filter.may_contain(key.as_bytes(), probe) {
+            if *r_idx != p_r_idx || !key_filter.may_contain(key.as_bytes(), probe, blocked2) {
                 continue;
             }
             let Some(&(_, cur_entry)) = acc.active_stream_overlays.get(key) else {
@@ -1742,10 +1786,12 @@ pub(super) fn compact_segments_inner(
     let dict_remaps: Arc<[ReaderDictRemap]> = Arc::from(dict_remaps_vec);
     let expected_flags = expected_trailer_flags(opts.index);
 
+    let any_time_filtered = inputs.iter().any(|input| input.time_epoch_filter.is_some());
     let reader_eligible: Vec<bool> = inputs
         .iter()
         .map(|input| {
             nodes_preunioned
+                && input.time_epoch_filter.is_none()
                 && input.passthrough != PassthroughMode::Disabled
                 && input.reader.row_bits() == row_bits
                 && (input.reader.trailer_flags() & TRAILER_INDEX_FLAGS_MASK)
@@ -1806,7 +1852,16 @@ pub(super) fn compact_segments_inner(
         let mut any_dedups = false;
         for r_idx in sources {
             let reader = &inputs[r_idx].reader;
+            let epoch_filter = inputs[r_idx].time_epoch_filter;
             reader.for_each_stream_block(&cur_stream, |meta| {
+                if let Some((basis, target_epoch, epoch_ms)) = epoch_filter {
+                    let (b_lo, b_hi) = basis.block_time_bounds(meta);
+                    if b_hi.div_euclid(epoch_ms) < target_epoch
+                        || b_lo.div_euclid(epoch_ms) > target_epoch
+                    {
+                        return Ok::<bool, SegmentError>(true);
+                    }
+                }
                 if meta.has_dedups {
                     any_dedups = true;
                 }
@@ -1818,7 +1873,7 @@ pub(super) fn compact_segments_inner(
             continue;
         }
 
-        if any_dedups || !nodes_preunioned {
+        if any_dedups || !nodes_preunioned || any_time_filtered {
             flush_compact_wave(
                 path,
                 &mut wave,
@@ -1844,12 +1899,19 @@ pub(super) fn compact_segments_inner(
 
             coord_events.clear();
             for &(r_idx, meta) in &blocks {
+                let start_len = coord_events.len();
                 inputs[r_idx].reader.read_block_into_with_scratch(
                     &meta,
                     &mut coord_raw_buf,
                     &mut coord_cols,
                     &mut coord_events,
                 )?;
+                if let Some((basis, target_epoch, epoch_ms)) = inputs[r_idx].time_epoch_filter {
+                    retain_tail(&mut coord_events, start_len, |stored| {
+                        let ts = basis.event_time_ms(&stored.event);
+                        ts.div_euclid(epoch_ms) == target_epoch
+                    });
+                }
             }
             if coord_events.is_empty() {
                 continue;
@@ -2049,12 +2111,22 @@ pub(super) fn compact_segments_inner(
 
     let any_passthrough = has_passthrough.iter().any(|&v| v);
     let blobs = if any_passthrough {
+        let pt_new_bids: Vec<Vec<u32>> = remaps
+            .iter()
+            .map(|remap| {
+                let mut bids: Vec<u32> = remap.iter().flatten().copied().collect();
+                bids.sort_unstable();
+                bids.dedup();
+                bids
+            })
+            .collect();
         let pt = PassthroughState {
             inputs,
             remaps: &remaps,
+            pt_new_bids: &pt_new_bids,
             has_passthrough: &has_passthrough,
         };
-        let sorted = sort_fresh_index_buckets(path, &mut acc, opts, inner_workers)?;
+        let sorted = sort_fresh_index_buckets(path, &mut acc, opts, None, inner_workers)?;
         merge_all_passthrough_indexes(
             path,
             &mut acc,
@@ -2088,6 +2160,19 @@ pub(super) fn compact_segments_inner(
     {
         Ok(Some(summary))
     }
+}
+
+fn retain_tail<T>(vec: &mut Vec<T>, start: usize, mut keep: impl FnMut(&T) -> bool) {
+    let mut write = start;
+    for read in start..vec.len() {
+        if keep(&vec[read]) {
+            if write != read {
+                vec.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    vec.truncate(write);
 }
 
 fn merge_sorted_u32_runs(runs: &[MergeRun], out: &mut Vec<u32>) {
@@ -2164,18 +2249,247 @@ fn merge_sorted_u32_runs(runs: &[MergeRun], out: &mut Vec<u32>) {
     }
 }
 
+fn demote_ids_shifted(src: &[u32], shift: u8, out: &mut Vec<u32>) {
+    out.clear();
+    for &id in src {
+        let shifted = id >> shift;
+        if out.last() != Some(&shifted) {
+            out.push(shifted);
+        }
+    }
+}
+
+#[inline]
+const fn is_universal_df(block_df: usize, out_total_blocks: usize) -> bool {
+    out_total_blocks >= MULTIGRAN_MIN_BLOCKS
+        && block_df.saturating_mul(UNIVERSAL_DF_DEN)
+            >= out_total_blocks.saturating_mul(UNIVERSAL_DF_NUM)
+}
+
+#[inline]
+const fn multigran_budget_allows(saved_raw: usize, spent_raw: usize, extra_cost: usize) -> bool {
+    let budget = saved_raw.saturating_mul(MULTIGRAN_BUDGET_NUM) / MULTIGRAN_BUDGET_DEN;
+    spent_raw.saturating_add(extra_cost) <= budget
+}
+
+#[inline]
+fn try_multigran_budget_spend(
+    candidate_ids: &[u32],
+    block_ids: &[u32],
+    saved_universal_raw: usize,
+    spent_promoted_raw: &mut usize,
+) -> bool {
+    let block_bytes = delta_uvarint_byte_len(block_ids);
+    let cand_bytes = delta_uvarint_byte_len(candidate_ids);
+    let cost = cand_bytes.saturating_sub(block_bytes).max(1);
+    if multigran_budget_allows(saved_universal_raw, *spent_promoted_raw, cost) {
+        *spent_promoted_raw += cost;
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_mg_or_block_term(
+    min_key: u64,
+    out_total_blocks: usize,
+    mg_ids: &[u32],
+    block_ids: &[u32],
+    saved_universal_raw: &mut usize,
+    spent_promoted_raw: &mut usize,
+    page_builder: &mut RawPostingPageBuilder,
+    bloom_sink: &mut impl FnMut(u64),
+) {
+    if is_universal_df(block_ids.len(), out_total_blocks) {
+        *saved_universal_raw =
+            saved_universal_raw.saturating_add(delta_uvarint_byte_len(block_ids));
+        page_builder.push_ids(min_key, PostingGranularity::Universal, &[]);
+    } else if out_total_blocks >= MULTIGRAN_MIN_BLOCKS
+        && mg_ids.len() < block_ids.len().saturating_mul(8)
+        && try_multigran_budget_spend(mg_ids, block_ids, *saved_universal_raw, spent_promoted_raw)
+    {
+        page_builder.push_ids(min_key, PostingGranularity::MiniGroup16, mg_ids);
+    } else {
+        page_builder.push_ids(min_key, PostingGranularity::Block, block_ids);
+    }
+    bloom_sink(min_key);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_merged_all_row_term(
+    min_key: u64,
+    row_bits: u8,
+    out_total_blocks: usize,
+    active_runs: &mut [MergeRun],
+    merged_ids: &mut Vec<u32>,
+    block_scratch: &mut Vec<u32>,
+    saved_universal_raw: &mut usize,
+    spent_promoted_raw: &mut usize,
+    page_builder: &mut RawPostingPageBuilder,
+    bloom_sink: &mut impl FnMut(u64),
+) {
+    if active_runs.len() == 1
+        && active_runs[0].ids.len() <= FTS_ROW_LEVEL_MAX
+        && !is_universal_df(active_runs[0].ids.len(), out_total_blocks)
+    {
+        page_builder.push_ids(min_key, PostingGranularity::Row, &active_runs[0].ids);
+        bloom_sink(min_key);
+        return;
+    }
+    merge_sorted_u32_runs(active_runs, merged_ids);
+    if merged_ids.len() <= FTS_ROW_LEVEL_MAX && !is_universal_df(merged_ids.len(), out_total_blocks)
+    {
+        page_builder.push_ids(min_key, PostingGranularity::Row, merged_ids);
+        bloom_sink(min_key);
+        return;
+    }
+    demote_ids_shifted(merged_ids, row_bits, block_scratch);
+    if is_universal_df(block_scratch.len(), out_total_blocks) {
+        *saved_universal_raw =
+            saved_universal_raw.saturating_add(delta_uvarint_byte_len(block_scratch));
+        page_builder.push_ids(min_key, PostingGranularity::Universal, &[]);
+        bloom_sink(min_key);
+        return;
+    }
+    let keep_row = merged_ids.len() <= FTS_ROW_LEVEL_MAX
+        || (merged_ids.len() <= FTS_PROMOTE_ROW_MAX
+            && out_total_blocks >= MULTIGRAN_MIN_BLOCKS
+            && try_multigran_budget_spend(
+                merged_ids,
+                block_scratch,
+                *saved_universal_raw,
+                spent_promoted_raw,
+            ));
+    if keep_row {
+        page_builder.push_ids(min_key, PostingGranularity::Row, merged_ids);
+        bloom_sink(min_key);
+        return;
+    }
+    if row_bits > MINI_GROUP_BITS {
+        let mini_shift = row_bits - MINI_GROUP_BITS;
+        for id in merged_ids.iter_mut() {
+            *id >>= mini_shift;
+        }
+        merged_ids.dedup();
+        emit_mg_or_block_term(
+            min_key,
+            out_total_blocks,
+            merged_ids,
+            block_scratch,
+            saved_universal_raw,
+            spent_promoted_raw,
+            page_builder,
+            bloom_sink,
+        );
+        return;
+    }
+    page_builder.push_ids(min_key, PostingGranularity::Block, block_scratch);
+    bloom_sink(min_key);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_merged_adaptive_term(
+    min_key: u64,
+    row_bits: u8,
+    out_total_blocks: usize,
+    active_runs: &mut [MergeRun],
+    merged_ids: &mut Vec<u32>,
+    block_scratch: &mut Vec<u32>,
+    saved_universal_raw: &mut usize,
+    spent_promoted_raw: &mut usize,
+    page_builder: &mut RawPostingPageBuilder,
+    bloom_sink: &mut impl FnMut(u64),
+) {
+    if active_runs
+        .iter()
+        .all(|r| r.granularity == PostingGranularity::Row)
+    {
+        emit_merged_all_row_term(
+            min_key,
+            row_bits,
+            out_total_blocks,
+            active_runs,
+            merged_ids,
+            block_scratch,
+            saved_universal_raw,
+            spent_promoted_raw,
+            page_builder,
+            bloom_sink,
+        );
+        return;
+    }
+
+    let all_mg_or_row = active_runs.iter().all(|r| {
+        matches!(
+            r.granularity,
+            PostingGranularity::Row | PostingGranularity::MiniGroup16
+        )
+    });
+    if all_mg_or_row && row_bits > MINI_GROUP_BITS {
+        let mini_shift = row_bits - MINI_GROUP_BITS;
+        for run in active_runs.iter_mut() {
+            if run.granularity == PostingGranularity::Row {
+                for id in &mut run.ids {
+                    *id >>= mini_shift;
+                }
+                run.ids.dedup();
+                run.granularity = PostingGranularity::MiniGroup16;
+            }
+        }
+        merge_sorted_u32_runs(active_runs, merged_ids);
+        demote_ids_shifted(merged_ids, MINI_GROUP_BITS, block_scratch);
+        emit_mg_or_block_term(
+            min_key,
+            out_total_blocks,
+            merged_ids,
+            block_scratch,
+            saved_universal_raw,
+            spent_promoted_raw,
+            page_builder,
+            bloom_sink,
+        );
+        return;
+    }
+
+    for run in active_runs.iter_mut() {
+        let shift = match run.granularity {
+            PostingGranularity::Row => Some(row_bits),
+            PostingGranularity::MiniGroup16 => Some(MINI_GROUP_BITS),
+            PostingGranularity::Block | PostingGranularity::Universal => None,
+        };
+        if let Some(s) = shift {
+            for id in &mut run.ids {
+                *id >>= s;
+            }
+            run.ids.dedup();
+            run.granularity = PostingGranularity::Block;
+        }
+    }
+    merge_sorted_u32_runs(active_runs, merged_ids);
+    if is_universal_df(merged_ids.len(), out_total_blocks) {
+        *saved_universal_raw =
+            saved_universal_raw.saturating_add(delta_uvarint_byte_len(merged_ids));
+        page_builder.push_ids(min_key, PostingGranularity::Universal, &[]);
+    } else {
+        page_builder.push_ids(min_key, PostingGranularity::Block, merged_ids);
+    }
+    bloom_sink(min_key);
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn merge_posting_section_streaming(
     path: &Path,
     kind: PostingSectionKind,
     adaptive: bool,
     row_bits: u8,
+    out_total_blocks: usize,
     fresh: Option<SortedPostingBuckets>,
     passthrough: &PassthroughState<'_>,
     zstd_level: i32,
     inner_workers: usize,
     mut bloom_sink: impl FnMut(u64),
-) -> Result<Vec<u8>, SegmentError> {
+) -> Result<(Vec<u8>, Vec<u8>), SegmentError> {
     let row_mask = (1u32 << row_bits) - 1;
     let mut fresh_cursor = fresh.map(FreshPostingCursor::new);
     let mut pt_cursors: Vec<PassthroughPostingCursor<'_>> = Vec::new();
@@ -2183,9 +2497,12 @@ fn merge_posting_section_streaming(
         if !passthrough.has_passthrough[r_idx] {
             continue;
         }
-        if let Some(cursor) =
-            PassthroughPostingCursor::open(&input.reader, kind, &passthrough.remaps[r_idx])?
-        {
+        if let Some(cursor) = PassthroughPostingCursor::open(
+            &input.reader,
+            kind,
+            &passthrough.remaps[r_idx],
+            &passthrough.pt_new_bids[r_idx],
+        )? {
             pt_cursors.push(cursor);
         }
     }
@@ -2202,16 +2519,20 @@ fn merge_posting_section_streaming(
         }
     }
     if heap.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut page_builder = RawPostingPageBuilder::new();
-    let mut pending_raw_pages: Vec<(u64, Vec<u8>)> = Vec::with_capacity(STREAM_MERGE_PAGE_BATCH);
-    let mut encoded_pages: Vec<(PostingPageRef, Vec<u8>)> = Vec::new();
+    let mut pending_raw_pages: Vec<RawCompactPostingPage> =
+        Vec::with_capacity(STREAM_MERGE_PAGE_BATCH);
+    let mut encoded_pages: Vec<(u64, PostingPageMeta, Vec<u8>)> = Vec::new();
     let mut popped_sources: Vec<usize> = Vec::with_capacity(pt_cursors.len() + 1);
     let mut active_runs: Vec<MergeRun> = Vec::new();
     let mut spare_bufs: Vec<Vec<u32>> = Vec::new();
     let mut merged_ids: Vec<u32> = Vec::new();
+    let mut block_scratch: Vec<u32> = Vec::new();
+    let mut saved_universal_raw = 0usize;
+    let mut spent_promoted_raw = 0usize;
 
     while let Some(&Reverse((min_key, _))) = heap.peek() {
         popped_sources.clear();
@@ -2224,10 +2545,21 @@ fn merge_posting_section_streaming(
         }
 
         let has_fresh = popped_sources.contains(&0);
-        if has_fresh && popped_sources.len() == 1 {
+        let fresh_passthrough_ok = has_fresh
+            && popped_sources.len() == 1
+            && fresh_cursor
+                .as_ref()
+                .and_then(FreshPostingCursor::current)
+                .is_some_and(|(_, granularity, bytes)| {
+                    !adaptive
+                        || (granularity == PostingGranularity::Row
+                            && bytes.len() <= FTS_ROW_LEVEL_MAX
+                            && !is_universal_df(bytes.len(), out_total_blocks))
+                });
+        if fresh_passthrough_ok {
             if let Some(fc) = &mut fresh_cursor {
-                if let Some((key, is_row, bytes)) = fc.current() {
-                    page_builder.push_raw_bytes(key, is_row, bytes);
+                if let Some((key, granularity, bytes)) = fc.current() {
+                    page_builder.push_raw_bytes(key, granularity, bytes);
                     bloom_sink(key);
                 }
                 fc.advance();
@@ -2245,11 +2577,11 @@ fn merge_posting_section_streaming(
                 }
                 let pt = &mut pt_cursors[src - 1];
                 let mut buf = spare_bufs.pop().unwrap_or_default();
-                if let Some(is_row) = pt.remap_current_into(row_bits, row_mask, &mut buf)
+                if let Some(granularity) = pt.remap_current_into(row_bits, row_mask, &mut buf)
                     && !buf.is_empty()
                 {
                     active_runs.push(MergeRun {
-                        is_row_level: is_row,
+                        granularity,
                         ids: buf,
                     });
                 } else {
@@ -2262,9 +2594,9 @@ fn merge_posting_section_streaming(
             }
 
             if has_fresh && let Some(fc) = &mut fresh_cursor {
-                if active_runs.is_empty() {
-                    if let Some((key, is_row, bytes)) = fc.current() {
-                        page_builder.push_raw_bytes(key, is_row, bytes);
+                if !adaptive && active_runs.is_empty() {
+                    if let Some((key, granularity, bytes)) = fc.current() {
+                        page_builder.push_raw_bytes(key, granularity, bytes);
                         bloom_sink(key);
                     }
                     fc.advance();
@@ -2287,15 +2619,15 @@ fn merge_posting_section_streaming(
                     }
                     continue;
                 }
-                if let Some((_, is_row, bytes)) = fc.current() {
+                if let Some((_, granularity, bytes)) = fc.current() {
                     let mut buf = spare_bufs.pop().unwrap_or_default();
                     buf.clear();
-                    buf.extend(DeltaIds::new(bytes));
+                    DeltaIds::new(bytes).decode_into(&mut buf);
                     if buf.is_empty() {
                         spare_bufs.push(buf);
                     } else {
                         active_runs.push(MergeRun {
-                            is_row_level: is_row,
+                            granularity,
                             ids: buf,
                         });
                     }
@@ -2309,31 +2641,43 @@ fn merge_posting_section_streaming(
             if active_runs.is_empty() {
                 continue;
             }
-            if active_runs.len() == 1 {
+            if adaptive {
+                emit_merged_adaptive_term(
+                    min_key,
+                    row_bits,
+                    out_total_blocks,
+                    &mut active_runs,
+                    &mut merged_ids,
+                    &mut block_scratch,
+                    &mut saved_universal_raw,
+                    &mut spent_promoted_raw,
+                    &mut page_builder,
+                    &mut bloom_sink,
+                );
+            } else if active_runs.len() == 1 {
                 let run = &active_runs[0];
-                page_builder.push_ids(min_key, run.is_row_level, &run.ids);
+                page_builder.push_ids(min_key, run.granularity, &run.ids);
                 bloom_sink(min_key);
             } else {
-                let out_row_level = if adaptive {
-                    !active_runs.iter().any(|r| !r.is_row_level)
-                        && active_runs.iter().map(|r| r.ids.len()).sum::<usize>()
-                            <= FTS_ROW_LEVEL_MAX
+                let all_row = active_runs
+                    .iter()
+                    .all(|r| r.granularity == PostingGranularity::Row);
+                let out_granularity = if all_row {
+                    PostingGranularity::Row
                 } else {
-                    active_runs[0].is_row_level
-                };
-                if !out_row_level {
                     for run in &mut active_runs {
-                        if run.is_row_level {
+                        if run.granularity == PostingGranularity::Row {
                             for id in &mut run.ids {
                                 *id >>= row_bits;
                             }
                             run.ids.dedup();
-                            run.is_row_level = false;
+                            run.granularity = PostingGranularity::Block;
                         }
                     }
-                }
+                    PostingGranularity::Block
+                };
                 merge_sorted_u32_runs(&active_runs, &mut merged_ids);
-                page_builder.push_ids(min_key, out_row_level, &merged_ids);
+                page_builder.push_ids(min_key, out_granularity, &merged_ids);
                 bloom_sink(min_key);
             }
         }
@@ -2364,7 +2708,7 @@ fn merge_posting_section_streaming(
             .map_err(|err| pool_err(path, err))?;
         encoded_pages.extend(batch);
     }
-    Ok(assemble_posting_section(encoded_pages))
+    Ok(assemble_posting_parts(encoded_pages))
 }
 
 fn merge_ingested_section_streaming(
@@ -2374,7 +2718,7 @@ fn merge_ingested_section_streaming(
     passthrough: &PassthroughState<'_>,
     zstd_level: i32,
     inner_workers: usize,
-) -> Result<(Vec<u8>, Option<Bloom4096>, bool, bool), SegmentError> {
+) -> Result<EncodedIngestedParts, SegmentError> {
     let mut fresh_cursor = fresh.map(FreshIngestedCursor::new);
     let mut pt_cursors: Vec<PassthroughIngestedCursor<'_>> = Vec::new();
     for (r_idx, input) in passthrough.inputs.iter().enumerate() {
@@ -2400,13 +2744,13 @@ fn merge_ingested_section_streaming(
         }
     }
     if heap.is_empty() {
-        return Ok((Vec::new(), None, false, false));
+        return Ok(EncodedIngestedParts::default());
     }
 
     let mut bloom_builder = IngestedBloomBuilder::default();
     let mut page_rows: Vec<(i64, u32)> = Vec::with_capacity(INGESTED_PAGE_ROWS);
     let mut pending_raw: Vec<(i64, i64, Vec<u8>)> = Vec::with_capacity(STREAM_MERGE_PAGE_BATCH);
-    let mut encoded_pages: Vec<(IngestedPageRef, Vec<u8>)> = Vec::new();
+    let mut encoded_pages: Vec<(IngestedPageMeta, Vec<u8>)> = Vec::new();
 
     while let Some(Reverse((ts, doc, src))) = heap.pop() {
         bloom_builder.push_sorted(ts);
@@ -2454,12 +2798,21 @@ fn merge_ingested_section_streaming(
         encoded_pages.extend(batch);
     }
     let (bloom, has_fine, has_coarse) = bloom_builder.finish();
-    Ok((
-        assemble_ingested_section(encoded_pages),
+    let (dir, body) = assemble_ingested_parts(encoded_pages);
+    Ok(EncodedIngestedParts {
+        dir,
+        body,
         bloom,
         has_fine,
         has_coarse,
-    ))
+    })
+}
+
+#[derive(Default)]
+struct MergedPostingWithFuse {
+    dir: Vec<u8>,
+    body: Vec<u8>,
+    fuse: Option<Fuse8>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2468,19 +2821,21 @@ fn merge_posting_with_fuse(
     kind: PostingSectionKind,
     adaptive: bool,
     row_bits: u8,
+    out_total_blocks: usize,
     sorted: Option<SortedPostingBuckets>,
     pt: &PassthroughState<'_>,
     zstd_level: i32,
     inner_workers: usize,
     min_fuse_keys: usize,
     mut bloom_sink: impl FnMut(u64),
-) -> Result<(Vec<u8>, Option<Fuse8>), SegmentError> {
+) -> Result<MergedPostingWithFuse, SegmentError> {
     let mut keys = Vec::new();
-    let bytes = merge_posting_section_streaming(
+    let (dir, body) = merge_posting_section_streaming(
         path,
         kind,
         adaptive,
         row_bits,
+        out_total_blocks,
         sorted,
         pt,
         zstd_level,
@@ -2491,9 +2846,9 @@ fn merge_posting_with_fuse(
         },
     )?;
     let fuse = (keys.len() > min_fuse_keys)
-        .then(|| Fuse8::build(&keys))
+        .then(|| Fuse8::build_unique_slices(&[&keys]))
         .flatten();
-    Ok((bytes, fuse))
+    Ok(MergedPostingWithFuse { dir, body, fuse })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2512,16 +2867,18 @@ fn merge_all_passthrough_indexes(
 ) -> Result<IndexBlobs, SegmentError> {
     let zstd_level = opts.zstd_level;
     let row_bits = acc.row_bits;
+    let out_total_blocks = acc.blocks.len();
     acc.fts_bloom = Bloom4096::default();
     acc.sender_bloom = Bloom2048::default();
     acc.parent_bloom = Bloom2048::default();
-    let (fts, fts_fuse) = if opts.index.fts_enabled {
+    let fts = if opts.index.fts_enabled {
         let bloom = &mut acc.fts_bloom;
         merge_posting_with_fuse(
             path,
             PostingSectionKind::Fts,
             true,
             row_bits,
+            out_total_blocks,
             fts_sorted,
             pt,
             zstd_level,
@@ -2530,15 +2887,16 @@ fn merge_all_passthrough_indexes(
             |k| bloom.insert_bit_u64(k),
         )?
     } else {
-        (Vec::new(), None)
+        MergedPostingWithFuse::default()
     };
-    let (senders, sender_fuse) = if opts.index.sender_enabled {
+    let senders = if opts.index.sender_enabled {
         let bloom = &mut acc.sender_bloom;
         merge_posting_with_fuse(
             path,
             PostingSectionKind::Senders,
             false,
             row_bits,
+            out_total_blocks,
             sender_sorted,
             pt,
             zstd_level,
@@ -2547,15 +2905,16 @@ fn merge_all_passthrough_indexes(
             |k| bloom.insert_u64(k),
         )?
     } else {
-        (Vec::new(), None)
+        MergedPostingWithFuse::default()
     };
-    let (parents, parent_fuse) = if acc.has_parents {
+    let parents = if acc.has_parents {
         let bloom = &mut acc.parent_bloom;
         merge_posting_with_fuse(
             path,
             PostingSectionKind::Parents,
             false,
             row_bits,
+            out_total_blocks,
             parent_sorted,
             pt,
             zstd_level,
@@ -2564,40 +2923,45 @@ fn merge_all_passthrough_indexes(
             |k| bloom.insert_u64(k),
         )?
     } else {
-        (Vec::new(), None)
+        MergedPostingWithFuse::default()
     };
-    let seq_map = merge_posting_section_streaming(
+    let (seq_map_dir, seq_map_body) = merge_posting_section_streaming(
         path,
         PostingSectionKind::SeqMap,
         false,
         row_bits,
+        out_total_blocks,
         seq_sorted,
         pt,
         zstd_level,
         inner_workers,
         |_| {},
     )?;
-    let (ingested, ingested_bloom, has_ingested_fine, has_ingested_coarse) =
-        merge_ingested_section_streaming(
-            path,
-            row_bits,
-            ing_sorted,
-            pt,
-            zstd_level,
-            inner_workers,
-        )?;
+    let ingested = merge_ingested_section_streaming(
+        path,
+        row_bits,
+        ing_sorted,
+        pt,
+        zstd_level,
+        inner_workers,
+    )?;
     Ok(IndexBlobs {
         overlays,
-        fts,
-        senders,
-        parents,
-        seq_map,
-        ingested,
-        ingested_bloom,
-        has_ingested_fine,
-        has_ingested_coarse,
-        fts_fuse,
-        sender_fuse,
-        parent_fuse,
+        fts_dir: fts.dir,
+        fts_body: fts.body,
+        senders_dir: senders.dir,
+        senders_body: senders.body,
+        parents_dir: parents.dir,
+        parents_body: parents.body,
+        seq_map_dir,
+        seq_map_body,
+        ingested_dir: ingested.dir,
+        ingested_body: ingested.body,
+        ingested_bloom: ingested.bloom,
+        has_ingested_fine: ingested.has_fine,
+        has_ingested_coarse: ingested.has_coarse,
+        fts_fuse: fts.fuse,
+        sender_fuse: senders.fuse,
+        parent_fuse: parents.fuse,
     })
 }

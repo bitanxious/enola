@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -109,8 +110,15 @@ struct Instance {
     first: Built,
 }
 
+struct RingChunk {
+    first: Sequence,
+    last: Sequence,
+    events: Arc<Vec<Event>>,
+    materialized: OnceLock<Arc<[StoredEvent]>>,
+}
+
 struct LiveRingState {
-    chunks: VecDeque<Arc<[StoredEvent]>>,
+    chunks: VecDeque<Arc<RingChunk>>,
     total: usize,
 }
 
@@ -248,8 +256,26 @@ pub struct KernelStatus {
     pub writer: WriterStatus,
 }
 
+#[derive(Debug, Default)]
+struct StatusSlow {
+    node_id: NodeId,
+    modules: BTreeMap<InstanceName, ModuleStatus>,
+    writer_last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct StatusBoardInner {
+    stored: AtomicU64,
+    failed_writes: AtomicU64,
+    last_seq: AtomicU64,
+    has_lag: AtomicBool,
+    last_ingest_lag_ms: AtomicI64,
+    has_error: AtomicBool,
+    slow: Mutex<StatusSlow>,
+}
+
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StatusBoard(Arc<Mutex<KernelStatus>>);
+pub(crate) struct StatusBoard(Arc<StatusBoardInner>);
 
 pub(crate) enum Pending {
     Event {
@@ -258,7 +284,7 @@ pub(crate) enum Pending {
     },
     Batch {
         events: Vec<Event>,
-        receipt: oneshot::Sender<Sequence>,
+        receipt: Option<oneshot::Sender<Sequence>>,
     },
     Barrier(oneshot::Sender<()>),
 }
@@ -299,6 +325,26 @@ struct Writer {
     closing_since: Option<Instant>,
 }
 
+impl RingChunk {
+    #[inline]
+    fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    fn materialize(&self) -> &Arc<[StoredEvent]> {
+        self.materialized.get_or_init(|| {
+            let mut stored = Vec::with_capacity(self.events.len());
+            for (offset, event) in self.events.iter().enumerate() {
+                stored.push(StoredEvent {
+                    sequence: self.first.plus(offset as u64),
+                    event: event.clone(),
+                });
+            }
+            Arc::from(stored)
+        })
+    }
+}
+
 impl LiveRing {
     fn new(capacity: usize) -> Self {
         Self {
@@ -310,12 +356,19 @@ impl LiveRing {
         }
     }
 
-    fn push_chunk(&self, chunk: Arc<[StoredEvent]>) {
-        if chunk.is_empty() {
+    fn push_chunk(&self, first: Sequence, events: Arc<Vec<Event>>) {
+        let Some(last_off) = events.len().checked_sub(1) else {
             return;
-        }
+        };
+        let len = events.len();
+        let chunk = Arc::new(RingChunk {
+            first,
+            last: first.plus(last_off as u64),
+            events,
+            materialized: OnceLock::new(),
+        });
         let mut state = self.state.write();
-        state.total = state.total.saturating_add(chunk.len());
+        state.total = state.total.saturating_add(len);
         state.chunks.push_back(chunk);
         while state.chunks.len() > 1 && state.total > self.capacity {
             if let Some(old) = state.chunks.pop_front() {
@@ -326,8 +379,8 @@ impl LiveRing {
 
     fn read_after_page(&self, position: Option<Sequence>, limit: usize) -> Option<RingPage> {
         let state = self.state.read();
-        let oldest = state.chunks.front()?.first()?.sequence;
-        let newest = state.chunks.back()?.last()?.sequence;
+        let oldest = state.chunks.front()?.first;
+        let newest = state.chunks.back()?.last;
         let wanted = position.map_or(Sequence::FIRST, |seq| seq.plus(1));
         if wanted < oldest {
             return None;
@@ -338,44 +391,62 @@ impl LiveRing {
         if wanted > newest {
             return None;
         }
-        let mut chunk_idx = state
-            .chunks
-            .iter()
-            .position(|chunk| chunk.last().is_some_and(|e| e.sequence >= wanted))?;
+        let (s0, s1) = state.chunks.as_slices();
+        let chunk_idx = if let Some(last0) = s0.last()
+            && last0.last >= wanted
+        {
+            s0.partition_point(|chunk| chunk.last < wanted)
+        } else {
+            s0.len() + s1.partition_point(|chunk| chunk.last < wanted)
+        };
         let first_chunk = state.chunks.get(chunk_idx)?;
-        let start = first_chunk.partition_point(|e| e.sequence < wanted);
-        if first_chunk.get(start)?.sequence != wanted {
+        if wanted < first_chunk.first {
             return None;
+        }
+        let start = usize::try_from(wanted.get() - first_chunk.first.get()).ok()?;
+        if start >= first_chunk.len() {
+            return None;
+        }
+        if limit == 0 {
+            return Some(RingPage::Owned(Vec::new()));
         }
         let take_first = (first_chunk.len() - start).min(limit);
         if take_first == limit || chunk_idx + 1 == state.chunks.len() {
+            let chunk = Arc::clone(first_chunk);
+            drop(state);
             return Some(RingPage::Shared {
-                chunk: Arc::clone(first_chunk),
+                chunk: Arc::clone(chunk.materialize()),
                 start,
                 end: start + take_first,
             });
         }
-        let mut out = Vec::with_capacity(limit.min(state.total));
-        let mut expected = wanted;
-        for stored in &first_chunk[start..start + take_first] {
-            if stored.sequence != expected {
+
+        let mut needed = Vec::new();
+        needed.push(Arc::clone(first_chunk));
+        let mut collected = take_first;
+        let mut expected_next = first_chunk.last.plus(1);
+        let mut idx = chunk_idx + 1;
+        while collected < limit && idx < state.chunks.len() {
+            let next_chunk = &state.chunks[idx];
+            if next_chunk.first != expected_next {
                 return None;
             }
-            out.push(stored.clone());
-            expected = expected.plus(1);
+            needed.push(Arc::clone(next_chunk));
+            collected = collected.saturating_add(next_chunk.len());
+            expected_next = next_chunk.last.plus(1);
+            idx += 1;
         }
-        chunk_idx += 1;
-        while out.len() < limit && chunk_idx < state.chunks.len() {
-            let chunk = &state.chunks[chunk_idx];
-            let need = limit - out.len();
-            for stored in chunk.iter().take(need) {
-                if stored.sequence != expected {
-                    return None;
-                }
-                out.push(stored.clone());
-                expected = expected.plus(1);
+        drop(state);
+
+        let mut out = Vec::with_capacity(collected.min(limit));
+        for (i, chunk) in needed.iter().enumerate() {
+            let mat = chunk.materialize();
+            let slice = if i == 0 { &mat[start..] } else { &mat[..] };
+            let take = slice.len().min(limit - out.len());
+            out.extend_from_slice(&slice[..take]);
+            if out.len() >= limit {
+                break;
             }
-            chunk_idx += 1;
         }
         Some(RingPage::Owned(out))
     }
@@ -403,7 +474,7 @@ impl Kernel {
         let last = writer.last()?;
         let board = StatusBoard::default();
         board.set_node(node_id);
-        board.writer(|state| state.last = last);
+        board.set_initial_last(last);
         let mut instances = Vec::with_capacity(config.modules.len());
         for (name, module) in config.modules {
             if !module.enabled {
@@ -582,6 +653,21 @@ impl KernelClient {
         self.shared.ring.read_after(position, limit)
     }
 
+    pub async fn read_after_bounded(
+        &self,
+        position: Option<Sequence>,
+        limit: usize,
+        order: ReplayOrder,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let Some(limit) = NonZeroUsize::new(limit) else {
+            return Ok(Vec::new());
+        };
+        let Ok(_permit) = self.shared.replay_io.acquire().await else {
+            return Ok(Vec::new());
+        };
+        self.shared.reader.read_page(position, limit, order).await
+    }
+
     pub async fn ingest_drafts_submit(
         &self,
         source: InstanceName,
@@ -608,7 +694,10 @@ impl KernelClient {
         };
         let (receipt, stored) = oneshot::channel();
         queue
-            .send(Pending::Batch { events, receipt })
+            .send(Pending::Batch {
+                events,
+                receipt: Some(receipt),
+            })
             .await
             .map_err(|_| EmitError::Closed)?;
         self.shared.ingress_wake.notify_one();
@@ -653,7 +742,10 @@ impl KernelClient {
         };
         let (receipt, stored) = oneshot::channel();
         queue
-            .send(Pending::Batch { events, receipt })
+            .send(Pending::Batch {
+                events,
+                receipt: Some(receipt),
+            })
             .await
             .map_err(|_| EmitError::Closed)?;
         self.shared.ingress_wake.notify_one();
@@ -1273,41 +1365,101 @@ impl Runner {
 
 impl StatusBoard {
     fn set_node(&self, node_id: NodeId) {
-        self.0.lock().node_id = node_id;
+        self.0.slow.lock().node_id = node_id;
+    }
+
+    fn set_initial_last(&self, last: Option<Sequence>) {
+        self.0
+            .last_seq
+            .store(last.map_or(0, Sequence::get), Ordering::Release);
     }
 
     pub(crate) fn snapshot(&self) -> KernelStatus {
-        self.0.lock().clone()
+        let slow = self.0.slow.lock();
+        let node_id = slow.node_id;
+        let modules = slow.modules.clone();
+        let last_error = if self.0.has_error.load(Ordering::Acquire) {
+            slow.writer_last_error.clone()
+        } else {
+            None
+        };
+        drop(slow);
+
+        let last = NonZeroU64::new(self.0.last_seq.load(Ordering::Acquire)).map(Sequence::new);
+        let stored = self.0.stored.load(Ordering::Acquire);
+        let failed_writes = self.0.failed_writes.load(Ordering::Relaxed);
+        let last_ingest_lag_ms = if self.0.has_lag.load(Ordering::Acquire) {
+            Some(self.0.last_ingest_lag_ms.load(Ordering::Relaxed))
+        } else {
+            None
+        };
+        KernelStatus {
+            node_id,
+            modules,
+            writer: WriterStatus {
+                stored,
+                failed_writes,
+                last_error,
+                last,
+                last_ingest_lag_ms,
+            },
+        }
     }
 
     pub(crate) fn module(&self, instance: &InstanceName, change: impl FnOnce(&mut ModuleStatus)) {
-        change(self.0.lock().modules.entry(instance.clone()).or_default());
+        change(
+            self.0
+                .slow
+                .lock()
+                .modules
+                .entry(instance.clone())
+                .or_default(),
+        );
     }
 
     pub(crate) fn disconnect_dynamic(&self, instance: &InstanceName) {
         const MAX_STATUS_MODULES: usize = 512;
-        let mut board = self.0.lock();
-        if let Some(status) = board.modules.get_mut(instance) {
+        let mut slow = self.0.slow.lock();
+        if let Some(status) = slow.modules.get_mut(instance) {
             status.activity = Activity::Disconnected;
         }
-        if board.modules.len() > MAX_STATUS_MODULES {
-            let stale: Vec<InstanceName> = board
+        if slow.modules.len() > MAX_STATUS_MODULES {
+            let stale: Vec<InstanceName> = slow
                 .modules
                 .iter()
                 .filter(|(name, st)| *name != instance && st.activity == Activity::Disconnected)
                 .map(|(name, _)| name.clone())
                 .collect();
             for name in stale {
-                board.modules.remove(&name);
-                if board.modules.len() <= MAX_STATUS_MODULES {
+                slow.modules.remove(&name);
+                if slow.modules.len() <= MAX_STATUS_MODULES {
                     break;
                 }
             }
         }
     }
 
-    pub(crate) fn writer(&self, change: impl FnOnce(&mut WriterStatus)) {
-        change(&mut self.0.lock().writer);
+    pub(crate) fn record_confirm(&self, count: u64, last: Sequence, lag_ms: Option<i64>) {
+        self.0.stored.fetch_add(count, Ordering::Release);
+        if let Some(lag) = lag_ms {
+            self.0.last_ingest_lag_ms.store(lag, Ordering::Relaxed);
+            self.0.has_lag.store(true, Ordering::Release);
+        } else {
+            self.0.has_lag.store(false, Ordering::Release);
+        }
+        self.0.last_seq.store(last.get(), Ordering::Release);
+        if self.0.has_error.load(Ordering::Acquire) {
+            let mut slow = self.0.slow.lock();
+            slow.writer_last_error = None;
+            self.0.has_error.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn record_write_failure(&self, error: String) {
+        self.0.failed_writes.fetch_add(1, Ordering::Relaxed);
+        let mut slow = self.0.slow.lock();
+        slow.writer_last_error = Some(error);
+        self.0.has_error.store(true, Ordering::Release);
     }
 }
 
@@ -1327,7 +1479,9 @@ impl Batch {
                     self.bytes = self.bytes.saturating_add(event.payload.as_ref().len() + 64);
                 }
                 self.events.extend(events);
-                self.receipts.push((offset, receipt));
+                if let Some(receipt) = receipt {
+                    self.receipts.push((offset, receipt));
+                }
             }
             Pending::Barrier(barrier) => self.barriers.push(barrier),
         }
@@ -1563,10 +1717,7 @@ impl Writer {
                 Err(error) => {
                     tracing::warn!(%error, events = events.len(), "journal refused a batch");
                     let permanent = is_permanent_storage_error(&error);
-                    self.shared.board.writer(|writer| {
-                        writer.failed_writes += 1;
-                        writer.last_error = Some(error.to_string());
-                    });
+                    self.shared.board.record_write_failure(error.to_string());
                     if permanent {
                         release(barriers);
                         return true;
@@ -1633,35 +1784,10 @@ impl Writer {
         let count = events.len() as u64;
         let last = first.plus(count.saturating_sub(1));
         let last_ingest_lag_ms = events.last().map(Event::ingest_lag_ms);
-        let chunk: Arc<[StoredEvent]> = match Arc::try_unwrap(events) {
-            Ok(owned) => {
-                let mut stored = Vec::with_capacity(owned.len());
-                for (offset, event) in owned.into_iter().enumerate() {
-                    stored.push(StoredEvent {
-                        sequence: first.plus(offset as u64),
-                        event,
-                    });
-                }
-                Arc::from(stored)
-            }
-            Err(shared) => {
-                let mut stored = Vec::with_capacity(shared.len());
-                for (offset, event) in shared.iter().enumerate() {
-                    stored.push(StoredEvent {
-                        sequence: first.plus(offset as u64),
-                        event: event.clone(),
-                    });
-                }
-                Arc::from(stored)
-            }
-        };
-        self.shared.ring.push_chunk(chunk);
-        self.shared.board.writer(|writer| {
-            writer.stored += count;
-            writer.last = Some(last);
-            writer.last_ingest_lag_ms = last_ingest_lag_ms;
-            writer.last_error = None;
-        });
+        self.shared.ring.push_chunk(first, events);
+        self.shared
+            .board
+            .record_confirm(count, last, last_ingest_lag_ms);
         for (offset, receipt) in receipts {
             let _ = receipt.send(first.plus(offset));
         }
@@ -1889,6 +2015,212 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 2);
 
+        handle.stop().await.unwrap();
+    }
+
+    #[test]
+    fn lazy_live_ring_wrapped_binary_search() {
+        let mk_ev = |label: &str| Event {
+            source: InstanceName::try_from("ring-src").unwrap(),
+            kind: Kind::try_from("post").unwrap(),
+            version: 1,
+            stream: Stream::try_from("room").unwrap(),
+            key: None,
+            at: Timestamp::from_millis(100),
+            ingested_at: Timestamp::from_millis(105),
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(label.as_bytes()),
+        };
+
+        // Capacity 20 events (5 chunks of 4); push 66 chunks into cap-64 VecDeque so head=61,
+        // tail=2 and BOTH `as_slices().0` (3 chunks) and `as_slices().1` (2 chunks) are non-empty.
+        let ring = LiveRing::new(20);
+        for c in 0..66u64 {
+            let first = Sequence::new(NonZeroU64::new(c * 4 + 1).unwrap());
+            let batch = Arc::new(
+                (0..4u64)
+                    .map(|j| mk_ev(&format!("ev-{}", c * 4 + j + 1)))
+                    .collect::<Vec<_>>(),
+            );
+            ring.push_chunk(first, batch);
+        }
+        // Verify VecDeque actually wrapped AND chunks remain lazily unmaterialized until read!
+        {
+            let state = ring.state.read();
+            let (s0, s1) = state.chunks.as_slices();
+            assert!(
+                !s0.is_empty() && !s1.is_empty(),
+                "expected wrapped VecDeque"
+            );
+            assert!(
+                state
+                    .chunks
+                    .iter()
+                    .all(|chunk| chunk.materialized.get().is_none())
+            );
+        }
+
+        // Oldest retained chunk starts at seq 245 (20 events: 245..=264 across s0 & s1).
+        assert!(ring.read_after_page(None, 4).is_none());
+        let p244 = Some(Sequence::new(NonZeroU64::new(244).unwrap()));
+        // Single-chunk Shared read from s0
+        let page1 = ring.read_after_page(p244, 4).unwrap();
+        assert!(matches!(page1, RingPage::Shared { .. }));
+        assert_eq!(
+            page1
+                .as_slice()
+                .iter()
+                .map(|s| s.sequence.get())
+                .collect::<Vec<_>>(),
+            vec![245, 246, 247, 248]
+        );
+        // Single-chunk Shared read from wrapped tail slice s1
+        let p260 = Some(Sequence::new(NonZeroU64::new(260).unwrap()));
+        let page_s1 = ring.read_after_page(p260, 4).unwrap();
+        assert!(matches!(page_s1, RingPage::Shared { .. }));
+        assert_eq!(
+            page_s1
+                .as_slice()
+                .iter()
+                .map(|s| s.sequence.get())
+                .collect::<Vec<_>>(),
+            vec![261, 262, 263, 264]
+        );
+        // Multi-chunk Owned read spanning s0 -> s1 wrap boundary
+        let p246 = Some(Sequence::new(NonZeroU64::new(246).unwrap()));
+        let page2 = ring.read_after_page(p246, 16).unwrap();
+        assert!(matches!(page2, RingPage::Owned(_)));
+        assert_eq!(
+            page2
+                .as_slice()
+                .iter()
+                .map(|s| s.sequence.get())
+                .collect::<Vec<_>>(),
+            (247..=262).collect::<Vec<_>>()
+        );
+        // Tail caught-up returns empty slice; beyond tail returns None
+        let p264 = Some(Sequence::new(NonZeroU64::new(264).unwrap()));
+        assert!(
+            ring.read_after_page(p264, 10)
+                .unwrap()
+                .as_slice()
+                .is_empty()
+        );
+        let p265 = Some(Sequence::new(NonZeroU64::new(265).unwrap()));
+        assert!(ring.read_after_page(p265, 10).is_none());
+    }
+
+    #[test]
+    fn atomic_status_board_snapshot_parity() {
+        let board = StatusBoard::default();
+        let node = NodeId::from_public_key(b"status-board-node");
+        board.set_node(node);
+        let init_snap = board.snapshot();
+        assert_eq!(init_snap.node_id, node);
+        assert_eq!(init_snap.writer.stored, 0);
+        assert_eq!(init_snap.writer.failed_writes, 0);
+        assert_eq!(init_snap.writer.last, None);
+        assert_eq!(init_snap.writer.last_error, None);
+        assert_eq!(init_snap.writer.last_ingest_lag_ms, None);
+
+        board.record_confirm(5, Sequence::new(NonZeroU64::new(5).unwrap()), Some(12));
+        let s1 = board.snapshot();
+        assert_eq!(s1.writer.stored, 5);
+        assert_eq!(s1.writer.last.map(Sequence::get), Some(5));
+        assert_eq!(s1.writer.last_ingest_lag_ms, Some(12));
+        assert_eq!(s1.writer.last_error, None);
+
+        board.record_write_failure("disk full".to_owned());
+        let s2 = board.snapshot();
+        assert_eq!(s2.writer.failed_writes, 1);
+        assert_eq!(s2.writer.last_error.as_deref(), Some("disk full"));
+
+        board.record_confirm(3, Sequence::new(NonZeroU64::new(8).unwrap()), Some(4));
+        let s3 = board.snapshot();
+        assert_eq!(s3.writer.stored, 8);
+        assert_eq!(s3.writer.failed_writes, 1);
+        assert_eq!(s3.writer.last.map(Sequence::get), Some(8));
+        assert_eq!(s3.writer.last_ingest_lag_ms, Some(4));
+        assert_eq!(s3.writer.last_error, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn emit_many_unacked_batches_into_single_pending() {
+        const EMITS: &[KindVersion] = &[KindVersion::static_new("post", 1)];
+        let journal = Arc::new(MemoryJournal::default());
+        let cfg: Config =
+            "[kernel]\nflushMs = 5\nrestartMinMs = 5\nrestartMaxMs = 20\nshutdownMs = 500\n"
+                .parse()
+                .unwrap();
+        let handle = Kernel::new(
+            NodeId::from_public_key(b"unacked-batch-node"),
+            Registry::default(),
+            cfg,
+            Arc::clone(&journal) as Arc<dyn JournalWriter>,
+            Arc::clone(&journal) as Arc<dyn JournalReader>,
+            Arc::new(MemoryState::default()),
+            Arc::new(MemoryFiles::default()),
+        )
+        .unwrap()
+        .start();
+
+        let client = handle.client();
+        let manifest =
+            Manifest::static_new("batch-emitter", "1.0.0", Capabilities::EMIT, EMITS, &[]);
+        let cancel = CancellationToken::new();
+        let session = client
+            .register_dynamic(
+                InstanceName::try_from("batch-emitter").unwrap(),
+                &manifest,
+                cancel,
+            )
+            .unwrap();
+
+        // Empty unacked batch is a clean no-op.
+        session
+            .context()
+            .emit_many_unacked(Vec::new(), IngressLane::Live)
+            .await
+            .unwrap();
+
+        let drafts: Vec<Draft> = (0..16u32)
+            .map(|i| Draft {
+                kind: Kind::try_from("post").unwrap(),
+                version: 1,
+                stream: Stream::try_from("room").unwrap(),
+                key: None,
+                at: Timestamp::now(),
+                ingested_at: None,
+                origin: None,
+                parent: None,
+                dedup_key: None,
+                payload: Payload::from(format!("unacked-{i}").into_bytes()),
+            })
+            .collect();
+        session
+            .context()
+            .emit_many_unacked(drafts, IngressLane::Live)
+            .await
+            .unwrap();
+        session.context().settle().await.unwrap();
+
+        let status = client.status();
+        assert_eq!(status.writer.stored, 16);
+        assert_eq!(status.writer.last.map(Sequence::get), Some(16));
+
+        let ring_rows = client.read_live_ring(None, 32).unwrap();
+        assert_eq!(ring_rows.len(), 16);
+        for (idx, stored) in ring_rows.iter().enumerate() {
+            assert_eq!(stored.sequence.get(), idx as u64 + 1);
+            assert_eq!(
+                stored.event.payload.as_ref(),
+                format!("unacked-{idx}").as_bytes()
+            );
+        }
+
+        drop(session);
         handle.stop().await.unwrap();
     }
 }

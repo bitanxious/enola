@@ -8,31 +8,35 @@ use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 
 use kernel::{
-    Cursor, DedupKey, Event, Extracted, InstanceName, JournalReader, Key, Kind, Query, ReplayOrder,
-    Sequence, StorageError, StoreHealth, StoredEvent, StoredEventRef, Stream, StreamId, Timestamp,
-    WarmVisit,
+    AggregateQuery, AggregateResult, ContextQuery, ContextWindow, Cursor, DedupKey, Event,
+    Extracted, FilterQuery, InstanceName, JournalReader, Key, Kind, LineageGraph, LineageQuery,
+    PartialAggregate, Query, ReplayOrder, Sequence, StorageError, StoreHealth, StoredEvent,
+    StoredEventRef, Stream, StreamId, Timestamp, WarmVisit,
 };
 
 use crate::cache::{BorrowedHit, ShardedArcCache};
 use crate::index::{
     BlockBloomProbe, FastBuildHasher, INGESTED_SHIFT_COARSE, INGESTED_SHIFT_FINE, QueryTerms,
-    TextMatcher, ascii_query_mask, fts_trigram_rarities, hash_i64_u64, hash_origin,
-    ingested_coarse_hash, ingested_fine_hash, quick_text_contains_ci, short_query_term,
-    stream_bucket,
+    TextMatcher, ascii_query_mask, hash_i64_u64, hash_origin, ingested_coarse_hash,
+    ingested_fine_hash, quick_text_contains_ci, short_query_term, stream_bucket,
 };
-use crate::manifest::{SegmentId, SegmentMeta};
+use crate::manifest::{REPLICA_BIT_LOCAL, SegmentId, SegmentMeta};
 use crate::pool::segment_pool;
 use crate::postings::{
-    DecodedPostingPage, INGESTED_PAGE_ROWS, LeapfrogDeltaIter, PostingEntryRef,
-    RowWithBlockFilterIter, gallop_advance,
+    ColdPostingLookup, DecodedPostingPage, INGESTED_PAGE_ROWS, IngestedPageMeta, LeapfrogDeltaIter,
+    MINI_GROUP_BITS, MiniGroupWithBlockFilterIter, PostingEntryRef, PostingGranularity,
+    RowWithMiniGroupAndBlockFilterIter, gallop_advance,
 };
 use crate::segment::{
     BlockMeta, BlockReadHint, COALESCE_GAP_BYTES, COALESCE_MAX_SPAN_BYTES, COLUMN_COUNT,
     CachedBlock, CachedLookup, ColumnKind, KeyFilterPage, LAZY_SINGLE_READ_MAX_BYTES, LazyBlock,
-    LazyScratch, PostingSectionKind, SegmentError, SegmentReader, plan_coalesced_spans,
+    LazyScratch, PostingSectionKind, SegmentError, SegmentReader, partition_point_times_seqs_lt,
+    plan_coalesced_spans,
 };
 
-use super::catalog::{LiveCatalog, SegmentEntry, sort_entries_newest_first};
+use super::catalog::{
+    LazySegmentIter, LiveCatalog, SegmentEntry, SmallSegSlice, sort_entries_newest_first,
+};
 use super::write::{HOT_PAGE_EVENTS, HotPage, HotSnapshot, HotState};
 use super::{
     CachedBlockEntry, Store, StoreError, StoreInner, hash_seg_id, hash_seg_kind_page, hash_seg_u32,
@@ -42,6 +46,7 @@ use super::{
 const STACK_KEY_SPECS: usize = 32;
 const ROW_VERIFY_BMH_THRESHOLD: usize = 4;
 pub(super) const SELECTIVE_BYPASS_MAX: usize = 16;
+const BLOCK_SCHED_WINDOW: usize = 128;
 const INGESTED_INDEX_SKIP_DOCS: usize = 64;
 const REPLAY_WINDOW_INITIAL_MAX: u64 = 65_536;
 const PARALLEL_COLD_SEG_THRESHOLD: usize = 2;
@@ -84,12 +89,33 @@ struct LatestHeapItem {
     source: LatestSource,
 }
 
+enum CursorBlock {
+    Cached(Arc<CachedBlockEntry>),
+    LazyMeta {
+        meta: BlockMeta,
+        bhash: u64,
+        times: Box<[i64]>,
+        sequences: Box<[u64]>,
+    },
+    LazyRows {
+        meta: BlockMeta,
+        bhash: u64,
+        times: Box<[i64]>,
+        sequences: Box<[u64]>,
+        start_row: usize,
+        rows: Vec<StoredEvent>,
+    },
+}
+
 struct OpenSegCursor {
     seg_id: SegmentId,
     reader: Arc<SegmentReader>,
-    blocks: Vec<BlockMeta>,
+    stream_idx: u32,
+    first_page: usize,
+    next_page_rev: usize,
+    cur_page: usize,
     next_block_rev: usize,
-    cur_block: Option<Arc<CachedBlockEntry>>,
+    cur_block: Option<CursorBlock>,
     cur_row: usize,
 }
 
@@ -123,6 +149,7 @@ pub(super) struct QueryPlan<'a> {
     pub(super) ingested_probes: IngestedWindowProbes,
 }
 
+#[derive(Debug, Clone)]
 pub(super) enum IngestedWindowProbes {
     None,
     FineOrCoarse {
@@ -148,6 +175,8 @@ struct ScanScratch {
     payload_buf: Vec<u8>,
     ids_a: Vec<u32>,
     row_buf: Vec<usize>,
+    sched_rows: Vec<usize>,
+    sched_cold: Vec<ScheduledColdBlock>,
     decoded_buf: Vec<StoredEvent>,
     lazy: LazyScratch,
 }
@@ -182,6 +211,25 @@ struct LazyScratchGuard {
 enum PostingPageHandle {
     Borrowed(BorrowedHit<(SegmentId, u8, u32), DecodedPostingPage>),
     Owned(Arc<DecodedPostingPage>),
+    OneShot(Box<[u8]>),
+}
+
+#[derive(Clone, Copy)]
+enum ColdPageSpec {
+    Full {
+        kind: PostingSectionKind,
+        page_idx: usize,
+    },
+    OneShot {
+        kind: PostingSectionKind,
+        page_idx: usize,
+        term: u64,
+    },
+}
+
+enum ColdPageLoaded {
+    Full(Option<Arc<DecodedPostingPage>>),
+    OneShot(ColdPostingLookup),
 }
 
 /// Static-dispatch row sink avoiding payload copies for owned `Store::query` while keeping
@@ -196,6 +244,25 @@ struct RefRowSink<F>(F);
 struct OwnedRowSink<'a> {
     out: &'a mut Vec<StoredEvent>,
     cap: usize,
+}
+
+struct CountingSink<'a, S> {
+    inner: &'a mut S,
+    remaining: &'a mut usize,
+}
+
+impl<S: RowSink> RowSink for CountingSink<'_, S> {
+    #[inline]
+    fn emit_cached(&mut self, block: &CachedBlock, row: usize, payload_buf: &mut Vec<u8>) -> bool {
+        *self.remaining = self.remaining.saturating_sub(1);
+        self.inner.emit_cached(block, row, payload_buf)
+    }
+
+    #[inline]
+    fn emit_owned(&mut self, stored: StoredEvent) -> bool {
+        *self.remaining = self.remaining.saturating_sub(1);
+        self.inner.emit_owned(stored)
+    }
 }
 
 impl<F: FnMut(StoredEventRef<'_>) -> bool> RowSink for RefRowSink<F> {
@@ -236,9 +303,15 @@ enum SegmentMatchStream {
     },
     ExactDocsStream {
         row_terms: Vec<(PostingPageHandle, PostingEntryRef)>,
+        mg_terms: Vec<(PostingPageHandle, PostingEntryRef)>,
         block_terms: Vec<(PostingPageHandle, PostingEntryRef)>,
         bid_range: Option<(u32, u32)>,
         sender_filtered: bool,
+    },
+    MiniGroupsStream {
+        mg_terms: Vec<(PostingPageHandle, PostingEntryRef)>,
+        block_terms: Vec<(PostingPageHandle, PostingEntryRef)>,
+        bid_range: Option<(u32, u32)>,
     },
     BlockIdsStream {
         block_terms: Vec<(PostingPageHandle, PostingEntryRef)>,
@@ -246,6 +319,210 @@ enum SegmentMatchStream {
     },
     AllBlocks,
     Empty,
+}
+
+enum ScheduledPayload {
+    ExactRows { start: usize, end: usize },
+    MiniGroup(u16),
+}
+
+struct ScheduledColdBlock {
+    meta: BlockMeta,
+    hash: u64,
+    density: usize,
+    preloaded_text: Option<Box<[u8]>>,
+    payload: ScheduledPayload,
+}
+
+#[derive(Clone, Copy)]
+enum CandidateMode {
+    Exact {
+        use_bmh: bool,
+        sender_filtered: bool,
+    },
+    MiniGroup {
+        mini_shift: u8,
+    },
+}
+
+impl CandidateMode {
+    #[inline]
+    const fn sender_filtered(self) -> bool {
+        match self {
+            Self::Exact {
+                sender_filtered, ..
+            } => sender_filtered,
+            Self::MiniGroup { .. } => false,
+        }
+    }
+}
+
+struct BlockScanCtx<'a, 'q> {
+    seg: &'a SegmentMeta,
+    reader: &'a SegmentReader,
+    reader_arc_slot: &'a mut Option<Arc<SegmentReader>>,
+    query: &'a Query,
+    query_arc: Option<Arc<Query>>,
+    wanted_kind_idx: Option<u16>,
+    plan: &'a QueryPlan<'q>,
+    remaining: usize,
+    workers: usize,
+    min_wave_blocks: usize,
+    pending_cold: Vec<ColdBlockJob>,
+    pending_rows: usize,
+}
+
+impl<'a, 'q> BlockScanCtx<'a, 'q> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        seg: &'a SegmentMeta,
+        reader: &'a SegmentReader,
+        reader_arc_slot: &'a mut Option<Arc<SegmentReader>>,
+        query: &'a Query,
+        wanted_kind_idx: Option<u16>,
+        plan: &'a QueryPlan<'q>,
+        limit_hint: usize,
+        workers: usize,
+    ) -> Self {
+        Self {
+            seg,
+            reader,
+            reader_arc_slot,
+            query,
+            query_arc: None,
+            wanted_kind_idx,
+            plan,
+            remaining: limit_hint,
+            workers,
+            min_wave_blocks: workers.saturating_mul(2).clamp(4, 24),
+            pending_cold: Vec::new(),
+            pending_rows: 0,
+        }
+    }
+
+    #[inline]
+    fn block_eligible(&self, meta: &BlockMeta) -> bool {
+        if let Some(source) = &self.query.source
+            && self
+                .reader
+                .stream_at(meta.stream_idx)
+                .is_none_or(|stream| &stream.source != source)
+        {
+            return false;
+        }
+        block_matches_bounds(meta, self.query, self.wanted_kind_idx)
+    }
+
+    #[inline]
+    fn use_knapsack(&self) -> bool {
+        self.query.limit > 0 && self.remaining < usize::MAX / 2
+    }
+}
+
+struct NextBlockCand {
+    meta: BlockMeta,
+    mg_mask: u16,
+    density: usize,
+}
+
+trait BlockCandSource {
+    fn next_cand(
+        &mut self,
+        ctx: &BlockScanCtx<'_, '_>,
+        row_buf: &mut Vec<usize>,
+    ) -> Result<Option<NextBlockCand>, StoreError>;
+}
+
+struct ExactCandSource<I> {
+    docs: I,
+    pending: Option<u32>,
+}
+
+impl<I: Iterator<Item = u32>> ExactCandSource<I> {
+    fn new(mut docs: I) -> Self {
+        let pending = docs.next();
+        Self { docs, pending }
+    }
+}
+
+impl<I: Iterator<Item = u32>> BlockCandSource for ExactCandSource<I> {
+    fn next_cand(
+        &mut self,
+        ctx: &BlockScanCtx<'_, '_>,
+        row_buf: &mut Vec<usize>,
+    ) -> Result<Option<NextBlockCand>, StoreError> {
+        while let Some(first_doc) = self.pending {
+            let (block_id, first_row) = ctx.reader.split_doc_id(first_doc);
+            row_buf.clear();
+            row_buf.push(first_row);
+            self.pending = None;
+            for next_doc in self.docs.by_ref() {
+                let (bid, ridx) = ctx.reader.split_doc_id(next_doc);
+                if bid != block_id {
+                    self.pending = Some(next_doc);
+                    break;
+                }
+                row_buf.push(ridx);
+            }
+            let Some(meta) = ctx.reader.block_meta_by_id(block_id)? else {
+                continue;
+            };
+            if !ctx.block_eligible(&meta) {
+                continue;
+            }
+            return Ok(Some(NextBlockCand {
+                meta,
+                mg_mask: 0,
+                density: row_buf.len(),
+            }));
+        }
+        Ok(None)
+    }
+}
+
+struct MgCandSource<I> {
+    mgs: I,
+    pending: Option<u32>,
+}
+
+impl<I: Iterator<Item = u32>> MgCandSource<I> {
+    fn new(mut mgs: I) -> Self {
+        let pending = mgs.next();
+        Self { mgs, pending }
+    }
+}
+
+impl<I: Iterator<Item = u32>> BlockCandSource for MgCandSource<I> {
+    fn next_cand(
+        &mut self,
+        ctx: &BlockScanCtx<'_, '_>,
+        _row_buf: &mut Vec<usize>,
+    ) -> Result<Option<NextBlockCand>, StoreError> {
+        while let Some(first_mg) = self.pending {
+            let block_id = first_mg >> MINI_GROUP_BITS;
+            let mut mg_mask = 1u16 << (first_mg & 0xf);
+            self.pending = None;
+            for next_mg in self.mgs.by_ref() {
+                if (next_mg >> MINI_GROUP_BITS) != block_id {
+                    self.pending = Some(next_mg);
+                    break;
+                }
+                mg_mask |= 1u16 << (next_mg & 0xf);
+            }
+            let Some(meta) = ctx.reader.block_meta_by_id(block_id)? else {
+                continue;
+            };
+            if !ctx.block_eligible(&meta) {
+                continue;
+            }
+            return Ok(Some(NextBlockCand {
+                meta,
+                mg_mask,
+                density: mg_mask.count_ones() as usize,
+            }));
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -302,7 +579,7 @@ impl<'a> TermSlices<'a> {
         if terms.len() <= 16 {
             let mut inline = [&[][..]; 16];
             for (slot, (handle, entry)) in inline.iter_mut().zip(terms.iter()) {
-                *slot = handle.as_page()?.slice(*entry);
+                *slot = handle.slice(*entry)?;
             }
             return Some(Self {
                 inline,
@@ -312,7 +589,7 @@ impl<'a> TermSlices<'a> {
         }
         let mut vec = Vec::with_capacity(terms.len());
         for (handle, entry) in terms {
-            vec.push(handle.as_page()?.slice(*entry));
+            vec.push(handle.slice(*entry)?);
         }
         Some(Self {
             inline: [&[][..]; 16],
@@ -405,43 +682,230 @@ impl<'a> ActiveKeySpecs<'a> {
     }
 }
 
+impl CursorBlock {
+    #[inline]
+    fn cursor_at(&self, row: usize) -> Option<Cursor> {
+        match self {
+            Self::Cached(entry) => entry.as_block()?.cursor_at(row),
+            Self::LazyMeta {
+                times, sequences, ..
+            }
+            | Self::LazyRows {
+                times, sequences, ..
+            } => {
+                let at = Timestamp::from_millis(*times.get(row)?);
+                let seq = NonZeroU64::new(*sequences.get(row)?)?;
+                Some(Cursor {
+                    at,
+                    sequence: Sequence::new(seq),
+                })
+            }
+        }
+    }
+}
+
+enum WarmNextBlock {
+    Ready(BlockMeta),
+    Done,
+    NeedIo,
+}
+
+fn emit_cached_block_rev(
+    cached: &CachedBlock,
+    before: Option<Cursor>,
+    limit: usize,
+    emitted: &mut usize,
+    payload_buf: &mut Vec<u8>,
+    visit: &mut impl FnMut(StoredEventRef<'_>) -> bool,
+) -> bool {
+    let end = before.map_or(cached.len(), |cursor| {
+        cached.partition_point_cursor_lt(cursor)
+    });
+    let take_count = (limit - *emitted).min(end);
+    for row in (end - take_count..end).rev() {
+        if let Some(stored) = cached.row_ref(row, payload_buf) {
+            *emitted += 1;
+            if !visit(stored) || *emitted >= limit {
+                return false;
+            }
+        }
+    }
+    *emitted < limit
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cold_lazy_block_rev(
+    reader: &SegmentReader,
+    block: &BlockMeta,
+    preloaded_text: Option<Box<[u8]>>,
+    before: Option<Cursor>,
+    limit: usize,
+    emitted: &mut usize,
+    lazy_scratch: &mut LazyScratch,
+    decoded_buf: &mut Vec<StoredEvent>,
+    visit: &mut impl FnMut(StoredEventRef<'_>) -> bool,
+) -> Result<bool, StoreError> {
+    let mut lazy = if let Some(text) = preloaded_text {
+        LazyBlock::open_with_preloaded_text_scratch(
+            reader,
+            block,
+            BlockReadHint::MetadataPrefix,
+            text,
+            lazy_scratch,
+        )?
+    } else {
+        LazyBlock::open_with_scratch(reader, block, BlockReadHint::MetadataPrefix, lazy_scratch)?
+    };
+    let end = match before {
+        None => block.event_count as usize,
+        Some(cursor) => lazy.partition_point_cursor_lt(cursor)?,
+    };
+    if end == 0 {
+        return Ok(true);
+    }
+    let take_count = (limit - *emitted).min(end);
+    decoded_buf.clear();
+    lazy.decode_row_range(end - take_count, end, decoded_buf)?;
+    for stored in decoded_buf.iter().rev() {
+        *emitted += 1;
+        if !visit(stored.as_ref()) || *emitted >= limit {
+            return Ok(false);
+        }
+    }
+    Ok(*emitted < limit)
+}
+
 impl OpenSegCursor {
+    fn new(
+        seg_id: SegmentId,
+        reader: Arc<SegmentReader>,
+        stream_idx: u32,
+        page_range: Range<usize>,
+    ) -> Self {
+        Self {
+            seg_id,
+            reader,
+            stream_idx,
+            first_page: page_range.start,
+            next_page_rev: page_range.end,
+            cur_page: 0,
+            next_block_rev: 0,
+            cur_block: None,
+            cur_row: 0,
+        }
+    }
+
+    fn next_block_meta(&mut self) -> Result<Option<BlockMeta>, SegmentError> {
+        loop {
+            if self.next_block_rev > 0 {
+                self.next_block_rev -= 1;
+                if let Some(blocks) = self
+                    .reader
+                    .stream_blocks_on_page_cached(self.cur_page, self.stream_idx)
+                    && let Some(&meta) = blocks.get(self.next_block_rev)
+                {
+                    return Ok(Some(meta));
+                }
+            }
+            if self.next_page_rev <= self.first_page {
+                return Ok(None);
+            }
+            self.next_page_rev -= 1;
+            let page_idx = self.next_page_rev;
+            let blocks = self
+                .reader
+                .stream_blocks_on_page(page_idx, self.stream_idx)?;
+            self.cur_page = page_idx;
+            self.next_block_rev = blocks.len();
+        }
+    }
+
+    fn next_block_meta_warm(&mut self) -> WarmNextBlock {
+        loop {
+            if self.next_block_rev > 0 {
+                self.next_block_rev -= 1;
+                let Some(blocks) = self
+                    .reader
+                    .stream_blocks_on_page_cached(self.cur_page, self.stream_idx)
+                else {
+                    return WarmNextBlock::NeedIo;
+                };
+                if let Some(&meta) = blocks.get(self.next_block_rev) {
+                    return WarmNextBlock::Ready(meta);
+                }
+            }
+            if self.next_page_rev <= self.first_page {
+                return WarmNextBlock::Done;
+            }
+            self.next_page_rev -= 1;
+            let page_idx = self.next_page_rev;
+            let Some(blocks) = self
+                .reader
+                .stream_blocks_on_page_cached(page_idx, self.stream_idx)
+            else {
+                return WarmNextBlock::NeedIo;
+            };
+            self.cur_page = page_idx;
+            self.next_block_rev = blocks.len();
+        }
+    }
+
     fn advance(
         &mut self,
         store: &StoreInner,
         before: Option<Cursor>,
+        lazy_scratch: &mut LazyScratch,
     ) -> Result<Option<Cursor>, StorageError> {
-        if let Some(block) = self
-            .cur_block
-            .as_deref()
-            .and_then(CachedBlockEntry::as_block)
-            && self.cur_row > 0
-        {
+        if self.cur_block.is_some() && self.cur_row > 0 {
             self.cur_row -= 1;
-            if let Some(cursor) = block.cursor_at(self.cur_row) {
+            if let Some(cursor) = self
+                .cur_block
+                .as_ref()
+                .and_then(|block| block.cursor_at(self.cur_row))
+            {
                 return Ok(Some(cursor));
             }
         }
         self.cur_block = None;
-        while self.next_block_rev > 0 {
-            self.next_block_rev -= 1;
-            let meta = self.blocks[self.next_block_rev];
+        while let Some(meta) = self
+            .next_block_meta()
+            .map_err(|error| to_storage_err("read stream blocks", error))?
+        {
             if before.is_some_and(|cursor| meta.earliest_at > cursor.at) {
                 continue;
             }
-            let entry = store
-                .read_block_cached(self.seg_id, &self.reader, &meta)
-                .map_err(|error| to_storage_err("read segment block", error))?;
-            let Some(cached) = entry.as_block() else {
+            let bhash = hash_seg_u32(self.seg_id, meta.block_id);
+            if let Some(entry) = store.read.blocks.get((self.seg_id, meta.block_id), bhash)
+                && let Some(cached) = entry.as_block()
+            {
+                let end = before.map_or(cached.len(), |cursor| {
+                    cached.partition_point_cursor_lt(cursor)
+                });
+                if end > 0 {
+                    self.cur_row = end - 1;
+                    let cursor = cached.cursor_at(self.cur_row);
+                    self.cur_block = Some(CursorBlock::Cached(entry));
+                    return Ok(cursor);
+                }
                 continue;
-            };
-            let end = before.map_or(cached.len(), |cursor| {
-                cached.partition_point_cursor_lt(cursor)
+            }
+            let (times, sequences) = self
+                .reader
+                .read_block_times_and_sequences(&meta, lazy_scratch)
+                .map_err(|error| to_storage_err("read block times and sequences", error))?;
+            let end = before.map_or(times.len(), |cursor| {
+                partition_point_times_seqs_lt(&times, &sequences, cursor)
             });
             if end > 0 {
                 self.cur_row = end - 1;
-                let cursor = cached.cursor_at(self.cur_row);
-                self.cur_block = Some(entry);
+                let block = CursorBlock::LazyMeta {
+                    meta,
+                    bhash,
+                    times,
+                    sequences,
+                };
+                let cursor = block.cursor_at(self.cur_row);
+                self.cur_block = Some(block);
                 return Ok(cursor);
             }
         }
@@ -454,21 +918,23 @@ impl OpenSegCursor {
         before: Option<Cursor>,
         scanned_blocks: &mut usize,
     ) -> WarmCursorStep {
-        if let Some(block) = self
-            .cur_block
-            .as_deref()
-            .and_then(CachedBlockEntry::as_block)
-            && self.cur_row > 0
-        {
+        if self.cur_block.is_some() && self.cur_row > 0 {
             self.cur_row -= 1;
-            if let Some(cursor) = block.cursor_at(self.cur_row) {
+            if let Some(cursor) = self
+                .cur_block
+                .as_ref()
+                .and_then(|block| block.cursor_at(self.cur_row))
+            {
                 return WarmCursorStep::Next(cursor);
             }
         }
         self.cur_block = None;
-        while self.next_block_rev > 0 {
-            self.next_block_rev -= 1;
-            let meta = self.blocks[self.next_block_rev];
+        loop {
+            let meta = match self.next_block_meta_warm() {
+                WarmNextBlock::NeedIo => return WarmCursorStep::NeedsBlocking,
+                WarmNextBlock::Done => return WarmCursorStep::Done,
+                WarmNextBlock::Ready(meta) => meta,
+            };
             if before.is_some_and(|cursor| meta.earliest_at > cursor.at) {
                 continue;
             }
@@ -491,18 +957,106 @@ impl OpenSegCursor {
                 let Some(cursor) = cached.cursor_at(self.cur_row) else {
                     return WarmCursorStep::NeedsBlocking;
                 };
-                self.cur_block = Some(entry);
+                self.cur_block = Some(CursorBlock::Cached(entry));
                 return WarmCursorStep::Next(cursor);
             }
         }
-        WarmCursorStep::Done
     }
 
-    fn current_ref<'a>(&'a self, payload_buf: &'a mut Vec<u8>) -> Option<StoredEventRef<'a>> {
-        self.cur_block
-            .as_deref()
-            .and_then(CachedBlockEntry::as_block)
+    fn emit_current(
+        &mut self,
+        store: &StoreInner,
+        remaining: usize,
+        lazy_scratch: &mut LazyScratch,
+        payload_buf: &mut Vec<u8>,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
+    ) -> Result<Option<bool>, StorageError> {
+        match self.cur_block.as_ref() {
+            Some(CursorBlock::Cached(entry)) => {
+                let Some(block) = entry.as_block() else {
+                    return Ok(None);
+                };
+                let Some(stored) = block.row_ref(self.cur_row, payload_buf) else {
+                    return Ok(None);
+                };
+                return Ok(Some(visit(stored)));
+            }
+            Some(CursorBlock::LazyRows {
+                start_row, rows, ..
+            }) if self.cur_row >= *start_row && (self.cur_row - *start_row) < rows.len() => {
+                let stored = &rows[self.cur_row - *start_row];
+                return Ok(Some(visit(stored.as_ref())));
+            }
+            None => return Ok(None),
+            Some(CursorBlock::LazyMeta { .. } | CursorBlock::LazyRows { .. }) => {}
+        }
+
+        let (meta, bhash, times, sequences) = match self.cur_block.take() {
+            Some(
+                CursorBlock::LazyMeta {
+                    meta,
+                    bhash,
+                    times,
+                    sequences,
+                }
+                | CursorBlock::LazyRows {
+                    meta,
+                    bhash,
+                    times,
+                    sequences,
+                    ..
+                },
+            ) => (meta, bhash, times, sequences),
+            other => {
+                self.cur_block = other;
+                return Ok(None);
+            }
+        };
+
+        let lazy_cap = (meta.event_count as usize / 4).max(SELECTIVE_BYPASS_MAX);
+        if remaining <= lazy_cap && !store.read.blocks.touch_ghost_admission(bhash) {
+            let count = remaining.max(1).min(self.cur_row + 1);
+            let start_row = (self.cur_row + 1) - count;
+            let mut rows = Vec::with_capacity(count);
+            let mut lazy = LazyBlock::open_with_scratch(
+                &self.reader,
+                &meta,
+                BlockReadHint::FullOrText,
+                lazy_scratch,
+            )
+            .map_err(|error| to_storage_err("read segment block", error))?;
+            lazy.decode_row_range(start_row, self.cur_row + 1, &mut rows)
+                .map_err(|error| to_storage_err("decode segment block rows", error))?;
+            let emitted_ok = rows
+                .get(self.cur_row - start_row)
+                .map(|stored| visit(stored.as_ref()));
+            self.cur_block = Some(CursorBlock::LazyRows {
+                meta,
+                bhash,
+                times,
+                sequences,
+                start_row,
+                rows,
+            });
+            return Ok(emitted_ok);
+        }
+
+        let entry = store
+            .read_block_cached(self.seg_id, &self.reader, &meta)
+            .map_err(|error| to_storage_err("read segment block", error))?;
+        let emitted_ok = entry
+            .as_block()
             .and_then(|block| block.row_ref(self.cur_row, payload_buf))
+            .map(visit);
+        self.cur_block = Some(CursorBlock::Cached(entry));
+        Ok(emitted_ok)
+    }
+
+    fn current_ref_warm<'a>(&'a self, payload_buf: &'a mut Vec<u8>) -> Option<StoredEventRef<'a>> {
+        match self.cur_block.as_ref()? {
+            CursorBlock::Cached(entry) => entry.as_block()?.row_ref(self.cur_row, payload_buf),
+            CursorBlock::LazyMeta { .. } | CursorBlock::LazyRows { .. } => None,
+        }
     }
 }
 
@@ -585,6 +1139,8 @@ impl ScanScratch {
             payload_buf: Vec::new(),
             ids_a: Vec::new(),
             row_buf: Vec::new(),
+            sched_rows: Vec::new(),
+            sched_cold: Vec::new(),
             decoded_buf: Vec::new(),
             lazy: LazyScratch::new(),
         }
@@ -595,6 +1151,8 @@ impl ScanScratch {
         self.payload_buf.clear();
         self.ids_a.clear();
         self.row_buf.clear();
+        self.sched_rows.clear();
+        self.sched_cold.clear();
         self.decoded_buf.clear();
         self.lazy.reset();
     }
@@ -604,6 +1162,8 @@ impl ScanScratch {
         self.payload_buf.clear();
         self.ids_a.clear();
         self.row_buf.clear();
+        self.sched_rows.clear();
+        self.sched_cold.clear();
         self.decoded_buf.clear();
         self.lazy.clear_and_trim(SCRATCH_MAX_BYTES);
         if self.payload_buf.capacity() > SCRATCH_MAX_BYTES {
@@ -614,6 +1174,12 @@ impl ScanScratch {
         }
         if self.row_buf.capacity() > SCRATCH_MAX_ELEMS {
             self.row_buf = Vec::new();
+        }
+        if self.sched_rows.capacity() > SCRATCH_MAX_ELEMS {
+            self.sched_rows = Vec::new();
+        }
+        if self.sched_cold.capacity() > SCRATCH_MAX_ELEMS {
+            self.sched_cold = Vec::new();
         }
         if self.decoded_buf.capacity() > SCRATCH_MAX_ELEMS {
             self.decoded_buf = Vec::new();
@@ -824,12 +1390,76 @@ impl Drop for LazyScratchGuard {
 
 impl PostingPageHandle {
     #[inline]
-    fn as_page(&self) -> Option<&DecodedPostingPage> {
+    fn slice(&self, entry: PostingEntryRef) -> Option<&[u8]> {
         match self {
-            Self::Borrowed(hit) => hit.get(),
-            Self::Owned(arc) => Some(arc.as_ref()),
+            Self::Borrowed(hit) => Some(hit.get()?.slice(entry)),
+            Self::Owned(arc) => Some(arc.slice(entry)),
+            Self::OneShot(bytes) => Some(bytes.as_ref()),
         }
     }
+}
+
+fn push_posting_entry(
+    handle: PostingPageHandle,
+    entry: PostingEntryRef,
+    origin: TermOrigin,
+    row_terms: &mut Vec<(PostingPageHandle, PostingEntryRef)>,
+    mg_terms: &mut Vec<(PostingPageHandle, PostingEntryRef)>,
+    block_terms: &mut Vec<(PostingPageHandle, PostingEntryRef)>,
+    sender_filtered: &mut bool,
+) -> bool {
+    match entry.granularity {
+        PostingGranularity::Universal => true,
+        PostingGranularity::MiniGroup16 => {
+            if entry.byte_len() == 0 {
+                return false;
+            }
+            mg_terms.push((handle, entry));
+            true
+        }
+        PostingGranularity::Row => {
+            if entry.byte_len() == 0 {
+                return false;
+            }
+            row_terms.push((handle, entry));
+            if origin == TermOrigin::Sender {
+                *sender_filtered = true;
+            }
+            true
+        }
+        PostingGranularity::Block => {
+            if entry.byte_len() == 0 {
+                return false;
+            }
+            block_terms.push((handle, entry));
+            true
+        }
+    }
+}
+
+fn push_oneshot_posting_term(
+    granularity: PostingGranularity,
+    bytes: Box<[u8]>,
+    origin: TermOrigin,
+    row_terms: &mut Vec<(PostingPageHandle, PostingEntryRef)>,
+    mg_terms: &mut Vec<(PostingPageHandle, PostingEntryRef)>,
+    block_terms: &mut Vec<(PostingPageHandle, PostingEntryRef)>,
+    sender_filtered: &mut bool,
+) -> bool {
+    let entry = PostingEntryRef {
+        start: 0,
+        end: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        granularity,
+    };
+    push_posting_entry(
+        PostingPageHandle::OneShot(bytes),
+        entry,
+        origin,
+        row_terms,
+        mg_terms,
+        block_terms,
+        sender_filtered,
+    )
 }
 
 impl StoreInner {
@@ -1048,6 +1678,7 @@ impl StoreInner {
         term: u64,
         borrowed_count: &mut usize,
         row_terms: &mut Vec<(PostingPageHandle, PostingEntryRef)>,
+        mg_terms: &mut Vec<(PostingPageHandle, PostingEntryRef)>,
         block_terms: &mut Vec<(PostingPageHandle, PostingEntryRef)>,
         sender_filtered: &mut bool,
     ) -> ProbeCachedOutcome {
@@ -1063,40 +1694,75 @@ impl StoreInner {
             let Some(entry) = page.lookup_entry(term) else {
                 return ProbeCachedOutcome::Empty;
             };
+            if entry.granularity == PostingGranularity::Universal {
+                return ProbeCachedOutcome::Hit;
+            }
             if entry.byte_len() == 0 {
                 return ProbeCachedOutcome::Empty;
             }
             *borrowed_count += 1;
-            let handle = PostingPageHandle::Borrowed(hit);
-            if entry.is_row_level {
-                row_terms.push((handle, entry));
-                if origin == TermOrigin::Sender {
-                    *sender_filtered = true;
-                }
-            } else {
-                block_terms.push((handle, entry));
-            }
+            let _ = push_posting_entry(
+                PostingPageHandle::Borrowed(hit),
+                entry,
+                origin,
+                row_terms,
+                mg_terms,
+                block_terms,
+                sender_filtered,
+            );
             return ProbeCachedOutcome::Hit;
         }
         if let Some(page) = self.read.posting_pages.get(key, hash) {
             let Some(entry) = page.lookup_entry(term) else {
                 return ProbeCachedOutcome::Empty;
             };
-            if entry.byte_len() == 0 {
-                return ProbeCachedOutcome::Empty;
+            if push_posting_entry(
+                PostingPageHandle::Owned(page),
+                entry,
+                origin,
+                row_terms,
+                mg_terms,
+                block_terms,
+                sender_filtered,
+            ) {
+                return ProbeCachedOutcome::Hit;
             }
-            let handle = PostingPageHandle::Owned(page);
-            if entry.is_row_level {
-                row_terms.push((handle, entry));
-                if origin == TermOrigin::Sender {
-                    *sender_filtered = true;
-                }
-            } else {
-                block_terms.push((handle, entry));
-            }
-            return ProbeCachedOutcome::Hit;
+            return ProbeCachedOutcome::Empty;
         }
         ProbeCachedOutcome::Uncached
+    }
+
+    fn load_cold_posting_spec(
+        &self,
+        seg_id: SegmentId,
+        reader: &SegmentReader,
+        spec: ColdPageSpec,
+    ) -> Result<ColdPageLoaded, StoreError> {
+        match spec {
+            ColdPageSpec::Full { kind, page_idx } => Ok(ColdPageLoaded::Full(
+                self.load_posting_page(seg_id, reader, kind, page_idx)?,
+            )),
+            ColdPageSpec::OneShot {
+                kind,
+                page_idx,
+                term,
+            } => {
+                let p_u32 = u32::try_from(page_idx).unwrap_or(u32::MAX);
+                let key = (seg_id, kind as u8, p_u32);
+                let hash = hash_seg_kind_page(seg_id, kind as u8, p_u32);
+                if let Some(cached) = self.read.posting_pages.get(key, hash) {
+                    return Ok(ColdPageLoaded::Full(Some(cached)));
+                }
+                let Some(dir) = reader.posting_dir(kind)? else {
+                    return Ok(ColdPageLoaded::OneShot(ColdPostingLookup::Absent));
+                };
+                let Some(&page_ref) = dir.pages.get(page_idx) else {
+                    return Ok(ColdPageLoaded::OneShot(ColdPostingLookup::Absent));
+                };
+                let lookup = reader.lookup_posting_entry_cold(kind, page_ref, term)?;
+                Ok(ColdPageLoaded::OneShot(lookup))
+            }
+        }
     }
 
     fn load_posting_pages_batch(
@@ -1104,13 +1770,13 @@ impl StoreInner {
         seg: &SegmentMeta,
         reader: &SegmentReader,
         reader_arc_slot: &mut Option<Arc<SegmentReader>>,
-        batch: &[(PostingSectionKind, usize)],
+        batch: &[ColdPageSpec],
         workers: usize,
-    ) -> Result<Vec<Option<Arc<DecodedPostingPage>>>, StoreError> {
+    ) -> Result<Vec<ColdPageLoaded>, StoreError> {
         if batch.len() <= 1 || workers <= 1 {
             let mut out = Vec::with_capacity(batch.len());
-            for &(kind, page_idx) in batch {
-                out.push(self.load_posting_page(seg.seg_id, reader, kind, page_idx)?);
+            for &spec in batch {
+                out.push(self.load_cold_posting_spec(seg.seg_id, reader, spec)?);
             }
             return Ok(out);
         }
@@ -1121,7 +1787,7 @@ impl StoreInner {
             *reader_arc_slot = Some(Arc::clone(&opened));
             opened
         };
-        let specs: Arc<[(PostingSectionKind, usize)]> = Arc::from(batch);
+        let specs: Arc<[ColdPageSpec]> = Arc::from(batch);
         let seg_id = seg.seg_id;
         let store = Arc::clone(self);
         let run_workers = workers.min(batch.len());
@@ -1129,9 +1795,8 @@ impl StoreInner {
             .run_collect(
                 batch.len(),
                 run_workers,
-                move |idx| -> Result<Option<Arc<DecodedPostingPage>>, StoreError> {
-                    let (kind, page_idx) = specs[idx];
-                    store.load_posting_page(seg_id, &reader_arc, kind, page_idx)
+                move |idx| -> Result<ColdPageLoaded, StoreError> {
+                    store.load_cold_posting_spec(seg_id, &reader_arc, specs[idx])
                 },
             )
             .map_err(|_| {
@@ -1165,12 +1830,13 @@ impl StoreInner {
         };
 
         let mut row_terms: Vec<(PostingPageHandle, PostingEntryRef)> = Vec::new();
+        let mut mg_terms: Vec<(PostingPageHandle, PostingEntryRef)> = Vec::new();
         let mut block_terms: Vec<(PostingPageHandle, PostingEntryRef)> = Vec::new();
         let mut uncached: Vec<UncachedTerm> = Vec::new();
         let mut borrowed_count = 0usize;
         let mut sender_filtered = false;
 
-        // Phase 1: Zero-I/O cache probe across Parents, Senders, and Fts.
+        // Step 1: Zero-I/O cache probe across Parents, Senders, and Fts.
         if let Some(ph) = plan.parent_hash
             && let Some(dir) = reader.posting_dir(PostingSectionKind::Parents)?
         {
@@ -1185,6 +1851,7 @@ impl StoreInner {
                 ph,
                 &mut borrowed_count,
                 &mut row_terms,
+                &mut mg_terms,
                 &mut block_terms,
                 &mut sender_filtered,
             ) {
@@ -1214,6 +1881,7 @@ impl StoreInner {
                 sh,
                 &mut borrowed_count,
                 &mut row_terms,
+                &mut mg_terms,
                 &mut block_terms,
                 &mut sender_filtered,
             ) {
@@ -1243,8 +1911,7 @@ impl StoreInner {
         };
         if !terms.is_empty() {
             if let Some(fts_dir) = reader.posting_dir(PostingSectionKind::Fts)? {
-                let uncached_fts_start = uncached.len();
-                for &term in terms {
+                for (term_pos, &term) in terms.iter().enumerate() {
                     let Some(page_idx) = fts_dir.find_page(term) else {
                         return Ok(SegmentMatchStream::Empty);
                     };
@@ -1256,6 +1923,7 @@ impl StoreInner {
                         term,
                         &mut borrowed_count,
                         &mut row_terms,
+                        &mut mg_terms,
                         &mut block_terms,
                         &mut sender_filtered,
                     ) {
@@ -1266,18 +1934,9 @@ impl StoreInner {
                             origin: TermOrigin::Fts,
                             page_idx,
                             term,
-                            rarity: 2,
+                            rarity: 2u32
+                                .saturating_add(u32::try_from(term_pos).unwrap_or(u32::MAX)),
                         }),
-                    }
-                }
-                if uncached.len() - uncached_fts_start > 1
-                    && let Some(raw_text) = plan.raw_text
-                {
-                    let rarities = fts_trigram_rarities(raw_text);
-                    for item in &mut uncached[uncached_fts_start..] {
-                        if let Some(&(_, rank)) = rarities.iter().find(|&&(t, _)| t == item.term) {
-                            item.rarity = 2u32.saturating_add(rank);
-                        }
                     }
                 }
             } else if reader.has_short_text() {
@@ -1289,11 +1948,12 @@ impl StoreInner {
         let row_mask = (1u32 << shift) - 1;
         let mut early_small_docs: Option<Vec<u32>> = None;
 
-        // Phase 2: Pre-check cached terms before issuing any cold posting page pread.
+        // Step 2: Pre-check cached terms before issuing any cold posting page pread.
         if !uncached.is_empty() {
             if !row_terms.is_empty() {
                 match peek_row_docs_limited(
                     &row_terms,
+                    &mg_terms,
                     &block_terms,
                     stream_bid_range,
                     shift,
@@ -1306,14 +1966,18 @@ impl StoreInner {
                     }
                     PeekDocs::More => {}
                 }
-            } else if block_terms.len() >= 2
-                && block_terms_are_empty(&block_terms, stream_bid_range)
+            } else if (!mg_terms.is_empty()
+                && mg_terms.len() + block_terms.len() >= 2
+                && mg_terms_are_empty(&mg_terms, &block_terms, stream_bid_range))
+                || (mg_terms.is_empty()
+                    && block_terms.len() >= 2
+                    && block_terms_are_empty(&block_terms, stream_bid_range))
             {
                 return Ok(SegmentMatchStream::Empty);
             }
         }
 
-        // Phase 3: Load uncached posting pages rarest-first, stopping on 0 or <= 4 candidates.
+        // Step 3: Load uncached posting pages rarest-first, stopping on 0 or <= 4 candidates.
         if !uncached.is_empty() {
             uncached.sort_unstable_by_key(|u| (u.kind as u8, u.page_idx));
             let mut page_groups: Vec<(u32, PostingSectionKind, usize, usize, usize)> = Vec::new();
@@ -1348,31 +2012,64 @@ impl StoreInner {
                     (page_groups.len() - group_pos).min(wave_stride)
                 };
                 let slice = &page_groups[group_pos..group_pos + batch_len];
-                let specs: Vec<(PostingSectionKind, usize)> = slice
+                let specs: Vec<ColdPageSpec> = slice
                     .iter()
-                    .map(|&(_, kind, page_idx, _, _)| (kind, page_idx))
+                    .map(|&(_, kind, page_idx, start, end)| {
+                        if end - start == 1 {
+                            let p_u32 = u32::try_from(page_idx).unwrap_or(u32::MAX);
+                            let hash = hash_seg_kind_page(seg.seg_id, kind as u8, p_u32);
+                            if !self.read.posting_pages.touch_ghost_admission(hash) {
+                                return ColdPageSpec::OneShot {
+                                    kind,
+                                    page_idx,
+                                    term: uncached[start].term,
+                                };
+                            }
+                        }
+                        ColdPageSpec::Full { kind, page_idx }
+                    })
                     .collect();
                 let loaded =
                     self.load_posting_pages_batch(seg, reader, reader_arc_slot, &specs, workers)?;
-                for (page_opt, &(_, _, _, start, end)) in loaded.into_iter().zip(slice.iter()) {
-                    let Some(page) = page_opt else {
-                        return Ok(SegmentMatchStream::Empty);
-                    };
-                    for u in &uncached[start..end] {
-                        let Some(entry) = page.lookup_entry(u.term) else {
-                            return Ok(SegmentMatchStream::Empty);
-                        };
-                        if entry.byte_len() == 0 {
-                            return Ok(SegmentMatchStream::Empty);
-                        }
-                        let handle = PostingPageHandle::Owned(Arc::clone(&page));
-                        if entry.is_row_level {
-                            row_terms.push((handle, entry));
-                            if u.origin == TermOrigin::Sender {
-                                sender_filtered = true;
+                for (loaded_item, &(_, _, _, start, end)) in loaded.into_iter().zip(slice.iter()) {
+                    match loaded_item {
+                        ColdPageLoaded::OneShot(lookup) => match lookup {
+                            ColdPostingLookup::Absent => return Ok(SegmentMatchStream::Empty),
+                            ColdPostingLookup::Universal => {}
+                            ColdPostingLookup::Hit { granularity, bytes } => {
+                                if !push_oneshot_posting_term(
+                                    granularity,
+                                    bytes,
+                                    uncached[start].origin,
+                                    &mut row_terms,
+                                    &mut mg_terms,
+                                    &mut block_terms,
+                                    &mut sender_filtered,
+                                ) {
+                                    return Ok(SegmentMatchStream::Empty);
+                                }
                             }
-                        } else {
-                            block_terms.push((handle, entry));
+                        },
+                        ColdPageLoaded::Full(page_opt) => {
+                            let Some(page) = page_opt else {
+                                return Ok(SegmentMatchStream::Empty);
+                            };
+                            for u in &uncached[start..end] {
+                                let Some(entry) = page.lookup_entry(u.term) else {
+                                    return Ok(SegmentMatchStream::Empty);
+                                };
+                                if !push_posting_entry(
+                                    PostingPageHandle::Owned(Arc::clone(&page)),
+                                    entry,
+                                    u.origin,
+                                    &mut row_terms,
+                                    &mut mg_terms,
+                                    &mut block_terms,
+                                    &mut sender_filtered,
+                                ) {
+                                    return Ok(SegmentMatchStream::Empty);
+                                }
+                            }
                         }
                     }
                 }
@@ -1381,6 +2078,7 @@ impl StoreInner {
                     if !row_terms.is_empty() {
                         match peek_row_docs_limited(
                             &row_terms,
+                            &mg_terms,
                             &block_terms,
                             stream_bid_range,
                             shift,
@@ -1393,8 +2091,12 @@ impl StoreInner {
                             }
                             PeekDocs::More => {}
                         }
-                    } else if block_terms.len() >= 2
-                        && block_terms_are_empty(&block_terms, stream_bid_range)
+                    } else if (!mg_terms.is_empty()
+                        && mg_terms.len() + block_terms.len() >= 2
+                        && mg_terms_are_empty(&mg_terms, &block_terms, stream_bid_range))
+                        || (mg_terms.is_empty()
+                            && block_terms.len() >= 2
+                            && block_terms_are_empty(&block_terms, stream_bid_range))
                     {
                         return Ok(SegmentMatchStream::Empty);
                     }
@@ -1409,12 +2111,13 @@ impl StoreInner {
             });
         }
 
-        // Phase 4: Optional IngestedIndex gate, otherwise return zero-alloc streaming matches.
+        // Step 4: Optional IngestedIndex gate, otherwise return zero-alloc streaming matches.
         let has_ingested_filter = query.ingested_since.is_some() || query.ingested_until.is_some();
         if has_ingested_filter && let Some(dir) = reader.ingested_dir()? {
             if !row_terms.is_empty() {
                 match peek_row_docs_limited(
                     &row_terms,
+                    &mg_terms,
                     &block_terms,
                     stream_bid_range,
                     shift,
@@ -1445,7 +2148,7 @@ impl StoreInner {
                 && matching_pages.saturating_mul(4) > dir.pages.len();
             if !skip_by_coverage {
                 let mut ing_docs = Vec::new();
-                let mut missed_pages: Vec<(usize, crate::postings::IngestedPageRef)> = Vec::new();
+                let mut missed_pages: Vec<(usize, IngestedPageMeta)> = Vec::new();
                 for page_idx in first_page..end_page {
                     let p_u32 = u32::try_from(page_idx).unwrap_or(u32::MAX);
                     let hash = hash_seg_u32(seg.seg_id, p_u32);
@@ -1475,7 +2178,7 @@ impl StoreInner {
                         );
                     }
                 } else if missed_pages.len() > 1 {
-                    let page_refs: Vec<crate::postings::IngestedPageRef> =
+                    let page_refs: Vec<IngestedPageMeta> =
                         missed_pages.iter().map(|&(_, pref)| pref).collect();
                     let decoded_pages = reader.read_ingested_pages_coalesced(&page_refs)?;
                     for ((page_idx, _), decoded) in missed_pages.into_iter().zip(decoded_pages) {
@@ -1515,14 +2218,18 @@ impl StoreInner {
                     let Some(row_slices) = TermSlices::from_handles(&row_terms) else {
                         return Ok(SegmentMatchStream::Empty);
                     };
+                    let Some(mg_slices) = TermSlices::from_handles(&mg_terms) else {
+                        return Ok(SegmentMatchStream::Empty);
+                    };
                     let Some(block_slices) = TermSlices::from_handles(&block_terms) else {
                         return Ok(SegmentMatchStream::Empty);
                     };
                     let max_ing = ing_docs[ing_docs.len() - 1];
                     scratch.ids_a.clear();
                     let mut idx = 0usize;
-                    let iter = RowWithBlockFilterIter::new(
+                    let iter = RowWithMiniGroupAndBlockFilterIter::new(
                         row_slices.as_slice(),
+                        mg_slices.as_slice(),
                         block_slices.as_slice(),
                         stream_bid_range,
                         shift,
@@ -1548,7 +2255,24 @@ impl StoreInner {
                         sender_filtered,
                     });
                 }
-                if !block_terms.is_empty() {
+                if !mg_terms.is_empty() {
+                    let Some(mg_slices) = TermSlices::from_handles(&mg_terms) else {
+                        return Ok(SegmentMatchStream::Empty);
+                    };
+                    let Some(block_slices) = TermSlices::from_handles(&block_terms) else {
+                        return Ok(SegmentMatchStream::Empty);
+                    };
+                    filter_ing_docs_by_mg(
+                        &mut ing_docs,
+                        mg_slices.as_slice(),
+                        block_slices.as_slice(),
+                        stream_bid_range,
+                        shift,
+                    );
+                    if ing_docs.is_empty() {
+                        return Ok(SegmentMatchStream::Empty);
+                    }
+                } else if !block_terms.is_empty() {
                     let Some(block_slices) = TermSlices::from_handles(&block_terms) else {
                         return Ok(SegmentMatchStream::Empty);
                     };
@@ -1580,9 +2304,17 @@ impl StoreInner {
         if !row_terms.is_empty() {
             return Ok(SegmentMatchStream::ExactDocsStream {
                 row_terms,
+                mg_terms,
                 block_terms,
                 bid_range: stream_bid_range,
                 sender_filtered,
+            });
+        }
+        if !mg_terms.is_empty() {
+            return Ok(SegmentMatchStream::MiniGroupsStream {
+                mg_terms,
+                block_terms,
+                bid_range: stream_bid_range,
             });
         }
         if !block_terms.is_empty() {
@@ -1642,6 +2374,16 @@ impl StoreInner {
         let initial_wave = (workers.saturating_mul(2))
             .min(limit_hint.max(2))
             .clamp(2, 24);
+        let mut ctx = BlockScanCtx::new(
+            seg,
+            reader,
+            &mut reader_arc_slot,
+            query,
+            wanted_kind_idx,
+            plan,
+            limit_hint,
+            workers,
+        );
         let mut keep_going = true;
         match matched {
             SegmentMatchStream::Empty => {}
@@ -1650,50 +2392,71 @@ impl StoreInner {
                 sender_filtered,
             } => {
                 let use_bmh = docs.len() > ROW_VERIFY_BMH_THRESHOLD;
-                keep_going = self.visit_exact_docs_iter(
-                    seg,
-                    reader,
-                    &mut reader_arc_slot,
-                    docs.into_iter(),
-                    use_bmh,
-                    sender_filtered,
-                    query,
-                    wanted_kind_idx,
-                    plan,
-                    limit_hint,
-                    workers,
+                let mut source = ExactCandSource::new(docs.into_iter());
+                keep_going = self.visit_block_candidates(
+                    &mut ctx,
+                    &mut source,
+                    CandidateMode::Exact {
+                        use_bmh,
+                        sender_filtered,
+                    },
                     scratch,
                     sink,
                 )?;
             }
             SegmentMatchStream::ExactDocsStream {
                 row_terms,
+                mg_terms,
                 block_terms,
                 bid_range,
                 sender_filtered,
             } => {
-                if let (Some(row_slices), Some(block_slices)) = (
+                if let (Some(row_slices), Some(mg_slices), Some(block_slices)) = (
                     TermSlices::from_handles(&row_terms),
+                    TermSlices::from_handles(&mg_terms),
                     TermSlices::from_handles(&block_terms),
                 ) {
-                    let iter = RowWithBlockFilterIter::new(
+                    let iter = RowWithMiniGroupAndBlockFilterIter::new(
                         row_slices.as_slice(),
+                        mg_slices.as_slice(),
                         block_slices.as_slice(),
                         bid_range,
                         reader.row_bits(),
                     );
-                    keep_going = self.visit_exact_docs_iter(
-                        seg,
-                        reader,
-                        &mut reader_arc_slot,
-                        iter,
-                        true,
-                        sender_filtered,
-                        query,
-                        wanted_kind_idx,
-                        plan,
-                        limit_hint,
-                        workers,
+                    let mut source = ExactCandSource::new(iter);
+                    keep_going = self.visit_block_candidates(
+                        &mut ctx,
+                        &mut source,
+                        CandidateMode::Exact {
+                            use_bmh: true,
+                            sender_filtered,
+                        },
+                        scratch,
+                        sink,
+                    )?;
+                }
+            }
+            SegmentMatchStream::MiniGroupsStream {
+                mg_terms,
+                block_terms,
+                bid_range,
+            } => {
+                if let (Some(mg_slices), Some(block_slices)) = (
+                    TermSlices::from_handles(&mg_terms),
+                    TermSlices::from_handles(&block_terms),
+                ) {
+                    let iter = MiniGroupWithBlockFilterIter::new(
+                        mg_slices.as_slice(),
+                        block_slices.as_slice(),
+                        bid_range,
+                    );
+                    let mut source = MgCandSource::new(iter);
+                    keep_going = self.visit_block_candidates(
+                        &mut ctx,
+                        &mut source,
+                        CandidateMode::MiniGroup {
+                            mini_shift: reader.row_bits().saturating_sub(MINI_GROUP_BITS),
+                        },
                         scratch,
                         sink,
                     )?;
@@ -1705,26 +2468,14 @@ impl StoreInner {
             } => {
                 if let Some(block_slices) = TermSlices::from_handles(&block_terms) {
                     let (b_lo, b_hi) = bid_range.unwrap_or((0, u32::MAX));
-                    let mut pending_cold: Vec<ColdBlockJob> = Vec::new();
                     let mut wave_target = initial_wave;
-                    let mut remaining = limit_hint;
-                    let mut query_arc: Option<Arc<Query>> = None;
                     for bid in LeapfrogDeltaIter::new(block_slices.as_slice(), b_lo, b_hi) {
-                        let Some(meta) = reader.block_meta_by_id(bid)? else {
+                        let Some(meta) = ctx.reader.block_meta_by_id(bid)? else {
                             continue;
                         };
                         keep_going = self.handle_candidate_block(
-                            seg,
-                            reader,
-                            &mut reader_arc_slot,
+                            &mut ctx,
                             &meta,
-                            query,
-                            &mut query_arc,
-                            wanted_kind_idx,
-                            plan,
-                            &mut remaining,
-                            workers,
-                            &mut pending_cold,
                             &mut wave_target,
                             scratch,
                             sink,
@@ -1733,43 +2484,17 @@ impl StoreInner {
                             break;
                         }
                     }
-                    if keep_going && !pending_cold.is_empty() {
-                        keep_going = self.flush_cold_block_wave(
-                            seg,
-                            reader,
-                            &mut reader_arc_slot,
-                            &mut pending_cold,
-                            false,
-                            query,
-                            &mut query_arc,
-                            wanted_kind_idx,
-                            plan,
-                            &mut remaining,
-                            workers,
-                            scratch,
-                            sink,
-                        )?;
+                    if keep_going && !ctx.pending_cold.is_empty() {
+                        keep_going = self.flush_cold_block_wave(&mut ctx, false, scratch, sink)?;
                     }
                 }
             }
             SegmentMatchStream::AllBlocks => {
-                let mut pending_cold: Vec<ColdBlockJob> = Vec::new();
                 let mut wave_target = initial_wave;
-                let mut remaining = limit_hint;
-                let mut query_arc: Option<Arc<Query>> = None;
                 let cb = |meta: &BlockMeta| -> Result<bool, StoreError> {
                     keep_going = self.handle_candidate_block(
-                        seg,
-                        reader,
-                        &mut reader_arc_slot,
+                        &mut ctx,
                         meta,
-                        query,
-                        &mut query_arc,
-                        wanted_kind_idx,
-                        plan,
-                        &mut remaining,
-                        workers,
-                        &mut pending_cold,
                         &mut wave_target,
                         scratch,
                         sink,
@@ -1781,139 +2506,429 @@ impl StoreInner {
                 } else {
                     reader.for_each_all_blocks(cb)?;
                 }
-                if keep_going && !pending_cold.is_empty() {
-                    keep_going = self.flush_cold_block_wave(
-                        seg,
-                        reader,
-                        &mut reader_arc_slot,
-                        &mut pending_cold,
-                        false,
-                        query,
-                        &mut query_arc,
-                        wanted_kind_idx,
-                        plan,
-                        &mut remaining,
-                        workers,
-                        scratch,
-                        sink,
-                    )?;
+                if keep_going && !ctx.pending_cold.is_empty() {
+                    keep_going = self.flush_cold_block_wave(&mut ctx, false, scratch, sink)?;
                 }
             }
         }
         Ok(keep_going)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn visit_exact_docs_iter(
+    fn visit_block_candidates(
         self: &Arc<Self>,
-        seg: &SegmentMeta,
-        reader: &SegmentReader,
-        reader_arc_slot: &mut Option<Arc<SegmentReader>>,
-        mut docs: impl Iterator<Item = u32>,
-        use_bmh: bool,
-        sender_filtered: bool,
-        query: &Query,
-        wanted_kind_idx: Option<u16>,
-        plan: &QueryPlan<'_>,
-        limit_hint: usize,
-        workers: usize,
+        ctx: &mut BlockScanCtx<'_, '_>,
+        source: &mut impl BlockCandSource,
+        mode: CandidateMode,
         scratch: &mut ScanScratch,
         sink: &mut impl RowSink,
     ) -> Result<bool, StoreError> {
-        let mut pending_cold: Vec<ColdBlockJob> = Vec::new();
-        let mut pending_rows = 0usize;
-        let mut remaining = limit_hint;
-        let min_wave_blocks = workers.saturating_mul(2).clamp(4, 24);
-        let mut query_arc: Option<Arc<Query>> = None;
-        let mut pending_doc = docs.next();
-        while let Some(first_doc) = pending_doc {
-            let (block_id, first_row) = reader.split_doc_id(first_doc);
-            scratch.row_buf.clear();
-            scratch.row_buf.push(first_row);
-            pending_doc = None;
-            for next_doc in docs.by_ref() {
-                let (bid, ridx) = reader.split_doc_id(next_doc);
-                if bid != block_id {
-                    pending_doc = Some(next_doc);
-                    break;
+        let mut row_buf = std::mem::take(&mut scratch.row_buf);
+        let mut sched_rows = std::mem::take(&mut scratch.sched_rows);
+        let mut sched_cold = std::mem::take(&mut scratch.sched_cold);
+        let res = if ctx.use_knapsack() {
+            self.visit_block_candidates_knapsack(
+                ctx,
+                source,
+                mode,
+                &mut row_buf,
+                &mut sched_rows,
+                &mut sched_cold,
+                scratch,
+                sink,
+            )
+        } else {
+            self.visit_block_candidates_stream(ctx, source, mode, &mut row_buf, scratch, sink)
+        };
+        sched_cold.clear();
+        scratch.row_buf = row_buf;
+        scratch.sched_rows = sched_rows;
+        scratch.sched_cold = sched_cold;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_warm_candidate(
+        &self,
+        cached: &CachedBlock,
+        mode: CandidateMode,
+        mg_mask: u16,
+        row_indices: &[usize],
+        ctx: &mut BlockScanCtx<'_, '_>,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> bool {
+        match mode {
+            CandidateMode::Exact {
+                use_bmh,
+                sender_filtered,
+            } => {
+                for &ridx in row_indices {
+                    if self.cached_row_matches(
+                        cached,
+                        ridx,
+                        ctx.query,
+                        ctx.plan,
+                        scratch,
+                        use_bmh,
+                        sender_filtered,
+                        true,
+                    ) {
+                        ctx.remaining = ctx.remaining.saturating_sub(1);
+                        if !sink.emit_cached(cached, ridx, &mut scratch.payload_buf) {
+                            return false;
+                        }
+                    }
                 }
-                scratch.row_buf.push(ridx);
+                true
             }
-            let Some(meta) = reader.block_meta_by_id(block_id)? else {
-                continue;
+            CandidateMode::MiniGroup { mini_shift } => {
+                let mut counting = CountingSink {
+                    inner: sink,
+                    remaining: &mut ctx.remaining,
+                };
+                self.scan_cached_block_mg_mask(
+                    cached,
+                    mg_mask,
+                    mini_shift,
+                    ctx.query,
+                    ctx.plan,
+                    scratch,
+                    &mut counting,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_block_candidates_knapsack(
+        self: &Arc<Self>,
+        ctx: &mut BlockScanCtx<'_, '_>,
+        source: &mut impl BlockCandSource,
+        mode: CandidateMode,
+        row_buf: &mut Vec<usize>,
+        sched_rows: &mut Vec<usize>,
+        sched_cold: &mut Vec<ScheduledColdBlock>,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> Result<bool, StoreError> {
+        while ctx.remaining > 0 {
+            sched_cold.clear();
+            sched_rows.clear();
+            let mut window_blocks = 0usize;
+            let mut window_hits = 0usize;
+            let window_cap = BLOCK_SCHED_WINDOW.max(ctx.remaining.min(BLOCK_WAVE_MAX_SIZE));
+            let hit_target = ctx.remaining.saturating_mul(4);
+            let mut exhausted = false;
+
+            while window_blocks < window_cap && window_hits < hit_target && ctx.remaining > 0 {
+                let Some(cand) = source.next_cand(ctx, row_buf)? else {
+                    exhausted = true;
+                    break;
+                };
+                window_blocks += 1;
+                let hash = hash_seg_u32(ctx.seg.seg_id, cand.meta.block_id);
+                let mut preloaded_text: Option<Box<[u8]>> = None;
+                if let Some(hit) = self
+                    .read
+                    .blocks
+                    .get_borrowed((ctx.seg.seg_id, cand.meta.block_id), hash)
+                    && let Some(entry) = hit.get()
+                {
+                    match entry {
+                        CachedBlockEntry::Block(cached) => {
+                            let ok = self.scan_warm_candidate(
+                                cached,
+                                mode,
+                                cand.mg_mask,
+                                row_buf,
+                                ctx,
+                                scratch,
+                                sink,
+                            );
+                            if !ok || ctx.remaining == 0 {
+                                return Ok(ok && ctx.remaining > 0);
+                            }
+                            window_hits = window_hits.saturating_add(cand.density);
+                            continue;
+                        }
+                        CachedBlockEntry::TextOnly { text } => {
+                            if let Some(needle) = ctx.plan.raw_text {
+                                scratch.match_buf.ensure_matcher(needle);
+                                if let Some(matcher) = &scratch.match_buf.matcher
+                                    && !matcher.matches_bytes(text, &mut scratch.match_buf.lower)
+                                {
+                                    continue;
+                                }
+                            }
+                            preloaded_text = Some(text.clone());
+                        }
+                    }
+                }
+                let payload = match mode {
+                    CandidateMode::Exact { .. } => {
+                        let start = sched_rows.len();
+                        sched_rows.extend_from_slice(row_buf);
+                        ScheduledPayload::ExactRows {
+                            start,
+                            end: sched_rows.len(),
+                        }
+                    }
+                    CandidateMode::MiniGroup { .. } => ScheduledPayload::MiniGroup(cand.mg_mask),
+                };
+                window_hits = window_hits.saturating_add(cand.density);
+                sched_cold.push(ScheduledColdBlock {
+                    meta: cand.meta,
+                    hash,
+                    density: cand.density.min(64),
+                    preloaded_text,
+                    payload,
+                });
+            }
+
+            if !sched_cold.is_empty() && ctx.remaining > 0 {
+                let ok = self.flush_knapsack_cold_window(
+                    ctx, mode, sched_rows, row_buf, sched_cold, scratch, sink,
+                )?;
+                if !ok || ctx.remaining == 0 {
+                    return Ok(ok && ctx.remaining > 0);
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        Ok(ctx.remaining > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_knapsack_cold_window(
+        self: &Arc<Self>,
+        ctx: &mut BlockScanCtx<'_, '_>,
+        mode: CandidateMode,
+        sched_rows: &[usize],
+        row_buf: &mut Vec<usize>,
+        sched_cold: &mut Vec<ScheduledColdBlock>,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> Result<bool, StoreError> {
+        if sched_cold.len() >= 2 {
+            sched_cold.sort_unstable_by_key(|c| (Reverse(c.density), c.meta.block_id));
+        }
+        for cand in sched_cold.drain(..) {
+            let ok = self.dispatch_scheduled_cold_block(
+                ctx, cand, mode, sched_rows, row_buf, scratch, sink,
+            )?;
+            if !ok || ctx.remaining == 0 {
+                return Ok(ok && ctx.remaining > 0);
+            }
+        }
+        if !ctx.pending_cold.is_empty() {
+            ctx.pending_rows = 0;
+            return self.flush_cold_block_wave(ctx, mode.sender_filtered(), scratch, sink);
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_scheduled_cold_block(
+        self: &Arc<Self>,
+        ctx: &mut BlockScanCtx<'_, '_>,
+        cand: ScheduledColdBlock,
+        mode: CandidateMode,
+        sched_rows: &[usize],
+        row_buf: &mut Vec<usize>,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> Result<bool, StoreError> {
+        let sender_filtered = mode.sender_filtered();
+        if ctx.workers <= 1 {
+            row_buf.clear();
+            match cand.payload {
+                ScheduledPayload::ExactRows { start, end } => {
+                    row_buf.extend_from_slice(&sched_rows[start..end]);
+                }
+                ScheduledPayload::MiniGroup(mask) => {
+                    if let CandidateMode::MiniGroup { mini_shift } = mode {
+                        expand_mg_mask_rows(
+                            mask,
+                            mini_shift,
+                            cand.meta.event_count as usize,
+                            row_buf,
+                        );
+                    }
+                }
+            }
+            if row_buf.is_empty() {
+                return Ok(true);
+            }
+            let mut counting = CountingSink {
+                inner: sink,
+                remaining: &mut ctx.remaining,
             };
-            if let Some(source) = &query.source
-                && reader
-                    .stream_at(meta.stream_idx)
-                    .is_none_or(|stream| &stream.source != source)
-            {
-                continue;
+            let rem_limit = *counting.remaining;
+            return self.visit_cold_lazy_block(
+                ctx.seg.seg_id,
+                ctx.reader,
+                &cand.meta,
+                cand.hash,
+                cand.preloaded_text,
+                None,
+                row_buf,
+                ctx.query,
+                ctx.wanted_kind_idx,
+                ctx.plan,
+                rem_limit,
+                sender_filtered,
+                scratch,
+                &mut counting,
+            );
+        }
+        let row_indices = match cand.payload {
+            ScheduledPayload::ExactRows { start, end } => sched_rows[start..end].to_vec(),
+            ScheduledPayload::MiniGroup(mask) => {
+                let mut rows = Vec::new();
+                if let CandidateMode::MiniGroup { mini_shift } = mode {
+                    expand_mg_mask_rows(
+                        mask,
+                        mini_shift,
+                        cand.meta.event_count as usize,
+                        &mut rows,
+                    );
+                }
+                rows
             }
-            if !block_matches_bounds(&meta, query, wanted_kind_idx) {
-                continue;
+        };
+        if row_indices.is_empty() {
+            return Ok(true);
+        }
+        let est_hits = match cand.payload {
+            ScheduledPayload::ExactRows { start, end } => end - start,
+            ScheduledPayload::MiniGroup(_) => cand.density.max(1),
+        };
+        self.dispatch_cold_row_block_candidate(
+            ctx,
+            cand.meta,
+            cand.hash,
+            cand.preloaded_text,
+            row_indices,
+            est_hits,
+            sender_filtered,
+            scratch,
+            sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_cold_stream_candidate(
+        self: &Arc<Self>,
+        ctx: &mut BlockScanCtx<'_, '_>,
+        cand: &NextBlockCand,
+        hash: u64,
+        preloaded_text: Option<Box<[u8]>>,
+        mode: CandidateMode,
+        row_buf: &mut Vec<usize>,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> Result<bool, StoreError> {
+        let sender_filtered = mode.sender_filtered();
+        if let CandidateMode::MiniGroup { mini_shift } = mode {
+            expand_mg_mask_rows(
+                cand.mg_mask,
+                mini_shift,
+                cand.meta.event_count as usize,
+                row_buf,
+            );
+            if row_buf.is_empty() {
+                return Ok(true);
             }
-            let hash = hash_seg_u32(seg.seg_id, block_id);
-            let mut row_indices = std::mem::take(&mut scratch.row_buf);
+        }
+        if ctx.workers <= 1 {
+            let mut counting = CountingSink {
+                inner: sink,
+                remaining: &mut ctx.remaining,
+            };
+            let rem_limit = *counting.remaining;
+            return self.visit_cold_lazy_block(
+                ctx.seg.seg_id,
+                ctx.reader,
+                &cand.meta,
+                hash,
+                preloaded_text,
+                None,
+                row_buf,
+                ctx.query,
+                ctx.wanted_kind_idx,
+                ctx.plan,
+                rem_limit,
+                sender_filtered,
+                scratch,
+                &mut counting,
+            );
+        }
+        let owned_rows = std::mem::take(row_buf);
+        let est_hits = match mode {
+            CandidateMode::Exact { .. } => owned_rows.len(),
+            CandidateMode::MiniGroup { .. } => cand.density.max(1),
+        };
+        self.dispatch_cold_row_block_candidate(
+            ctx,
+            cand.meta,
+            hash,
+            preloaded_text,
+            owned_rows,
+            est_hits,
+            sender_filtered,
+            scratch,
+            sink,
+        )
+    }
+
+    fn visit_block_candidates_stream(
+        self: &Arc<Self>,
+        ctx: &mut BlockScanCtx<'_, '_>,
+        source: &mut impl BlockCandSource,
+        mode: CandidateMode,
+        row_buf: &mut Vec<usize>,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> Result<bool, StoreError> {
+        let sender_filtered = mode.sender_filtered();
+        while let Some(cand) = source.next_cand(ctx, row_buf)? {
+            let hash = hash_seg_u32(ctx.seg.seg_id, cand.meta.block_id);
             let mut preloaded_text: Option<Box<[u8]>> = None;
-            if let Some(hit) = self.read.blocks.get_borrowed((seg.seg_id, block_id), hash)
+            if let Some(hit) = self
+                .read
+                .blocks
+                .get_borrowed((ctx.seg.seg_id, cand.meta.block_id), hash)
                 && let Some(entry) = hit.get()
             {
                 match entry {
                     CachedBlockEntry::Block(cached) => {
-                        if !pending_cold.is_empty() {
-                            pending_rows = 0;
-                            let ok = self.flush_cold_block_wave(
-                                seg,
-                                reader,
-                                reader_arc_slot,
-                                &mut pending_cold,
-                                sender_filtered,
-                                query,
-                                &mut query_arc,
-                                wanted_kind_idx,
-                                plan,
-                                &mut remaining,
-                                workers,
-                                scratch,
-                                sink,
-                            )?;
-                            if !ok {
-                                scratch.row_buf = row_indices;
+                        if !ctx.pending_cold.is_empty() {
+                            ctx.pending_rows = 0;
+                            if !self.flush_cold_block_wave(ctx, sender_filtered, scratch, sink)? {
                                 return Ok(false);
                             }
                         }
-                        let mut keep_going = true;
-                        for &ridx in &row_indices {
-                            if self.cached_row_matches(
-                                cached,
-                                ridx,
-                                query,
-                                plan,
-                                scratch,
-                                use_bmh,
-                                sender_filtered,
-                                true,
-                            ) {
-                                remaining = remaining.saturating_sub(1);
-                                if !sink.emit_cached(cached, ridx, &mut scratch.payload_buf) {
-                                    keep_going = false;
-                                    break;
-                                }
-                            }
-                        }
-                        scratch.row_buf = row_indices;
-                        if !keep_going {
+                        if !self.scan_warm_candidate(
+                            cached,
+                            mode,
+                            cand.mg_mask,
+                            row_buf,
+                            ctx,
+                            scratch,
+                            sink,
+                        ) {
                             return Ok(false);
                         }
                         continue;
                     }
                     CachedBlockEntry::TextOnly { text } => {
-                        if let Some(needle) = plan.raw_text {
+                        if let Some(needle) = ctx.plan.raw_text {
                             scratch.match_buf.ensure_matcher(needle);
                             if let Some(matcher) = &scratch.match_buf.matcher
                                 && !matcher.matches_bytes(text, &mut scratch.match_buf.lower)
                             {
-                                scratch.row_buf = row_indices;
                                 continue;
                             }
                         }
@@ -1921,139 +2936,118 @@ impl StoreInner {
                     }
                 }
             }
-            if workers > 1 {
-                pending_rows = pending_rows.saturating_add(row_indices.len());
-                pending_cold.push(ColdBlockJob {
-                    meta,
-                    block_hash: hash,
-                    preloaded_text,
-                    rows: Some(row_indices),
-                });
-                let row_target = remaining.max(min_wave_blocks);
-                if pending_rows >= row_target || pending_cold.len() >= BLOCK_WAVE_MAX_SIZE {
-                    pending_rows = 0;
-                    let ok = self.flush_cold_block_wave(
-                        seg,
-                        reader,
-                        reader_arc_slot,
-                        &mut pending_cold,
-                        sender_filtered,
-                        query,
-                        &mut query_arc,
-                        wanted_kind_idx,
-                        plan,
-                        &mut remaining,
-                        workers,
-                        scratch,
-                        sink,
-                    )?;
-                    if !ok {
-                        return Ok(false);
-                    }
-                }
-            } else {
-                let keep_going = self.visit_cold_lazy_block(
-                    seg.seg_id,
-                    reader,
-                    &meta,
-                    hash,
-                    preloaded_text,
-                    None,
-                    &mut row_indices,
-                    query,
-                    wanted_kind_idx,
-                    plan,
-                    sender_filtered,
-                    scratch,
-                    sink,
-                )?;
-                scratch.row_buf = row_indices;
-                if !keep_going {
-                    return Ok(false);
-                }
-            }
-        }
-        if !pending_cold.is_empty() {
-            return self.flush_cold_block_wave(
-                seg,
-                reader,
-                reader_arc_slot,
-                &mut pending_cold,
-                sender_filtered,
-                query,
-                &mut query_arc,
-                wanted_kind_idx,
-                plan,
-                &mut remaining,
-                workers,
+            if !self.dispatch_cold_stream_candidate(
+                ctx,
+                &cand,
+                hash,
+                preloaded_text,
+                mode,
+                row_buf,
                 scratch,
                 sink,
-            );
+            )? {
+                return Ok(false);
+            }
+        }
+        if !ctx.pending_cold.is_empty() {
+            return self.flush_cold_block_wave(ctx, sender_filtered, scratch, sink);
         }
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_cold_row_block_candidate(
+        self: &Arc<Self>,
+        ctx: &mut BlockScanCtx<'_, '_>,
+        meta: BlockMeta,
+        hash: u64,
+        preloaded_text: Option<Box<[u8]>>,
+        mut row_indices: Vec<usize>,
+        est_hits: usize,
+        sender_filtered: bool,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> Result<bool, StoreError> {
+        if ctx.workers > 1 {
+            ctx.pending_rows = ctx.pending_rows.saturating_add(est_hits);
+            ctx.pending_cold.push(ColdBlockJob {
+                meta,
+                block_hash: hash,
+                preloaded_text,
+                rows: Some(row_indices),
+            });
+            let row_target = ctx.remaining.max(ctx.min_wave_blocks);
+            if ctx.pending_rows >= row_target || ctx.pending_cold.len() >= BLOCK_WAVE_MAX_SIZE {
+                ctx.pending_rows = 0;
+                return self.flush_cold_block_wave(ctx, sender_filtered, scratch, sink);
+            }
+            return Ok(true);
+        }
+        let mut counting = CountingSink {
+            inner: sink,
+            remaining: &mut ctx.remaining,
+        };
+        let rem_limit = *counting.remaining;
+        let keep_going = self.visit_cold_lazy_block(
+            ctx.seg.seg_id,
+            ctx.reader,
+            &meta,
+            hash,
+            preloaded_text,
+            None,
+            &mut row_indices,
+            ctx.query,
+            ctx.wanted_kind_idx,
+            ctx.plan,
+            rem_limit,
+            sender_filtered,
+            scratch,
+            &mut counting,
+        )?;
+        scratch.row_buf = row_indices;
+        Ok(keep_going)
+    }
+
     fn handle_candidate_block(
         self: &Arc<Self>,
-        seg: &SegmentMeta,
-        reader: &SegmentReader,
-        reader_arc_slot: &mut Option<Arc<SegmentReader>>,
+        ctx: &mut BlockScanCtx<'_, '_>,
         meta: &BlockMeta,
-        query: &Query,
-        query_arc: &mut Option<Arc<Query>>,
-        wanted_kind_idx: Option<u16>,
-        plan: &QueryPlan<'_>,
-        remaining: &mut usize,
-        workers: usize,
-        pending_cold: &mut Vec<ColdBlockJob>,
         wave_target: &mut usize,
         scratch: &mut ScanScratch,
         sink: &mut impl RowSink,
     ) -> Result<bool, StoreError> {
-        if let Some(source) = &query.source
-            && reader
-                .stream_at(meta.stream_idx)
-                .is_none_or(|stream| &stream.source != source)
-        {
+        if !ctx.block_eligible(meta) {
             return Ok(true);
         }
-        if !block_matches_bounds(meta, query, wanted_kind_idx) {
-            return Ok(true);
-        }
-        let hash = hash_seg_u32(seg.seg_id, meta.block_id);
+        let hash = hash_seg_u32(ctx.seg.seg_id, meta.block_id);
         let mut preloaded_text: Option<Box<[u8]>> = None;
         if let Some(hit) = self
             .read
             .blocks
-            .get_borrowed((seg.seg_id, meta.block_id), hash)
+            .get_borrowed((ctx.seg.seg_id, meta.block_id), hash)
             && let Some(entry) = hit.get()
         {
             match entry {
                 CachedBlockEntry::Block(cached) => {
-                    if !pending_cold.is_empty()
-                        && !self.flush_cold_block_wave(
-                            seg,
-                            reader,
-                            reader_arc_slot,
-                            pending_cold,
-                            false,
-                            query,
-                            query_arc,
-                            wanted_kind_idx,
-                            plan,
-                            remaining,
-                            workers,
-                            scratch,
-                            sink,
-                        )?
+                    if !ctx.pending_cold.is_empty()
+                        && !self.flush_cold_block_wave(ctx, false, scratch, sink)?
                     {
                         return Ok(false);
                     }
-                    return Ok(self.scan_cached_block(cached, query, plan, scratch, sink));
+                    let mut counting = CountingSink {
+                        inner: sink,
+                        remaining: &mut ctx.remaining,
+                    };
+                    return Ok(self.scan_cached_block(
+                        cached,
+                        ctx.query,
+                        ctx.plan,
+                        scratch,
+                        &mut counting,
+                    ));
                 }
                 CachedBlockEntry::TextOnly { text } => {
-                    if let Some(needle) = plan.raw_text {
+                    if let Some(needle) = ctx.plan.raw_text {
                         scratch.match_buf.ensure_matcher(needle);
                         if let Some(matcher) = &scratch.match_buf.matcher
                             && !matcher.matches_bytes(text, &mut scratch.match_buf.lower)
@@ -2065,41 +3059,28 @@ impl StoreInner {
                 }
             }
         }
-        if workers > 1 {
-            pending_cold.push(ColdBlockJob {
+        if ctx.workers > 1 {
+            ctx.pending_cold.push(ColdBlockJob {
                 meta: *meta,
                 block_hash: hash,
                 preloaded_text,
                 rows: None,
             });
-            if pending_cold.len() >= *wave_target {
-                let wave_blocks = pending_cold.len();
-                let before_rem = *remaining;
-                let ok = self.flush_cold_block_wave(
-                    seg,
-                    reader,
-                    reader_arc_slot,
-                    pending_cold,
-                    false,
-                    query,
-                    query_arc,
-                    wanted_kind_idx,
-                    plan,
-                    remaining,
-                    workers,
-                    scratch,
-                    sink,
-                )?;
-                if !ok {
+            if ctx.pending_cold.len() >= *wave_target {
+                let wave_blocks = ctx.pending_cold.len();
+                let before_rem = ctx.remaining;
+                if !self.flush_cold_block_wave(ctx, false, scratch, sink)? {
                     return Ok(false);
                 }
-                let hits = before_rem.saturating_sub(*remaining);
-                *wave_target = if hits > 0 && *remaining < usize::MAX / 2 {
-                    let est = (*remaining)
+                let hits = before_rem.saturating_sub(ctx.remaining);
+                let min_wave = ctx.workers.clamp(2, 24);
+                *wave_target = if hits > 0 && ctx.remaining < usize::MAX / 2 {
+                    let est = ctx
+                        .remaining
                         .saturating_mul(wave_blocks)
                         .div_ceil(hits)
-                        .saturating_add(workers);
-                    est.clamp(wave_blocks, BLOCK_WAVE_MAX_SIZE)
+                        .saturating_add(ctx.workers);
+                    est.clamp(min_wave, BLOCK_WAVE_MAX_SIZE)
                 } else {
                     wave_blocks.saturating_mul(2).min(BLOCK_WAVE_MAX_SIZE)
                 };
@@ -2109,66 +3090,69 @@ impl StoreInner {
         let mut surviving = std::mem::take(&mut scratch.row_buf);
         surviving.clear();
         surviving.extend(0..meta.event_count as usize);
+        let mut counting = CountingSink {
+            inner: sink,
+            remaining: &mut ctx.remaining,
+        };
+        let rem_limit = *counting.remaining;
         let keep_going = self.visit_cold_lazy_block(
-            seg.seg_id,
-            reader,
+            ctx.seg.seg_id,
+            ctx.reader,
             meta,
             hash,
             preloaded_text,
             None,
             &mut surviving,
-            query,
-            wanted_kind_idx,
-            plan,
+            ctx.query,
+            ctx.wanted_kind_idx,
+            ctx.plan,
+            rem_limit,
             false,
             scratch,
-            sink,
+            &mut counting,
         )?;
         scratch.row_buf = surviving;
         Ok(keep_going)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     fn flush_cold_block_wave(
         self: &Arc<Self>,
-        seg: &SegmentMeta,
-        reader: &SegmentReader,
-        reader_arc_slot: &mut Option<Arc<SegmentReader>>,
-        jobs: &mut Vec<ColdBlockJob>,
+        ctx: &mut BlockScanCtx<'_, '_>,
         sender_filtered: bool,
-        query: &Query,
-        query_arc: &mut Option<Arc<Query>>,
-        wanted_kind_idx: Option<u16>,
-        plan: &QueryPlan<'_>,
-        remaining_cap: &mut usize,
-        workers: usize,
         scratch: &mut ScanScratch,
         sink: &mut impl RowSink,
     ) -> Result<bool, StoreError> {
-        if jobs.is_empty() {
+        if ctx.pending_cold.is_empty() {
             return Ok(true);
         }
-        if jobs.len() == 1 || workers <= 1 {
-            let drained = std::mem::take(jobs);
+        if ctx.pending_cold.len() == 1 || ctx.workers <= 1 {
+            let drained = std::mem::take(&mut ctx.pending_cold);
             for job in drained {
                 let mut surviving = match job.rows {
                     Some(rows) => rows,
                     None => (0..job.meta.event_count as usize).collect(),
                 };
+                let mut counting = CountingSink {
+                    inner: sink,
+                    remaining: &mut ctx.remaining,
+                };
+                let rem_limit = *counting.remaining;
                 if !self.visit_cold_lazy_block(
-                    seg.seg_id,
-                    reader,
+                    ctx.seg.seg_id,
+                    ctx.reader,
                     &job.meta,
                     job.block_hash,
                     job.preloaded_text,
                     None,
                     &mut surviving,
-                    query,
-                    wanted_kind_idx,
-                    plan,
+                    ctx.query,
+                    ctx.wanted_kind_idx,
+                    ctx.plan,
+                    rem_limit,
                     sender_filtered,
                     scratch,
-                    sink,
+                    &mut counting,
                 )? {
                     return Ok(false);
                 }
@@ -2176,20 +3160,25 @@ impl StoreInner {
             return Ok(true);
         }
 
-        let reader_arc = if let Some(existing) = reader_arc_slot {
+        let reader_arc = if let Some(existing) = ctx.reader_arc_slot.as_ref() {
             Arc::clone(existing)
         } else {
-            let opened = self.open_segment(seg)?;
-            *reader_arc_slot = Some(Arc::clone(&opened));
+            let opened = self.open_segment(ctx.seg)?;
+            *ctx.reader_arc_slot = Some(Arc::clone(&opened));
             opened
         };
-        let q_arc = Arc::clone(query_arc.get_or_insert_with(|| Arc::new(query.clone())));
-        let shared_matcher = plan
+        let q_arc = Arc::clone(
+            ctx.query_arc
+                .get_or_insert_with(|| Arc::new(ctx.query.clone())),
+        );
+        let shared_matcher = ctx
+            .plan
             .raw_text
             .map(|needle| scratch.match_buf.ensure_matcher_arc(needle));
-        let wave_cap = *remaining_cap;
+        let wave_cap = ctx.remaining;
 
-        let mut prepared: Vec<PreparedBlockJob> = jobs
+        let mut prepared: Vec<PreparedBlockJob> = ctx
+            .pending_cold
             .drain(..)
             .map(|job| PreparedBlockJob {
                 meta: job.meta,
@@ -2200,68 +3189,59 @@ impl StoreInner {
             })
             .collect();
 
-        let coalesce_gap = if reader.is_local() {
+        let coalesce_gap = if ctx.reader.is_local() {
             LOCAL_WAVE_COALESCE_GAP_BYTES
         } else {
             COALESCE_GAP_BYTES
         };
 
-        // Coalesce contiguous runs of <= 256 KiB full-block cold reads into shared pread spans.
-        let mut run_start = 0usize;
-        while run_start < prepared.len() {
-            if prepared[run_start].preloaded_text.is_some()
-                || prepared[run_start].meta.block_len > LAZY_SINGLE_READ_MAX_BYTES
+        // Coalesce contiguous runs of <= 256 KiB full-block cold reads sorted by file_offset
+        // so density-ordered block scheduling never breaks read coalescing.
+        let mut coalesce_indices: Vec<usize> = prepared
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                (p.preloaded_text.is_none() && p.meta.block_len <= LAZY_SINGLE_READ_MAX_BYTES)
+                    .then_some(i)
+            })
+            .collect();
+        if coalesce_indices.len() >= 2 {
+            coalesce_indices.sort_unstable_by_key(|&i| prepared[i].meta.file_offset);
+            let metas: Vec<BlockMeta> =
+                coalesce_indices.iter().map(|&i| prepared[i].meta).collect();
+            if let Some(spans) = plan_coalesced_spans(&metas, coalesce_gap, COALESCE_MAX_SPAN_BYTES)
             {
-                run_start += 1;
-                continue;
-            }
-            let mut run_end = run_start + 1;
-            while run_end < prepared.len()
-                && prepared[run_end].preloaded_text.is_none()
-                && prepared[run_end].meta.block_len <= LAZY_SINGLE_READ_MAX_BYTES
-            {
-                run_end += 1;
-            }
-            if run_end - run_start >= 2 {
-                let metas: Vec<BlockMeta> = prepared[run_start..run_end]
-                    .iter()
-                    .map(|p| p.meta)
-                    .collect();
-                if let Some(spans) =
-                    plan_coalesced_spans(&metas, coalesce_gap, COALESCE_MAX_SPAN_BYTES)
-                {
-                    for span in spans {
-                        if span.end_idx - span.start_idx < 2 {
-                            continue;
-                        }
-                        let shared = reader.read_coalesced_blocks_raw(
-                            span.file_offset,
-                            span.span_len,
-                            &metas[span.start_idx..span.end_idx],
-                        )?;
-                        for offset_idx in span.start_idx..span.end_idx {
-                            let meta = metas[offset_idx];
-                            if let Some(rel_s) = meta
-                                .file_offset
-                                .checked_sub(span.file_offset)
-                                .and_then(|d| usize::try_from(d).ok())
-                                && let Some(rel_e) = rel_s.checked_add(meta.block_len as usize)
-                            {
-                                prepared[run_start + offset_idx].shared_raw =
-                                    Some((Arc::clone(&shared), rel_s..rel_e));
-                            }
+                for span in spans {
+                    if span.end_idx - span.start_idx < 2 {
+                        continue;
+                    }
+                    let shared = ctx.reader.read_coalesced_blocks_raw(
+                        span.file_offset,
+                        span.span_len,
+                        &metas[span.start_idx..span.end_idx],
+                    )?;
+                    for offset_idx in span.start_idx..span.end_idx {
+                        let meta = metas[offset_idx];
+                        if let Some(rel_s) = meta
+                            .file_offset
+                            .checked_sub(span.file_offset)
+                            .and_then(|d| usize::try_from(d).ok())
+                            && let Some(rel_e) = rel_s.checked_add(meta.block_len as usize)
+                        {
+                            prepared[coalesce_indices[offset_idx]].shared_raw =
+                                Some((Arc::clone(&shared), rel_s..rel_e));
                         }
                     }
                 }
             }
-            run_start = run_end;
         }
 
         let job_count = prepared.len();
         let jobs_arc: Arc<[PreparedBlockJob]> = Arc::from(prepared);
         let store = Arc::clone(self);
-        let seg_id = seg.seg_id;
-        let run_workers = workers.min(job_count);
+        let seg_id = ctx.seg.seg_id;
+        let wanted_kind_idx = ctx.wanted_kind_idx;
+        let run_workers = ctx.workers.min(job_count);
         let wave_results = segment_pool()
             .run_collect(
                 job_count,
@@ -2293,6 +3273,7 @@ impl StoreInner {
                         &q_arc,
                         wanted_kind_idx,
                         &worker_plan,
+                        wave_cap,
                         sender_filtered,
                         &mut worker_scratch,
                         &mut worker_sink,
@@ -2307,7 +3288,7 @@ impl StoreInner {
         for part_res in wave_results {
             let part = part_res?;
             for stored in part {
-                *remaining_cap = remaining_cap.saturating_sub(1);
+                ctx.remaining = ctx.remaining.saturating_sub(1);
                 if !sink.emit_owned(stored) {
                     return Ok(false);
                 }
@@ -2390,12 +3371,13 @@ impl StoreInner {
         query: &Query,
         wanted_kind_idx: Option<u16>,
         plan: &QueryPlan<'_>,
+        remaining_limit: usize,
         skip_sender_extract: bool,
         scratch: &mut ScanScratch,
         sink: &mut impl RowSink,
     ) -> Result<bool, StoreError> {
-        if surviving.is_empty() {
-            return Ok(true);
+        if surviving.is_empty() || remaining_limit == 0 {
+            return Ok(remaining_limit > 0);
         }
         let promote_from_text_only = preloaded_text.is_some();
         let (entry, use_bmh, check_sender, check_text, need_extract) = {
@@ -2447,7 +3429,6 @@ impl StoreInner {
                 PruneOutcome::Keep { text_verified } => text_verified,
             };
 
-            let use_bmh = surviving.len() > ROW_VERIFY_BMH_THRESHOLD;
             let check_sender = if skip_sender_extract {
                 None
             } else {
@@ -2455,9 +3436,14 @@ impl StoreInner {
             };
             let check_text = if text_verified { None } else { plan.raw_text };
             let need_extract = check_sender.is_some() || check_text.is_some();
+            if !need_extract && surviving.len() > remaining_limit {
+                surviving.truncate(remaining_limit);
+            }
+            let use_bmh = surviving.len() > ROW_VERIFY_BMH_THRESHOLD;
+            let selective_cap = (meta.event_count as usize / 4).max(SELECTIVE_BYPASS_MAX);
 
             if !promote_from_text_only
-                && surviving.len() <= SELECTIVE_BYPASS_MAX
+                && surviving.len() <= selective_cap
                 && !self.read.blocks.touch_ghost_admission(block_hash)
             {
                 let mut decoded = std::mem::take(&mut scratch.decoded_buf);
@@ -2541,13 +3527,66 @@ impl StoreInner {
         scratch: &mut ScanScratch,
         sink: &mut impl RowSink,
     ) -> bool {
+        self.scan_cached_block_range(block, 0, block.len(), query, plan, scratch, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_cached_block_mg_mask(
+        &self,
+        block: &CachedBlock,
+        mg_mask: u16,
+        mini_shift: u8,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> bool {
+        let len = block.len();
+        let mut mask = mg_mask;
+        while mask != 0 {
+            let g_start = mask.trailing_zeros() as usize;
+            let run = (mask >> g_start).trailing_ones() as usize;
+            let g_end = g_start + run;
+            let clear = if run >= 16 {
+                u16::MAX
+            } else {
+                ((1u16 << run) - 1) << g_start
+            };
+            mask &= !clear;
+            let row_start = (g_start << mini_shift).min(len);
+            let row_end = (g_end << mini_shift).min(len);
+            if row_start < row_end
+                && !self
+                    .scan_cached_block_range(block, row_start, row_end, query, plan, scratch, sink)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_cached_block_range(
+        &self,
+        block: &CachedBlock,
+        start_row: usize,
+        end_row: usize,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> bool {
         let times = block.times();
         let lo = query
             .since
-            .map_or(0, |since| times.partition_point(|&t| t < since.as_millis()));
-        let hi = query.until.map_or(times.len(), |until| {
-            times.partition_point(|&t| t <= until.as_millis())
-        });
+            .map_or(0, |since| times.partition_point(|&t| t < since.as_millis()))
+            .max(start_row);
+        let hi = query
+            .until
+            .map_or(times.len(), |until| {
+                times.partition_point(|&t| t <= until.as_millis())
+            })
+            .min(end_row);
         if lo >= hi {
             return true;
         }
@@ -2616,7 +3655,7 @@ impl StoreInner {
         true
     }
 
-    fn has_cold_segment_wave(&self, entries: &[Arc<SegmentEntry>], workers: usize) -> bool {
+    fn has_cold_segment_wave(&self, entries: &[&SegmentEntry], workers: usize) -> bool {
         if workers <= 1 || entries.len() < PARALLEL_COLD_SEG_THRESHOLD {
             return false;
         }
@@ -2639,9 +3678,45 @@ impl StoreInner {
         false
     }
 
+    fn pull_next_local_wave<'a>(
+        &self,
+        iter: &mut LazySegmentIter<'a, '_>,
+        workers: usize,
+        wave_cap: usize,
+        local_wave: &mut Vec<&'a SegmentEntry>,
+        remote_hits: &mut Vec<&'a SegmentEntry>,
+    ) -> Result<bool, StorageError> {
+        local_wave.clear();
+        while local_wave.len() < wave_cap {
+            let Some(entry) = iter
+                .next_entry()
+                .map_err(|error| to_storage_err("select query segments", error))?
+            else {
+                break;
+            };
+            if entry.meta.replicas & REPLICA_BIT_LOCAL == 0 {
+                remote_hits.push(entry.as_ref());
+                continue;
+            }
+            let seg_id = entry.meta.seg_id;
+            local_wave.push(entry.as_ref());
+            if local_wave.len() == 1
+                && (workers <= 1
+                    || self
+                        .read
+                        .readers
+                        .get_borrowed(seg_id, hash_seg_id(seg_id))
+                        .is_some())
+            {
+                break;
+            }
+        }
+        Ok(!local_wave.is_empty())
+    }
+
     fn run_cold_segment_wave(
         self: &Arc<Self>,
-        wave: &[Arc<SegmentEntry>],
+        wave: &[&SegmentEntry],
         query_arc: &Arc<Query>,
         remaining_limit: usize,
         workers: usize,
@@ -2691,7 +3766,7 @@ impl StoreInner {
     #[allow(clippy::too_many_arguments)]
     fn visit_query_entries(
         self: &Arc<Self>,
-        entries: &[Arc<SegmentEntry>],
+        entries: &[&SegmentEntry],
         query: &Query,
         plan: &QueryPlan<'_>,
         limit: usize,
@@ -2716,8 +3791,13 @@ impl StoreInner {
                 let wave_len = rest.len().min(wave_cap);
                 let q_arc = query_arc.get_or_insert_with(|| Arc::new(query.clone()));
                 let remaining = limit.saturating_sub(*emitted);
+                let wave_limit = if dedup_against_overlap && !overlap_seen.is_empty() {
+                    remaining.saturating_add(overlap_seen.len())
+                } else {
+                    remaining
+                };
                 let parts =
-                    self.run_cold_segment_wave(&rest[..wave_len], q_arc, remaining, workers)?;
+                    self.run_cold_segment_wave(&rest[..wave_len], q_arc, wave_limit, workers)?;
                 for part in parts {
                     for stored in part {
                         if dedup_against_overlap
@@ -2745,6 +3825,11 @@ impl StoreInner {
                 continue;
             }
             let remaining = limit.saturating_sub(*emitted);
+            let limit_hint = if dedup_against_overlap && !overlap_seen.is_empty() {
+                remaining.saturating_add(overlap_seen.len())
+            } else {
+                remaining
+            };
             let mut sink = RefRowSink(|stored: StoredEventRef<'_>| {
                 if dedup_against_overlap
                     && !overlap_seen.is_empty()
@@ -2766,7 +3851,7 @@ impl StoreInner {
                 &entries[idx].meta,
                 query,
                 plan,
-                remaining,
+                limit_hint,
                 workers,
                 scratch,
                 &mut sink,
@@ -2779,7 +3864,7 @@ impl StoreInner {
 
     fn query_segment_slice(
         self: &Arc<Self>,
-        hits: &[Arc<SegmentEntry>],
+        hits: &[&SegmentEntry],
         query: &Query,
         plan: &QueryPlan<'_>,
         limit: usize,
@@ -3172,43 +4257,63 @@ impl StoreInner {
 
         let mut emitted = 0usize;
         let mut payload_buf = PayloadBufGuard::acquire();
+        let mut lazy_scratch = LazyScratchGuard::acquire();
+        let mut decoded_buf: Vec<StoredEvent> = Vec::new();
         reader
             .for_each_stream_block_rev(stream, |block| -> Result<bool, StoreError> {
                 if before.is_some_and(|cursor| block.earliest_at > cursor.at) {
                     return Ok(true);
                 }
                 let bhash = hash_seg_u32(seg.seg_id, block.block_id);
-                let owned_block;
-                let block_hit = self
+                let mut preloaded_text: Option<Box<[u8]>> = None;
+                if let Some(hit) = self
                     .read
                     .blocks
-                    .get_borrowed((seg.seg_id, block.block_id), bhash);
-                let cached: &CachedBlock = if let Some(b) = block_hit
-                    .as_ref()
-                    .and_then(|h| h.get())
-                    .and_then(CachedBlockEntry::as_block)
+                    .get_borrowed((seg.seg_id, block.block_id), bhash)
+                    && let Some(entry) = hit.get()
                 {
-                    b
-                } else {
-                    owned_block = self.read_block_cached(seg.seg_id, reader, block)?;
-                    let Some(b) = owned_block.as_block() else {
-                        return Ok(true);
-                    };
-                    b
-                };
-                let end = before.map_or(cached.len(), |cursor| {
-                    cached.partition_point_cursor_lt(cursor)
-                });
-                let take_count = (limit - emitted).min(end);
-                for row in (end - take_count..end).rev() {
-                    if let Some(stored) = cached.row_ref(row, &mut payload_buf) {
-                        emitted += 1;
-                        if !visit(stored) || emitted >= limit {
-                            return Ok(false);
+                    match entry {
+                        CachedBlockEntry::Block(cached) => {
+                            return Ok(emit_cached_block_rev(
+                                cached,
+                                before,
+                                limit,
+                                &mut emitted,
+                                &mut payload_buf,
+                                &mut visit,
+                            ));
+                        }
+                        CachedBlockEntry::TextOnly { text } => {
+                            preloaded_text = Some(text.clone());
                         }
                     }
                 }
-                Ok(emitted < limit)
+                if !self.read.blocks.touch_ghost_admission(bhash) {
+                    return emit_cold_lazy_block_rev(
+                        reader,
+                        block,
+                        preloaded_text,
+                        before,
+                        limit,
+                        &mut emitted,
+                        &mut lazy_scratch,
+                        &mut decoded_buf,
+                        &mut visit,
+                    );
+                }
+
+                let owned_block = self.read_block_cached(seg.seg_id, reader, block)?;
+                let Some(cached) = owned_block.as_block() else {
+                    return Ok(true);
+                };
+                Ok(emit_cached_block_rev(
+                    cached,
+                    before,
+                    limit,
+                    &mut emitted,
+                    &mut payload_buf,
+                    &mut visit,
+                ))
             })
             .map_err(|error| to_storage_err("read stream blocks", error))?;
         Ok(())
@@ -3219,26 +4324,16 @@ impl StoreInner {
         seg: &SegmentMeta,
         stream: &StreamId,
         before: Option<Cursor>,
+        lazy_scratch: &mut LazyScratch,
     ) -> Result<Option<(OpenSegCursor, Cursor)>, StorageError> {
         let reader = self
             .open_segment(seg)
             .map_err(|error| to_storage_err("open segment", error))?;
-        let blocks = reader
-            .blocks_for_stream(stream)
-            .map_err(|error| to_storage_err("read stream blocks", error))?;
-        if blocks.is_empty() {
+        let Some((stream_idx, page_range)) = reader.stream_page_range_for(stream) else {
             return Ok(None);
-        }
-        let next_block_rev = blocks.len();
-        let mut cursor = OpenSegCursor {
-            seg_id: seg.seg_id,
-            reader,
-            blocks,
-            next_block_rev,
-            cur_block: None,
-            cur_row: 0,
         };
-        let Some(first_cursor) = cursor.advance(self, before)? else {
+        let mut cursor = OpenSegCursor::new(seg.seg_id, reader, stream_idx, page_range);
+        let Some(first_cursor) = cursor.advance(self, before, lazy_scratch)? else {
             return Ok(None);
         };
         Ok(Some((cursor, first_cursor)))
@@ -3250,6 +4345,14 @@ impl StoreInner {
         order: ReplayOrder,
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let min_wanted = position.map_or(Sequence::FIRST, |seq| seq.plus(1));
+        if let Some(floor) = self.load_retention_floor()
+            && min_wanted <= floor
+        {
+            return Err(StorageError::Truncated {
+                requested: position,
+                floor,
+            });
+        }
         let hot_snap = self.capture_hot_snapshot();
         let catalog = self.read.catalog.load();
         let global_max = match (catalog.max_seq(), hot_snap.max_seq) {
@@ -3316,6 +4419,14 @@ impl StoreInner {
         visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         let min_wanted = position.map_or(Sequence::FIRST, |seq| seq.plus(1));
+        if let Some(floor) = self.load_retention_floor()
+            && min_wanted <= floor
+        {
+            return Err(StorageError::Truncated {
+                requested: position,
+                floor,
+            });
+        }
         let hot_snap = self.capture_hot_snapshot();
         let catalog = self.read.catalog.load();
         let global_max = match (catalog.max_seq(), hot_snap.max_seq) {
@@ -3352,7 +4463,7 @@ impl StoreInner {
         )
     }
 
-    fn latest(
+    pub(super) fn latest(
         &self,
         stream: &StreamId,
         before: Option<Cursor>,
@@ -3366,7 +4477,22 @@ impl StoreInner {
         Ok(found)
     }
 
-    #[allow(clippy::too_many_lines)]
+    pub(super) fn latest_with_snapshot(
+        &self,
+        hot_snap: &HotSnapshot,
+        catalog: &LiveCatalog,
+        stream: &StreamId,
+        before: Option<Cursor>,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let mut found = Vec::with_capacity(limit.get().min(1_024));
+        self.visit_latest_with_snapshot(hot_snap, catalog, stream, before, limit, &mut |stored| {
+            found.push(stored.to_owned());
+            true
+        })?;
+        Ok(found)
+    }
+
     fn visit_latest(
         &self,
         stream: &StreamId,
@@ -3374,34 +4500,54 @@ impl StoreInner {
         limit: NonZeroUsize,
         visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
-        let cap = limit.get();
-        let bucket = stream_bucket(stream);
         let hot_snap = self.capture_hot_snapshot();
         let catalog = self.read.catalog.load();
-        catalog
-            .ensure_bucket_hydrated(bucket, &self.manifest)
-            .map_err(|error| to_storage_err("hydrate segment filters", error))?;
-        if hot_snap.is_empty()
-            && let Some(only) = catalog.single_bucket_segment(bucket)
-        {
-            if !only.may_contain_source(&stream.source) {
-                return Ok(());
-            }
-            return self.visit_latest_single_segment(&only.meta, stream, before, cap, visit);
-        }
+        self.visit_latest_with_snapshot(&hot_snap, &catalog, stream, before, limit, visit)
+    }
 
-        let hot_rows = collect_hot_latest_rows(&hot_snap, stream, before, cap);
+    #[allow(clippy::too_many_lines)]
+    fn visit_latest_with_snapshot(
+        &self,
+        hot_snap: &HotSnapshot,
+        catalog: &LiveCatalog,
+        stream: &StreamId,
+        before: Option<Cursor>,
+        limit: NonZeroUsize,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
+    ) -> Result<(), StorageError> {
+        let cap = limit.get();
+        let bucket = stream_bucket(stream);
+        catalog
+            .ensure_bucket_hydrated(bucket, self.manifest_opt())
+            .map_err(|error| to_storage_err("hydrate segment filters", error))?;
+
+        let hot_rows = collect_hot_latest_rows(hot_snap, stream, before, cap);
         let mut hot_pos = 0usize;
 
         let mut unopened: Vec<Arc<SegmentEntry>> = Vec::new();
         catalog.for_each_bucket_segment(bucket, |entry| {
             if entry.may_contain_source(&stream.source)
+                && entry.may_contain_stream(&stream.stream)
                 && before.is_none_or(|b| entry.meta.earliest_at <= b.at)
             {
                 unopened.push(Arc::clone(entry));
             }
             true
         });
+        if hot_rows.is_empty() {
+            if unopened.is_empty() {
+                return Ok(());
+            }
+            if unopened.len() == 1 {
+                return self.visit_latest_single_segment(
+                    &unopened[0].meta,
+                    stream,
+                    before,
+                    cap,
+                    visit,
+                );
+            }
+        }
         unopened.sort_unstable_by(|a, b| {
             b.meta
                 .latest_at
@@ -3421,7 +4567,8 @@ impl StoreInner {
         let mut next_unopened = 0usize;
         let mut emitted = 0usize;
         let mut last_emitted_seq: Option<Sequence> = None;
-        let mut payload_buf = Vec::new();
+        let mut payload_buf = PayloadBufGuard::acquire();
+        let mut lazy_scratch = LazyScratchGuard::acquire();
 
         loop {
             while next_unopened < unopened.len() {
@@ -3435,7 +4582,7 @@ impl StoreInner {
                 let entry = &unopened[next_unopened];
                 next_unopened += 1;
                 if let Some((seg_cursor, first_cursor)) =
-                    self.open_latest_seg_cursor(&entry.meta, stream, before)?
+                    self.open_latest_seg_cursor(&entry.meta, stream, before, &mut lazy_scratch)?
                 {
                     let seg_slot = open_segs.len();
                     open_segs.push(seg_cursor);
@@ -3454,7 +4601,7 @@ impl StoreInner {
                 LatestSource::Hot => {
                     if !is_dup {
                         let (_, loc) = hot_rows[hot_pos];
-                        let event = hot_event_at(&hot_snap, loc);
+                        let event = hot_event_at(hot_snap, loc);
                         last_emitted_seq = Some(top.cursor.sequence);
                         emitted += 1;
                         if !visit(StoredEventRef::from_parts(top.cursor.sequence, event))
@@ -3472,16 +4619,25 @@ impl StoreInner {
                     }
                 }
                 LatestSource::Segment(seg_slot) => {
-                    if !is_dup
-                        && let Some(stored) = open_segs[seg_slot].current_ref(&mut payload_buf)
-                    {
-                        last_emitted_seq = Some(top.cursor.sequence);
-                        emitted += 1;
-                        if !visit(stored) || emitted >= cap {
-                            return Ok(());
+                    if !is_dup {
+                        let remaining = cap.saturating_sub(emitted);
+                        if let Some(keep_going) = open_segs[seg_slot].emit_current(
+                            self,
+                            remaining,
+                            &mut lazy_scratch,
+                            &mut payload_buf,
+                            visit,
+                        )? {
+                            last_emitted_seq = Some(top.cursor.sequence);
+                            emitted += 1;
+                            if !keep_going || emitted >= cap {
+                                return Ok(());
+                            }
                         }
                     }
-                    if let Some(next_cursor) = open_segs[seg_slot].advance(self, before)? {
+                    if let Some(next_cursor) =
+                        open_segs[seg_slot].advance(self, before, &mut lazy_scratch)?
+                    {
                         heap.push(LatestHeapItem {
                             cursor: next_cursor,
                             source: LatestSource::Segment(seg_slot),
@@ -3519,7 +4675,7 @@ impl StoreInner {
         let hot_snap = self.capture_hot_snapshot();
         let catalog = self.read.catalog.load();
         catalog
-            .ensure_bucket_hydrated(bucket, &self.manifest)
+            .ensure_bucket_hydrated(bucket, self.manifest_opt())
             .map_err(|error| to_storage_err("hydrate segment filters", error))?;
         let hot_min_seq = hot_snap.min_seq;
         let mut overlap_seen: HashSet<Sequence, FastBuildHasher> =
@@ -3535,7 +4691,10 @@ impl StoreInner {
             if !keep_going {
                 return false;
             }
-            if !entry.may_contain_source(&stream.source) || !entry.may_contain_key(key_bytes) {
+            if !entry.may_contain_source(&stream.source)
+                || !entry.may_contain_stream(&stream.stream)
+                || !entry.may_contain_key(key_bytes)
+            {
                 return true;
             }
             let seg = &entry.meta;
@@ -3733,11 +4892,12 @@ impl StoreInner {
 
         let bucket = stream_bucket(stream);
         catalog
-            .ensure_bucket_hydrated(bucket, &self.manifest)
+            .ensure_bucket_hydrated(bucket, self.manifest_opt())
             .map_err(|error| to_storage_err("hydrate segment filters", error))?;
         let mut segs: Vec<Arc<SegmentEntry>> = Vec::new();
         catalog.for_each_bucket_segment(bucket, |entry| {
-            if entry.may_contain_source(&stream.source) {
+            if entry.may_contain_source(&stream.source) && entry.may_contain_stream(&stream.stream)
+            {
                 segs.push(Arc::clone(entry));
             }
             true
@@ -4119,25 +5279,51 @@ impl StoreInner {
         let catalog = self.read.catalog.load();
         let mut scratch_guard = QueryScratchGuard::acquire();
         let scratch = &mut *scratch_guard;
-        catalog
-            .select_segments(
-                query,
-                &plan,
-                &self.manifest,
-                &mut scratch.local_hits,
-                &mut scratch.remote_hits,
-            )
-            .map_err(|error| to_storage_err("select query segments", error))?;
 
         let mut out = Vec::new();
-        self.query_segment_slice(
-            &scratch.local_hits,
-            query,
-            &plan,
-            limit,
-            &mut scratch.scan,
-            &mut out,
-        )?;
+        let mut fast_local = SmallSegSlice::new();
+        let mut fast_remote = SmallSegSlice::new();
+        let mut remote_hits_vec: Vec<&SegmentEntry> = Vec::new();
+        let remote_hits: &[&SegmentEntry] =
+            if catalog.try_select_segments_fast(query, &plan, &mut fast_local, &mut fast_remote) {
+                self.query_segment_slice(
+                    fast_local.as_slice(),
+                    query,
+                    &plan,
+                    limit,
+                    &mut scratch.scan,
+                    &mut out,
+                )?;
+                fast_remote.as_slice()
+            } else {
+                let workers = crate::pool::effective_threads(12);
+                let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+                let mut iter = catalog.iter_matching(query, &plan, self.manifest_opt());
+                let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(wave_cap);
+                let mut first_wave = query.limit > 0;
+                while out.len() < limit {
+                    let cap = if first_wave { 1 } else { wave_cap };
+                    first_wave = false;
+                    if !self.pull_next_local_wave(
+                        &mut iter,
+                        workers,
+                        cap,
+                        &mut local_wave,
+                        &mut remote_hits_vec,
+                    )? {
+                        break;
+                    }
+                    self.query_segment_slice(
+                        &local_wave,
+                        query,
+                        &plan,
+                        limit,
+                        &mut scratch.scan,
+                        &mut out,
+                    )?;
+                }
+                remote_hits_vec.as_slice()
+            };
 
         if !hot_snap.is_empty() && out.len() < limit {
             if let Some(hot_min) = hot_snap.min_seq {
@@ -4168,17 +5354,16 @@ impl StoreInner {
             out.dedup_by_key(|entry| entry.sequence);
         }
 
-        if !scratch.remote_hits.is_empty() && out.len() < limit {
+        if !remote_hits.is_empty() && out.len() < limit {
             let mut remote_out = Vec::new();
             let remaining = limit - out.len();
             let overlap_possible = hot_snap.min_seq.is_some()
-                && scratch
-                    .remote_hits
+                && remote_hits
                     .first()
                     .is_some_and(|e| Some(e.meta.max_seq) >= hot_snap.min_seq);
             let remote_limit = if overlap_possible { limit } else { remaining };
             self.query_segment_slice(
-                &scratch.remote_hits,
+                remote_hits,
                 query,
                 &plan,
                 remote_limit,
@@ -4194,6 +5379,48 @@ impl StoreInner {
 
         out.truncate(limit);
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_query_lazy_local<'a>(
+        self: &'a Arc<Self>,
+        catalog: &'a LiveCatalog,
+        query: &'a Query,
+        plan: &'a QueryPlan<'a>,
+        limit: usize,
+        hot_min_seq: Option<Sequence>,
+        scratch: &mut QueryScratch,
+        emitted: &mut usize,
+        stopped: &mut bool,
+        remote_hits: &mut Vec<&'a SegmentEntry>,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
+    ) -> Result<(), StorageError> {
+        let workers = crate::pool::effective_threads(12);
+        let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+        let mut iter = catalog.iter_matching(query, plan, self.manifest_opt());
+        let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(wave_cap);
+        let mut first_wave = query.limit > 0;
+        while !*stopped && *emitted < limit {
+            let cap = if first_wave { 1 } else { wave_cap };
+            first_wave = false;
+            if !self.pull_next_local_wave(&mut iter, workers, cap, &mut local_wave, remote_hits)? {
+                break;
+            }
+            self.visit_query_entries(
+                &local_wave,
+                query,
+                plan,
+                limit,
+                hot_min_seq,
+                false,
+                &mut scratch.overlap_seen,
+                emitted,
+                stopped,
+                &mut scratch.scan,
+                visit,
+            )?;
+        }
+        Ok(())
     }
 
     fn visit_query(
@@ -4216,37 +5443,48 @@ impl StoreInner {
         let catalog = self.read.catalog.load();
         let mut scratch_guard = QueryScratchGuard::acquire();
         let scratch = &mut *scratch_guard;
-        catalog
-            .select_segments(
-                query,
-                &plan,
-                &self.manifest,
-                &mut scratch.local_hits,
-                &mut scratch.remote_hits,
-            )
-            .map_err(|error| to_storage_err("select query segments", error))?;
 
         let mut emitted = 0usize;
         let mut stopped = false;
-
-        self.visit_query_entries(
-            &scratch.local_hits,
-            query,
-            &plan,
-            limit,
-            hot_snap.min_seq,
-            false,
-            &mut scratch.overlap_seen,
-            &mut emitted,
-            &mut stopped,
-            &mut scratch.scan,
-            visit,
-        )?;
+        let mut fast_local = SmallSegSlice::new();
+        let mut fast_remote = SmallSegSlice::new();
+        let mut remote_hits_vec: Vec<&SegmentEntry> = Vec::new();
+        let remote_hits: &[&SegmentEntry] =
+            if catalog.try_select_segments_fast(query, &plan, &mut fast_local, &mut fast_remote) {
+                self.visit_query_entries(
+                    fast_local.as_slice(),
+                    query,
+                    &plan,
+                    limit,
+                    hot_snap.min_seq,
+                    false,
+                    &mut scratch.overlap_seen,
+                    &mut emitted,
+                    &mut stopped,
+                    &mut scratch.scan,
+                    visit,
+                )?;
+                fast_remote.as_slice()
+            } else {
+                self.visit_query_lazy_local(
+                    &catalog,
+                    query,
+                    &plan,
+                    limit,
+                    hot_snap.min_seq,
+                    scratch,
+                    &mut emitted,
+                    &mut stopped,
+                    &mut remote_hits_vec,
+                    visit,
+                )?;
+                remote_hits_vec.as_slice()
+            };
         if stopped || emitted >= limit {
             return Ok(());
         }
         if !hot_snap.is_empty() {
-            let remote_max = scratch.remote_hits.first().map(|e| e.meta.max_seq);
+            let remote_max = remote_hits.first().map(|e| e.meta.max_seq);
             let mut remote_seen: Vec<Sequence> = Vec::new();
             self.visit_hot_query(
                 &hot_snap,
@@ -4271,7 +5509,7 @@ impl StoreInner {
             }
         }
         self.visit_query_entries(
-            &scratch.remote_hits,
+            remote_hits,
             query,
             &plan,
             limit,
@@ -4283,6 +5521,44 @@ impl StoreInner {
             &mut scratch.scan,
             visit,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn visit_cold_wave_with_overlap_for_test(
+        self: &Arc<Self>,
+        query: &Query,
+        limit: usize,
+        overlap_seen: &mut HashSet<Sequence, FastBuildHasher>,
+    ) -> Result<(bool, Vec<Sequence>), StorageError> {
+        let plan = QueryPlan::build(query);
+        let catalog = self.read.catalog.load();
+        let mut fast_local = SmallSegSlice::new();
+        let mut fast_remote = SmallSegSlice::new();
+        assert!(catalog.try_select_segments_fast(query, &plan, &mut fast_local, &mut fast_remote));
+        let entries = fast_local.as_slice();
+        let workers = crate::pool::effective_threads(12);
+        let used_cold_wave = self.has_cold_segment_wave(entries, workers);
+        let mut scratch = ScanScratch::new();
+        let mut emitted = 0usize;
+        let mut stopped = false;
+        let mut got = Vec::new();
+        self.visit_query_entries(
+            entries,
+            query,
+            &plan,
+            limit,
+            None,
+            true,
+            overlap_seen,
+            &mut emitted,
+            &mut stopped,
+            &mut scratch,
+            &mut |ev| {
+                got.push(ev.sequence);
+                true
+            },
+        )?;
+        Ok((used_cold_wave, got))
     }
 
     fn streams(&self) -> Result<Vec<StreamId>, StorageError> {
@@ -4318,7 +5594,7 @@ impl StoreInner {
     fn health(&self) -> StoreHealth {
         let sealed_segments = self.read.catalog.load().total_segments();
         let (waiting_logs, unsealed_events) = {
-            let hot = self.write.hot.load();
+            let hot = self.capture_hot_snapshot();
             let waiting = hot.wals.len().saturating_sub(1);
             let count = hot.total_events;
             (waiting, count)
@@ -4353,6 +5629,7 @@ impl StoreInner {
         };
 
         let mut row_terms: Vec<(PostingPageHandle, PostingEntryRef)> = Vec::new();
+        let mut mg_terms: Vec<(PostingPageHandle, PostingEntryRef)> = Vec::new();
         let mut block_terms: Vec<(PostingPageHandle, PostingEntryRef)> = Vec::new();
         let mut borrowed_count = 0usize;
         let mut sender_filtered = false;
@@ -4371,6 +5648,7 @@ impl StoreInner {
                         ph,
                         &mut borrowed_count,
                         &mut row_terms,
+                        &mut mg_terms,
                         &mut block_terms,
                         &mut sender_filtered,
                     ) {
@@ -4398,6 +5676,7 @@ impl StoreInner {
                         sh,
                         &mut borrowed_count,
                         &mut row_terms,
+                        &mut mg_terms,
                         &mut block_terms,
                         &mut sender_filtered,
                     ) {
@@ -4438,6 +5717,7 @@ impl StoreInner {
                             term,
                             &mut borrowed_count,
                             &mut row_terms,
+                            &mut mg_terms,
                             &mut block_terms,
                             &mut sender_filtered,
                         ) {
@@ -4465,6 +5745,7 @@ impl StoreInner {
                     if !row_terms.is_empty() {
                         match peek_row_docs_limited(
                             &row_terms,
+                            &mg_terms,
                             &block_terms,
                             stream_bid_range,
                             shift,
@@ -4528,14 +5809,18 @@ impl StoreInner {
                             let Some(row_slices) = TermSlices::from_handles(&row_terms) else {
                                 return Some(SegmentMatchStream::Empty);
                             };
+                            let Some(mg_slices) = TermSlices::from_handles(&mg_terms) else {
+                                return Some(SegmentMatchStream::Empty);
+                            };
                             let Some(block_slices) = TermSlices::from_handles(&block_terms) else {
                                 return Some(SegmentMatchStream::Empty);
                             };
                             let max_ing = ing_docs[ing_docs.len() - 1];
                             scratch.ids_a.clear();
                             let mut idx = 0usize;
-                            let iter = RowWithBlockFilterIter::new(
+                            let iter = RowWithMiniGroupAndBlockFilterIter::new(
                                 row_slices.as_slice(),
+                                mg_slices.as_slice(),
                                 block_slices.as_slice(),
                                 stream_bid_range,
                                 shift,
@@ -4561,7 +5846,24 @@ impl StoreInner {
                                 sender_filtered,
                             });
                         }
-                        if !block_terms.is_empty() {
+                        if !mg_terms.is_empty() {
+                            let Some(mg_slices) = TermSlices::from_handles(&mg_terms) else {
+                                return Some(SegmentMatchStream::Empty);
+                            };
+                            let Some(block_slices) = TermSlices::from_handles(&block_terms) else {
+                                return Some(SegmentMatchStream::Empty);
+                            };
+                            filter_ing_docs_by_mg(
+                                &mut ing_docs,
+                                mg_slices.as_slice(),
+                                block_slices.as_slice(),
+                                stream_bid_range,
+                                shift,
+                            );
+                            if ing_docs.is_empty() {
+                                return Some(SegmentMatchStream::Empty);
+                            }
+                        } else if !block_terms.is_empty() {
                             let Some(block_slices) = TermSlices::from_handles(&block_terms) else {
                                 return Some(SegmentMatchStream::Empty);
                             };
@@ -4597,9 +5899,17 @@ impl StoreInner {
         if !row_terms.is_empty() {
             return Some(SegmentMatchStream::ExactDocsStream {
                 row_terms,
+                mg_terms,
                 block_terms,
                 bid_range: stream_bid_range,
                 sender_filtered,
+            });
+        }
+        if !mg_terms.is_empty() {
+            return Some(SegmentMatchStream::MiniGroupsStream {
+                mg_terms,
+                block_terms,
+                bid_range: stream_bid_range,
             });
         }
         if !block_terms.is_empty() {
@@ -4764,6 +6074,81 @@ impl StoreInner {
         Some(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn visit_warm_mini_groups_iter(
+        &self,
+        seg_id: SegmentId,
+        reader: &SegmentReader,
+        mut mgs: impl Iterator<Item = u32>,
+        query: &Query,
+        wanted_kind_idx: Option<u16>,
+        plan: &QueryPlan<'_>,
+        scanned_blocks: &mut usize,
+        scratch: &mut ScanScratch,
+        sink: &mut impl RowSink,
+    ) -> Option<bool> {
+        let mini_shift = reader.row_bits().saturating_sub(MINI_GROUP_BITS);
+        let mut pending_mg = mgs.next();
+        while let Some(first_mg) = pending_mg {
+            let block_id = first_mg >> MINI_GROUP_BITS;
+            let mut mg_mask = 1u16 << (first_mg & 0xf);
+            pending_mg = None;
+            for next_mg in mgs.by_ref() {
+                if (next_mg >> MINI_GROUP_BITS) != block_id {
+                    pending_mg = Some(next_mg);
+                    break;
+                }
+                mg_mask |= 1u16 << (next_mg & 0xf);
+            }
+            let meta = match reader.block_meta_by_id_cached(block_id) {
+                CachedLookup::Hit(m) => m,
+                CachedLookup::Absent => continue,
+                CachedLookup::Unloaded => return None,
+            };
+            if let Some(source) = &query.source
+                && reader
+                    .stream_at(meta.stream_idx)
+                    .is_none_or(|stream| &stream.source != source)
+            {
+                continue;
+            }
+            if !block_matches_bounds(&meta, query, wanted_kind_idx) {
+                continue;
+            }
+            *scanned_blocks += 1;
+            if *scanned_blocks > INLINE_MAX_BLOCKS {
+                return None;
+            }
+            let hash = hash_seg_u32(seg_id, block_id);
+            let hit = self.read.blocks.get_borrowed((seg_id, block_id), hash)?;
+            let entry = hit.get()?;
+            match entry {
+                CachedBlockEntry::Block(cached) => {
+                    if !self.scan_cached_block_mg_mask(
+                        cached, mg_mask, mini_shift, query, plan, scratch, sink,
+                    ) {
+                        return Some(false);
+                    }
+                }
+                CachedBlockEntry::TextOnly { text } => {
+                    let rejected =
+                        if let Some(needle) = plan.raw_text {
+                            scratch.match_buf.ensure_matcher(needle);
+                            scratch.match_buf.matcher.as_ref().is_some_and(|m| {
+                                !m.matches_bytes(text, &mut scratch.match_buf.lower)
+                            })
+                        } else {
+                            false
+                        };
+                    if !rejected {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(true)
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn visit_query_segment_warm(
         &self,
@@ -4813,18 +6198,21 @@ impl StoreInner {
             }
             SegmentMatchStream::ExactDocsStream {
                 row_terms,
+                mg_terms,
                 block_terms,
                 bid_range,
                 sender_filtered,
             } => {
-                let (Some(row_slices), Some(block_slices)) = (
+                let (Some(row_slices), Some(mg_slices), Some(block_slices)) = (
                     TermSlices::from_handles(&row_terms),
+                    TermSlices::from_handles(&mg_terms),
                     TermSlices::from_handles(&block_terms),
                 ) else {
                     return Some(true);
                 };
-                let iter = RowWithBlockFilterIter::new(
+                let iter = RowWithMiniGroupAndBlockFilterIter::new(
                     row_slices.as_slice(),
+                    mg_slices.as_slice(),
                     block_slices.as_slice(),
                     bid_range,
                     reader.row_bits(),
@@ -4835,6 +6223,34 @@ impl StoreInner {
                     iter,
                     true,
                     sender_filtered,
+                    query,
+                    wanted_kind_idx,
+                    plan,
+                    scanned_blocks,
+                    scratch,
+                    sink,
+                )
+            }
+            SegmentMatchStream::MiniGroupsStream {
+                mg_terms,
+                block_terms,
+                bid_range,
+            } => {
+                let (Some(mg_slices), Some(block_slices)) = (
+                    TermSlices::from_handles(&mg_terms),
+                    TermSlices::from_handles(&block_terms),
+                ) else {
+                    return Some(true);
+                };
+                let iter = MiniGroupWithBlockFilterIter::new(
+                    mg_slices.as_slice(),
+                    block_slices.as_slice(),
+                    bid_range,
+                );
+                self.visit_warm_mini_groups_iter(
+                    seg.seg_id,
+                    reader,
+                    iter,
                     query,
                     wanted_kind_idx,
                     plan,
@@ -4979,6 +6395,65 @@ impl StoreInner {
         WarmVisit::Complete
     }
 
+    fn try_visit_latest_single_segment_warm(
+        &self,
+        seg: &SegmentMeta,
+        stream: &StreamId,
+        before: Option<Cursor>,
+        cap: usize,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
+    ) -> WarmVisit {
+        if before.is_some_and(|cursor| seg.earliest_at > cursor.at) {
+            return WarmVisit::Complete;
+        }
+        let Some(reader_hit) = self
+            .read
+            .readers
+            .get_borrowed(seg.seg_id, hash_seg_id(seg.seg_id))
+        else {
+            return WarmVisit::NeedsBlocking;
+        };
+        let Some(reader) = reader_hit.get() else {
+            return WarmVisit::NeedsBlocking;
+        };
+        let mut emitted = 0usize;
+        let mut scanned_blocks = 0usize;
+        let mut payload_buf = PayloadBufGuard::acquire();
+        let done = reader.for_each_stream_block_rev_cached(stream, |block| {
+            if before.is_some_and(|cursor| block.earliest_at > cursor.at) {
+                return Some(true);
+            }
+            scanned_blocks += 1;
+            if scanned_blocks > INLINE_MAX_BLOCKS {
+                return None;
+            }
+            let bhash = hash_seg_u32(seg.seg_id, block.block_id);
+            let bhit = self
+                .read
+                .blocks
+                .get_borrowed((seg.seg_id, block.block_id), bhash)?;
+            let cached = bhit.get().and_then(CachedBlockEntry::as_block)?;
+            let end = before.map_or(cached.len(), |cursor| {
+                cached.partition_point_cursor_lt(cursor)
+            });
+            let take_count = (cap - emitted).min(end);
+            for row in (end - take_count..end).rev() {
+                if let Some(stored) = cached.row_ref(row, &mut payload_buf) {
+                    emitted += 1;
+                    if !visit(stored) || emitted >= cap {
+                        return Some(false);
+                    }
+                }
+            }
+            Some(emitted < cap)
+        });
+        if done.is_some() {
+            WarmVisit::Complete
+        } else {
+            WarmVisit::NeedsBlocking
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn try_visit_latest_warm(
         &self,
@@ -4999,62 +6474,6 @@ impl StoreInner {
         if !catalog.is_bucket_hydrated(bucket) {
             return WarmVisit::NeedsBlocking;
         }
-        if hot_snap.is_empty()
-            && let Some(only) = catalog.single_bucket_segment(bucket)
-        {
-            if !only.may_contain_source(&stream.source)
-                || before.is_some_and(|cursor| only.meta.earliest_at > cursor.at)
-            {
-                return WarmVisit::Complete;
-            }
-            let seg = &only.meta;
-            let Some(reader_hit) = self
-                .read
-                .readers
-                .get_borrowed(seg.seg_id, hash_seg_id(seg.seg_id))
-            else {
-                return WarmVisit::NeedsBlocking;
-            };
-            let Some(reader) = reader_hit.get() else {
-                return WarmVisit::NeedsBlocking;
-            };
-            let mut emitted = 0usize;
-            let mut scanned_blocks = 0usize;
-            let mut payload_buf = PayloadBufGuard::acquire();
-            let done = reader.for_each_stream_block_rev_cached(stream, |block| {
-                if before.is_some_and(|cursor| block.earliest_at > cursor.at) {
-                    return Some(true);
-                }
-                scanned_blocks += 1;
-                if scanned_blocks > INLINE_MAX_BLOCKS {
-                    return None;
-                }
-                let bhash = hash_seg_u32(seg.seg_id, block.block_id);
-                let bhit = self
-                    .read
-                    .blocks
-                    .get_borrowed((seg.seg_id, block.block_id), bhash)?;
-                let cached = bhit.get().and_then(CachedBlockEntry::as_block)?;
-                let end = before.map_or(cached.len(), |cursor| {
-                    cached.partition_point_cursor_lt(cursor)
-                });
-                let take_count = (cap - emitted).min(end);
-                for row in (end - take_count..end).rev() {
-                    if let Some(stored) = cached.row_ref(row, &mut payload_buf) {
-                        emitted += 1;
-                        if !visit(stored) || emitted >= cap {
-                            return Some(false);
-                        }
-                    }
-                }
-                Some(emitted < cap)
-            });
-            return if done.is_some() {
-                WarmVisit::Complete
-            } else {
-                WarmVisit::NeedsBlocking
-            };
-        }
 
         let hot_rows = collect_hot_latest_rows(&hot_snap, stream, before, cap);
         let mut hot_pos = 0usize;
@@ -5063,6 +6482,7 @@ impl StoreInner {
         let mut exceeded = false;
         catalog.for_each_bucket_segment(bucket, |entry| {
             if entry.may_contain_source(&stream.source)
+                && entry.may_contain_stream(&stream.stream)
                 && before.is_none_or(|b| entry.meta.earliest_at <= b.at)
             {
                 if unopened.len() >= INLINE_MAX_SEGMENTS {
@@ -5075,6 +6495,20 @@ impl StoreInner {
         });
         if exceeded {
             return WarmVisit::NeedsBlocking;
+        }
+        if hot_rows.is_empty() {
+            if unopened.is_empty() {
+                return WarmVisit::Complete;
+            }
+            if unopened.len() == 1 {
+                return self.try_visit_latest_single_segment_warm(
+                    &unopened[0].meta,
+                    stream,
+                    before,
+                    cap,
+                    visit,
+                );
+            }
         }
         unopened.sort_unstable_by(|a, b| {
             b.meta
@@ -5113,28 +6547,10 @@ impl StoreInner {
                 else {
                     return WarmVisit::NeedsBlocking;
                 };
-                let mut blocks = Vec::new();
-                if reader
-                    .for_each_stream_block_cached(stream, |meta| {
-                        blocks.push(*meta);
-                        Some(true)
-                    })
-                    .is_none()
-                {
-                    return WarmVisit::NeedsBlocking;
-                }
-                if blocks.is_empty() {
+                let Some((stream_idx, page_range)) = reader.stream_page_range_for(stream) else {
                     continue;
-                }
-                let next_block_rev = blocks.len();
-                let mut cursor = OpenSegCursor {
-                    seg_id: seg.seg_id,
-                    reader,
-                    blocks,
-                    next_block_rev,
-                    cur_block: None,
-                    cur_row: 0,
                 };
+                let mut cursor = OpenSegCursor::new(seg.seg_id, reader, stream_idx, page_range);
                 match cursor.advance_warm(self, before, &mut scanned_blocks) {
                     WarmCursorStep::Next(first_cursor) => {
                         let seg_slot = open_segs.len();
@@ -5176,7 +6592,7 @@ impl StoreInner {
                 }
                 LatestSource::Segment(seg_slot) => {
                     if !is_dup
-                        && let Some(stored) = open_segs[seg_slot].current_ref(&mut payload_buf)
+                        && let Some(stored) = open_segs[seg_slot].current_ref_warm(&mut payload_buf)
                     {
                         last_emitted_seq = Some(top.cursor.sequence);
                         emitted += 1;
@@ -5302,7 +6718,10 @@ impl StoreInner {
             if !keep_going {
                 return false;
             }
-            if !entry.may_contain_source(&stream.source) || !entry.may_contain_key(key_bytes) {
+            if !entry.may_contain_source(&stream.source)
+                || !entry.may_contain_stream(&stream.stream)
+                || !entry.may_contain_key(key_bytes)
+            {
                 return true;
             }
             seg_count += 1;
@@ -5494,6 +6913,34 @@ impl JournalReader for Store {
     fn try_streams_warm(&self) -> Result<Option<Vec<StreamId>>, StorageError> {
         Ok(self.inner.try_streams_warm())
     }
+
+    fn query_filter(&self, query: &FilterQuery) -> Result<Vec<StoredEvent>, StorageError> {
+        self.inner.query_filter(query)
+    }
+
+    fn visit_filter(
+        &self,
+        query: &FilterQuery,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
+    ) -> Result<(), StorageError> {
+        self.inner.visit_filter(query, visit)
+    }
+
+    fn search_context(&self, query: &ContextQuery) -> Result<Vec<ContextWindow>, StorageError> {
+        self.inner.search_context(query)
+    }
+
+    fn aggregate_partial(&self, query: &AggregateQuery) -> Result<PartialAggregate, StorageError> {
+        self.inner.aggregate_partial(query)
+    }
+
+    fn aggregate(&self, query: &AggregateQuery) -> Result<AggregateResult, StorageError> {
+        self.inner.aggregate(query)
+    }
+
+    fn lineage(&self, query: &LineageQuery) -> Result<LineageGraph, StorageError> {
+        self.inner.lineage(query)
+    }
 }
 
 #[inline]
@@ -5509,6 +6956,7 @@ const fn full_slot_mask(len: usize) -> u128 {
 
 fn peek_row_docs_limited(
     row_terms: &[(PostingPageHandle, PostingEntryRef)],
+    mg_terms: &[(PostingPageHandle, PostingEntryRef)],
     block_terms: &[(PostingPageHandle, PostingEntryRef)],
     bid_range: Option<(u32, u32)>,
     shift: u8,
@@ -5517,11 +6965,15 @@ fn peek_row_docs_limited(
     let Some(row_slices) = TermSlices::from_handles(row_terms) else {
         return PeekDocs::Empty;
     };
+    let Some(mg_slices) = TermSlices::from_handles(mg_terms) else {
+        return PeekDocs::Empty;
+    };
     let Some(block_slices) = TermSlices::from_handles(block_terms) else {
         return PeekDocs::Empty;
     };
-    let iter = RowWithBlockFilterIter::new(
+    let iter = RowWithMiniGroupAndBlockFilterIter::new(
         row_slices.as_slice(),
+        mg_slices.as_slice(),
         block_slices.as_slice(),
         bid_range,
         shift,
@@ -5543,6 +6995,61 @@ fn peek_row_docs_limited(
     }
 }
 
+fn mg_terms_are_empty(
+    mg_terms: &[(PostingPageHandle, PostingEntryRef)],
+    block_terms: &[(PostingPageHandle, PostingEntryRef)],
+    bid_range: Option<(u32, u32)>,
+) -> bool {
+    let Some(mg_slices) = TermSlices::from_handles(mg_terms) else {
+        return true;
+    };
+    let Some(block_slices) = TermSlices::from_handles(block_terms) else {
+        return true;
+    };
+    MiniGroupWithBlockFilterIter::new(mg_slices.as_slice(), block_slices.as_slice(), bid_range)
+        .next()
+        .is_none()
+}
+
+fn filter_ing_docs_by_mg(
+    ing_docs: &mut Vec<u32>,
+    mg_slices: &[&[u8]],
+    block_slices: &[&[u8]],
+    bid_range: Option<(u32, u32)>,
+    row_bits: u8,
+) {
+    let mut mg_iter = MiniGroupWithBlockFilterIter::new(mg_slices, block_slices, bid_range);
+    let mut cur_mg = mg_iter.next();
+    let mini_shift = row_bits.saturating_sub(MINI_GROUP_BITS);
+    let row_mask = (1u32 << row_bits) - 1;
+    ing_docs.retain(|&doc_id| {
+        let mg = if row_bits >= MINI_GROUP_BITS {
+            doc_id >> mini_shift
+        } else {
+            ((doc_id >> row_bits) << MINI_GROUP_BITS) | (doc_id & row_mask)
+        };
+        while let Some(m) = cur_mg {
+            if m >= mg {
+                return m == mg;
+            }
+            cur_mg = mg_iter.seek(mg);
+        }
+        false
+    });
+}
+
+fn expand_mg_mask_rows(mg_mask: u16, mini_shift: u8, block_len: usize, out: &mut Vec<usize>) {
+    out.clear();
+    let mut mask = mg_mask;
+    while mask != 0 {
+        let g = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let start = (g << mini_shift).min(block_len);
+        let end = ((g + 1) << mini_shift).min(block_len);
+        out.extend(start..end);
+    }
+}
+
 fn block_terms_are_empty(
     block_terms: &[(PostingPageHandle, PostingEntryRef)],
     bid_range: Option<(u32, u32)>,
@@ -5556,7 +7063,7 @@ fn block_terms_are_empty(
         .is_none()
 }
 
-fn build_ingested_window_probes(
+pub(super) fn build_ingested_window_probes(
     since: Option<Timestamp>,
     until: Option<Timestamp>,
 ) -> IngestedWindowProbes {

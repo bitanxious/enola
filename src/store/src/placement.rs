@@ -1,9 +1,11 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kernel::NodeId;
@@ -16,13 +18,17 @@ use tokio::time::sleep;
 use crate::index::{hash_bytes_u64, splitmix64};
 use crate::manifest::{REPLICA_BIT_LOCAL, REPLICA_BIT_R2};
 use crate::object::{LocalFsBackend, ObjectBackend, ObjectBackendError, ObjectKey};
+use crate::pack::read_exact_at;
 
 const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(50);
 const DEFAULT_CACHE_MAX_BYTES: u64 = 512 << 20;
 const ASYNC_REPL_RETRIES: u32 = 4;
 const ASYNC_REPL_BASE_DELAY: Duration = Duration::from_millis(50);
 const ASYNC_REPL_MAX_INFLIGHT: usize = 16;
-const CACHE_HEADER_MAGIC: &[u8; 4] = b"ECAC";
+const CACHE_SLAB_COUNT: usize = 16;
+const CACHE_SLAB_MAGIC: &[u8; 4] = b"ECS1";
+const CACHE_TOMBSTONE_MAGIC: &[u8; 4] = b"ECST";
+const CACHE_RECORD_HEADER_BYTES: usize = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -64,19 +70,49 @@ pub struct ScrubReport {
     pub unrecoverable: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+struct SlotMeta {
+    slab_idx: u8,
+    slab_offset: u64,
+    record_len: u32,
+    entry_gen: u64,
+}
+
+struct SlabFile {
+    file: File,
+    referenced: AtomicBool,
+}
+
 struct CacheIndex {
-    entries: HashMap<u64, (u64, u64, PathBuf)>,
-    order: VecDeque<(u64, u64)>,
+    entries: HashMap<u64, SlotMeta>,
+    slab_lens: [u64; CACHE_SLAB_COUNT],
+    slab_keys: [Vec<u64>; CACHE_SLAB_COUNT],
+    active_slab: usize,
+    clock_hand: usize,
     total_bytes: u64,
-    clock: u64,
+    next_gen: u64,
+}
+
+impl Default for CacheIndex {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            slab_lens: [0; CACHE_SLAB_COUNT],
+            slab_keys: std::array::from_fn(|_| Vec::new()),
+            active_slab: 0,
+            clock_hand: 1 % CACHE_SLAB_COUNT,
+            total_bytes: 0,
+            next_gen: 0,
+        }
+    }
 }
 
 pub struct DiskReadCache {
-    dir: PathBuf,
     max_bytes: u64,
+    slab_cap: u64,
+    slabs: Box<[SlabFile; CACHE_SLAB_COUNT]>,
     index: Mutex<CacheIndex>,
-    next_tmp: AtomicU64,
+    write_lock: Mutex<()>,
 }
 
 pub struct DistributedStorage {
@@ -105,67 +141,93 @@ impl DiskReadCache {
     pub fn open(dir: impl Into<PathBuf>, max_bytes: u64) -> Result<Self, ObjectBackendError> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        let mut idx = CacheIndex::default();
-        if let Ok(subs) = fs::read_dir(&dir) {
-            for sub_entry in subs.flatten() {
-                let sub_path = sub_entry.path();
-                if !sub_path.is_dir() {
-                    continue;
-                }
-                let Ok(files) = fs::read_dir(&sub_path) else {
-                    continue;
-                };
-                for file_entry in files.flatten() {
-                    let path = file_entry.path();
-                    if path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
-                    {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                        continue;
-                    };
-                    if let Some((cache_id, gen_id)) = parse_cache_filename(name)
-                        && let Ok(meta) = file_entry.metadata()
-                    {
-                        let size = meta.len();
-                        idx.clock = idx.clock.max(gen_id);
-                        if let Some((old_gen, old_size, old_path)) =
-                            idx.entries.get(&cache_id).cloned()
-                        {
-                            if gen_id > old_gen {
-                                idx.total_bytes = idx.total_bytes.saturating_sub(old_size);
-                                let _ = fs::remove_file(old_path);
-                                idx.entries.insert(cache_id, (gen_id, size, path));
-                                idx.total_bytes = idx.total_bytes.saturating_add(size);
-                                idx.order.push_back((cache_id, gen_id));
-                            } else {
-                                let _ = fs::remove_file(&path);
-                            }
-                        } else {
-                            idx.entries.insert(cache_id, (gen_id, size, path));
-                            idx.total_bytes = idx.total_bytes.saturating_add(size);
-                            idx.order.push_back((cache_id, gen_id));
-                        }
-                    } else if path.is_file() {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-            }
+        clean_legacy_cache_entries(&dir);
+
+        let mut slab_vec = Vec::with_capacity(CACHE_SLAB_COUNT);
+        for idx in 0..CACHE_SLAB_COUNT {
+            let path = dir.join(format!("slab_{idx:02x}.dat"));
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)?;
+            slab_vec.push(SlabFile {
+                file,
+                referenced: AtomicBool::new(false),
+            });
         }
-        let mut ordered: Vec<(u64, u64)> = idx.order.into_iter().collect();
-        ordered.sort_unstable_by_key(|&(_, gen_id)| gen_id);
-        idx.order = ordered.into();
-        let cache = Self {
-            dir,
+        let slabs: Box<[SlabFile; CACHE_SLAB_COUNT]> = slab_vec
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| io::Error::other("slab array initialization failed"))?;
+
+        let mut idx = CacheIndex::default();
+        if max_bytes == 0 {
+            for slab in slabs.iter() {
+                let _ = slab.file.set_len(0);
+            }
+            return Ok(Self {
+                max_bytes,
+                slab_cap: 0,
+                slabs,
+                index: Mutex::new(idx),
+                write_lock: Mutex::new(()),
+            });
+        }
+
+        let mut slab_max_gen = [0u64; CACHE_SLAB_COUNT];
+        let mut tombstoned_gen: HashMap<u64, u64> = HashMap::new();
+        for (slab_idx, slab) in slabs.iter().enumerate() {
+            slab_max_gen[slab_idx] = scan_slab_file(
+                slab_idx,
+                &slab.file,
+                max_bytes,
+                &mut idx,
+                &mut tombstoned_gen,
+            )?;
+        }
+        if !tombstoned_gen.is_empty() {
+            idx.entries.retain(|cache_id, slot| {
+                tombstoned_gen
+                    .get(cache_id)
+                    .is_none_or(|&t_gen| slot.entry_gen > t_gen)
+            });
+        }
+
+        if let Some((newest_slab, _)) = slab_max_gen
+            .iter()
+            .enumerate()
+            .filter(|&(s, _)| idx.slab_lens[s] > 0)
+            .max_by_key(|&(_, g)| *g)
+        {
+            idx.active_slab = newest_slab;
+            idx.clock_hand = (newest_slab + 1) % CACHE_SLAB_COUNT;
+        }
+
+        while idx.total_bytes > max_bytes {
+            let victim = slab_max_gen
+                .iter()
+                .enumerate()
+                .filter(|&(s, _)| idx.slab_lens[s] > 0 && s != idx.active_slab)
+                .min_by_key(|&(_, g)| *g)
+                .map(|(s, _)| s)
+                .or_else(|| (idx.slab_lens[idx.active_slab] > 0).then_some(idx.active_slab));
+            let Some(victim_idx) = victim else {
+                break;
+            };
+            reclaim_slab_index(&mut idx, victim_idx);
+            let _ = slabs[victim_idx].file.set_len(0);
+        }
+
+        let slab_cap = (max_bytes / (CACHE_SLAB_COUNT as u64)).max(1);
+        Ok(Self {
             max_bytes,
+            slab_cap,
+            slabs,
             index: Mutex::new(idx),
-            next_tmp: AtomicU64::new(1),
-        };
-        cache.evict_over_budget(None);
-        Ok(cache)
+            write_lock: Mutex::new(()),
+        })
     }
 
     pub fn get(&self, key: &ObjectKey, offset: u64, len: u32) -> Option<Vec<u8>> {
@@ -173,112 +235,166 @@ impl DiskReadCache {
             return None;
         }
         let cache_id = range_cache_id(key, offset, len);
-        let path = self.index.lock().entries.get(&cache_id)?.2.clone();
-        let raw = fs::read(&path).ok()?;
-        decode_cache_record(&raw, key.as_str(), offset, len)
+        let slot = {
+            let idx = self.index.lock();
+            let slot = *idx.entries.get(&cache_id)?;
+            self.slabs[usize::from(slot.slab_idx)]
+                .referenced
+                .store(true, Ordering::Relaxed);
+            slot
+        };
+        let slab_idx = usize::from(slot.slab_idx);
+        let mut raw = vec![0u8; slot.record_len as usize];
+        read_exact_at(&self.slabs[slab_idx].file, slot.slab_offset, &mut raw).ok()?;
+        decode_slab_record(&raw, slot.entry_gen, key.as_str(), offset, len)
     }
 
     pub fn evict(&self, key: &ObjectKey, offset: u64, len: u32) {
         let cache_id = range_cache_id(key, offset, len);
-        let removed = {
-            let mut idx = self.index.lock();
-            idx.entries.remove(&cache_id).map(|(_, size, path)| {
-                idx.total_bytes = idx.total_bytes.saturating_sub(size);
-                path
-            })
-        };
-        if let Some(path) = removed {
-            let _ = fs::remove_file(path);
+        let _write_guard = self.write_lock.lock();
+        let removed = self.index.lock().entries.remove(&cache_id);
+        if let Some(slot) = removed {
+            let _ = write_all_at(
+                &self.slabs[usize::from(slot.slab_idx)].file,
+                slot.slab_offset,
+                CACHE_TOMBSTONE_MAGIC,
+            );
         }
     }
 
     pub fn put(&self, key: &ObjectKey, offset: u64, len: u32, bytes: &[u8]) {
-        let payload_size = bytes.len() as u64;
-        if self.max_bytes == 0 || payload_size == 0 || payload_size > self.max_bytes {
+        if self.max_bytes == 0 || bytes.is_empty() || bytes.len() != len as usize {
             return;
         }
-        let Some(encoded) = encode_cache_record(key.as_str(), offset, len, bytes) else {
+        let key_bytes = key.as_str().as_bytes();
+        let Ok(key_len_u16) = u16::try_from(key_bytes.len()) else {
             return;
         };
-        let disk_size = encoded.len() as u64;
+        let Some(record_len_usize) = CACHE_RECORD_HEADER_BYTES
+            .checked_add(key_bytes.len())
+            .and_then(|n| n.checked_add(bytes.len()))
+        else {
+            return;
+        };
+        let Ok(record_len_u32) = u32::try_from(record_len_usize) else {
+            return;
+        };
+        let disk_size = u64::from(record_len_u32);
         if disk_size > self.max_bytes {
             return;
         }
-        let cache_id = range_cache_id(key, offset, len);
-        let bucket = u8::try_from(cache_id & 0xff).unwrap_or(0);
-        let sub = self.dir.join(format!("{bucket:02x}"));
-        if fs::create_dir_all(&sub).is_err() {
-            return;
-        }
-        let entry_gen = {
-            let mut idx = self.index.lock();
-            idx.clock = idx.clock.saturating_add(1);
-            idx.clock
-        };
-        let target = sub.join(format!("{cache_id:016x}.{entry_gen:016x}.bin"));
-        let pid = std::process::id();
-        let seq = self.next_tmp.fetch_add(1, Ordering::Relaxed);
-        let tmp = sub.join(format!(".{cache_id:016x}.{pid}.{seq}.tmp"));
-        let written = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)
-            .and_then(|mut file| file.write_all(&encoded))
-            .and_then(|()| fs::rename(&tmp, &target));
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-            return;
-        }
-        let replaced_old = {
-            let mut idx = self.index.lock();
-            let old = idx.entries.insert(cache_id, (entry_gen, disk_size, target));
-            if let Some((_, old_size, old_path)) = old {
-                idx.total_bytes = idx.total_bytes.saturating_sub(old_size);
-                idx.total_bytes = idx.total_bytes.saturating_add(disk_size);
-                idx.order.push_back((cache_id, entry_gen));
-                Some(old_path)
-            } else {
-                idx.total_bytes = idx.total_bytes.saturating_add(disk_size);
-                idx.order.push_back((cache_id, entry_gen));
-                None
-            }
-        };
-        if let Some(old_path) = replaced_old {
-            let _ = fs::remove_file(old_path);
-        }
-        self.evict_over_budget(Some((cache_id, entry_gen)));
-    }
 
-    fn evict_over_budget(&self, keep: Option<(u64, u64)>) {
-        let mut to_unlink = Vec::new();
-        {
+        let cache_id = range_cache_id(key, offset, len);
+        let _write_guard = self.write_lock.lock();
+
+        let (target_slab, write_offset, entry_gen, to_truncate) = {
             let mut idx = self.index.lock();
-            while idx.total_bytes > self.max_bytes {
-                let Some((oldest_id, oldest_gen)) = idx.order.pop_front() else {
-                    break;
-                };
-                if keep == Some((oldest_id, oldest_gen)) {
-                    idx.order.push_back((oldest_id, oldest_gen));
-                    if idx.entries.len() <= 1 {
+            let mut to_truncate = Vec::new();
+            let cur = idx.active_slab;
+            let cur_len = idx.slab_lens[cur];
+            let fits_cur = cur_len == 0 || cur_len.saturating_add(disk_size) <= self.slab_cap;
+            if !fits_cur {
+                let next = self.clock_select_next_slab(&mut idx, &mut to_truncate);
+                idx.active_slab = next;
+            }
+            while idx.total_bytes.saturating_add(disk_size) > self.max_bytes {
+                if let Some(victim) = self.clock_reclaim_non_active(&mut idx) {
+                    to_truncate.push(victim);
+                } else {
+                    let active = idx.active_slab;
+                    if idx.slab_lens[active] > 0 {
+                        reclaim_slab_index(&mut idx, active);
+                        to_truncate.push(active);
+                    } else {
                         break;
                     }
-                    continue;
-                }
-                let matches_current = idx
-                    .entries
-                    .get(&oldest_id)
-                    .is_some_and(|(cur_gen, _, _)| *cur_gen == oldest_gen);
-                if matches_current
-                    && let Some((_, ev_size, ev_path)) = idx.entries.remove(&oldest_id)
-                {
-                    idx.total_bytes = idx.total_bytes.saturating_sub(ev_size);
-                    to_unlink.push(ev_path);
                 }
             }
+            idx.next_gen = idx.next_gen.saturating_add(1);
+            let gen_id = idx.next_gen;
+            let target = idx.active_slab;
+            let off = idx.slab_lens[target];
+            (target, off, gen_id, to_truncate)
+        };
+
+        for slab_idx in to_truncate {
+            let _ = self.slabs[slab_idx].file.set_len(0);
         }
-        for path in to_unlink {
-            let _ = fs::remove_file(path);
+
+        let encoded = encode_slab_record(entry_gen, key_bytes, key_len_u16, offset, len, bytes);
+        if write_all_at(&self.slabs[target_slab].file, write_offset, &encoded).is_err() {
+            let _ = self.slabs[target_slab].file.set_len(write_offset);
+            return;
         }
+
+        let mut idx = self.index.lock();
+        idx.slab_lens[target_slab] = write_offset.saturating_add(disk_size);
+        idx.total_bytes = idx.total_bytes.saturating_add(disk_size);
+        idx.slab_keys[target_slab].push(cache_id);
+        let replaced = idx.entries.insert(
+            cache_id,
+            SlotMeta {
+                slab_idx: u8::try_from(target_slab).unwrap_or(0),
+                slab_offset: write_offset,
+                record_len: record_len_u32,
+                entry_gen,
+            },
+        );
+        drop(idx);
+        if let Some(old_slot) = replaced {
+            let _ = write_all_at(
+                &self.slabs[usize::from(old_slot.slab_idx)].file,
+                old_slot.slab_offset,
+                CACHE_TOMBSTONE_MAGIC,
+            );
+        }
+    }
+
+    fn clock_select_next_slab(&self, idx: &mut CacheIndex, to_truncate: &mut Vec<usize>) -> usize {
+        let cur = idx.active_slab;
+        for _ in 0..(CACHE_SLAB_COUNT * 2) {
+            let cand = idx.clock_hand;
+            idx.clock_hand = (cand + 1) % CACHE_SLAB_COUNT;
+            if cand == cur {
+                continue;
+            }
+            if idx.slab_lens[cand] == 0 {
+                self.slabs[cand].referenced.store(false, Ordering::Relaxed);
+                return cand;
+            }
+            if self.slabs[cand].referenced.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            reclaim_slab_index(idx, cand);
+            to_truncate.push(cand);
+            return cand;
+        }
+        let fallback = (cur + 1) % CACHE_SLAB_COUNT;
+        if idx.slab_lens[fallback] > 0 {
+            reclaim_slab_index(idx, fallback);
+            to_truncate.push(fallback);
+        }
+        self.slabs[fallback]
+            .referenced
+            .store(false, Ordering::Relaxed);
+        fallback
+    }
+
+    fn clock_reclaim_non_active(&self, idx: &mut CacheIndex) -> Option<usize> {
+        let active = idx.active_slab;
+        for _ in 0..(CACHE_SLAB_COUNT * 2) {
+            let cand = idx.clock_hand;
+            idx.clock_hand = (cand + 1) % CACHE_SLAB_COUNT;
+            if cand == active || idx.slab_lens[cand] == 0 {
+                continue;
+            }
+            if self.slabs[cand].referenced.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            reclaim_slab_index(idx, cand);
+            return Some(cand);
+        }
+        None
     }
 
     pub fn cached_bytes(&self) -> u64 {
@@ -567,14 +683,25 @@ impl DistributedStorage {
         Err(last_err)
     }
 
-    pub async fn delete_remote(&self, key: &ObjectKey) -> usize {
+    pub async fn delete_remote(&self, key: &ObjectKey) -> Result<usize, ObjectBackendError> {
         let mut deleted = 0usize;
+        let mut first_err: Option<ObjectBackendError> = None;
         for backend in self.ordered_remote_candidates(key) {
-            if matches!(backend.delete(key).await, Ok(true)) {
-                deleted += 1;
+            match backend.delete(key).await {
+                Ok(true) => deleted += 1,
+                Ok(false) | Err(ObjectBackendError::NotFound(_)) => {}
+                Err(err) => {
+                    tracing::warn!(%key, %err, "remote object delete failed");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
-        deleted
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(deleted)
     }
 
     pub async fn get_range_verified(
@@ -666,6 +793,42 @@ impl DistributedStorage {
         }
         self.fetch_all_hedged(&candidates, key, expected_sha256)
             .await
+    }
+
+    /// Fetches `key` from the primary configured backend (R2, then peers, then local),
+    /// returning `Ok(None)` when `etag` matches (`HTTP 304 Not Modified`).
+    pub async fn get_all_if_none_match(
+        &self,
+        key: &ObjectKey,
+        etag: Option<&str>,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>, ObjectBackendError> {
+        let mut backends: Vec<Arc<dyn ObjectBackend>> = Vec::new();
+        if let Some(r2) = &self.r2 {
+            backends.push(Arc::clone(r2));
+        }
+        for backend in self.ordered_remote_candidates(key) {
+            if !backends.iter().any(|b| Arc::ptr_eq(b, &backend)) {
+                backends.push(backend);
+            }
+        }
+        if let Some(local) = &self.local {
+            backends.push(Arc::clone(local) as Arc<dyn ObjectBackend>);
+        }
+        if backends.is_empty() {
+            return Err(ObjectBackendError::NotFound(key.to_string()));
+        }
+        let mut last_err = ObjectBackendError::NotFound(key.to_string());
+        for backend in backends {
+            let res = match etag {
+                Some(tag) => backend.get_if_none_match(key, tag).await,
+                None => backend.get_all(key).await.map(Some),
+            };
+            match res {
+                Ok(opt) => return Ok(opt),
+                Err(err) => last_err = prefer_non_not_found(last_err, err),
+            }
+        }
+        Err(last_err)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1135,42 +1298,256 @@ fn range_cache_id(key: &ObjectKey, offset: u64, len: u32) -> u64 {
     splitmix64(kh ^ splitmix64(offset) ^ splitmix64(u64::from(len)))
 }
 
-fn parse_cache_filename(name: &str) -> Option<(u64, u64)> {
-    let stem = name.strip_suffix(".bin")?;
-    let (id_hex, gen_hex) = stem.split_once('.')?;
-    let cache_id = u64::from_str_radix(id_hex, 16).ok()?;
-    let gen_id = u64::from_str_radix(gen_hex, 16).ok()?;
-    Some((cache_id, gen_id))
+fn clean_legacy_cache_entries(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if path.is_dir() && name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = fs::remove_dir_all(&path);
+        } else if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
-fn encode_cache_record(key: &str, offset: u64, len: u32, payload: &[u8]) -> Option<Vec<u8>> {
-    let key_bytes = key.as_bytes();
-    let key_len = u16::try_from(key_bytes.len()).ok()?;
-    let mut out = Vec::with_capacity(4 + 2 + 8 + 4 + key_bytes.len() + payload.len());
-    out.extend_from_slice(CACHE_HEADER_MAGIC);
-    out.extend_from_slice(&key_len.to_be_bytes());
+fn reclaim_slab_index(idx: &mut CacheIndex, slab_idx: usize) {
+    idx.total_bytes = idx.total_bytes.saturating_sub(idx.slab_lens[slab_idx]);
+    idx.slab_lens[slab_idx] = 0;
+    for key in std::mem::take(&mut idx.slab_keys[slab_idx]) {
+        if idx
+            .entries
+            .get(&key)
+            .is_some_and(|meta| usize::from(meta.slab_idx) == slab_idx)
+        {
+            idx.entries.remove(&key);
+        }
+    }
+}
+
+struct ParsedRecordHeader {
+    is_tombstone: bool,
+    entry_gen: u64,
+    offset: u64,
+    payload_len: u32,
+    key_len: usize,
+    stored_crc: u32,
+    body_len: usize,
+    record_len_u32: u32,
+    next_pos: u64,
+}
+
+fn parse_slab_record_header(
+    hdr: &[u8; CACHE_RECORD_HEADER_BYTES],
+    pos: u64,
+    file_len: u64,
+    max_bytes: u64,
+) -> Option<ParsedRecordHeader> {
+    let magic = &hdr[0..4];
+    let is_live = magic == CACHE_SLAB_MAGIC;
+    let is_tombstone = magic == CACHE_TOMBSTONE_MAGIC;
+    if !is_live && !is_tombstone {
+        return None;
+    }
+    let entry_gen = u64::from_be_bytes(hdr[4..12].try_into().ok()?);
+    let offset = u64::from_be_bytes(hdr[12..20].try_into().ok()?);
+    let payload_len = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    let key_len = usize::from(u16::from_be_bytes([hdr[24], hdr[25]]));
+    let stored_crc = u32::from_be_bytes([hdr[26], hdr[27], hdr[28], hdr[29]]);
+
+    let body_len = key_len.checked_add(payload_len as usize)?;
+    let record_len = CACHE_RECORD_HEADER_BYTES.checked_add(body_len)?;
+    let record_len_u32 = u32::try_from(record_len).ok()?;
+    let record_len_u64 = u64::from(record_len_u32);
+    let next_pos = pos.checked_add(record_len_u64)?;
+    if next_pos > file_len || record_len_u64 > max_bytes {
+        return None;
+    }
+    Some(ParsedRecordHeader {
+        is_tombstone,
+        entry_gen,
+        offset,
+        payload_len,
+        key_len,
+        stored_crc,
+        body_len,
+        record_len_u32,
+        next_pos,
+    })
+}
+
+fn scan_slab_file(
+    slab_idx: usize,
+    file: &File,
+    max_bytes: u64,
+    idx: &mut CacheIndex,
+    tombstoned_gen: &mut HashMap<u64, u64>,
+) -> Result<u64, ObjectBackendError> {
+    let file_len = file.metadata()?.len();
+    let mut pos = 0u64;
+    let mut max_gen = 0u64;
+    let mut need_truncate = false;
+    let mut hdr = [0u8; CACHE_RECORD_HEADER_BYTES];
+    let mut body = Vec::new();
+
+    while pos < file_len {
+        if file_len - pos < CACHE_RECORD_HEADER_BYTES as u64
+            || read_exact_at(file, pos, &mut hdr).is_err()
+        {
+            need_truncate = true;
+            break;
+        }
+        let Some(rec) = parse_slab_record_header(&hdr, pos, file_len, max_bytes) else {
+            need_truncate = true;
+            break;
+        };
+        body.resize(rec.body_len, 0);
+        if read_exact_at(file, pos + CACHE_RECORD_HEADER_BYTES as u64, &mut body).is_err() {
+            need_truncate = true;
+            break;
+        }
+        if rec.is_tombstone {
+            hdr[0..4].copy_from_slice(CACHE_SLAB_MAGIC);
+        }
+        let crc = crc32c::crc32c_append(crc32c::crc32c(&hdr[..26]), &body);
+        if crc != rec.stored_crc {
+            need_truncate = true;
+            break;
+        }
+        let Ok(key_str) = std::str::from_utf8(&body[..rec.key_len]) else {
+            need_truncate = true;
+            break;
+        };
+        let Ok(obj_key) = ObjectKey::try_from(key_str) else {
+            need_truncate = true;
+            break;
+        };
+
+        let cache_id = range_cache_id(&obj_key, rec.offset, rec.payload_len);
+        idx.next_gen = idx.next_gen.max(rec.entry_gen);
+        max_gen = max_gen.max(rec.entry_gen);
+        if rec.is_tombstone {
+            tombstoned_gen
+                .entry(cache_id)
+                .and_modify(|g| *g = (*g).max(rec.entry_gen))
+                .or_insert(rec.entry_gen);
+            pos = rec.next_pos;
+            continue;
+        }
+        let slot = SlotMeta {
+            slab_idx: u8::try_from(slab_idx).unwrap_or(0),
+            slab_offset: pos,
+            record_len: rec.record_len_u32,
+            entry_gen: rec.entry_gen,
+        };
+        let replace = idx
+            .entries
+            .get(&cache_id)
+            .is_none_or(|prev| rec.entry_gen > prev.entry_gen);
+        if replace {
+            idx.entries.insert(cache_id, slot);
+        }
+        idx.slab_keys[slab_idx].push(cache_id);
+        pos = rec.next_pos;
+    }
+
+    if need_truncate {
+        let _ = file.set_len(pos);
+    }
+    idx.slab_lens[slab_idx] = pos;
+    idx.total_bytes = idx.total_bytes.saturating_add(pos);
+    Ok(max_gen)
+}
+
+fn encode_slab_record(
+    entry_gen: u64,
+    key_bytes: &[u8],
+    key_len: u16,
+    offset: u64,
+    len: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CACHE_RECORD_HEADER_BYTES + key_bytes.len() + payload.len());
+    out.extend_from_slice(CACHE_SLAB_MAGIC);
+    out.extend_from_slice(&entry_gen.to_be_bytes());
     out.extend_from_slice(&offset.to_be_bytes());
     out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&key_len.to_be_bytes());
+    out.extend_from_slice(&[0u8; 4]);
     out.extend_from_slice(key_bytes);
     out.extend_from_slice(payload);
-    Some(out)
+    let crc = crc32c::crc32c_append(
+        crc32c::crc32c(&out[..26]),
+        &out[CACHE_RECORD_HEADER_BYTES..],
+    );
+    out[26..30].copy_from_slice(&crc.to_be_bytes());
+    out
 }
 
-fn decode_cache_record(raw: &[u8], key: &str, offset: u64, len: u32) -> Option<Vec<u8>> {
-    if raw.len() < 18 || &raw[0..4] != CACHE_HEADER_MAGIC {
+fn decode_slab_record(
+    raw: &[u8],
+    expected_gen: u64,
+    key: &str,
+    offset: u64,
+    len: u32,
+) -> Option<Vec<u8>> {
+    if raw.len() < CACHE_RECORD_HEADER_BYTES || &raw[0..4] != CACHE_SLAB_MAGIC {
         return None;
     }
-    let key_len = usize::from(u16::from_be_bytes([raw[4], raw[5]]));
-    let stored_offset = u64::from_be_bytes(raw[6..14].try_into().ok()?);
-    let stored_len = u32::from_be_bytes([raw[14], raw[15], raw[16], raw[17]]);
-    if stored_offset != offset || stored_len != len {
+    let entry_gen = u64::from_be_bytes(raw[4..12].try_into().ok()?);
+    let stored_offset = u64::from_be_bytes(raw[12..20].try_into().ok()?);
+    let stored_len = u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]);
+    let key_len = usize::from(u16::from_be_bytes([raw[24], raw[25]]));
+    let stored_crc = u32::from_be_bytes([raw[26], raw[27], raw[28], raw[29]]);
+    if entry_gen != expected_gen || stored_offset != offset || stored_len != len {
         return None;
     }
-    let key_end = 18usize.checked_add(key_len)?;
-    if raw.len() < key_end || &raw[18..key_end] != key.as_bytes() {
+    let key_end = CACHE_RECORD_HEADER_BYTES.checked_add(key_len)?;
+    let expected_end = key_end.checked_add(len as usize)?;
+    if raw.len() != expected_end || &raw[CACHE_RECORD_HEADER_BYTES..key_end] != key.as_bytes() {
+        return None;
+    }
+    let crc = crc32c::crc32c_append(
+        crc32c::crc32c(&raw[..26]),
+        &raw[CACHE_RECORD_HEADER_BYTES..],
+    );
+    if crc != stored_crc {
         return None;
     }
     Some(raw[key_end..].to_vec())
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, offset: u64, mut buf: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut pos = offset;
+    while !buf.is_empty() {
+        let n = file.write_at(buf, pos)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short write to cache slab",
+            ));
+        }
+        pos += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_all_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(offset))?;
+    cloned.write_all(buf)
 }
 
 fn prefer_non_not_found(prev: ObjectBackendError, next: ObjectBackendError) -> ObjectBackendError {
@@ -1368,5 +1745,106 @@ mod tests {
         let reopened = DiskReadCache::open(&cache_path, 100).unwrap();
         assert!(reopened.cached_bytes() <= 100);
         assert_eq!(reopened.get(&newest, 0, 40).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn disk_read_cache_clock_retains_hot_slab_truncates_partial_tail_and_cleans_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache");
+        fs::create_dir_all(cache_path.join("0a")).unwrap();
+        fs::write(cache_path.join("0a/deadbeef.bin"), b"legacy").unwrap();
+        fs::write(cache_path.join("stale.tmp"), b"orphan").unwrap();
+
+        // Budget 16 * 128 = 2048 B => slab_cap = 128 B.
+        // Each record: 30 B header + 6 B key ("k/0000") + 64 B payload = 100 B (1 record per slab).
+        let cache = DiskReadCache::open(&cache_path, 2_048).unwrap();
+        assert!(!cache_path.join("0a").exists());
+        assert!(!cache_path.join("stale.tmp").exists());
+
+        // Fill all 16 slabs with distinct entries.
+        for i in 0..16u32 {
+            let key = ObjectKey::try_from(format!("k/{i:04}")).unwrap();
+            cache.put(&key, 0, 64, &[u8::try_from(i).unwrap(); 64]);
+        }
+        assert_eq!(cache.cached_bytes(), 16 * 100);
+
+        // Touch slab 0's entry (`k/0000`) to set its CLOCK referenced bit.
+        let hot_key = ObjectKey::try_from("k/0000").unwrap();
+        assert_eq!(cache.get(&hot_key, 0, 64).unwrap(), vec![0u8; 64]);
+
+        // Insert 2 more entries: CLOCK must give slab 0 a second chance and evict cold slabs 1 & 2.
+        for i in 16..18u32 {
+            let key = ObjectKey::try_from(format!("k/{i:04}")).unwrap();
+            cache.put(&key, 0, 64, &[u8::try_from(i).unwrap(); 64]);
+        }
+        assert!(cache.cached_bytes() <= 2_048);
+        assert_eq!(
+            cache.get(&hot_key, 0, 64).unwrap(),
+            vec![0u8; 64],
+            "hot slab 0 should survive CLOCK sweep"
+        );
+        let cold_key = ObjectKey::try_from("k/0001").unwrap();
+        assert_eq!(
+            cache.get(&cold_key, 0, 64),
+            None,
+            "cold slab 1 should have been evicted first"
+        );
+
+        // Explicit evict tombstones on disk and persists across reopen.
+        let evicted_key = ObjectKey::try_from("k/0005").unwrap();
+        assert!(cache.get(&evicted_key, 0, 64).is_some());
+        cache.evict(&evicted_key, 0, 64);
+        assert_eq!(cache.get(&evicted_key, 0, 64), None);
+
+        let newest_key = ObjectKey::try_from("k/0017").unwrap();
+        let before_bytes = cache.cached_bytes();
+        drop(cache);
+
+        // Append torn partial tail bytes to slab_00.dat and corrupt bytes to slab_03.dat.
+        let slab0 = cache_path.join("slab_00.dat");
+        let mut s0_raw = fs::read(&slab0).unwrap();
+        let s0_valid_len = s0_raw.len();
+        s0_raw.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33]);
+        fs::write(&slab0, &s0_raw).unwrap();
+
+        let reopened = DiskReadCache::open(&cache_path, 2_048).unwrap();
+        assert_eq!(fs::metadata(&slab0).unwrap().len(), s0_valid_len as u64);
+        assert_eq!(reopened.cached_bytes(), before_bytes);
+        assert_eq!(reopened.get(&hot_key, 0, 64).unwrap(), vec![0u8; 64]);
+        assert_eq!(reopened.get(&newest_key, 0, 64).unwrap(), vec![17u8; 64]);
+        assert_eq!(reopened.get(&evicted_key, 0, 64), None);
+    }
+
+    #[test]
+    fn disk_read_cache_evict_does_not_resurrect_overwritten_entry_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache");
+        let cache = DiskReadCache::open(&cache_path, 64 << 10).unwrap();
+        let key = ObjectKey::try_from("seg/overwrite").unwrap();
+
+        cache.put(&key, 0, 32, &[0x11u8; 32]);
+        cache.put(&key, 0, 32, &[0x22u8; 32]);
+        assert_eq!(cache.get(&key, 0, 32).unwrap(), vec![0x22u8; 32]);
+
+        cache.evict(&key, 0, 32);
+        assert_eq!(cache.get(&key, 0, 32), None);
+        drop(cache);
+
+        // Even if the older generation had survived untombstoned on disk (e.g., crash before
+        // tombstoning the replaced slot), the newer generation's tombstone must suppress it.
+        let slab0 = cache_path.join("slab_00.dat");
+        let mut raw = fs::read(&slab0).unwrap();
+        assert_eq!(&raw[0..4], CACHE_TOMBSTONE_MAGIC);
+        raw[0..4].copy_from_slice(CACHE_SLAB_MAGIC);
+        fs::write(&slab0, &raw).unwrap();
+
+        let reopened = DiskReadCache::open(&cache_path, 64 << 10).unwrap();
+        assert_eq!(reopened.get(&key, 0, 32), None);
+
+        // Re-inserting after evict creates a higher generation that survives reopen.
+        reopened.put(&key, 0, 32, &[0x33u8; 32]);
+        drop(reopened);
+        let reopened2 = DiskReadCache::open(&cache_path, 64 << 10).unwrap();
+        assert_eq!(reopened2.get(&key, 0, 32).unwrap(), vec![0x33u8; 32]);
     }
 }

@@ -29,8 +29,8 @@ use crate::manifest::{LeaseStore, ManifestError, PartitionLease};
 use crate::placement::run_sync_bridge;
 
 use super::{
-    DEFAULT_RPC_TIMEOUT, HEX_LOWER, MAX_HTTP_BODY_BYTES, ObjectBackend, ObjectBackendError,
-    ObjectKey, ObjectMeta, PutCondition, STREAM_IO_BUF_BYTES, hex_encode, strip_etag_quotes,
+    DEFAULT_RPC_TIMEOUT, MAX_HTTP_BODY_BYTES, ObjectBackend, ObjectBackendError, ObjectKey,
+    ObjectMeta, PutCondition, STREAM_IO_BUF_BYTES, hex_encode, strip_etag_quotes,
 };
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 << 10;
@@ -867,6 +867,27 @@ impl ObjectBackend for CloudflareR2Backend {
             .await?;
         match resp.status {
             200 => Ok((resp.body, resp.etag)),
+            404 => Err(ObjectBackendError::NotFound(key.to_string())),
+            status => Err(ObjectBackendError::Http {
+                status,
+                body: String::from_utf8_lossy(&resp.body).into_owned(),
+            }),
+        }
+    }
+
+    async fn get_if_none_match(
+        &self,
+        key: &ObjectKey,
+        etag: &str,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>, ObjectBackendError> {
+        let extra = [("if-none-match", etag.to_owned())];
+        let resp = self
+            .inner
+            .send_signed("GET", key, "", &extra, &[], true)
+            .await?;
+        match resp.status {
+            200 => Ok(Some((resp.body, resp.etag))),
+            304 => Ok(None),
             404 => Err(ObjectBackendError::NotFound(key.to_string())),
             status => Err(ObjectBackendError::Http {
                 status,
@@ -1715,6 +1736,7 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn uri_encode_path(path: &str) -> String {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
         let unreserved =
@@ -1723,14 +1745,15 @@ fn uri_encode_path(path: &str) -> String {
             out.push(char::from(byte));
         } else {
             out.push('%');
-            out.push(char::from(HEX_LOWER[usize::from(byte >> 4)]).to_ascii_uppercase());
-            out.push(char::from(HEX_LOWER[usize::from(byte & 0x0f)]).to_ascii_uppercase());
+            out.push(char::from(HEX_UPPER[usize::from(byte >> 4)]));
+            out.push(char::from(HEX_UPPER[usize::from(byte & 0x0f)]));
         }
     }
     out
 }
 
 fn uri_encode_component(val: &str) -> String {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(val.len());
     for byte in val.bytes() {
         let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
@@ -1738,8 +1761,8 @@ fn uri_encode_component(val: &str) -> String {
             out.push(char::from(byte));
         } else {
             out.push('%');
-            out.push(char::from(HEX_LOWER[usize::from(byte >> 4)]).to_ascii_uppercase());
-            out.push(char::from(HEX_LOWER[usize::from(byte & 0x0f)]).to_ascii_uppercase());
+            out.push(char::from(HEX_UPPER[usize::from(byte >> 4)]));
+            out.push(char::from(HEX_UPPER[usize::from(byte & 0x0f)]));
         }
     }
     out

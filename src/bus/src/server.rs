@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -9,10 +10,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::{
-    Capabilities, Cursor, DedupKey, DeliveryMode, DynamicSession, Event, FileHash, HandleOutcome,
-    IngressLane, InstanceName, Interest, KernelClient, Key, Manifest, MediaHint, NodeId, Query,
-    ReplayOrder, SavedFile, Sequence, StartPosition, StorageError, StoredEvent, StoredEventRef,
-    StreamId,
+    AggregateQuery, Capabilities, Cursor, DedupKey, DeliveryMode, DynamicSession, Event, FileHash,
+    FilterQuery, HandleOutcome, IngressLane, InstanceName, Interest, JournalReader, KernelClient,
+    Key, Manifest, MediaHint, NodeId, Query, ReplayOrder, SavedFile, Sequence, StartPosition,
+    StorageError, StoredEvent, StoredEventRef, StreamId,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -22,25 +23,26 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::identity::{NodePublicKey, NodeSecret, PeerRole, TrustedPeers, server_tls_config};
-use crate::relay::{DedupWindow, RelayDeduplicator, RelayReceiverConfig};
+use crate::relay::{DedupWindow, RelayDeduplicator, RelayReceiverConfig, resolve_stride_offsets};
 use crate::transport::{
-    HANDSHAKE_TIMEOUT, Incoming, Multiplexer, PeerAuth, StreamRx, TlsBusListener, TransportError,
-    UnixBusListener, complete_tls_handshake, handshake_and_spawn,
+    BusTransport, HANDSHAKE_TIMEOUT, Incoming, Multiplexer, PeerAuth, StreamRx, TlsBusListener,
+    TransportError, UnixBusListener, complete_tls_handshake, handshake_and_spawn,
 };
 use crate::wire::{
     FILE_CHUNK_BYTES, Frame, FrameKind, MAX_BATCH_WIRE_BUDGET, Message, QueryReplyEncoder,
-    WireError, estimate_event_wire_bytes,
+    QuerySortOrder, WireError, estimate_event_wire_bytes,
 };
 
 const INITIAL_CREDITS: u32 = 64;
 const FILE_PIPE_CHUNKS: usize = 8;
+const FILE_GET_PIPELINE: usize = 4;
 const RELAY_PIPELINE_DEPTH: usize = 8;
 const EMIT_PIPELINE_DEPTH: usize = 8;
 const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 const MAX_CONCURRENT_CONNECTIONS: usize = 1_024;
 const MAX_CONCURRENT_HANDLERS_PER_CONN: usize = 64;
 const MAX_CONCURRENT_UPLOADS: usize = 32;
-const MAX_BUS_QUERY_LIMIT: usize = 10_000;
+pub(crate) const MAX_BUS_QUERY_LIMIT: usize = 10_000;
 const QUERY_STREAM_BUFFER: usize = 8;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const COMMAND_FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -139,6 +141,7 @@ enum InFlightRelay {
         deduplicated: u64,
         pending_hwm: Vec<(NodeId, Sequence)>,
         pending_keys: Vec<DedupKey>,
+        pending_stride_offsets: Vec<(NodeId, u64, u64, u64)>,
         receipt: Option<oneshot::Receiver<Sequence>>,
         end_stream: bool,
     },
@@ -355,7 +358,7 @@ impl BusServer {
     #[allow(clippy::too_many_lines)]
     async fn serve_connection<S>(&self, stream: S, auth: PeerAuth)
     where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        S: BusTransport,
     {
         let conn_cancel = self.cancel.child_token();
         let compress_frames = matches!(auth, PeerAuth::RemoteMtls { .. });
@@ -377,7 +380,7 @@ impl BusServer {
             instance,
             manifest,
             ..
-        }) = Message::decode(&hello_frame)
+        }) = Message::decode_owned(hello_frame)
         else {
             send_error(&conn.mux, 0, 400, "expected hello frame").await;
             conn_cancel.cancel();
@@ -506,7 +509,7 @@ impl BusServer {
             match item {
                 Incoming::Unary { stream_id, frame } => {
                     handlers.spawn(async move {
-                        handle_unary(stream_id, &frame, &mux, &session).await;
+                        handle_unary(stream_id, frame, &mux, &session).await;
                     });
                 }
                 Incoming::Stream { stream_id, rx } => {
@@ -700,7 +703,7 @@ fn spawn_control_loop(
                 break;
             };
             if frame.kind == FrameKind::Ping
-                && let Ok(Message::Ping(nonce)) = Message::decode(&frame)
+                && let Ok(Message::Ping(nonce)) = Message::decode_owned(frame)
             {
                 let _ = mux.send(0, &Message::Pong(nonce), false).await;
             }
@@ -708,13 +711,13 @@ fn spawn_control_loop(
     });
 }
 
-async fn handle_unary(stream_id: u32, frame: &Frame, mux: &Multiplexer, session: &SessionState) {
+async fn handle_unary(stream_id: u32, frame: Frame, mux: &Multiplexer, session: &SessionState) {
     if !session.is_still_trusted() {
         send_error(mux, stream_id, 403, "peer trust revoked").await;
         session.conn_cancel.cancel();
         return;
     }
-    let Ok(msg) = Message::decode(frame) else {
+    let Ok(msg) = Message::decode_owned(frame) else {
         send_error(mux, stream_id, 400, "invalid request frame").await;
         return;
     };
@@ -765,6 +768,12 @@ async fn dispatch_unary(stream_id: u32, msg: Message, mux: &Multiplexer, session
         }
         Message::FindRequest { stream, key } => {
             handle_find(stream_id, stream, key, mux, session).await;
+        }
+        Message::OrderedQueryRequest { query, sort_order } => {
+            handle_ordered_query(stream_id, query, sort_order, mux, session).await;
+        }
+        Message::AggregateRequest(query) => {
+            handle_aggregate(stream_id, query, mux, session).await;
         }
         Message::FileHeadRequest { hash } => {
             handle_file_head(stream_id, hash, mux, session).await;
@@ -1115,6 +1124,7 @@ async fn submit_relay_step(
             deduplicated: filtered.deduplicated,
             pending_hwm: filtered.pending_hwm,
             pending_keys: filtered.pending_keys,
+            pending_stride_offsets: filtered.pending_stride_offsets,
             receipt,
             end_stream,
         })
@@ -1128,6 +1138,7 @@ fn drain_ready_relays(
     ready: &mut Vec<ReadyRelay>,
     merged_hwm: &mut Vec<(NodeId, Sequence)>,
     merged_keys: &mut Vec<DedupKey>,
+    merged_strides: &mut Vec<(NodeId, u64, Sequence, Sequence)>,
 ) -> Option<(u16, String)> {
     while let Ok(next) = ack_rx.try_recv() {
         match next {
@@ -1137,18 +1148,20 @@ fn drain_ready_relays(
                 deduplicated,
                 pending_hwm,
                 pending_keys,
+                pending_stride_offsets,
                 mut receipt,
                 end_stream,
             } => {
-                if let Some(rx) = receipt.as_mut() {
+                let first_hub_seq = if let Some(rx) = receipt.as_mut() {
                     match rx.try_recv() {
-                        Ok(_) => {}
+                        Ok(seq) => Some(seq),
                         Err(oneshot::error::TryRecvError::Empty) => {
                             *peeked = Some(InFlightRelay::Batch {
                                 accepted,
                                 deduplicated,
                                 pending_hwm,
                                 pending_keys,
+                                pending_stride_offsets,
                                 receipt,
                                 end_stream,
                             });
@@ -1158,9 +1171,15 @@ fn drain_ready_relays(
                             return Some((500, "hub journal closed during relay".to_owned()));
                         }
                     }
-                }
+                } else {
+                    None
+                };
                 merged_hwm.extend_from_slice(&pending_hwm);
                 merged_keys.extend_from_slice(&pending_keys);
+                merged_strides.extend(resolve_stride_offsets(
+                    first_hub_seq,
+                    &pending_stride_offsets,
+                ));
                 ready.push(ReadyRelay {
                     accepted,
                     deduplicated,
@@ -1184,6 +1203,7 @@ async fn run_relay_ack_loop(
     let mut ready: Vec<ReadyRelay> = Vec::with_capacity(RELAY_PIPELINE_DEPTH);
     let mut merged_hwm: Vec<(NodeId, Sequence)> = Vec::new();
     let mut merged_keys: Vec<DedupKey> = Vec::new();
+    let mut merged_strides: Vec<(NodeId, u64, Sequence, Sequence)> = Vec::new();
 
     loop {
         let first = if let Some(item) = peeked.take() {
@@ -1202,6 +1222,7 @@ async fn run_relay_ack_loop(
         ready.clear();
         merged_hwm.clear();
         merged_keys.clear();
+        merged_strides.clear();
 
         match first {
             InFlightRelay::Error { code, message } => {
@@ -1213,17 +1234,26 @@ async fn run_relay_ack_loop(
                 deduplicated,
                 pending_hwm,
                 pending_keys,
+                pending_stride_offsets,
                 receipt,
                 end_stream,
             } => {
-                if let Some(rx) = receipt
-                    && rx.await.is_err()
-                {
-                    send_error(&mux, stream_id, 500, "hub journal closed during relay").await;
-                    return;
-                }
+                let first_hub_seq = if let Some(rx) = receipt {
+                    if let Ok(seq) = rx.await {
+                        Some(seq)
+                    } else {
+                        send_error(&mux, stream_id, 500, "hub journal closed during relay").await;
+                        return;
+                    }
+                } else {
+                    None
+                };
                 merged_hwm.extend_from_slice(&pending_hwm);
                 merged_keys.extend_from_slice(&pending_keys);
+                merged_strides.extend(resolve_stride_offsets(
+                    first_hub_seq,
+                    &pending_stride_offsets,
+                ));
                 ready.push(ReadyRelay {
                     accepted,
                     deduplicated,
@@ -1239,11 +1269,12 @@ async fn run_relay_ack_loop(
             &mut ready,
             &mut merged_hwm,
             &mut merged_keys,
+            &mut merged_strides,
         );
 
         if let Err(error) = session
             .relay
-            .commit_hwms_batch(&session.client, &merged_hwm, &merged_keys)
+            .commit_hwms_batch(&session.client, &merged_hwm, &merged_keys, &merged_strides)
             .await
         {
             send_error(&mux, stream_id, 500, &error.to_string()).await;
@@ -1439,6 +1470,205 @@ async fn handle_find(
         finish_query_stream(stream_id, encoder, err_slot, visit_res, &tx);
     });
     stream_query_frames(stream_id, mux, rx, worker).await;
+}
+
+type AtDescRank = (i64, Option<[u8; 16]>, Option<u64>, u64);
+
+struct AtDescHeapRow {
+    rank: AtDescRank,
+    event: StoredEvent,
+}
+
+impl PartialEq for AtDescHeapRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank == other.rank
+    }
+}
+
+impl Eq for AtDescHeapRow {}
+
+impl PartialOrd for AtDescHeapRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AtDescHeapRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank.cmp(&other.rank)
+    }
+}
+
+struct SeqAscHeapRow {
+    seq: u64,
+    event: StoredEvent,
+}
+
+impl PartialEq for SeqAscHeapRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.seq == other.seq
+    }
+}
+
+impl Eq for SeqAscHeapRow {}
+
+impl PartialOrd for SeqAscHeapRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SeqAscHeapRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.seq.cmp(&other.seq)
+    }
+}
+
+#[inline]
+fn at_desc_rank_ref(stored: StoredEventRef<'_>) -> AtDescRank {
+    (
+        stored.at.as_millis(),
+        stored.origin.map(|o| *o.node.as_bytes()),
+        stored.origin.map(|o| o.sequence.get()),
+        stored.sequence.get(),
+    )
+}
+
+/// Executes an ordered filter query strictly locally using a bounded `O(limit)` heap.
+pub(crate) fn execute_local_ordered_query(
+    reader: &dyn JournalReader,
+    mut query: FilterQuery,
+    sort_order: QuerySortOrder,
+) -> Result<Vec<StoredEvent>, StorageError> {
+    query.validate()?;
+    let limit = if query.limit == 0 || query.limit > MAX_BUS_QUERY_LIMIT {
+        MAX_BUS_QUERY_LIMIT
+    } else {
+        query.limit
+    };
+    query.limit = 0;
+
+    match sort_order {
+        QuerySortOrder::AtDesc => {
+            let mut heap: BinaryHeap<Reverse<AtDescHeapRow>> =
+                BinaryHeap::with_capacity(limit.min(1_024) + 1);
+            reader.visit_filter(&query, &mut |stored| {
+                let rank = at_desc_rank_ref(stored);
+                if heap.len() < limit {
+                    heap.push(Reverse(AtDescHeapRow {
+                        rank,
+                        event: stored.to_owned(),
+                    }));
+                } else if let Some(Reverse(min_row)) = heap.peek()
+                    && rank > min_row.rank
+                {
+                    let _ = heap.pop();
+                    heap.push(Reverse(AtDescHeapRow {
+                        rank,
+                        event: stored.to_owned(),
+                    }));
+                }
+                true
+            })?;
+            let mut out = Vec::with_capacity(heap.len());
+            while let Some(Reverse(row)) = heap.pop() {
+                out.push(row.event);
+            }
+            out.reverse();
+            Ok(out)
+        }
+        QuerySortOrder::SequenceAsc => {
+            let mut heap: BinaryHeap<SeqAscHeapRow> =
+                BinaryHeap::with_capacity(limit.min(1_024) + 1);
+            reader.visit_filter(&query, &mut |stored| {
+                let seq = stored.sequence.get();
+                if heap.len() < limit {
+                    heap.push(SeqAscHeapRow {
+                        seq,
+                        event: stored.to_owned(),
+                    });
+                } else if let Some(max_row) = heap.peek()
+                    && seq < max_row.seq
+                {
+                    let _ = heap.pop();
+                    heap.push(SeqAscHeapRow {
+                        seq,
+                        event: stored.to_owned(),
+                    });
+                }
+                true
+            })?;
+            let mut out = Vec::with_capacity(heap.len());
+            while let Some(row) = heap.pop() {
+                out.push(row.event);
+            }
+            out.reverse();
+            Ok(out)
+        }
+    }
+}
+
+async fn handle_ordered_query(
+    stream_id: u32,
+    query: FilterQuery,
+    sort_order: QuerySortOrder,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    if !session.granted.contains(Capabilities::READ_JOURNAL) {
+        send_error(mux, stream_id, 403, "read_journal capability required").await;
+        return;
+    }
+    if let Err(err) = query.validate() {
+        send_error(mux, stream_id, 400, &err.to_string()).await;
+        return;
+    }
+    let reader = Arc::clone(session.client.journal());
+    let compress = mux.compress_frames();
+    let (tx, rx) = mpsc::channel(QUERY_STREAM_BUFFER);
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut encoder = QueryReplyEncoder::with_compression(compress);
+        let mut err_slot = None;
+        let run_res = execute_local_ordered_query(reader.as_ref(), query, sort_order).map(|rows| {
+            for stored in rows {
+                if !push_query_row(stream_id, stored.as_ref(), &mut encoder, &tx, &mut err_slot) {
+                    break;
+                }
+            }
+        });
+        finish_query_stream(stream_id, encoder, err_slot, run_res, &tx);
+    });
+    stream_query_frames(stream_id, mux, rx, worker).await;
+}
+
+async fn handle_aggregate(
+    stream_id: u32,
+    query: AggregateQuery,
+    mux: &Multiplexer,
+    session: &SessionState,
+) {
+    if !session.granted.contains(Capabilities::READ_JOURNAL) {
+        send_error(mux, stream_id, 403, "read_journal capability required").await;
+        return;
+    }
+    if let Err(err) = query.validate() {
+        send_error(mux, stream_id, 400, &err.to_string()).await;
+        return;
+    }
+    let reader = Arc::clone(session.client.journal());
+    match tokio::task::spawn_blocking(move || reader.aggregate_partial(&query)).await {
+        Ok(Ok(partial)) => {
+            let _ = mux
+                .send(stream_id, &Message::AggregateReply(partial), true)
+                .await;
+        }
+        Ok(Err(error)) => {
+            send_error(mux, stream_id, 500, &error.to_string()).await;
+        }
+        Err(_) => {
+            send_error(mux, stream_id, 500, "aggregate task interrupted").await;
+        }
+    }
 }
 
 async fn handle_file_head(
@@ -2090,6 +2320,53 @@ async fn handle_file_put(
     }
 }
 
+fn stream_file_reader_blocking(
+    files: &dyn kernel::Files,
+    hash: FileHash,
+    init_tx: oneshot::Sender<Result<Option<kernel::FileMeta>, String>>,
+    chunk_tx: &mpsc::Sender<io::Result<Vec<u8>>>,
+) {
+    let mut reader = match files.open(&hash) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => {
+            let _ = init_tx.send(Ok(None));
+            return;
+        }
+        Err(error) => {
+            let _ = init_tx.send(Err(error.to_string()));
+            return;
+        }
+    };
+    if init_tx.send(Ok(Some(reader.meta()))).is_err() {
+        return;
+    }
+    let mut scratch = Vec::new();
+    loop {
+        if scratch.is_empty() {
+            scratch.resize(FILE_CHUNK_BYTES, 0);
+        }
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(count) => {
+                let chunk = if count >= FILE_CHUNK_BYTES / 2 {
+                    let mut owned = std::mem::take(&mut scratch);
+                    owned.truncate(count);
+                    owned
+                } else {
+                    scratch[..count].to_vec()
+                };
+                if chunk_tx.blocking_send(Ok(chunk)).is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                let _ = chunk_tx.blocking_send(Err(error));
+                break;
+            }
+        }
+    }
+}
+
 async fn handle_file_get(
     stream_id: u32,
     hash: FileHash,
@@ -2101,63 +2378,72 @@ async fn handle_file_get(
         return;
     }
     let files = Arc::clone(session.client.files());
-    let opened = tokio::task::spawn_blocking(move || files.open(&hash)).await;
-    let mut reader = match opened {
-        Ok(Ok(Some(reader))) => reader,
+    let (init_tx, init_rx) = oneshot::channel::<Result<Option<kernel::FileMeta>, String>>();
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<io::Result<Vec<u8>>>(FILE_GET_PIPELINE);
+    let reader_task = tokio::task::spawn_blocking(move || {
+        stream_file_reader_blocking(files.as_ref(), hash, init_tx, &chunk_tx);
+    });
+
+    let meta = match init_rx.await {
+        Ok(Ok(Some(meta))) => meta,
         Ok(Ok(None)) => {
+            drop(chunk_rx);
+            let _ = reader_task.await;
             send_error(mux, stream_id, 404, "file not found").await;
             return;
         }
-        Ok(Err(error)) => {
-            send_error(mux, stream_id, 500, &error.to_string()).await;
+        Ok(Err(message)) => {
+            drop(chunk_rx);
+            let _ = reader_task.await;
+            send_error(mux, stream_id, 500, &message).await;
             return;
         }
         Err(_) => {
+            drop(chunk_rx);
+            let _ = reader_task.await;
             send_error(mux, stream_id, 500, "file open interrupted").await;
             return;
         }
     };
 
-    let meta = reader.meta();
     if mux
-        .send(stream_id, &Message::FileGetStart { meta }, false)
+        .send_owned(stream_id, Message::FileGetStart { meta }, false)
         .await
         .is_err()
     {
+        drop(chunk_rx);
+        let _ = reader_task.await;
         return;
     }
-    loop {
-        let read_step = tokio::task::spawn_blocking(move || {
-            let mut buf = vec![0u8; FILE_CHUNK_BYTES];
-            let res = reader.read(&mut buf);
-            (reader, buf, res)
-        })
-        .await;
-        let Ok((returned, mut buf, res)) = read_step else {
-            return;
-        };
-        reader = returned;
-        match res {
-            Ok(0) => {
-                let _ = mux.send(stream_id, &Message::FileGetFinish, true).await;
-                return;
-            }
-            Ok(count) => {
-                buf.truncate(count);
+
+    while let Some(step) = chunk_rx.recv().await {
+        match step {
+            Ok(buf) => {
                 if mux
-                    .send(stream_id, &Message::FileGetChunk { data: buf }, false)
+                    .send_owned(stream_id, Message::FileGetChunk { data: buf }, false)
                     .await
                     .is_err()
                 {
+                    drop(chunk_rx);
+                    let _ = reader_task.await;
                     return;
                 }
             }
             Err(error) => {
+                drop(chunk_rx);
+                let _ = reader_task.await;
                 send_error(mux, stream_id, 500, &error.to_string()).await;
                 return;
             }
         }
     }
+    if reader_task.await.is_err() {
+        send_error(mux, stream_id, 500, "file read interrupted").await;
+        return;
+    }
+    let _ = mux
+        .send_owned(stream_id, Message::FileGetFinish, true)
+        .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2240,7 +2526,7 @@ async fn handle_object_get(
     match handler.get_range(key, offset, len).await {
         Ok(bytes) => {
             if let Err(TransportError::Wire(WireError::FrameTooLarge(n))) = mux
-                .send(stream_id, &Message::ObjectData { bytes }, true)
+                .send_owned(stream_id, Message::ObjectData { bytes }, true)
                 .await
             {
                 send_error(

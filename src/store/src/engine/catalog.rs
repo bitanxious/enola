@@ -1,23 +1,72 @@
 //! Bit-sliced live segment catalog (`HotCatalog`, `ColdCatalog`, and `SlabPlanes`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use kernel::{InstanceName, Kind, Query, Sequence};
+use kernel::{InstanceName, Kind, Query, Sequence, Stream};
 use parking_lot::Mutex;
 
-use crate::index::{FastBuildHasher, bloom2048_bits_u64, bloom4096_bits_u64, stream_bucket};
+use crate::index::{
+    Bloom2048, FastBuildHasher, bloom2048_bits_u64, bloom4096_bits_u64, stream_bucket,
+};
 use crate::manifest::{
     LeaseTable, ManifestDb, ManifestError, REPLICA_BIT_LOCAL, SegmentId, SegmentLease, SegmentMeta,
 };
 use crate::pool::{max_threads, segment_pool};
-use crate::segment::{LabelFilter, SegmentFilter};
+use crate::segment::{LabelFilter, SegmentFilter, TermFilter2048, TermFilter4096};
 
+use super::filter::PruneNode;
 use super::query::{IngestedWindowProbes, QueryPlan};
 
 const PARALLEL_FILTER_DECODE_MIN: usize = 16;
+const SLAB_PLANE_MIN_BLOOMS: u32 = 5;
+const FAST_CATALOG_MAX_SEGMENTS: usize = 64;
+
+pub(super) struct SmallSegSlice<'a> {
+    buf: Option<[&'a SegmentEntry; FAST_CATALOG_MAX_SEGMENTS]>,
+    len: usize,
+}
+
+impl<'a> SmallSegSlice<'a> {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self { buf: None, len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, entry: &'a SegmentEntry) -> bool {
+        if self.len >= FAST_CATALOG_MAX_SEGMENTS {
+            return false;
+        }
+        let arr = self.buf.get_or_insert([entry; FAST_CATALOG_MAX_SEGMENTS]);
+        arr[self.len] = entry;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[&'a SegmentEntry] {
+        match &self.buf {
+            Some(arr) => &arr[..self.len],
+            None => &[],
+        }
+    }
+
+    #[inline]
+    fn sort_newest_first(&mut self) {
+        if self.len > 1
+            && let Some(arr) = &mut self.buf
+        {
+            arr[..self.len].sort_unstable_by(|a, b| {
+                b.meta
+                    .max_seq
+                    .cmp(&a.meta.max_seq)
+                    .then_with(|| b.meta.seg_id.cmp(&a.meta.seg_id))
+            });
+        }
+    }
+}
 
 pub(super) struct SegmentEntry {
     pub(super) meta: SegmentMeta,
@@ -52,6 +101,7 @@ pub(super) struct SlabPlanes {
     pub(super) parent_unknown_mask: u64,
     pub(super) has_parents_mask: u64,
     pub(super) parent_planes: Option<Box<[u64; 2048]>>,
+    pub(super) ingested_bloom_mask: u64,
     pub(super) ingested_planes: Option<Box<[u64; 4096]>>,
     pub(super) no_ingested_fine_mask: u64,
     pub(super) no_ingested_coarse_mask: u64,
@@ -59,6 +109,8 @@ pub(super) struct SlabPlanes {
     pub(super) kind_fallback_mask: u64,
     pub(super) source_planes: HashMap<InstanceName, u64, FastBuildHasher>,
     pub(super) source_fallback_mask: u64,
+    pub(super) stream_planes: HashMap<Stream, u64, FastBuildHasher>,
+    pub(super) stream_fallback_mask: u64,
 }
 
 pub(super) struct HotCatalog {
@@ -78,7 +130,6 @@ pub(super) struct ColdBucket {
 pub(super) struct ColdCatalog {
     pub(super) buckets: [Arc<ColdBucket>; 256],
     pub(super) non_empty_mask: [u64; 4],
-    pub(super) all_hydrated: AtomicBool,
     pub(super) max_seq: u64,
     pub(super) total_segments: usize,
 }
@@ -88,13 +139,42 @@ pub(super) struct LiveCatalog {
     pub(super) cold: Arc<ColdCatalog>,
 }
 
+enum LazySource<'a> {
+    UnhydratedBucket(&'a ColdBucket),
+    Slabs {
+        slabs: &'a [Arc<SlabPlanes>],
+        slab_idx: usize,
+        rem_mask: u64,
+        current: Option<&'a Arc<SegmentEntry>>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LazyHeapKey {
+    max_seq: u64,
+    seg_id: u64,
+    source_idx: u16,
+}
+
+/// Streaming max-heap over `(max_seq, seg_id, source_idx)` with on-demand `ColdBucket` hydration
+/// and zero `Arc::clone` or global segment sort.
+pub(super) struct LazySegmentIter<'a, 'q> {
+    query: &'a Query,
+    plan: &'a QueryPlan<'q>,
+    manifest: Option<&'a ManifestDb>,
+    sources: Vec<LazySource<'a>>,
+    heap: BinaryHeap<LazyHeapKey>,
+}
+
 impl SegmentEntry {
     pub(super) fn from_item(
         meta: SegmentMeta,
         filter: Option<SegmentFilter>,
-        leases: &Arc<LeaseTable>,
+        leases: Option<&Arc<LeaseTable>>,
     ) -> Arc<Self> {
-        let lease = (meta.replicas & REPLICA_BIT_LOCAL != 0).then(|| leases.acquire(meta.seg_id));
+        let lease = leases.and_then(|table| {
+            (meta.replicas & REPLICA_BIT_LOCAL != 0).then(|| table.acquire(meta.seg_id))
+        });
         Arc::new(Self {
             meta,
             filter: OnceLock::from(filter),
@@ -131,6 +211,14 @@ impl SegmentEntry {
     }
 
     #[inline]
+    pub(super) fn may_contain_stream(&self, stream: &Stream) -> bool {
+        self.filter
+            .get()
+            .and_then(Option::as_ref)
+            .is_none_or(|f| f.streams.might_contain(stream))
+    }
+
+    #[inline]
     pub(super) fn may_contain_key(&self, key_bytes: &[u8]) -> bool {
         self.filter
             .get()
@@ -157,22 +245,19 @@ impl SlabPlanes {
         let mut fts_bloom_mask = 0u64;
         let mut fts_fuse_mask = 0u64;
         let mut no_fts_mask = 0u64;
-        let mut fts_planes: Option<Box<[u64; 4096]>> = None;
         let mut short_text_mask = 0u64;
         let mut ascii_planes: Option<Box<[u64; 128]>> = None;
 
         let mut sender_bloom_mask = 0u64;
         let mut sender_fuse_mask = 0u64;
         let mut no_senders_mask = 0u64;
-        let mut sender_planes: Option<Box<[u64; 2048]>> = None;
 
         let mut parent_bloom_mask = 0u64;
         let mut parent_fuse_mask = 0u64;
         let mut parent_unknown_mask = 0u64;
         let mut has_parents_mask = 0u64;
-        let mut parent_planes: Option<Box<[u64; 2048]>> = None;
 
-        let mut ingested_planes: Option<Box<[u64; 4096]>> = None;
+        let mut ingested_bloom_mask = 0u64;
         let mut no_ingested_fine_mask = 0u64;
         let mut no_ingested_coarse_mask = 0u64;
 
@@ -182,6 +267,9 @@ impl SlabPlanes {
         let mut source_planes: HashMap<InstanceName, u64, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher);
         let mut source_fallback_mask = 0u64;
+        let mut stream_planes: HashMap<Stream, u64, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        let mut stream_fallback_mask = 0u64;
 
         for (slot, entry) in entries.iter().enumerate() {
             let bit = 1u64 << slot;
@@ -209,6 +297,7 @@ impl SlabPlanes {
                 no_ingested_coarse_mask |= bit;
                 kind_fallback_mask |= bit;
                 source_fallback_mask |= bit;
+                stream_fallback_mask |= bit;
                 continue;
             };
 
@@ -216,49 +305,38 @@ impl SlabPlanes {
                 short_text_mask |= bit;
                 let planes = ascii_planes.get_or_insert_with(alloc_boxed_u64_array);
                 set_slab_planes_u64(&filter.ascii_chars, planes.as_mut_slice(), bit);
-                if filter.has_fts {
-                    if filter.fts_fuse.is_some() {
-                        fts_fuse_mask |= bit;
-                    } else {
-                        fts_bloom_mask |= bit;
-                        let fts_p = fts_planes.get_or_insert_with(alloc_boxed_u64_array);
-                        set_slab_planes_u64(filter.fts_bloom.as_words(), fts_p.as_mut_slice(), bit);
-                    }
+            }
+            if filter.has_fts {
+                match &filter.fts {
+                    TermFilter4096::Fuse(_) => fts_fuse_mask |= bit,
+                    TermFilter4096::Bloom(_) => fts_bloom_mask |= bit,
+                    TermFilter4096::None => no_fts_mask |= bit,
                 }
-            } else if !filter.has_fts {
+            } else if !filter.has_short_text {
                 no_fts_mask |= bit;
-            } else if filter.fts_fuse.is_some() {
-                fts_fuse_mask |= bit;
-            } else {
-                fts_bloom_mask |= bit;
-                let planes = fts_planes.get_or_insert_with(alloc_boxed_u64_array);
-                set_slab_planes_u64(filter.fts_bloom.as_words(), planes.as_mut_slice(), bit);
             }
 
-            if !filter.has_senders {
-                no_senders_mask |= bit;
-            } else if filter.sender_fuse.is_some() {
-                sender_fuse_mask |= bit;
+            if filter.has_senders {
+                match &filter.senders {
+                    TermFilter2048::Fuse(_) => sender_fuse_mask |= bit,
+                    TermFilter2048::Bloom(_) => sender_bloom_mask |= bit,
+                    TermFilter2048::None => no_senders_mask |= bit,
+                }
             } else {
-                sender_bloom_mask |= bit;
-                let planes = sender_planes.get_or_insert_with(alloc_boxed_u64_array);
-                set_slab_planes_bytes(filter.sender_bloom.as_bytes(), planes, bit);
+                no_senders_mask |= bit;
             }
 
             if filter.has_parents {
                 has_parents_mask |= bit;
-                if filter.parent_fuse.is_some() {
-                    parent_fuse_mask |= bit;
-                } else {
-                    parent_bloom_mask |= bit;
-                    let planes = parent_planes.get_or_insert_with(alloc_boxed_u64_array);
-                    set_slab_planes_bytes(filter.parent_bloom.as_bytes(), planes, bit);
+                match &filter.parents {
+                    TermFilter2048::Fuse(_) => parent_fuse_mask |= bit,
+                    TermFilter2048::Bloom(_) => parent_bloom_mask |= bit,
+                    TermFilter2048::None => parent_unknown_mask |= bit,
                 }
             }
 
-            if let Some(bloom) = &filter.ingested_bloom {
-                let planes = ingested_planes.get_or_insert_with(alloc_boxed_u64_array);
-                set_slab_planes_u64(bloom.as_words(), planes.as_mut_slice(), bit);
+            if filter.ingested_bloom.is_some() {
+                ingested_bloom_mask |= bit;
                 if !filter.has_ingested_fine {
                     no_ingested_fine_mask |= bit;
                 }
@@ -291,7 +369,27 @@ impl SlabPlanes {
                     source_fallback_mask |= bit;
                 }
             }
+
+            match &filter.streams {
+                LabelFilter::Exact(items) => {
+                    for stream in items {
+                        *stream_planes.entry(stream.clone()).or_insert(0) |= bit;
+                    }
+                }
+                LabelFilter::Bloom(_) | LabelFilter::Unknown => {
+                    stream_fallback_mask |= bit;
+                }
+            }
         }
+
+        let fts_planes = (fts_bloom_mask.count_ones() >= SLAB_PLANE_MIN_BLOOMS)
+            .then(|| build_fts_planes(&entries, fts_bloom_mask));
+        let sender_planes = (sender_bloom_mask.count_ones() >= SLAB_PLANE_MIN_BLOOMS)
+            .then(|| build_term2048_planes(&entries, sender_bloom_mask, |f| f.senders.as_bloom()));
+        let parent_planes = (parent_bloom_mask.count_ones() >= SLAB_PLANE_MIN_BLOOMS)
+            .then(|| build_term2048_planes(&entries, parent_bloom_mask, |f| f.parents.as_bloom()));
+        let ingested_planes = (ingested_bloom_mask.count_ones() >= SLAB_PLANE_MIN_BLOOMS)
+            .then(|| build_ingested_planes(&entries, ingested_bloom_mask));
 
         Arc::new(Self {
             len,
@@ -320,6 +418,7 @@ impl SlabPlanes {
             parent_unknown_mask,
             has_parents_mask,
             parent_planes,
+            ingested_bloom_mask,
             ingested_planes,
             no_ingested_fine_mask,
             no_ingested_coarse_mask,
@@ -327,32 +426,9 @@ impl SlabPlanes {
             kind_fallback_mask,
             source_planes,
             source_fallback_mask,
+            stream_planes,
+            stream_fallback_mask,
         })
-    }
-
-    #[inline]
-    fn segment_matches_bounds(&self, slot: usize, query: &Query) -> bool {
-        if let Some(since) = query.since
-            && self.latest_at[slot] < since.as_millis()
-        {
-            return false;
-        }
-        if let Some(until) = query.until
-            && self.earliest_at[slot] > until.as_millis()
-        {
-            return false;
-        }
-        if let Some(since) = query.ingested_since
-            && self.latest_ingested[slot] < since.as_millis()
-        {
-            return false;
-        }
-        if let Some(until) = query.ingested_until
-            && self.earliest_ingested[slot] > until.as_millis()
-        {
-            return false;
-        }
-        true
     }
 
     fn probe_kind_mask(&self, mask: u64, kind: &Kind) -> u64 {
@@ -388,18 +464,47 @@ impl SlabPlanes {
         hit
     }
 
+    fn probe_stream_mask(&self, mask: u64, stream: &Stream) -> u64 {
+        let mut hit = mask & self.stream_planes.get(stream).copied().unwrap_or(0);
+        let mut fallback = mask & self.stream_fallback_mask;
+        while fallback != 0 {
+            let slot = fallback.trailing_zeros() as usize;
+            let bit = 1u64 << slot;
+            fallback &= fallback - 1;
+            if self.entries[slot].may_contain_stream(stream) {
+                hit |= bit;
+            }
+        }
+        hit
+    }
+
     fn probe_parent_mask(&self, mask: u64, ph: u64) -> u64 {
         let cand = mask & self.has_parents_mask;
         if cand == 0 {
             return 0;
         }
         let mut hit = cand & self.parent_unknown_mask;
-        let bloom_cand = cand & self.parent_bloom_mask;
-        if bloom_cand != 0
-            && let Some(planes) = &self.parent_planes
-        {
-            let [b0, b1, b2] = bloom2048_bits_u64(ph);
-            hit |= bloom_cand & planes[b0] & planes[b1] & planes[b2];
+        let mut bloom_cand = cand & self.parent_bloom_mask;
+        if bloom_cand != 0 {
+            if let Some(planes) = &self.parent_planes {
+                let [b0, b1, b2] = bloom2048_bits_u64(ph);
+                hit |= bloom_cand & planes[b0] & planes[b1] & planes[b2];
+            } else {
+                while bloom_cand != 0 {
+                    let slot = bloom_cand.trailing_zeros() as usize;
+                    let bit = 1u64 << slot;
+                    bloom_cand &= bloom_cand - 1;
+                    if self.entries[slot]
+                        .filter
+                        .get()
+                        .and_then(Option::as_ref)
+                        .and_then(|f| f.parents.as_bloom())
+                        .is_none_or(|b| b.might_contain_u64(ph))
+                    {
+                        hit |= bit;
+                    }
+                }
+            }
         }
         let mut fuse_cand = cand & self.parent_fuse_mask;
         while fuse_cand != 0 {
@@ -410,7 +515,7 @@ impl SlabPlanes {
                 .filter
                 .get()
                 .and_then(Option::as_ref)
-                .and_then(|f| f.parent_fuse.as_ref())
+                .and_then(|f| f.parents.as_fuse())
                 .is_none_or(|fuse| fuse.might_contain(ph))
             {
                 hit |= bit;
@@ -421,12 +526,27 @@ impl SlabPlanes {
 
     fn probe_sender_mask(&self, mask: u64, sh: u64) -> u64 {
         let mut hit = mask & self.no_senders_mask;
-        let bloom_cand = mask & self.sender_bloom_mask;
-        if bloom_cand != 0
-            && let Some(planes) = &self.sender_planes
-        {
-            let [b0, b1, b2] = bloom2048_bits_u64(sh);
-            hit |= bloom_cand & planes[b0] & planes[b1] & planes[b2];
+        let mut bloom_cand = mask & self.sender_bloom_mask;
+        if bloom_cand != 0 {
+            if let Some(planes) = &self.sender_planes {
+                let [b0, b1, b2] = bloom2048_bits_u64(sh);
+                hit |= bloom_cand & planes[b0] & planes[b1] & planes[b2];
+            } else {
+                while bloom_cand != 0 {
+                    let slot = bloom_cand.trailing_zeros() as usize;
+                    let bit = 1u64 << slot;
+                    bloom_cand &= bloom_cand - 1;
+                    if self.entries[slot]
+                        .filter
+                        .get()
+                        .and_then(Option::as_ref)
+                        .and_then(|f| f.senders.as_bloom())
+                        .is_none_or(|b| b.might_contain_u64(sh))
+                    {
+                        hit |= bit;
+                    }
+                }
+            }
         }
         let mut fuse_cand = mask & self.sender_fuse_mask;
         while fuse_cand != 0 {
@@ -437,7 +557,7 @@ impl SlabPlanes {
                 .filter
                 .get()
                 .and_then(Option::as_ref)
-                .and_then(|f| f.sender_fuse.as_ref())
+                .and_then(|f| f.senders.as_fuse())
                 .is_none_or(|fuse| fuse.might_contain(sh))
             {
                 hit |= bit;
@@ -446,74 +566,139 @@ impl SlabPlanes {
         hit
     }
 
-    fn probe_ingested(&self, probes: &IngestedWindowProbes) -> u64 {
+    fn probe_ingested(&self, mask: u64, probes: &IngestedWindowProbes) -> u64 {
         match probes {
-            IngestedWindowProbes::None => u64::MAX,
+            IngestedWindowProbes::None => mask,
             IngestedWindowProbes::FineOrCoarse {
                 fine,
                 fine_len,
                 coarse,
                 coarse_len,
             } => {
-                let Some(planes) = &self.ingested_planes else {
-                    return u64::MAX;
-                };
-                let mut fine_hit = 0u64;
-                for &h in &fine[..*fine_len] {
-                    let [b0, b1, b2] = bloom4096_bits_u64(h);
-                    fine_hit |= planes[b0] & planes[b1] & planes[b2];
+                if let Some(planes) = &self.ingested_planes {
+                    let mut fine_hit = 0u64;
+                    for &h in &fine[..*fine_len] {
+                        let [b0, b1, b2] = bloom4096_bits_u64(h);
+                        fine_hit |= planes[b0] & planes[b1] & planes[b2];
+                    }
+                    let mut coarse_hit = 0u64;
+                    for &h in &coarse[..*coarse_len] {
+                        let [b0, b1, b2] = bloom4096_bits_u64(h);
+                        coarse_hit |= planes[b0] & planes[b1] & planes[b2];
+                    }
+                    let no_fine = self.no_ingested_fine_mask;
+                    let no_coarse = self.no_ingested_coarse_mask;
+                    return mask
+                        & ((no_fine & no_coarse)
+                            | (!no_fine & fine_hit)
+                            | (no_fine & !no_coarse & coarse_hit));
                 }
-                let mut coarse_hit = 0u64;
-                for &h in &coarse[..*coarse_len] {
-                    let [b0, b1, b2] = bloom4096_bits_u64(h);
-                    coarse_hit |= planes[b0] & planes[b1] & planes[b2];
+                let mut hit = mask & !self.ingested_bloom_mask;
+                let mut cand = mask & self.ingested_bloom_mask;
+                while cand != 0 {
+                    let slot = cand.trailing_zeros() as usize;
+                    let bit = 1u64 << slot;
+                    cand &= cand - 1;
+                    let Some(filter) = self.entries[slot].filter.get().and_then(Option::as_ref)
+                    else {
+                        hit |= bit;
+                        continue;
+                    };
+                    let Some(bloom) = filter.ingested_bloom.as_deref() else {
+                        hit |= bit;
+                        continue;
+                    };
+                    let matched = if filter.has_ingested_fine {
+                        fine[..*fine_len]
+                            .iter()
+                            .any(|&h| bloom.might_contain_u64(h))
+                    } else if filter.has_ingested_coarse {
+                        coarse[..*coarse_len]
+                            .iter()
+                            .any(|&h| bloom.might_contain_u64(h))
+                    } else {
+                        true
+                    };
+                    if matched {
+                        hit |= bit;
+                    }
                 }
-                let no_fine = self.no_ingested_fine_mask;
-                let no_coarse = self.no_ingested_coarse_mask;
-                (no_fine & no_coarse) | (!no_fine & fine_hit) | (no_fine & !no_coarse & coarse_hit)
+                hit
             }
             IngestedWindowProbes::CoarseOnly { coarse, coarse_len } => {
-                let Some(planes) = &self.ingested_planes else {
-                    return u64::MAX;
-                };
-                let mut coarse_hit = 0u64;
-                for &h in &coarse[..*coarse_len] {
-                    let [b0, b1, b2] = bloom4096_bits_u64(h);
-                    coarse_hit |= planes[b0] & planes[b1] & planes[b2];
+                if let Some(planes) = &self.ingested_planes {
+                    let mut coarse_hit = 0u64;
+                    for &h in &coarse[..*coarse_len] {
+                        let [b0, b1, b2] = bloom4096_bits_u64(h);
+                        coarse_hit |= planes[b0] & planes[b1] & planes[b2];
+                    }
+                    return mask & (self.no_ingested_coarse_mask | coarse_hit);
                 }
-                self.no_ingested_coarse_mask | coarse_hit
+                let mut hit = mask & self.no_ingested_coarse_mask;
+                let mut cand = mask & self.ingested_bloom_mask & !self.no_ingested_coarse_mask;
+                while cand != 0 {
+                    let slot = cand.trailing_zeros() as usize;
+                    let bit = 1u64 << slot;
+                    cand &= cand - 1;
+                    let matched = self.entries[slot]
+                        .filter
+                        .get()
+                        .and_then(Option::as_ref)
+                        .and_then(|f| f.ingested_bloom.as_deref())
+                        .is_none_or(|bloom| {
+                            coarse[..*coarse_len]
+                                .iter()
+                                .any(|&h| bloom.might_contain_u64(h))
+                        });
+                    if matched {
+                        hit |= bit;
+                    }
+                }
+                hit
             }
         }
     }
 
-    fn probe_fts_mask(&self, mask: u64, terms: &[u64], query: &Query) -> u64 {
+    fn probe_fts_mask(&self, mask: u64, terms: &[u64]) -> u64 {
         let mut hit = mask & self.no_fts_mask;
         let mut bloom_cand = mask & self.fts_bloom_mask;
-        if bloom_cand != 0
-            && let Some(planes) = &self.fts_planes
-        {
-            for &term in terms {
-                let [b0, b1, b2] = bloom4096_bits_u64(term);
-                bloom_cand &= planes[b0] & planes[b1] & planes[b2];
-                if bloom_cand == 0 {
-                    break;
+        if bloom_cand != 0 {
+            if let Some(planes) = &self.fts_planes {
+                for &term in terms {
+                    let [b0, b1, b2] = bloom4096_bits_u64(term);
+                    bloom_cand &= planes[b0] & planes[b1] & planes[b2];
+                    if bloom_cand == 0 {
+                        break;
+                    }
+                }
+                hit |= bloom_cand;
+            } else {
+                while bloom_cand != 0 {
+                    let slot = bloom_cand.trailing_zeros() as usize;
+                    let bit = 1u64 << slot;
+                    bloom_cand &= bloom_cand - 1;
+                    if self.entries[slot]
+                        .filter
+                        .get()
+                        .and_then(Option::as_ref)
+                        .and_then(|f| f.fts.as_bloom())
+                        .is_none_or(|b| terms.iter().all(|&term| b.might_contain_u64(term)))
+                    {
+                        hit |= bit;
+                    }
                 }
             }
-            hit |= bloom_cand;
         }
         let mut fuse_cand = mask & self.fts_fuse_mask;
         while fuse_cand != 0 {
             let slot = fuse_cand.trailing_zeros() as usize;
             let bit = 1u64 << slot;
             fuse_cand &= fuse_cand - 1;
-            if !self.segment_matches_bounds(slot, query) {
-                continue;
-            }
             if self.entries[slot]
                 .filter
                 .get()
                 .and_then(Option::as_ref)
-                .and_then(|f| f.fts_fuse.as_ref())
+                .and_then(|f| f.fts.as_fuse())
                 .is_none_or(|fuse| terms.iter().all(|&term| fuse.might_contain(term)))
             {
                 hit |= bit;
@@ -545,42 +730,65 @@ impl SlabPlanes {
         legacy | indexed
     }
 
-    fn select_matching(
-        &self,
-        query: &Query,
-        plan: &QueryPlan<'_>,
-        local_out: &mut Vec<Arc<SegmentEntry>>,
-        remote_out: &mut Vec<Arc<SegmentEntry>>,
-    ) {
+    fn bounds_mask(&self, query: &Query) -> u64 {
         if let Some(since) = query.since
             && self.max_latest_at < since.as_millis()
         {
-            return;
+            return 0;
         }
         if let Some(until) = query.until
             && self.min_earliest_at > until.as_millis()
         {
-            return;
+            return 0;
         }
         if let Some(since) = query.ingested_since
             && self.max_latest_ingested < since.as_millis()
         {
-            return;
+            return 0;
         }
         if let Some(until) = query.ingested_until
             && self.min_earliest_ingested > until.as_millis()
         {
-            return;
+            return 0;
         }
         let mut mask = if self.len >= 64 {
             u64::MAX
         } else {
             (1u64 << self.len) - 1
         };
+        if let Some(since) = query.since {
+            mask &= store_simd::mask_ge_i64(&self.latest_at, since.as_millis());
+            if mask == 0 {
+                return 0;
+            }
+        }
+        if let Some(until) = query.until {
+            mask &= store_simd::mask_le_i64(&self.earliest_at, until.as_millis());
+            if mask == 0 {
+                return 0;
+            }
+        }
+        if let Some(since) = query.ingested_since {
+            mask &= store_simd::mask_ge_i64(&self.latest_ingested, since.as_millis());
+            if mask == 0 {
+                return 0;
+            }
+        }
+        if let Some(until) = query.ingested_until {
+            mask &= store_simd::mask_le_i64(&self.earliest_ingested, until.as_millis());
+        }
+        mask
+    }
+
+    pub(super) fn matching_mask(&self, query: &Query, plan: &QueryPlan<'_>) -> u64 {
+        let mut mask = self.bounds_mask(query);
+        if mask == 0 {
+            return 0;
+        }
         if let Some(kind) = &query.kind {
             mask &= self.probe_kind_mask(mask, kind);
             if mask == 0 {
-                return;
+                return 0;
             }
         }
         let wanted_source = query
@@ -590,62 +798,275 @@ impl SlabPlanes {
         if let Some(source) = wanted_source {
             mask &= self.probe_source_mask(mask, source);
             if mask == 0 {
-                return;
+                return 0;
+            }
+        }
+        if let Some(stream) = &query.stream {
+            mask &= self.probe_stream_mask(mask, &stream.stream);
+            if mask == 0 {
+                return 0;
             }
         }
         if let Some(ph) = plan.parent_hash {
             mask &= self.probe_parent_mask(mask, ph);
             if mask == 0 {
-                return;
+                return 0;
             }
         }
         if let Some(sh) = plan.sender_hash {
             mask &= self.probe_sender_mask(mask, sh);
             if mask == 0 {
-                return;
+                return 0;
             }
         }
-        mask &= self.probe_ingested(&plan.ingested_probes);
+        mask = self.probe_ingested(mask, &plan.ingested_probes);
         if mask == 0 {
-            return;
+            return 0;
         }
         if let Some(req_ascii) = plan.ascii_chars_mask {
             mask &= self.probe_ascii_chars_mask(mask, req_ascii);
             if mask == 0 {
-                return;
+                return 0;
             }
         }
         let fts_terms = plan.fts_terms();
         if !fts_terms.is_empty() {
-            mask &= self.probe_fts_mask(mask, fts_terms, query);
+            mask &= self.probe_fts_mask(mask, fts_terms);
             if mask == 0 {
-                return;
+                return 0;
             }
         } else if let Some(short_term) = plan.short_term {
             let indexed = mask & self.short_text_mask;
             let legacy = mask & !self.short_text_mask;
             let short_hit = if indexed != 0 {
-                self.probe_fts_mask(indexed, &[short_term], query)
+                self.probe_fts_mask(indexed, &[short_term])
             } else {
                 0
             };
             mask = legacy | short_hit;
             if mask == 0 {
-                return;
+                return 0;
             }
         }
+        mask
+    }
+
+    #[inline]
+    fn full_mask(&self) -> u64 {
+        if self.len >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.len) - 1
+        }
+    }
+
+    fn probe_stream_prefix_mask(&self, mask: u64, prefix: &str) -> u64 {
+        let mut hit = mask & self.stream_fallback_mask;
+        for (stream, &plane_mask) in &self.stream_planes {
+            if stream.as_ref().starts_with(prefix) {
+                hit |= mask & plane_mask;
+            }
+        }
+        hit
+    }
+
+    /// Evaluates a positive [`PruneNode`] tree across the bit-sliced planes of this slab.
+    pub(super) fn matching_mask_plan(&self, plan: &PruneNode) -> u64 {
+        self.eval_plan_mask(self.full_mask(), plan)
+    }
+
+    fn probe_time_range_mask(
+        &self,
+        mut mask: u64,
+        since: Option<kernel::Timestamp>,
+        until: Option<kernel::Timestamp>,
+    ) -> u64 {
+        if let Some(s) = since {
+            if self.max_latest_at < s.as_millis() {
+                return 0;
+            }
+            mask &= store_simd::mask_ge_i64(&self.latest_at, s.as_millis());
+            if mask == 0 {
+                return 0;
+            }
+        }
+        if let Some(u) = until {
+            if self.min_earliest_at > u.as_millis() {
+                return 0;
+            }
+            mask &= store_simd::mask_le_i64(&self.earliest_at, u.as_millis());
+        }
+        mask
+    }
+
+    fn probe_ingested_range_mask(
+        &self,
+        mut mask: u64,
+        since: Option<kernel::Timestamp>,
+        until: Option<kernel::Timestamp>,
+        probes: &IngestedWindowProbes,
+    ) -> u64 {
+        if let Some(s) = since {
+            if self.max_latest_ingested < s.as_millis() {
+                return 0;
+            }
+            mask &= store_simd::mask_ge_i64(&self.latest_ingested, s.as_millis());
+            if mask == 0 {
+                return 0;
+            }
+        }
+        if let Some(u) = until {
+            if self.min_earliest_ingested > u.as_millis() {
+                return 0;
+            }
+            mask &= store_simd::mask_le_i64(&self.earliest_ingested, u.as_millis());
+            if mask == 0 {
+                return 0;
+            }
+        }
+        self.probe_ingested(mask, probes)
+    }
+
+    fn probe_text_terms_mask(
+        &self,
+        mut mask: u64,
+        fts_terms: &[u64],
+        short_term: Option<u64>,
+        ascii_chars_mask: Option<[u64; 2]>,
+    ) -> u64 {
+        if let Some(req_ascii) = ascii_chars_mask {
+            mask &= self.probe_ascii_chars_mask(mask, req_ascii);
+            if mask == 0 {
+                return 0;
+            }
+        }
+        if !fts_terms.is_empty() {
+            mask &= self.probe_fts_mask(mask, fts_terms);
+        } else if let Some(st) = short_term {
+            let indexed = mask & self.short_text_mask;
+            let legacy = mask & !self.short_text_mask;
+            let short_hit = if indexed != 0 {
+                self.probe_fts_mask(indexed, &[st])
+            } else {
+                0
+            };
+            mask = legacy | short_hit;
+        }
+        mask
+    }
+
+    fn eval_plan_mask(&self, active: u64, plan: &PruneNode) -> u64 {
+        if active == 0 {
+            return 0;
+        }
+        match plan {
+            PruneNode::All => active,
+            PruneNode::None => 0,
+            PruneNode::And(items) => items
+                .iter()
+                .try_fold(active, |mask, item| {
+                    let next = self.eval_plan_mask(mask, item);
+                    if next == 0 { Err(0) } else { Ok(next) }
+                })
+                .unwrap_or(0),
+            PruneNode::Or(items) => {
+                let mut acc = 0u64;
+                for item in items {
+                    let rem = active & !acc;
+                    if rem == 0 {
+                        break;
+                    }
+                    acc |= self.eval_plan_mask(rem, item);
+                }
+                acc
+            }
+            PruneNode::Source(source) => self.probe_source_mask(active, source),
+            PruneNode::Stream(stream) => {
+                let mask = self.probe_source_mask(active, &stream.source);
+                if mask == 0 {
+                    0
+                } else {
+                    self.probe_stream_mask(mask, &stream.stream)
+                }
+            }
+            PruneNode::StreamPrefix { source, prefix } => {
+                let mask = self.probe_source_mask(active, source);
+                if mask == 0 {
+                    0
+                } else {
+                    self.probe_stream_prefix_mask(mask, prefix)
+                }
+            }
+            PruneNode::Kind(kind) => self.probe_kind_mask(active, kind),
+            PruneNode::Sender { hash } => self.probe_sender_mask(active, *hash),
+            PruneNode::Parent { hash } => self.probe_parent_mask(active, *hash),
+            PruneNode::TimeRange { since, until } => {
+                self.probe_time_range_mask(active, *since, *until)
+            }
+            PruneNode::IngestedRange {
+                since,
+                until,
+                probes,
+            } => self.probe_ingested_range_mask(active, *since, *until, probes),
+            PruneNode::TextTerms {
+                fts_terms,
+                short_term,
+                ascii_chars_mask,
+            } => self.probe_text_terms_mask(active, fts_terms, *short_term, *ascii_chars_mask),
+        }
+    }
+
+    fn select_matching_plan(&self, plan: &PruneNode, out: &mut Vec<Arc<SegmentEntry>>) {
+        let mut mask = self.matching_mask_plan(plan);
         while mask != 0 {
             let slot = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if self.segment_matches_bounds(slot, query) {
-                let entry = &self.entries[slot];
-                if entry.meta.replicas & REPLICA_BIT_LOCAL != 0 {
-                    local_out.push(Arc::clone(entry));
-                } else {
-                    remote_out.push(Arc::clone(entry));
-                }
+            out.push(Arc::clone(&self.entries[slot]));
+        }
+    }
+
+    fn select_matching(
+        &self,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        local_out: &mut Vec<Arc<SegmentEntry>>,
+        remote_out: &mut Vec<Arc<SegmentEntry>>,
+    ) {
+        let mut mask = self.matching_mask(query, plan);
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let entry = &self.entries[slot];
+            if entry.meta.replicas & REPLICA_BIT_LOCAL != 0 {
+                local_out.push(Arc::clone(entry));
+            } else {
+                remote_out.push(Arc::clone(entry));
             }
         }
+    }
+
+    fn select_matching_refs<'a>(
+        &'a self,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        local_out: &mut SmallSegSlice<'a>,
+        remote_out: &mut SmallSegSlice<'a>,
+    ) -> bool {
+        let mut mask = self.matching_mask(query, plan);
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let entry = self.entries[slot].as_ref();
+            let pushed = if entry.meta.replicas & REPLICA_BIT_LOCAL != 0 {
+                local_out.push(entry)
+            } else {
+                remote_out.push(entry)
+            };
+            if !pushed {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -699,7 +1120,10 @@ impl ColdBucket {
         self.hydrated.get().is_some()
     }
 
-    pub(super) fn slabs(&self, manifest: &ManifestDb) -> Result<&[Arc<SlabPlanes>], ManifestError> {
+    pub(super) fn slabs(
+        &self,
+        manifest: Option<&ManifestDb>,
+    ) -> Result<&[Arc<SlabPlanes>], ManifestError> {
         if self.entries.is_empty() {
             return Ok(&[]);
         }
@@ -719,61 +1143,53 @@ impl ColdBucket {
             }
         }
         if !missing_ids.is_empty() {
-            let mut blobs = manifest.filter_blobs_for(&missing_ids)?;
-            let mut to_decode = Vec::new();
-            for idx in missing_indices {
-                let entry = &self.entries[idx];
-                if let Some(blob) = blobs.remove(&entry.meta.seg_id) {
-                    to_decode.push((idx, blob));
-                } else {
-                    let _ = entry.filter.set(None);
+            if let Some(db) = manifest {
+                let mut blobs = db.filter_blobs_for(&missing_ids)?;
+                let mut to_decode = Vec::new();
+                for idx in missing_indices {
+                    let entry = &self.entries[idx];
+                    if let Some(blob) = blobs.remove(&entry.meta.seg_id) {
+                        to_decode.push((idx, blob));
+                    } else {
+                        let _ = entry.filter.set(None);
+                    }
                 }
-            }
-            for (idx, filter) in decode_filter_blobs(to_decode) {
-                let _ = self.entries[idx].filter.set(filter);
+                for (idx, filter) in decode_filter_blobs(to_decode) {
+                    let _ = self.entries[idx].filter.set(filter);
+                }
+            } else {
+                for idx in missing_indices {
+                    let _ = self.entries[idx].filter.set(None);
+                }
             }
         }
         let slabs = build_slabs_sorted(&self.entries, max_threads());
         let _ = self.hydrated.set(slabs);
         Ok(self.hydrated.get().map_or(&[], AsRef::as_ref))
     }
-
-    fn finish_hydration_with_filters_loaded(&self, slab_workers: usize) {
-        if self.entries.is_empty() || self.hydrated.get().is_some() {
-            return;
-        }
-        let _guard = self.hydrate_mu.lock();
-        if self.hydrated.get().is_some() {
-            return;
-        }
-        let slabs = build_slabs_sorted(&self.entries, slab_workers);
-        let _ = self.hydrated.set(slabs);
-    }
 }
 
 impl ColdCatalog {
     fn build(buckets: [Arc<ColdBucket>; 256], max_seq: u64, total_segments: usize) -> Arc<Self> {
         let mut non_empty_mask = [0u64; 4];
-        let mut all_hydrated = true;
         for (idx, bucket) in buckets.iter().enumerate() {
             if !bucket.entries.is_empty() {
                 non_empty_mask[idx >> 6] |= 1u64 << (idx & 63);
-                if !bucket.is_hydrated() {
-                    all_hydrated = false;
-                }
             }
         }
         Arc::new(Self {
             buckets,
             non_empty_mask,
-            all_hydrated: AtomicBool::new(all_hydrated),
             max_seq,
             total_segments,
         })
     }
 
     #[inline]
-    fn for_each_non_empty_bucket(&self, mut visit: impl FnMut(usize, &Arc<ColdBucket>) -> bool) {
+    fn for_each_non_empty_bucket<'a>(
+        &'a self,
+        mut visit: impl FnMut(usize, &'a Arc<ColdBucket>) -> bool,
+    ) {
         for (word_idx, &raw_word) in self.non_empty_mask.iter().enumerate() {
             let mut word = raw_word;
             let base = word_idx << 6;
@@ -856,10 +1272,12 @@ impl LiveCatalog {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn from_manifest_items(
+    /// Builds a fully hydrated [`LiveCatalog`] from pre-decoded `(SegmentMeta, Option<SegmentFilter>)`
+    /// pairs without touching `SQLite`.
+    #[cfg_attr(not(any(feature = "mesh", test)), allow(dead_code))]
+    pub(super) fn from_hydrated_items(
         items: Vec<(SegmentMeta, Option<SegmentFilter>)>,
-        leases: &Arc<LeaseTable>,
+        leases: Option<&Arc<LeaseTable>>,
     ) -> Self {
         let mut hot_entries = Vec::new();
         let mut cold_buckets: [Vec<Arc<SegmentEntry>>; 256] = std::array::from_fn(|_| Vec::new());
@@ -893,93 +1311,22 @@ impl LiveCatalog {
         }
     }
 
+    #[cfg(feature = "mesh")]
+    pub(super) fn segment_ids(&self) -> HashSet<SegmentId, FastBuildHasher> {
+        let mut ids = HashSet::with_capacity_and_hasher(self.total_segments(), FastBuildHasher);
+        self.for_each_segment(|entry| {
+            ids.insert(entry.meta.seg_id);
+            true
+        });
+        ids
+    }
+
     pub(super) fn ensure_bucket_hydrated(
         &self,
         bucket: u8,
-        manifest: &ManifestDb,
+        manifest: Option<&ManifestDb>,
     ) -> Result<(), ManifestError> {
         let _ = self.cold.buckets[usize::from(bucket)].slabs(manifest)?;
-        Ok(())
-    }
-
-    pub(super) fn ensure_all_cold_hydrated(
-        &self,
-        manifest: &ManifestDb,
-    ) -> Result<(), ManifestError> {
-        if self.cold.all_hydrated.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let mut unhydrated_buckets = Vec::new();
-        self.cold.for_each_non_empty_bucket(|b_idx, bucket| {
-            if !bucket.is_hydrated() {
-                unhydrated_buckets.push(b_idx);
-            }
-            true
-        });
-        if unhydrated_buckets.is_empty() {
-            self.cold.all_hydrated.store(true, Ordering::Release);
-            return Ok(());
-        }
-
-        let mut missing_locs = Vec::new();
-        let mut missing_ids = Vec::new();
-        for &b_idx in &unhydrated_buckets {
-            for (e_idx, entry) in self.cold.buckets[b_idx].entries.iter().enumerate() {
-                if entry.filter.get().is_none() {
-                    missing_locs.push((b_idx, e_idx));
-                    missing_ids.push(entry.meta.seg_id);
-                }
-            }
-        }
-
-        if !missing_ids.is_empty() {
-            let mut blobs = manifest.filter_blobs_for(&missing_ids)?;
-            let mut to_decode = Vec::new();
-            for (loc_idx, &(b_idx, e_idx)) in missing_locs.iter().enumerate() {
-                let entry = &self.cold.buckets[b_idx].entries[e_idx];
-                if let Some(blob) = blobs.remove(&entry.meta.seg_id) {
-                    to_decode.push((loc_idx, blob));
-                } else {
-                    let _ = entry.filter.set(None);
-                }
-            }
-            for (loc_idx, filter) in decode_filter_blobs(to_decode) {
-                let (b_idx, e_idx) = missing_locs[loc_idx];
-                let _ = self.cold.buckets[b_idx].entries[e_idx].filter.set(filter);
-            }
-        }
-
-        let buckets_to_build: Vec<Arc<ColdBucket>> = unhydrated_buckets
-            .into_iter()
-            .filter_map(|b_idx| {
-                let bucket = &self.cold.buckets[b_idx];
-                (!bucket.is_hydrated()).then(|| Arc::clone(bucket))
-            })
-            .collect();
-        if buckets_to_build.is_empty() {
-            self.cold.all_hydrated.store(true, Ordering::Release);
-            return Ok(());
-        }
-        if buckets_to_build.len() == 1 {
-            buckets_to_build[0].finish_hydration_with_filters_loaded(max_threads());
-            self.cold.all_hydrated.store(true, Ordering::Release);
-            return Ok(());
-        }
-        let count = buckets_to_build.len();
-        let workers = max_threads().min(count);
-        let shared: Arc<[Arc<ColdBucket>]> = Arc::from(buckets_to_build);
-        let shared_ref = Arc::clone(&shared);
-        if segment_pool()
-            .run_batch(count, workers, move |i| {
-                shared_ref[i].finish_hydration_with_filters_loaded(1);
-            })
-            .is_err()
-        {
-            for bucket in shared.iter() {
-                bucket.finish_hydration_with_filters_loaded(1);
-            }
-        }
-        self.cold.all_hydrated.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1010,7 +1357,7 @@ impl LiveCatalog {
             HashMap::with_hasher(FastBuildHasher);
         for (meta, filter) in added {
             let bucket = meta.bucket;
-            let entry = SegmentEntry::from_item(meta, filter, leases);
+            let entry = SegmentEntry::from_item(meta, filter, Some(leases));
             if let Some(b) = bucket {
                 cold_touched[usize::from(b)] = true;
                 any_cold_touched = true;
@@ -1071,19 +1418,6 @@ impl LiveCatalog {
     pub(super) fn max_seq(&self) -> Option<Sequence> {
         let raw = self.hot.max_seq.max(self.cold.max_seq);
         NonZeroU64::new(raw).map(Sequence::new)
-    }
-
-    #[inline]
-    pub(super) fn single_bucket_segment(&self, bucket: u8) -> Option<&Arc<SegmentEntry>> {
-        let cold_bucket = &self.cold.buckets[usize::from(bucket)];
-        let count = self.hot.total_segments + cold_bucket.total_segments;
-        if count != 1 {
-            return None;
-        }
-        if self.hot.total_segments == 1 {
-            return self.hot.slabs.first()?.entries.first();
-        }
-        cold_bucket.entries.first()
     }
 
     pub(super) fn for_each_bucket_segment(
@@ -1160,6 +1494,79 @@ impl LiveCatalog {
         cold.entries.is_empty() || cold.is_hydrated()
     }
 
+    #[inline]
+    pub(super) fn all_cold_hydrated(&self) -> bool {
+        if self.cold.total_segments == 0 {
+            return true;
+        }
+        let mut all = true;
+        self.cold.for_each_non_empty_bucket(|_, bucket| {
+            if !bucket.is_hydrated() {
+                all = false;
+                return false;
+            }
+            true
+        });
+        all
+    }
+
+    /// Zero-allocation fast segment selection for small, already-hydrated catalogs.
+    pub(super) fn try_select_segments_fast<'a>(
+        &'a self,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        local_out: &mut SmallSegSlice<'a>,
+        remote_out: &mut SmallSegSlice<'a>,
+    ) -> bool {
+        let fast_ok = match &query.stream {
+            Some(stream) => {
+                let bucket = &self.cold.buckets[usize::from(stream_bucket(stream))];
+                self.hot.total_segments + bucket.total_segments <= FAST_CATALOG_MAX_SEGMENTS
+                    && (bucket.entries.is_empty() || bucket.is_hydrated())
+            }
+            None => self.total_segments() <= FAST_CATALOG_MAX_SEGMENTS && self.all_cold_hydrated(),
+        };
+        if !fast_ok {
+            return false;
+        }
+        for slab in &self.hot.slabs {
+            if !slab.select_matching_refs(query, plan, local_out, remote_out) {
+                return false;
+            }
+        }
+        if let Some(stream) = &query.stream {
+            let bucket = &self.cold.buckets[usize::from(stream_bucket(stream))];
+            if let Some(slabs) = bucket.hydrated.get() {
+                for slab in slabs {
+                    if !slab.select_matching_refs(query, plan, local_out, remote_out) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            let mut ok = true;
+            self.cold.for_each_non_empty_bucket(|_, bucket| {
+                let Some(slabs) = bucket.hydrated.get() else {
+                    ok = false;
+                    return false;
+                };
+                for slab in slabs {
+                    if !slab.select_matching_refs(query, plan, local_out, remote_out) {
+                        ok = false;
+                        return false;
+                    }
+                }
+                true
+            });
+            if !ok {
+                return false;
+            }
+        }
+        local_out.sort_newest_first();
+        remote_out.sort_newest_first();
+        true
+    }
+
     /// Selects matching local segments purely from already-hydrated in-memory catalog slabs.
     ///
     /// Returns `false` if any non-empty cold bucket is unhydrated, any remote segment matches,
@@ -1217,32 +1624,110 @@ impl LiveCatalog {
         true
     }
 
-    pub(super) fn select_segments(
-        &self,
-        query: &Query,
-        plan: &QueryPlan<'_>,
-        manifest: &ManifestDb,
-        local_out: &mut Vec<Arc<SegmentEntry>>,
-        remote_out: &mut Vec<Arc<SegmentEntry>>,
-    ) -> Result<(), ManifestError> {
-        local_out.clear();
-        remote_out.clear();
-        for slab in &self.hot.slabs {
-            slab.select_matching(query, plan, local_out, remote_out);
+    pub(super) fn iter_matching<'a, 'q>(
+        &'a self,
+        query: &'a Query,
+        plan: &'a QueryPlan<'q>,
+        manifest: Option<&'a ManifestDb>,
+    ) -> LazySegmentIter<'a, 'q> {
+        let mut sources = Vec::with_capacity(if query.stream.is_some() { 2 } else { 16 });
+        let mut heap = BinaryHeap::new();
+        if !self.hot.slabs.is_empty() {
+            let source_idx = u16::try_from(sources.len()).unwrap_or(u16::MAX);
+            heap.push(LazyHeapKey {
+                max_seq: self.hot.slabs[0].max_seq,
+                seg_id: u64::MAX,
+                source_idx,
+            });
+            sources.push(LazySource::Slabs {
+                slabs: &self.hot.slabs,
+                slab_idx: 0,
+                rem_mask: 0,
+                current: None,
+            });
         }
+        let push_bucket = |sources: &mut Vec<LazySource<'a>>,
+                           heap: &mut BinaryHeap<LazyHeapKey>,
+                           bucket: &'a ColdBucket| {
+            if bucket.entries.is_empty() {
+                return;
+            }
+            let source_idx = u16::try_from(sources.len()).unwrap_or(u16::MAX);
+            if let Some(slabs) = bucket.hydrated.get() {
+                if !slabs.is_empty() {
+                    heap.push(LazyHeapKey {
+                        max_seq: slabs[0].max_seq,
+                        seg_id: u64::MAX,
+                        source_idx,
+                    });
+                    sources.push(LazySource::Slabs {
+                        slabs,
+                        slab_idx: 0,
+                        rem_mask: 0,
+                        current: None,
+                    });
+                }
+            } else {
+                heap.push(LazyHeapKey {
+                    max_seq: bucket.max_seq,
+                    seg_id: u64::MAX,
+                    source_idx,
+                });
+                sources.push(LazySource::UnhydratedBucket(bucket));
+            }
+        };
         if let Some(stream) = &query.stream {
-            let bucket = usize::from(stream_bucket(stream));
-            for slab in self.cold.buckets[bucket].slabs(manifest)? {
-                slab.select_matching(query, plan, local_out, remote_out);
+            push_bucket(
+                &mut sources,
+                &mut heap,
+                &self.cold.buckets[usize::from(stream_bucket(stream))],
+            );
+        } else {
+            self.cold.for_each_non_empty_bucket(|_, bucket| {
+                push_bucket(&mut sources, &mut heap, bucket);
+                true
+            });
+        }
+        LazySegmentIter {
+            query,
+            plan,
+            manifest,
+            sources,
+            heap,
+        }
+    }
+
+    /// Selects all candidate segments matching `plan`, hydrating only required cold buckets
+    /// and sorting results newest-first `(max_seq DESC, seg_id DESC)`.
+    pub(super) fn select_plan_segments(
+        &self,
+        plan: &PruneNode,
+        manifest: Option<&ManifestDb>,
+    ) -> Result<Vec<Arc<SegmentEntry>>, ManifestError> {
+        if matches!(plan, PruneNode::None) {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for slab in &self.hot.slabs {
+            slab.select_matching_plan(plan, &mut out);
+        }
+        if let Some(buckets) = plan.required_buckets() {
+            for b in buckets {
+                let cold_bucket = &self.cold.buckets[usize::from(b)];
+                if cold_bucket.entries.is_empty() {
+                    continue;
+                }
+                for slab in cold_bucket.slabs(manifest)? {
+                    slab.select_matching_plan(plan, &mut out);
+                }
             }
         } else {
-            self.ensure_all_cold_hydrated(manifest)?;
             let mut err: Option<ManifestError> = None;
-            self.cold
-                .for_each_non_empty_bucket(|_, bucket| match bucket.slabs(manifest) {
+            self.cold.for_each_non_empty_bucket(|_, cold_bucket| {
+                match cold_bucket.slabs(manifest) {
                     Ok(slabs) => {
                         for slab in slabs {
-                            slab.select_matching(query, plan, local_out, remote_out);
+                            slab.select_matching_plan(plan, &mut out);
                         }
                         true
                     }
@@ -1250,13 +1735,35 @@ impl LiveCatalog {
                         err = Some(e);
                         false
                     }
-                });
+                }
+            });
             if let Some(e) = err {
                 return Err(e);
             }
         }
-        sort_entries_newest_first(local_out);
-        sort_entries_newest_first(remote_out);
+        sort_entries_newest_first(&mut out);
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(super) fn select_segments(
+        &self,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        manifest: Option<&ManifestDb>,
+        local_out: &mut Vec<Arc<SegmentEntry>>,
+        remote_out: &mut Vec<Arc<SegmentEntry>>,
+    ) -> Result<(), ManifestError> {
+        local_out.clear();
+        remote_out.clear();
+        let mut iter = self.iter_matching(query, plan, manifest);
+        while let Some(entry) = iter.next_entry()? {
+            if entry.meta.replicas & REPLICA_BIT_LOCAL != 0 {
+                local_out.push(Arc::clone(entry));
+            } else {
+                remote_out.push(Arc::clone(entry));
+            }
+        }
         Ok(())
     }
 
@@ -1273,6 +1780,81 @@ impl LiveCatalog {
     }
 }
 
+impl<'a> LazySegmentIter<'a, '_> {
+    pub(super) fn next_entry(&mut self) -> Result<Option<&'a Arc<SegmentEntry>>, ManifestError> {
+        while let Some(top) = self.heap.pop() {
+            let src_idx = usize::from(top.source_idx);
+            match &mut self.sources[src_idx] {
+                LazySource::UnhydratedBucket(bucket) => {
+                    let slabs = bucket.slabs(self.manifest)?;
+                    if !slabs.is_empty() {
+                        let key = LazyHeapKey {
+                            max_seq: slabs[0].max_seq,
+                            seg_id: u64::MAX,
+                            source_idx: top.source_idx,
+                        };
+                        self.sources[src_idx] = LazySource::Slabs {
+                            slabs,
+                            slab_idx: 0,
+                            rem_mask: 0,
+                            current: None,
+                        };
+                        self.heap.push(key);
+                    }
+                }
+                LazySource::Slabs {
+                    slabs,
+                    slab_idx,
+                    rem_mask,
+                    current,
+                } => {
+                    if let Some(entry) = current.take() {
+                        if *rem_mask != 0 {
+                            let slot = rem_mask.trailing_zeros() as usize;
+                            *rem_mask &= *rem_mask - 1;
+                            let next_e = &slabs[*slab_idx].entries[slot];
+                            *current = Some(next_e);
+                            self.heap.push(LazyHeapKey {
+                                max_seq: next_e.meta.max_seq.get(),
+                                seg_id: next_e.meta.seg_id.0,
+                                source_idx: top.source_idx,
+                            });
+                        } else if *slab_idx + 1 < slabs.len() {
+                            *slab_idx += 1;
+                            self.heap.push(LazyHeapKey {
+                                max_seq: slabs[*slab_idx].max_seq,
+                                seg_id: u64::MAX,
+                                source_idx: top.source_idx,
+                            });
+                        }
+                        return Ok(Some(entry));
+                    }
+                    let mask = slabs[*slab_idx].matching_mask(self.query, self.plan);
+                    if mask != 0 {
+                        let slot = mask.trailing_zeros() as usize;
+                        *rem_mask = mask & (mask - 1);
+                        let next_e = &slabs[*slab_idx].entries[slot];
+                        *current = Some(next_e);
+                        self.heap.push(LazyHeapKey {
+                            max_seq: next_e.meta.max_seq.get(),
+                            seg_id: next_e.meta.seg_id.0,
+                            source_idx: top.source_idx,
+                        });
+                    } else if *slab_idx + 1 < slabs.len() {
+                        *slab_idx += 1;
+                        self.heap.push(LazyHeapKey {
+                            max_seq: slabs[*slab_idx].max_seq,
+                            seg_id: u64::MAX,
+                            source_idx: top.source_idx,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub(super) fn sort_entries_newest_first(entries: &mut [Arc<SegmentEntry>]) {
     if entries.len() > 1 {
         entries.sort_unstable_by(|a, b| {
@@ -1282,6 +1864,64 @@ pub(super) fn sort_entries_newest_first(entries: &mut [Arc<SegmentEntry>]) {
                 .then_with(|| b.meta.seg_id.cmp(&a.meta.seg_id))
         });
     }
+}
+
+fn build_fts_planes(entries: &[Arc<SegmentEntry>], mut mask: u64) -> Box<[u64; 4096]> {
+    let mut planes = alloc_boxed_u64_array();
+    while mask != 0 {
+        let slot = mask.trailing_zeros() as usize;
+        let bit = 1u64 << slot;
+        mask &= mask - 1;
+        if let Some(bloom) = entries[slot]
+            .filter
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(|f| f.fts.as_bloom())
+        {
+            set_slab_planes_u64(bloom.as_words(), planes.as_mut_slice(), bit);
+        }
+    }
+    planes
+}
+
+fn build_term2048_planes(
+    entries: &[Arc<SegmentEntry>],
+    mut mask: u64,
+    get_bloom: fn(&SegmentFilter) -> Option<&Bloom2048>,
+) -> Box<[u64; 2048]> {
+    let mut planes = alloc_boxed_u64_array();
+    while mask != 0 {
+        let slot = mask.trailing_zeros() as usize;
+        let bit = 1u64 << slot;
+        mask &= mask - 1;
+        if let Some(bloom) = entries[slot]
+            .filter
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(get_bloom)
+        {
+            set_slab_planes_bytes(bloom.as_bytes(), &mut planes, bit);
+        }
+    }
+    planes
+}
+
+fn build_ingested_planes(entries: &[Arc<SegmentEntry>], mut mask: u64) -> Box<[u64; 4096]> {
+    let mut planes = alloc_boxed_u64_array();
+    while mask != 0 {
+        let slot = mask.trailing_zeros() as usize;
+        let bit = 1u64 << slot;
+        mask &= mask - 1;
+        if let Some(bloom) = entries[slot]
+            .filter
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(|f| f.ingested_bloom.as_deref())
+        {
+            set_slab_planes_u64(bloom.as_words(), planes.as_mut_slice(), bit);
+        }
+    }
+    planes
 }
 
 fn alloc_boxed_u64_array<const N: usize>() -> Box<[u64; N]> {

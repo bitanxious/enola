@@ -113,7 +113,7 @@ fn wal_seal_2d_lsm_compaction_and_restart_recovery() {
         while store.compact_step().unwrap() {}
     }
 
-    let live = store.manifest().live_segments().unwrap();
+    let live = store.manifest().unwrap().live_segments().unwrap();
     assert!(!live.is_empty());
     assert!(live.iter().any(
         |seg| matches!(seg.level, SegmentLevel::L2 | SegmentLevel::L3) && seg.bucket.is_some()
@@ -297,7 +297,7 @@ fn verify_overlays_and_sparse_parents(
     key: &Key,
     expected_latest: Sequence,
 ) {
-    let segs = store.manifest().live_segments().unwrap();
+    let segs = store.manifest().unwrap().live_segments().unwrap();
     let seg_path = data_dir.join(&segs[0].rel_path);
     let reader = SegmentReader::open(&seg_path, codecs).unwrap();
     let overlay = reader.overlay_for(intel, key).unwrap().unwrap();
@@ -368,8 +368,8 @@ fn segment_lease_prevents_enoent_and_epoch_fences_stale_primary() {
     let seg1 = store.seal_wal().unwrap()[0];
     let seg1_path = dir
         .path()
-        .join(&store.manifest().live_segments().unwrap()[0].rel_path);
-    let lease = store.acquire_lease(seg1);
+        .join(&store.manifest().unwrap().live_segments().unwrap()[0].rel_path);
+    let lease = store.acquire_lease(seg1).unwrap();
 
     store
         .append(&[make_event("s", Some("2"), 11, 21, "two")])
@@ -391,7 +391,7 @@ fn segment_lease_prevents_enoent_and_epoch_fences_stale_primary() {
     let l2 = lease_store
         .acquire_or_promote(0, NodeId::from_public_key(b"hub-b"), Some(&l1.etag))
         .unwrap();
-    store.manifest().set_epoch(l2.epoch).unwrap();
+    store.manifest().unwrap().set_epoch(l2.epoch).unwrap();
 
     store
         .append(&[make_event("s", Some("3"), 12, 22, "fenced")])
@@ -425,7 +425,7 @@ fn column_crc_detects_bit_rot_and_partition_rejects_foreign_buckets() {
         .unwrap();
     store.seal_wal().unwrap();
 
-    let seg = &store.manifest().live_segments().unwrap()[0];
+    let seg = &store.manifest().unwrap().live_segments().unwrap()[0];
     let path = dir.path().join(&seg.rel_path);
     let mut raw = fs::read(&path).unwrap();
     let target_byte = 8 + store::SEGMENT_MAGIC.len() + 230;
@@ -681,16 +681,18 @@ fn seq_monotonicity_ingested_window_unicode_binary_shape_and_segment_order() {
     }
     assert_eq!(seen_seqs, vec![1, 2, 3, 4, 5, 6, 8]);
 
-    let live_segs = reopened.manifest().live_segments().unwrap();
+    let live_segs = reopened.manifest().unwrap().live_segments().unwrap();
     let gamma_stream = StreamId {
         source: InstanceName::try_from("collector").unwrap(),
         stream: Stream::try_from("gamma").unwrap(),
     };
     let mut saw_overlay = false;
     for seg in &live_segs {
-        let reader =
-            SegmentReader::open(&reopened.data_dir().join(&seg.rel_path), codecs_with_chat())
-                .unwrap();
+        let reader = SegmentReader::open(
+            &reopened.data_dir().unwrap().join(&seg.rel_path),
+            codecs_with_chat(),
+        )
+        .unwrap();
         if let Some(ov) = reader
             .overlay_for(&gamma_stream, &Key::try_from("ed").unwrap())
             .unwrap()
@@ -867,7 +869,7 @@ fn query_kind_prunes_blocks_via_kind_mask_without_missing_mixed_blocks() {
     store.append(&batch).unwrap();
     store.seal_wal().unwrap();
 
-    let l0_segs = store.manifest().live_segments().unwrap();
+    let l0_segs = store.manifest().unwrap().live_segments().unwrap();
     assert_eq!(l0_segs.len(), 1);
     let l0_reader =
         SegmentReader::open(&dir.path().join(&l0_segs[0].rel_path), Arc::clone(&codecs)).unwrap();
@@ -968,7 +970,7 @@ fn streaming_l1_to_l2_and_rolling_l3_cap_preserve_all_events_and_freeze_full_l3(
         while store.compact_step().unwrap() {}
     }
 
-    let live = store.manifest().live_segments().unwrap();
+    let live = store.manifest().unwrap().live_segments().unwrap();
     let l3_segs: Vec<_> = live
         .iter()
         .filter(|s| s.level == SegmentLevel::L3)
@@ -1206,7 +1208,7 @@ fn coalesced_l0_batch_seal_with_ten_rotated_wals_and_worker_overrides() {
             "expected >= 10 rotated WALs sealed in one batch, got {}",
             sealed_ids.len()
         );
-        let live = store.manifest().live_segments().unwrap();
+        let live = store.manifest().unwrap().live_segments().unwrap();
         assert_eq!(live.len(), sealed_ids.len());
         for seg in &live {
             assert_eq!(seg.level, SegmentLevel::L0);
@@ -1307,7 +1309,7 @@ impl kernel::Codec for CountingCodec {
 }
 
 fn verify_all_live_segments(data_dir: &std::path::Path, store: &Store, codecs: &Arc<Codecs>) {
-    let live = store.manifest().live_segments().unwrap();
+    let live = store.manifest().unwrap().live_segments().unwrap();
     assert!(!live.is_empty());
     for seg in &live {
         let abs = data_dir.join(&seg.rel_path);
@@ -1416,7 +1418,7 @@ fn seed_two_l2_segments_in_same_bucket(
         }
     }
     assert_eq!(
-        store.manifest().live_segments().unwrap()[0].level,
+        store.manifest().unwrap().live_segments().unwrap()[0].level,
         SegmentLevel::L2
     );
 
@@ -1445,7 +1447,7 @@ fn seed_two_l2_segments_in_same_bucket(
             assert!(store.compact_step().unwrap());
         }
     }
-    assert_eq!(store.manifest().live_segments().unwrap().len(), 2);
+    assert_eq!(store.manifest().unwrap().live_segments().unwrap().len(), 2);
     total_events
 }
 
@@ -1516,7 +1518,7 @@ fn multilevel_l0_to_l3_uses_zero_decode_passthrough_and_falls_back_on_codec_upgr
     dec_v1.store(0, Ordering::Relaxed);
 
     assert!(store.compact_step().unwrap());
-    let live_l3 = store.manifest().live_segments().unwrap();
+    let live_l3 = store.manifest().unwrap().live_segments().unwrap();
     assert_eq!(live_l3.len(), 1);
     assert_eq!(live_l3[0].level, SegmentLevel::L3);
     assert_eq!(dec_v1.load(Ordering::Relaxed), 0);
@@ -1606,7 +1608,7 @@ fn compaction_failure_cleans_up_temp_and_preserves_manifest_on_passthrough_bit_r
         }
     }
 
-    let l2_segs = store.manifest().live_segments().unwrap();
+    let l2_segs = store.manifest().unwrap().live_segments().unwrap();
     assert_eq!(l2_segs.len(), 2);
     assert!(l2_segs.iter().all(|s| s.level == SegmentLevel::L2));
 
@@ -1621,7 +1623,7 @@ fn compaction_failure_cleans_up_temp_and_preserves_manifest_on_passthrough_bit_r
         StoreError::Segment(SegmentError::Corrupt { .. })
     ));
 
-    let still_live = store.manifest().live_segments().unwrap();
+    let still_live = store.manifest().unwrap().live_segments().unwrap();
     assert_eq!(still_live.len(), 2);
     let l3_dir = dir.path().join("blocks/L3");
     if l3_dir.exists() {
@@ -1796,7 +1798,7 @@ fn l2_uses_encode_fast_and_l2_to_l3_upgrades_chat2_while_l3_passes_through() {
     decodes.store(0, Ordering::Relaxed);
 
     assert!(store.compact_step().unwrap());
-    let live_l3 = store.manifest().live_segments().unwrap();
+    let live_l3 = store.manifest().unwrap().live_segments().unwrap();
     assert_eq!(live_l3.len(), 1);
     assert_eq!(live_l3[0].level, SegmentLevel::L3);
     assert_eq!(fast_encodes.load(Ordering::Relaxed), 0);
@@ -1810,7 +1812,7 @@ fn l2_uses_encode_fast_and_l2_to_l3_upgrades_chat2_while_l3_passes_through() {
     let third_stream = find_distinct_same_bucket_stream(target_bucket, &sibling_stream);
     total_events += seed_two_extra_l2_segments_for_stream(&store, &third_stream);
 
-    let before_second_l3 = store.manifest().live_segments().unwrap();
+    let before_second_l3 = store.manifest().unwrap().live_segments().unwrap();
     assert_eq!(
         count_level_blocks(dir.path(), &before_second_l3, SegmentLevel::L3, &codecs).0,
         1
@@ -1825,7 +1827,7 @@ fn l2_uses_encode_fast_and_l2_to_l3_upgrades_chat2_while_l3_passes_through() {
     decodes.store(0, Ordering::Relaxed);
 
     assert!(store.compact_step().unwrap());
-    let final_live = store.manifest().live_segments().unwrap();
+    let final_live = store.manifest().unwrap().live_segments().unwrap();
     assert_eq!(final_live.len(), 1);
     assert_eq!(final_live[0].level, SegmentLevel::L3);
     let final_l3_blocks = segment_block_count(dir.path(), &final_live[0], &codecs);

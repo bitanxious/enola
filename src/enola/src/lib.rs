@@ -5,4 +5,6 @@ pub mod http_client;
 pub mod maintenance;
 pub mod metrics;
 pub mod ops;
+pub mod rules;
 pub mod shapes;
+pub mod stream;

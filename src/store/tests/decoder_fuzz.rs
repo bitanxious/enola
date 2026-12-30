@@ -194,18 +194,18 @@ fn build_seed_events() -> Vec<Event> {
     events
 }
 
-fn build_wave4e_seed_events() -> Vec<Event> {
+fn build_column_transform_seed_events() -> Vec<Event> {
     let mut events = Vec::with_capacity(64);
     for i in 0..64u64 {
         let stream = match i / 8 {
-            0 => "w4e-empty-gcd",
-            1 => "w4e-range-const",
-            2 => "w4e-bloom-mixed",
+            0 => "col-empty-gcd",
+            1 => "col-range-const",
+            2 => "col-bloom-mixed",
             n => match n % 4 {
-                0 => "w4e-extra-a",
-                1 => "w4e-extra-b",
-                2 => "w4e-extra-c",
-                _ => "w4e-extra-d",
+                0 => "col-extra-a",
+                1 => "col-extra-b",
+                2 => "col-extra-c",
+                _ => "col-extra-d",
             },
         };
         let (at, ing, key) = if i < 8 {
@@ -238,7 +238,9 @@ fn build_wave4e_seed_events() -> Vec<Event> {
             origin: None,
             parent: None,
             dedup_key: None,
-            payload: Payload::from(format!("s=42|t=wave4e transposed cuts payload {i}").as_bytes()),
+            payload: Payload::from(
+                format!("s=42|t=coltrans transposed cuts payload {i}").as_bytes(),
+            ),
         });
     }
     events
@@ -256,7 +258,7 @@ fn build_seed_segment_from_events(
     store.append(events).unwrap();
     let sealed = store.seal_wal().unwrap();
     assert_eq!(sealed.len(), 1);
-    let live = store.manifest().live_segments().unwrap();
+    let live = store.manifest().unwrap().live_segments().unwrap();
     let seg_meta = live.iter().find(|m| m.seg_id == sealed[0]).unwrap();
     let seg_path = dir.path().join(&seg_meta.rel_path);
     let seg_bytes = fs::read(&seg_path).unwrap();
@@ -310,7 +312,7 @@ fn exercise_corrupt_store_find(
     };
     let sid = StreamId {
         source: InstanceName::try_from("fuzz-src").unwrap(),
-        stream: Stream::try_from("w4e-range-const").unwrap(),
+        stream: Stream::try_from("col-range-const").unwrap(),
     };
     let key = Key::try_from("rk-08").unwrap();
     let _ = store.find(&sid, &key);
@@ -460,39 +462,39 @@ fn fuzz_segment_reader_and_filter_never_panic_or_oom() {
         exercise_segment_bytes(&seg_path, &sbuf, &codecs);
     }
 
-    // 3. Wave 4E targeted fuzzing: new column flags (0..=6), gcd1000 overflow, truncated
+    // 3. Column-transform targeted fuzzing: column flags (0..=6), gcd1000 overflow, truncated
     // transposed Cuts, compressed metadata, and corrupt adaptive KeyFilterPage via Store::find/newest_of.
-    let (w4e_seg, w4e_filter, w4e_offsets) =
-        build_seed_segment_from_events(&codecs, &build_wave4e_seed_events());
-    let w4e_store_dir = tempfile::tempdir().unwrap();
-    let mut w4e_cfg = StoreConfig::new(w4e_store_dir.path());
-    w4e_cfg.block_events = 8;
-    let w4e_rel = {
-        let s = Store::open(w4e_cfg, Arc::clone(&codecs), vec![Arc::new(FuzzShape)]).unwrap();
-        s.append(&build_wave4e_seed_events()).unwrap();
+    let (col_seg, col_filter, col_offsets) =
+        build_seed_segment_from_events(&codecs, &build_column_transform_seed_events());
+    let col_store_dir = tempfile::tempdir().unwrap();
+    let mut col_cfg = StoreConfig::new(col_store_dir.path());
+    col_cfg.block_events = 8;
+    let col_rel = {
+        let s = Store::open(col_cfg, Arc::clone(&codecs), vec![Arc::new(FuzzShape)]).unwrap();
+        s.append(&build_column_transform_seed_events()).unwrap();
         let sealed = s.seal_wal().unwrap();
-        let live = s.manifest().live_segments().unwrap();
+        let live = s.manifest().unwrap().live_segments().unwrap();
         live.iter()
             .find(|m| m.seg_id == sealed[0])
             .unwrap()
             .rel_path
             .clone()
     };
-    let w4e_tail = &w4e_seg[w4e_seg.len() - 32..];
-    let w4e_dir_off =
-        usize::try_from(u64::from_be_bytes(w4e_tail[0..8].try_into().unwrap())).unwrap();
-    let w4e_dir_len = u32::from_be_bytes(w4e_tail[8..12].try_into().unwrap()) as usize;
+    let col_tail = &col_seg[col_seg.len() - 32..];
+    let col_dir_off =
+        usize::try_from(u64::from_be_bytes(col_tail[0..8].try_into().unwrap())).unwrap();
+    let col_dir_len = u32::from_be_bytes(col_tail[8..12].try_into().unwrap()) as usize;
 
     for case in 0..cases.min(128) {
-        let mut fbuf = w4e_filter.clone();
+        let mut fbuf = col_filter.clone();
         mutate_in_place(&mut rng, &mut fbuf);
         let _ = SegmentFilter::decode(&fbuf);
 
-        let mut v = w4e_seg.clone();
+        let mut v = col_seg.clone();
         match case % 4 {
             0 => {
                 // Inject gcd1000 * 1000 overflow (0xff uvarint bytes) or truncated transposed Cuts with valid CRC.
-                if let Some(&blk_off_u64) = w4e_offsets.get(rng.gen_range(w4e_offsets.len())) {
+                if let Some(&blk_off_u64) = col_offsets.get(rng.gen_range(col_offsets.len())) {
                     let blk_off = usize::try_from(blk_off_u64).unwrap();
                     let col_idx = if case % 8 == 0 {
                         ColumnKind::Times as usize
@@ -523,7 +525,7 @@ fn fuzz_segment_reader_and_filter_never_panic_or_oom() {
             }
             1 => {
                 // Mutate column flag bits across all 0..=7 combinations on random block columns.
-                if let Some(&blk_off_u64) = w4e_offsets.get(rng.gen_range(w4e_offsets.len())) {
+                if let Some(&blk_off_u64) = col_offsets.get(rng.gen_range(col_offsets.len())) {
                     let blk_off = usize::try_from(blk_off_u64).unwrap();
                     let col_idx = rng.gen_range(11);
                     let hdr = blk_off + col_idx * 20;
@@ -535,24 +537,24 @@ fn fuzz_segment_reader_and_filter_never_panic_or_oom() {
             }
             2 => {
                 // Mutate directory + recompute trailer CRC (covers adaptive KeyFilterPage & compressed metadata offsets/flags).
-                if w4e_dir_off + w4e_dir_len <= v.len() - 32 && w4e_dir_len > 0 {
-                    let pos = w4e_dir_off + rng.gen_range(w4e_dir_len);
+                if col_dir_off + col_dir_len <= v.len() - 32 && col_dir_len > 0 {
+                    let pos = col_dir_off + rng.gen_range(col_dir_len);
                     v[pos] ^= 1u8 << rng.gen_range(8);
-                    let new_crc = crc32c::crc32c(&v[w4e_dir_off..w4e_dir_off + w4e_dir_len]);
+                    let new_crc = crc32c::crc32c(&v[col_dir_off..col_dir_off + col_dir_len]);
                     let t_start = v.len() - 32;
                     v[t_start + 12..t_start + 16].copy_from_slice(&new_crc.to_be_bytes());
                 }
             }
             _ => {
                 // Corrupt metadata/key-filter payload bytes between last block and directory.
-                let meta_start = w4e_offsets
+                let meta_start = col_offsets
                     .last()
                     .copied()
                     .and_then(|o| usize::try_from(o).ok())
                     .unwrap_or(0)
-                    .min(w4e_dir_off);
-                if meta_start < w4e_dir_off {
-                    let span = w4e_dir_off - meta_start;
+                    .min(col_dir_off);
+                if meta_start < col_dir_off {
+                    let span = col_dir_off - meta_start;
                     let pos = meta_start + rng.gen_range(span);
                     v[pos] ^= 1u8 << rng.gen_range(8);
                 }
@@ -560,7 +562,81 @@ fn fuzz_segment_reader_and_filter_never_panic_or_oom() {
         }
         exercise_segment_bytes(&seg_path, &v, &codecs);
         if case % 8 == 0 {
-            exercise_corrupt_store_find(w4e_store_dir.path(), &w4e_rel, &v, &codecs);
+            exercise_corrupt_store_find(col_store_dir.path(), &col_rel, &v, &codecs);
+        }
+    }
+
+    // 4. Filter v2 and hot-tail targeted fuzzing: SegmentFilter v2 (tag 0x30), detached FilterBlob +
+    // hot_index_dirs, compact Golomb-Rice posting pages, byte-transposed ingested pages, and
+    // Store::query exercising both full decode and one-shot cold posting lookup.
+    let hottail_store_dir = tempfile::tempdir().unwrap();
+    let mut hottail_cfg = StoreConfig::new(hottail_store_dir.path());
+    hottail_cfg.block_events = 8;
+    let hottail_events = build_column_transform_seed_events();
+    let (hottail_seg, hottail_rel) = {
+        let s = Store::open(hottail_cfg, Arc::clone(&codecs), vec![Arc::new(FuzzShape)]).unwrap();
+        s.append(&hottail_events).unwrap();
+        let sealed = s.seal_wal().unwrap();
+        let live = s.manifest().unwrap().live_segments().unwrap();
+        let rel = live
+            .iter()
+            .find(|m| m.seg_id == sealed[0])
+            .unwrap()
+            .rel_path
+            .clone();
+        let bytes = fs::read(hottail_store_dir.path().join(&rel)).unwrap();
+        (bytes, rel)
+    };
+    let hottail_tail = &hottail_seg[hottail_seg.len() - 32..];
+    let hottail_dir_off =
+        usize::try_from(u64::from_be_bytes(hottail_tail[0..8].try_into().unwrap())).unwrap();
+    let hottail_dir_len = u32::from_be_bytes(hottail_tail[8..12].try_into().unwrap()) as usize;
+
+    for case in 0..cases.min(96) {
+        // Fuzz SegmentFilter v2 tag 0x30 + arbitrary 16-bit v2_flags.
+        let mut v2_buf = vec![0x30u8; 3 + rng.gen_range(512)];
+        rng.fill_bytes(&mut v2_buf[1..]);
+        let _ = SegmentFilter::decode(&v2_buf);
+
+        let mut v = hottail_seg.clone();
+        match case % 3 {
+            0 => {
+                // Mutate hot-tail directory with recomputed trailer CRC + toggle bit 5/6 flags.
+                if hottail_dir_off + hottail_dir_len <= v.len() - 32 && hottail_dir_len > 0 {
+                    let pos = hottail_dir_off + rng.gen_range(hottail_dir_len);
+                    v[pos] ^= 1u8 << rng.gen_range(8);
+                    let new_crc =
+                        crc32c::crc32c(&v[hottail_dir_off..hottail_dir_off + hottail_dir_len]);
+                    let t_start = v.len() - 32;
+                    v[t_start + 12..t_start + 16].copy_from_slice(&new_crc.to_be_bytes());
+                }
+            }
+            1 => {
+                // Corrupt detached FilterBlob, hot_index_dirs, or compact posting/ingested bodies.
+                let span = hottail_dir_off.max(1);
+                let pos = rng.gen_range(span);
+                v[pos] ^= 1u8 << rng.gen_range(8);
+            }
+            _ => {
+                mutate_in_place(&mut rng, &mut v);
+            }
+        }
+        exercise_segment_bytes(&seg_path, &v, &codecs);
+        if case % 6 == 0 {
+            let hottail_path = hottail_store_dir.path().join(&hottail_rel);
+            fs::write(&hottail_path, &v).unwrap();
+            let mut qcfg = StoreConfig::new(hottail_store_dir.path());
+            qcfg.block_events = 8;
+            if let Ok(s) = Store::open(qcfg, Arc::clone(&codecs), vec![Arc::new(FuzzShape)]) {
+                let _ = s.query(&kernel::Query {
+                    text: Some("coltrans".to_owned()),
+                    ..kernel::Query::default()
+                });
+                let _ = s.query(&kernel::Query {
+                    text: Some("xyz".to_owned()),
+                    ..kernel::Query::default()
+                });
+            }
         }
     }
 }

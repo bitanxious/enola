@@ -7,7 +7,7 @@ This document defines what Enola H. guarantees for durability, crash recovery, c
 | Subsystem | Format | Sync Path | Integrity Check |
 | --- | --- | --- | --- |
 | Write-Ahead Log | `ENOLOG v2` | `sync_data` per committed batch; atomic rotation with `sync_dir` | Per-frame CRC32C (`16 MiB` group cap, `64 MiB` frame cap) |
-| Manifest (`manifest.db`) | SQLite WAL (v5) | `PRAGMA synchronous = FULL`, `IMMEDIATE` transactions | Monotonic `writer_epoch` fencing; full-file SHA-256 per segment |
+| Manifest (`manifest.db`) | SQLite WAL (v6) | `PRAGMA synchronous = FULL`, `IMMEDIATE` transactions | Monotonic `writer_epoch` fencing; full-file SHA-256 per segment; pack reference and remote delete tracking |
 | State (`state.db`) | SQLite WAL (v1) | `PRAGMA synchronous = FULL`, group-committed `IMMEDIATE` writes | Dedicated `query_only` WAL reader connection |
 | Segments (`.eblk`) | `ENOBLK v2` | Temp file, `sync_all`, atomic `rename`, `sync_dir`, manifest commit | Per-column, per-page, directory, and trailer CRC32C |
 | File Store (`files`) | `ENOFIL v2` / `ENOIDX v2` | Active pack `sync_data` per blob (`syncPerBlob = true`); atomic seal and `.idx` | 60-byte header + payload CRC32C; full-pack SHA-256 on seal |
@@ -63,6 +63,7 @@ Transient overshoot under parallel inserts is bounded by concurrent readers time
 | --- | ---: | ---: |
 | Worker Threads (`maxThreads`) | CPU count | 256 (compaction workers capped at 128) |
 | HTTP Connections | 128 | 4,096 |
+| HTTP Stream Connections (`/v1/stream`) | 256 | Isolated permit pool, 100k replay lag cap, 24h TTL |
 | HTTP Concurrent Uploads (`files`) | 16 | 256 (further clamped to blocking-pool headroom) |
 | HTTP Events Request Body | 64 MiB | 512 MiB |
 | HTTP File Upload (`files`) | 2,048 MiB | 16,384 MiB |
@@ -94,7 +95,7 @@ Builds without `--features files` return `501 Not Implemented` for `/v1/files` a
 | Write-Ahead Log | `ENOLOG\0\x02` | Permanent v2 reader; verified by golden CI fixtures |
 | File Packs / Shards / Chunks | `ENOFIL\0\x02`, `ENOIDX\0\x02`, `ENOCHK\0\x02` | Permanent v2 reader (`files`); verified by golden CI fixtures |
 | Chat Dictionaries | `ENODCT\0\x02` | Permanent v2 reader (`chat-codecs`); verified by golden CI fixtures |
-| Manifest Database | SQLite `user_version = 5` | Atomic idempotent v4 to v5 migration; rejects `> 5` |
+| Manifest Database | SQLite `user_version = 6` | Atomic idempotent v4/v5 to v6 migration; rejects `> 6` |
 | Wire Protocol | `ENOBUS\0\x01` | Permanent v1 framing (`mesh`) |
 
 Permanent codec IDs (`0` `raw`, `1` `zstd`, `2` `chat-1`, `5` `chat-2`; `3`, `4`, `6` reserved for sibling `mycroft`) are never reassigned.

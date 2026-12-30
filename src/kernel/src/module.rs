@@ -470,7 +470,10 @@ impl ModuleContext {
         }
         let (receipt, stored) = oneshot::channel();
         queue
-            .send(Pending::Batch { events, receipt })
+            .send(Pending::Batch {
+                events,
+                receipt: Some(receipt),
+            })
             .await
             .map_err(|_| EmitError::Closed)?;
         self.ingress_wake.notify_one();
@@ -503,16 +506,17 @@ impl ModuleContext {
             self.check_draft(&draft)?;
             events.push(draft.into_event(self.instance.clone(), now));
         }
-        for event in events {
-            queue
-                .send(Pending::Event {
-                    event,
-                    receipt: None,
-                })
-                .await
-                .map_err(|_| EmitError::Closed)?;
-            self.ingress_wake.notify_one();
+        if events.is_empty() {
+            return Ok(());
         }
+        queue
+            .send(Pending::Batch {
+                events,
+                receipt: None,
+            })
+            .await
+            .map_err(|_| EmitError::Closed)?;
+        self.ingress_wake.notify_one();
         Ok(())
     }
 

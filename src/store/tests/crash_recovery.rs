@@ -447,7 +447,7 @@ fn eblk_corruption_and_truncation_matrix_returns_corrupt_without_panicking() {
         }
         store.append(&batch).unwrap();
         store.seal_wal().unwrap();
-        let live = store.manifest().live_segments().unwrap();
+        let live = store.manifest().unwrap().live_segments().unwrap();
         assert_eq!(live.len(), 1);
         live[0].rel_path.clone()
     };
@@ -641,7 +641,7 @@ fn mid_compaction_crash_recovers_with_zero_loss_or_duplication() {
             ])
             .unwrap();
 
-        let live = store.manifest().live_segments().unwrap();
+        let live = store.manifest().unwrap().live_segments().unwrap();
         assert!(live.iter().any(|s| s.level == store::SegmentLevel::L0));
         assert!(live.iter().any(|s| s.level == store::SegmentLevel::L1));
         assert!(live.iter().any(|s| s.level == store::SegmentLevel::L2));

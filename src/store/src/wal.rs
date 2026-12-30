@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IoSlice, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, IoSlice, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,12 +10,16 @@ use kernel::{
     StoredEvent, Stream, Timestamp,
 };
 
+use crate::engine::WalChunk;
+use crate::pool::{max_threads, segment_pool};
+
 pub const WAL_MAGIC: &[u8; 8] = b"ENOLOG\0\x02";
 
 const FRAME_HEADER_BYTES: usize = 8;
 pub(crate) const FRAME_BATCH_META_BYTES: usize = 12;
 const FRAME_PREFIX_BYTES: usize = FRAME_HEADER_BYTES + FRAME_BATCH_META_BYTES;
 pub(crate) const MAX_FRAME_BYTES: usize = 64 << 20;
+const WAL_READ_BUF_BYTES: usize = 256 << 10;
 const WRITE_VECTORED_BATCH: usize = 64;
 const SLAB_PAYLOAD_MAX: usize = 4_096;
 const FLAG_ORIGIN: u8 = 1 << 0;
@@ -40,6 +44,14 @@ pub struct WalEntry {
     pub events: Vec<StoredEvent>,
 }
 
+pub(crate) struct WalChunkEntry {
+    pub wal_id: u64,
+    pub path: PathBuf,
+    pub chunks: Vec<WalChunk>,
+    pub event_count: usize,
+    pub max_seq: Option<Sequence>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PreEncodedChunk {
     pub bytes: Vec<u8>,
@@ -59,6 +71,7 @@ pub struct ActiveWal {
     path: PathBuf,
     file: File,
     size: u64,
+    synced: bool,
 }
 
 impl StandbyWal {
@@ -106,31 +119,90 @@ impl ActiveWal {
         min_wal_id: u64,
         skip_wal_ids: &HashSet<u64>,
     ) -> Result<(Vec<WalEntry>, Self), WalError> {
+        let (chunk_entries, active) = Self::open_unsealed_chunks(dir, min_wal_id, skip_wal_ids)?;
+        let mut recovered = Vec::with_capacity(chunk_entries.len());
+        for entry in chunk_entries {
+            let mut events = Vec::with_capacity(entry.event_count);
+            for chunk in entry.chunks {
+                chunk.into_stored_events(&mut events);
+            }
+            recovered.push(WalEntry {
+                wal_id: entry.wal_id,
+                path: entry.path,
+                events,
+            });
+        }
+        Ok((recovered, active))
+    }
+
+    pub(crate) fn open_unsealed_chunks(
+        dir: &Path,
+        min_wal_id: u64,
+        skip_wal_ids: &HashSet<u64>,
+    ) -> Result<(Vec<WalChunkEntry>, Self), WalError> {
         fs::create_dir_all(dir)?;
         let mut files = list_wal_files(dir)?;
         files.sort_by_key(|(id, _)| *id);
 
-        let mut recovered = Vec::with_capacity(files.len());
         let total = files.len();
+        let unskipped_jobs: Vec<(usize, u64, PathBuf, bool)> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, (wal_id, _))| !skip_wal_ids.contains(wal_id))
+            .map(|(idx, (wal_id, path))| (idx, *wal_id, path.clone(), idx + 1 == total))
+            .collect();
+
+        let replayed: Vec<(usize, Result<ReplayedWalFile, WalError>)> =
+            if unskipped_jobs.len() >= 2 && max_threads() > 1 {
+                let job_count = unskipped_jobs.len();
+                let workers = max_threads().min(job_count);
+                let jobs_arc: Arc<[(usize, u64, PathBuf, bool)]> = Arc::from(unskipped_jobs);
+                let jobs_ref = Arc::clone(&jobs_arc);
+                segment_pool()
+                    .run_collect(job_count, workers, move |i| {
+                        let (file_idx, wal_id, ref path, is_last) = jobs_ref[i];
+                        (
+                            file_idx,
+                            replay_wal_file_chunks(wal_id, path.clone(), is_last, min_wal_id),
+                        )
+                    })
+                    .map_err(|_| WalError::Io(io::Error::other("wal replay worker panicked")))?
+            } else {
+                unskipped_jobs
+                    .into_iter()
+                    .map(|(file_idx, wal_id, path, is_last)| {
+                        (
+                            file_idx,
+                            replay_wal_file_chunks(wal_id, path, is_last, min_wal_id),
+                        )
+                    })
+                    .collect()
+            };
+
+        let mut slots: Vec<Option<WalChunkEntry>> = (0..total).map(|_| None).collect();
         let mut reusable_last: Option<(u64, PathBuf, File, u64)> = None;
-        for (idx, (wal_id, path)) in files.iter().enumerate() {
-            let is_last = idx + 1 == total;
-            if skip_wal_ids.contains(wal_id) {
-                recovered.push(WalEntry {
-                    wal_id: *wal_id,
-                    path: path.clone(),
-                    events: Vec::new(),
-                });
-                continue;
+        for (file_idx, res) in replayed {
+            let (entry, reusable) = res?;
+            if let Some(last) = reusable {
+                reusable_last = Some(last);
             }
-            let (events, file, offset) = read_wal_file_inner(path, is_last)?;
-            recovered.push(WalEntry {
-                wal_id: *wal_id,
-                path: path.clone(),
-                events,
-            });
-            if is_last && *wal_id >= min_wal_id {
-                reusable_last = Some((*wal_id, path.clone(), file, offset));
+            if let Some(slot) = slots.get_mut(file_idx) {
+                *slot = Some(entry);
+            }
+        }
+
+        let mut recovered = Vec::with_capacity(total);
+        for ((wal_id, path), slot) in files.into_iter().zip(slots) {
+            if let Some(entry) = slot {
+                recovered.push(entry);
+            } else {
+                recovered.push(WalChunkEntry {
+                    wal_id,
+                    path,
+                    chunks: Vec::new(),
+                    event_count: 0,
+                    max_seq: None,
+                });
             }
         }
 
@@ -142,6 +214,7 @@ impl ActiveWal {
                 path,
                 file,
                 size,
+                synced: true,
             }
         } else {
             Self::create_new(dir, min_wal_id.max(1))?
@@ -219,14 +292,18 @@ impl ActiveWal {
         body_len: usize,
         write_fn: impl FnOnce(&mut File, &[u8], &[&PreEncodedChunk]) -> io::Result<()>,
     ) -> Result<u64, WalError> {
+        self.synced = false;
         if let Err(err) =
             write_fn(&mut self.file, prefix, chunks).and_then(|()| self.file.sync_data())
         {
             let _ = self.file.set_len(self.size);
             let _ = self.file.seek(SeekFrom::Start(self.size));
-            let _ = self.file.sync_all();
+            if self.file.sync_all().is_ok() {
+                self.synced = true;
+            }
             return Err(WalError::Io(err));
         }
+        self.synced = true;
         let total_written = FRAME_HEADER_BYTES.saturating_add(body_len);
         self.size = self.size.saturating_add(total_written as u64);
         Ok(self.size)
@@ -240,7 +317,10 @@ impl ActiveWal {
         &mut self,
         standby: Option<StandbyWal>,
     ) -> Result<(u64, PathBuf), WalError> {
-        self.file.sync_all()?;
+        if !self.synced {
+            self.file.sync_all()?;
+            self.synced = true;
+        }
         let next_id = self.wal_id.saturating_add(1);
         let next = match standby {
             Some(mut ready) if ready.expected_wal_id == next_id => {
@@ -296,6 +376,7 @@ impl ActiveWal {
             path,
             file,
             size: WAL_MAGIC.len() as u64,
+            synced: true,
         })
     }
 
@@ -340,6 +421,7 @@ impl ActiveWal {
             path,
             file,
             size: WAL_MAGIC.len() as u64,
+            synced: true,
         })
     }
 }
@@ -514,45 +596,72 @@ fn list_wal_files(dir: &Path) -> Result<Vec<(u64, PathBuf)>, WalError> {
     Ok(out)
 }
 
-fn read_wal_file_inner(
-    path: &Path,
-    allow_tail_truncate: bool,
-) -> Result<(Vec<StoredEvent>, File, u64), WalError> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(allow_tail_truncate)
-        .open(path)?;
-    let total_len = file.metadata()?.len();
-    if total_len < WAL_MAGIC.len() as u64 {
-        if allow_tail_truncate && total_len == 0 {
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(WAL_MAGIC)?;
-            file.sync_all()?;
-            return Ok((Vec::new(), file, WAL_MAGIC.len() as u64));
-        }
-        return Err(WalError::Corrupt {
-            path: path.to_path_buf(),
-            reason: "missing wal magic header",
-        });
-    }
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)?;
-    if &magic != WAL_MAGIC {
-        return Err(WalError::Corrupt {
-            path: path.to_path_buf(),
-            reason: "bad wal magic header",
-        });
-    }
+type ReplayedWalFile = (WalChunkEntry, Option<(u64, PathBuf, File, u64)>);
 
-    let mut events = Vec::new();
+struct ReadWalFile {
+    chunks: Vec<WalChunk>,
+    event_count: usize,
+    max_seq: Option<Sequence>,
+    file: File,
+    offset: u64,
+}
+
+struct DecodedWalFrames {
+    chunks: Vec<WalChunk>,
+    event_count: usize,
+    max_seq: Option<Sequence>,
+    offset: u64,
+    need_truncate: bool,
+}
+
+enum DecodedWalBatch {
+    Empty,
+    Chunk(Sequence, Vec<Event>),
+}
+
+fn replay_wal_file_chunks(
+    wal_id: u64,
+    path: PathBuf,
+    is_last: bool,
+    min_wal_id: u64,
+) -> Result<ReplayedWalFile, WalError> {
+    let read = read_wal_file_chunks_inner(&path, is_last)?;
+    let reusable = if is_last && wal_id >= min_wal_id {
+        Some((wal_id, path.clone(), read.file, read.offset))
+    } else {
+        drop(read.file);
+        None
+    };
+    Ok((
+        WalChunkEntry {
+            wal_id,
+            path,
+            chunks: read.chunks,
+            event_count: read.event_count,
+            max_seq: read.max_seq,
+        },
+        reusable,
+    ))
+}
+
+fn read_wal_frames(
+    path: &Path,
+    reader: &mut BufReader<File>,
+    total_len: u64,
+    allow_tail_truncate: bool,
+) -> Result<DecodedWalFrames, WalError> {
+    let mut chunks = Vec::new();
+    let mut event_count = 0usize;
+    let mut max_seq: Option<Sequence> = None;
     let mut offset = WAL_MAGIC.len() as u64;
     let mut header = [0u8; FRAME_HEADER_BYTES];
     let mut body = Vec::new();
+    let mut need_truncate = false;
     while offset < total_len {
         let remaining = total_len - offset;
         if remaining < FRAME_HEADER_BYTES as u64 {
             if allow_tail_truncate {
-                truncate_tail(&mut file, offset)?;
+                need_truncate = true;
                 break;
             }
             return Err(WalError::Corrupt {
@@ -560,14 +669,14 @@ fn read_wal_file_inner(
                 reason: "truncated frame header",
             });
         }
-        file.read_exact(&mut header)?;
+        reader.read_exact(&mut header)?;
         let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let expected_crc = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
         if allow_tail_truncate && len == 0 && expected_crc == 0 {
             let mut rest = Vec::new();
-            file.read_to_end(&mut rest)?;
+            reader.read_to_end(&mut rest)?;
             if rest.iter().all(|&b| b == 0) {
-                truncate_tail(&mut file, offset)?;
+                need_truncate = true;
                 break;
             }
             return Err(WalError::Corrupt {
@@ -583,7 +692,7 @@ fn read_wal_file_inner(
         }
         if remaining < FRAME_HEADER_BYTES as u64 + len as u64 {
             if allow_tail_truncate {
-                truncate_tail(&mut file, offset)?;
+                need_truncate = true;
                 break;
             }
             return Err(WalError::Corrupt {
@@ -592,20 +701,85 @@ fn read_wal_file_inner(
             });
         }
         body.resize(len, 0);
-        file.read_exact(&mut body)?;
+        reader.read_exact(&mut body)?;
         if crc32c::crc32c(&body) != expected_crc {
             return Err(WalError::Corrupt {
                 path: path.to_path_buf(),
                 reason: "frame checksum mismatch",
             });
         }
-        decode_batch(&body, &mut events).ok_or_else(|| WalError::Corrupt {
+        let decoded = decode_batch_chunk(&body).ok_or_else(|| WalError::Corrupt {
             path: path.to_path_buf(),
             reason: "malformed batch payload",
         })?;
+        if let DecodedWalBatch::Chunk(first, events) = decoded {
+            let len_ev = events.len();
+            let chunk_max = first.plus((len_ev - 1) as u64);
+            max_seq = Some(max_seq.map_or(chunk_max, |prev| prev.max(chunk_max)));
+            event_count = event_count.saturating_add(len_ev);
+            chunks.push(WalChunk::from_arc(first, Arc::new(events)));
+        }
         offset += FRAME_HEADER_BYTES as u64 + len as u64;
     }
-    Ok((events, file, offset))
+    Ok(DecodedWalFrames {
+        chunks,
+        event_count,
+        max_seq,
+        offset,
+        need_truncate,
+    })
+}
+
+fn read_wal_file_chunks_inner(
+    path: &Path,
+    allow_tail_truncate: bool,
+) -> Result<ReadWalFile, WalError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(allow_tail_truncate)
+        .open(path)?;
+    let total_len = file.metadata()?.len();
+    if total_len < WAL_MAGIC.len() as u64 {
+        if allow_tail_truncate && total_len == 0 {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(WAL_MAGIC)?;
+            file.sync_all()?;
+            return Ok(ReadWalFile {
+                chunks: Vec::new(),
+                event_count: 0,
+                max_seq: None,
+                file,
+                offset: WAL_MAGIC.len() as u64,
+            });
+        }
+        return Err(WalError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "missing wal magic header",
+        });
+    }
+    let mut reader = BufReader::with_capacity(WAL_READ_BUF_BYTES, file);
+    let mut magic = [0u8; 8];
+    reader.read_exact(&mut magic)?;
+    if &magic != WAL_MAGIC {
+        return Err(WalError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "bad wal magic header",
+        });
+    }
+
+    let frames = read_wal_frames(path, &mut reader, total_len, allow_tail_truncate)?;
+    let mut file = reader.into_inner();
+    if frames.need_truncate {
+        truncate_tail(&mut file, frames.offset)?;
+    }
+    file.seek(SeekFrom::Start(frames.offset))?;
+    Ok(ReadWalFile {
+        chunks: frames.chunks,
+        event_count: frames.event_count,
+        max_seq: frames.max_seq,
+        file,
+        offset: frames.offset,
+    })
 }
 
 fn truncate_tail(file: &mut File, offset: u64) -> Result<(), WalError> {
@@ -621,16 +795,15 @@ fn write_bytes16(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WalError> {
     Ok(())
 }
 
-fn decode_batch(body: &[u8], out: &mut Vec<StoredEvent>) -> Option<()> {
+fn decode_batch_chunk(body: &[u8]) -> Option<DecodedWalBatch> {
     let mut at = 0usize;
     let first_raw = read_u64(body, &mut at)?;
     let first = Sequence::new(NonZeroU64::new(first_raw)?);
     let count = read_u32(body, &mut at)? as usize;
-    out.reserve(count.min(4_096));
-    let start_idx = out.len();
+    let mut events = Vec::with_capacity(count.min(4_096));
     let mut slab = Vec::with_capacity(body.len().min(64 << 10));
     let mut slab_slots: Vec<(usize, usize, usize)> = Vec::new();
-    for offset in 0..count {
+    for idx in 0..count {
         let source = InstanceName::try_from(read_str16(body, &mut at)?).ok()?;
         let kind = Kind::try_from(read_str16(body, &mut at)?).ok()?;
         let version = read_u16(body, &mut at)?;
@@ -669,36 +842,39 @@ fn decode_batch(body: &[u8], out: &mut Vec<StoredEvent>) -> Option<()> {
         let payload = if plen <= SLAB_PAYLOAD_MAX {
             let s_start = slab.len();
             slab.extend_from_slice(pbytes);
-            slab_slots.push((start_idx + offset, s_start, plen));
+            slab_slots.push((idx, s_start, plen));
             Payload::default()
         } else {
             Payload::from(pbytes)
         };
-        out.push(StoredEvent {
-            sequence: first.plus(offset as u64),
-            event: Event {
-                source,
-                kind,
-                version,
-                stream,
-                key,
-                at: event_at,
-                ingested_at,
-                origin,
-                parent,
-                dedup_key,
-                payload,
-            },
+        events.push(Event {
+            source,
+            kind,
+            version,
+            stream,
+            key,
+            at: event_at,
+            ingested_at,
+            origin,
+            parent,
+            dedup_key,
+            payload,
         });
+    }
+    if at != body.len() {
+        return None;
     }
     if !slab_slots.is_empty() {
         let shared: Arc<[u8]> = Arc::from(slab);
         for (idx, s_start, plen) in slab_slots {
-            out[idx].event.payload =
-                Payload::from_shared_slice(Arc::clone(&shared), s_start, plen)?;
+            events[idx].payload = Payload::from_shared_slice(Arc::clone(&shared), s_start, plen)?;
         }
     }
-    (at == body.len()).then_some(())
+    if events.is_empty() {
+        Some(DecodedWalBatch::Empty)
+    } else {
+        Some(DecodedWalBatch::Chunk(first, events))
+    }
 }
 
 fn take<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Option<&'a [u8]> {
@@ -1053,6 +1229,97 @@ mod tests {
         assert_eq!(
             entries[0].events[1].event.payload.as_ref(),
             b"after-rollback"
+        );
+    }
+
+    #[test]
+    fn parallel_multi_wal_replay_with_torn_tail_and_synced_rotate() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("wal");
+        let (_, mut wal) = ActiveWal::open_all(&wal_dir, 1).unwrap();
+        assert!(wal.synced);
+
+        let mut next_seq = 1u64;
+        let mut wal_ids = Vec::new();
+        for w in 0..4u64 {
+            wal_ids.push(wal.wal_id());
+            for frame in 0..3u64 {
+                let batch = vec![
+                    sample_event(
+                        i64::try_from(w * 100 + frame * 2).unwrap(),
+                        &format!("wal-{w}-f-{frame}-a"),
+                    ),
+                    sample_event(
+                        i64::try_from(w * 100 + frame * 2 + 1).unwrap(),
+                        &format!("wal-{w}-f-{frame}-b"),
+                    ),
+                ];
+                wal.append(Sequence::new(NonZeroU64::new(next_seq).unwrap()), &batch)
+                    .unwrap();
+                assert!(wal.synced);
+                next_seq += 2;
+            }
+            if w < 3 {
+                let (old_id, _) = wal.rotate().unwrap();
+                assert_eq!(old_id, w + 1);
+                assert!(wal.synced);
+            }
+        }
+        let last_path = wal.path().to_path_buf();
+        let valid_last_len = wal.size();
+        drop(wal);
+
+        // Append torn partial frame to the LAST WAL only.
+        let mut tail = OpenOptions::new().append(true).open(&last_path).unwrap();
+        tail.write_all(&[0, 0, 1, 0, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3])
+            .unwrap();
+        drop(tail);
+
+        // Skip WAL #2 to verify skipped + parallel unskipped order and reusable_last.
+        let skip: HashSet<u64> = [wal_ids[1]].into_iter().collect();
+        let (entries, mut reopened) =
+            ActiveWal::open_unsealed_chunks(&wal_dir, wal_ids[1] + 1, &skip).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries.iter().map(|e| e.wal_id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(entries[0].event_count, 6);
+        assert_eq!(entries[0].chunks.len(), 3);
+        assert_eq!(entries[1].event_count, 0);
+        assert!(entries[1].chunks.is_empty());
+        assert_eq!(entries[2].event_count, 6);
+        assert_eq!(entries[3].event_count, 6);
+        assert_eq!(entries[3].max_seq.map(Sequence::get), Some(24));
+
+        // Torn tail was truncated and active cursor sits at exact valid_last_len.
+        assert_eq!(reopened.wal_id(), 4);
+        assert_eq!(reopened.size(), valid_last_len);
+        assert_eq!(fs::metadata(&last_path).unwrap().len(), valid_last_len);
+        assert!(reopened.synced);
+
+        // Appending after parallel replay + truncation must recover cleanly.
+        reopened
+            .append(
+                Sequence::new(NonZeroU64::new(next_seq).unwrap()),
+                &[sample_event(999, "post-parallel-replay")],
+            )
+            .unwrap();
+        drop(reopened);
+
+        let (final_entries, _) = ActiveWal::open_unsealed_chunks(&wal_dir, 1, &skip).unwrap();
+        assert_eq!(final_entries[3].event_count, 7);
+        assert_eq!(
+            final_entries[3]
+                .chunks
+                .last()
+                .unwrap()
+                .events()
+                .last()
+                .unwrap()
+                .payload
+                .as_ref(),
+            b"post-parallel-replay"
         );
     }
 }

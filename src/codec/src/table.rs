@@ -42,7 +42,8 @@ pub(crate) struct Weight {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Table {
-    pub(crate) phrases: Vec<Vec<u8>>,
+    pub(crate) phrase_bytes: Vec<u8>,
+    pub(crate) phrase_offsets: Vec<u32>,
     pub(crate) groups: Vec<u8>,
     pub(crate) buckets: Vec<Bucket>,
     pub(crate) classes: Vec<Vec<Weight>>,
@@ -53,6 +54,18 @@ struct Cursor<'a> {
 }
 
 impl Table {
+    #[inline(always)]
+    pub(crate) const fn phrase_count(&self) -> usize {
+        self.phrase_offsets.len().saturating_sub(1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn phrase(&self, id: usize) -> &[u8] {
+        let start = self.phrase_offsets[id] as usize;
+        let end = self.phrase_offsets[id + 1] as usize;
+        &self.phrase_bytes[start..end]
+    }
+
     pub(crate) fn parse_any(bytes: &[u8]) -> Result<Self, TableError> {
         if let Some(rest) = bytes.strip_prefix(&DICT_V2_MAGIC) {
             return Self::parse_v2_body(rest);
@@ -61,22 +74,28 @@ impl Table {
     }
 
     pub(crate) fn encode_v2(&self, zstd_level: Option<i32>) -> Result<Vec<u8>, TableError> {
-        let mut raw = Vec::with_capacity(self.phrases.len() * 16 + 4096);
-        raw.push(BITS as u8);
-        raw.push(GROUPS as u8);
-        write_varint(&mut raw, self.phrases.len());
-        for phrase in &self.phrases {
-            let len =
-                u8::try_from(phrase.len()).map_err(|_| TableError::Invalid("phrase length"))?;
-            raw.push(len);
-        }
-        if self.groups.len() != self.phrases.len() {
+        let count = self.phrase_count();
+        if self.groups.len() != count {
             return Err(TableError::Invalid("phrase group"));
         }
-        raw.extend_from_slice(&self.groups);
-        for phrase in &self.phrases {
-            raw.extend_from_slice(phrase);
+        if self.phrase_offsets.first() != Some(&0)
+            || self.phrase_offsets.last().map(|&end| end as usize) != Some(self.phrase_bytes.len())
+        {
+            return Err(TableError::Invalid("phrase offsets"));
         }
+        let mut raw = Vec::with_capacity(count * 2 + self.phrase_bytes.len() + 4096);
+        raw.push(BITS as u8);
+        raw.push(GROUPS as u8);
+        write_varint(&mut raw, count);
+        for pair in self.phrase_offsets.windows(2) {
+            let span = pair[1]
+                .checked_sub(pair[0])
+                .ok_or(TableError::Invalid("phrase offsets"))?;
+            let len = u8::try_from(span).map_err(|_| TableError::Invalid("phrase length"))?;
+            raw.push(len);
+        }
+        raw.extend_from_slice(&self.groups);
+        raw.extend_from_slice(&self.phrase_bytes);
         write_varint(&mut raw, self.buckets.len());
         for bucket in &self.buckets {
             raw.push(bucket.bits as u8);
@@ -152,10 +171,18 @@ impl Table {
         let lengths = cursor.take(count)?;
         let groups = cursor.take(count)?.to_vec();
         check_phrases(lengths, &groups)?;
-        let phrases = lengths
-            .iter()
-            .map(|&length| cursor.take(usize::from(length)).map(<[u8]>::to_vec))
-            .collect::<Result<_, _>>()?;
+        let mut phrase_offsets = Vec::with_capacity(count + 1);
+        phrase_offsets.push(0);
+        let mut total_bytes = 0usize;
+        for &length in lengths {
+            total_bytes = total_bytes
+                .checked_add(usize::from(length))
+                .ok_or(TableError::Invalid("phrase text is too large"))?;
+            let offset = u32::try_from(total_bytes)
+                .map_err(|_| TableError::Invalid("phrase text is too large"))?;
+            phrase_offsets.push(offset);
+        }
+        let phrase_bytes = cursor.take(total_bytes)?.to_vec();
         let buckets = read_buckets(cursor, count)?;
         let symbols = count + 1 + buckets.len() + 2 * NUMBER_CODES;
         let classes = (0..CLASSES)
@@ -165,7 +192,8 @@ impl Table {
             return Err(TableError::Invalid("trailing bytes"));
         }
         Ok(Self {
-            phrases,
+            phrase_bytes,
+            phrase_offsets,
             groups,
             buckets,
             classes,

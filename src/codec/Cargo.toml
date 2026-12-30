@@ -8,7 +8,7 @@ workspace = true
 
 [features]
 default = []
-chat-codecs = ["dep:crc32c", "dep:parking_lot", "dep:sha2"]
+chat-codecs = ["dep:arc-swap", "dep:crc32c", "dep:parking_lot", "dep:sha2"]
 builtin-chat-1 = ["chat-codecs"]
 
 [dependencies]
@@ -16,6 +16,7 @@ kernel = { path = "../kernel" }
 thiserror = "2"
 zstd = "0.13"
 
+arc-swap = { version = "1", optional = true }
 crc32c = { version = "0.6", optional = true }
 parking_lot = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }

@@ -148,6 +148,95 @@ const fn build_byte_freq_rank() -> [u8; 256] {
     table
 }
 
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ),
+    target_arch = "x86_64"
+))]
+const MAX_4_LANE_VBYTE_SUM: u64 = 4 * ((1u64 << 21) - 1);
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ),
+    target_arch = "x86_64"
+))]
+const MAX_16_ASCII_VBYTE_SUM: u64 = 16 * 127;
+
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ),
+    target_arch = "x86_64"
+))]
+#[allow(clippy::large_stack_arrays)]
+const fn build_vbyte_123_tables() -> ([[u8; 16]; 4096], [u8; 4096]) {
+    let mut shuf = [[0x80u8; 16]; 4096];
+    let mut meta = [0u8; 4096];
+    let mut mask = 0usize;
+    while mask < 4096 {
+        let mut pos = 0usize;
+        let mut lane = 0usize;
+        while lane < 4 {
+            if pos < 12 && ((mask >> pos) & 1) == 0 {
+                shuf[mask][lane * 4] = pos as u8;
+                pos += 1;
+                lane += 1;
+            } else if pos + 1 < 12 && ((mask >> (pos + 1)) & 1) == 0 {
+                shuf[mask][lane * 4] = pos as u8;
+                shuf[mask][lane * 4 + 1] = (pos + 1) as u8;
+                pos += 2;
+                lane += 1;
+            } else if pos + 2 < 12 && ((mask >> (pos + 2)) & 1) == 0 {
+                shuf[mask][lane * 4] = pos as u8;
+                shuf[mask][lane * 4 + 1] = (pos + 1) as u8;
+                shuf[mask][lane * 4 + 2] = (pos + 2) as u8;
+                pos += 3;
+                lane += 1;
+            } else {
+                break;
+            }
+        }
+        meta[mask] = ((lane as u8) << 4) | (pos as u8);
+        mask += 1;
+    }
+    (shuf, meta)
+}
+
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ),
+    target_arch = "x86_64"
+))]
+const VBYTE_123_TABLES: ([[u8; 16]; 4096], [u8; 4096]) = build_vbyte_123_tables();
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ),
+    target_arch = "x86_64"
+))]
+const SHUF_123: &[[u8; 16]; 4096] = &VBYTE_123_TABLES.0;
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ),
+    target_arch = "x86_64"
+))]
+const META_123: &[u8; 4096] = &VBYTE_123_TABLES.1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Anchor {
     lo: u8,
@@ -565,6 +654,195 @@ pub fn probe_u64_mask_128(words: &[u64], mask: u64) -> u128 {
     scalar::probe_u64_mask_128(&words[..n], mask)
 }
 
+/// Decodes exactly `out.len()` unsigned varints fitting in `u32` from `src`,
+/// returning the number of consumed bytes on success.
+#[inline]
+pub fn decode_uvarint_u32_slice(src: &[u8], out: &mut [u32]) -> Option<usize> {
+    if out.is_empty() {
+        return Some(0);
+    }
+    if src.len() < out.len() {
+        return None;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        return unsafe { neon::decode_uvarint_u32_slice(src, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { avx2::decode_uvarint_u32_slice(src, out) };
+        }
+    }
+    #[allow(unreachable_code)]
+    scalar::decode_uvarint_u32_slice(src, out)
+}
+
+/// Decodes all delta-encoded `u32` varints in `src` and appends them to `out`.
+///
+/// Rejects truncation, malformed varints, and `u32::checked_add` overflow, rolling back `out`
+/// to its original length and returning `false` on any error.
+#[inline]
+pub fn decode_delta_u32_all(src: &[u8], out: &mut Vec<u32>) -> bool {
+    if src.is_empty() {
+        return true;
+    }
+    let orig_len = out.len();
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    let ok = unsafe { neon::decode_delta_u32_all(src, out) };
+    #[cfg(target_arch = "x86_64")]
+    let ok = if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { avx2::decode_delta_u32_all(src, out) }
+    } else {
+        scalar::decode_delta_u32_all(src, out)
+    };
+    #[cfg(not(any(
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ),
+        target_arch = "x86_64"
+    )))]
+    let ok = scalar::decode_delta_u32_all(src, out);
+    if !ok {
+        out.truncate(orig_len);
+    }
+    ok
+}
+
+/// Decodes exactly `out.len()` delta-encoded `i64` timestamps from `src`, returning the
+/// consumed byte count on success.
+///
+/// When `unsigned` is `true`, each varint is multiplied by `scale` using checked arithmetic
+/// and added to `prev` with `i64::checked_add`. When `unsigned` is `false`, each varint is
+/// zigzag-decoded and accumulated with `i64::wrapping_add`.
+#[inline]
+pub fn decode_uvarint_u64_delta_i64(
+    src: &[u8],
+    init_prev: i64,
+    scale: u64,
+    unsigned: bool,
+    out: &mut [i64],
+) -> Option<usize> {
+    if out.is_empty() {
+        return Some(0);
+    }
+    if src.len() < out.len() {
+        return None;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        return unsafe { neon::decode_uvarint_u64_delta_i64(src, init_prev, scale, unsigned, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe {
+                avx2::decode_uvarint_u64_delta_i64(src, init_prev, scale, unsigned, out)
+            };
+        }
+    }
+    #[allow(unreachable_code)]
+    scalar::decode_uvarint_u64_delta_i64(src, init_prev, scale, unsigned, out)
+}
+
+/// Decodes exactly `out.len()` zigzag-delta-encoded non-zero `u64` values from `src`,
+/// rejecting any decoded value equal to `0` and returning the consumed byte count on success.
+#[inline]
+pub fn decode_zigzag_u64_delta_nonzero(
+    src: &[u8],
+    init_prev: u64,
+    out: &mut [u64],
+) -> Option<usize> {
+    if out.is_empty() {
+        return Some(0);
+    }
+    if src.len() < out.len() {
+        return None;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        return unsafe { neon::decode_zigzag_u64_delta_nonzero(src, init_prev, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { avx2::decode_zigzag_u64_delta_nonzero(src, init_prev, out) };
+        }
+    }
+    #[allow(unreachable_code)]
+    scalar::decode_zigzag_u64_delta_nonzero(src, init_prev, out)
+}
+
+/// Returns a 64-bit mask where bit `i` is `1` iff `values[i] >= threshold`
+/// for each `i` in `0..values.len().min(64)`.
+#[inline]
+pub fn mask_ge_i64(values: &[i64], threshold: i64) -> u64 {
+    let n = values.len().min(64);
+    if n == 0 {
+        return 0;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        return unsafe { neon::mask_ge_i64(&values[..n], threshold) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { avx2::mask_ge_i64(&values[..n], threshold) };
+        }
+    }
+    #[allow(unreachable_code)]
+    scalar::mask_ge_i64(&values[..n], threshold)
+}
+
+/// Returns a 64-bit mask where bit `i` is `1` iff `values[i] <= threshold`
+/// for each `i` in `0..values.len().min(64)`.
+#[inline]
+pub fn mask_le_i64(values: &[i64], threshold: i64) -> u64 {
+    let n = values.len().min(64);
+    if n == 0 {
+        return 0;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        return unsafe { neon::mask_le_i64(&values[..n], threshold) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { avx2::mask_le_i64(&values[..n], threshold) };
+        }
+    }
+    #[allow(unreachable_code)]
+    scalar::mask_le_i64(&values[..n], threshold)
+}
+
 mod scalar {
     use super::ByteFinder;
 
@@ -676,6 +954,174 @@ mod scalar {
         out
     }
 
+    #[inline(always)]
+    pub(super) fn decode_uvarint_u64_one(src: &[u8], at: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let &byte = src.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7f).checked_shl(shift)?;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return None;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn decode_uvarint_u32_one(src: &[u8], at: &mut usize) -> Option<u32> {
+        let v = decode_uvarint_u64_one(src, at)?;
+        u32::try_from(v).ok()
+    }
+
+    #[inline(always)]
+    pub(super) const fn zigzag_decode_u64(value: u64) -> i64 {
+        (value >> 1).cast_signed() ^ -((value & 1).cast_signed())
+    }
+
+    pub(super) fn decode_uvarint_u32_tail(
+        src: &[u8],
+        mut pos: usize,
+        out: &mut [u32],
+    ) -> Option<usize> {
+        for slot in out {
+            *slot = decode_uvarint_u32_one(src, &mut pos)?;
+        }
+        Some(pos)
+    }
+
+    pub(super) fn decode_uvarint_u32_slice(src: &[u8], out: &mut [u32]) -> Option<usize> {
+        decode_uvarint_u32_tail(src, 0, out)
+    }
+
+    pub(super) fn decode_delta_u32_tail(
+        src: &[u8],
+        mut pos: usize,
+        mut prev: u32,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        while pos < src.len() {
+            let Some(delta) = decode_uvarint_u32_one(src, &mut pos) else {
+                return false;
+            };
+            let Some(next) = prev.checked_add(delta) else {
+                return false;
+            };
+            prev = next;
+            out.push(prev);
+        }
+        true
+    }
+
+    #[cfg(any(
+        test,
+        not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))
+    ))]
+    pub(super) fn decode_delta_u32_all(src: &[u8], out: &mut Vec<u32>) -> bool {
+        decode_delta_u32_tail(src, 0, 0, out)
+    }
+
+    pub(super) fn decode_uvarint_u64_delta_i64_tail(
+        src: &[u8],
+        mut pos: usize,
+        mut prev: i64,
+        scale: u64,
+        unsigned: bool,
+        out: &mut [i64],
+    ) -> Option<usize> {
+        if unsigned {
+            for slot in out {
+                let raw = decode_uvarint_u64_one(src, &mut pos)?;
+                let scaled = if scale == 1 {
+                    raw
+                } else {
+                    raw.checked_mul(scale)?
+                };
+                let delta = i64::try_from(scaled).ok()?;
+                prev = prev.checked_add(delta)?;
+                *slot = prev;
+            }
+        } else {
+            for slot in out {
+                let raw = decode_uvarint_u64_one(src, &mut pos)?;
+                let delta = zigzag_decode_u64(raw);
+                prev = prev.wrapping_add(delta);
+                *slot = prev;
+            }
+        }
+        Some(pos)
+    }
+
+    pub(super) fn decode_uvarint_u64_delta_i64(
+        src: &[u8],
+        init_prev: i64,
+        scale: u64,
+        unsigned: bool,
+        out: &mut [i64],
+    ) -> Option<usize> {
+        decode_uvarint_u64_delta_i64_tail(src, 0, init_prev, scale, unsigned, out)
+    }
+
+    pub(super) fn decode_zigzag_u64_delta_nonzero_tail(
+        src: &[u8],
+        mut pos: usize,
+        mut prev: u64,
+        out: &mut [u64],
+    ) -> Option<usize> {
+        for slot in out {
+            let raw = decode_uvarint_u64_one(src, &mut pos)?;
+            let delta = zigzag_decode_u64(raw);
+            prev = prev.wrapping_add(delta.cast_unsigned());
+            if prev == 0 {
+                return None;
+            }
+            *slot = prev;
+        }
+        Some(pos)
+    }
+
+    pub(super) fn decode_zigzag_u64_delta_nonzero(
+        src: &[u8],
+        init_prev: u64,
+        out: &mut [u64],
+    ) -> Option<usize> {
+        decode_zigzag_u64_delta_nonzero_tail(src, 0, init_prev, out)
+    }
+
+    pub(super) fn mask_ge_i64(values: &[i64], threshold: i64) -> u64 {
+        let n = values.len().min(64);
+        let mut out = 0u64;
+        let mut i = 0usize;
+        while i < n {
+            if values[i] >= threshold {
+                out |= 1u64 << i;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub(super) fn mask_le_i64(values: &[i64], threshold: i64) -> u64 {
+        let n = values.len().min(64);
+        let mut out = 0u64;
+        let mut i = 0usize;
+        while i < n {
+            if values[i] <= threshold {
+                out |= 1u64 << i;
+            }
+            i += 1;
+        }
+        out
+    }
+
     #[cfg(test)]
     pub(super) fn find_bytes_ref(haystack: &[u8], needle: &[u8], ascii_ci: bool) -> Option<usize> {
         let nlen = needle.len();
@@ -726,12 +1172,593 @@ mod scalar {
 ))]
 mod neon {
     use core::arch::aarch64::{
-        uint8x16_t, vaddvq_u64, vandq_u8, vandq_u64, vceqq_u8, vceqq_u64, vdupq_n_u8, vdupq_n_u64,
-        vget_lane_u64, vld1q_u8, vld1q_u64, vmaxvq_u8, vorrq_u8, vorrq_u64, vreinterpret_u64_u8,
-        vreinterpretq_u16_u8, vshrn_n_u16,
+        int32x4_t, uint8x16_t, uint32x4_t, vaddq_s32, vaddq_s64, vaddq_u32, vaddq_u64, vaddv_u8,
+        vaddvq_u64, vandq_u8, vandq_u32, vandq_u64, vceqq_u8, vceqq_u64, vceqzq_u64, vcgeq_s64,
+        vcleq_s64, vcltq_s8, vdup_n_u32, vdupq_n_s8, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8,
+        vdupq_n_u32, vdupq_n_u64, veorq_s32, vextq_s32, vextq_u32, vget_high_s32, vget_high_u8,
+        vget_high_u16, vget_high_u32, vget_lane_u64, vget_low_s32, vget_low_u8, vget_low_u16,
+        vget_low_u32, vgetq_lane_s64, vgetq_lane_u32, vgetq_lane_u64, vld1q_s64, vld1q_u8,
+        vld1q_u64, vmaxvq_u8, vmaxvq_u32, vmovl_s32, vmovl_u8, vmovl_u16, vmovl_u32, vmull_u32,
+        vnegq_s32, vorrq_u8, vorrq_u32, vorrq_u64, vqtbl1q_u8, vreinterpret_u64_u8,
+        vreinterpretq_s8_u8, vreinterpretq_s32_u32, vreinterpretq_s64_u64, vreinterpretq_u16_u8,
+        vreinterpretq_u32_u8, vreinterpretq_u32_u64, vreinterpretq_u64_s64, vshrn_n_u16,
+        vshrq_n_u32, vst1q_s64, vst1q_u32, vst1q_u64,
     };
 
-    use super::{ByteFinder, MODE_DUAL, MODE_EXACT, MODE_MASK1, scalar};
+    use super::{
+        ByteFinder, MAX_4_LANE_VBYTE_SUM, MAX_16_ASCII_VBYTE_SUM, META_123, MODE_DUAL, MODE_EXACT,
+        MODE_MASK1, SHUF_123, scalar,
+    };
+
+    const MSB_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+    #[inline(always)]
+    unsafe fn movemask_msb_16(v: uint8x16_t, weights: uint8x16_t) -> u16 {
+        unsafe {
+            let msb = vcltq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8(0));
+            let w = vandq_u8(msb, weights);
+            let lo = vaddv_u8(vget_low_u8(w));
+            let hi = vaddv_u8(vget_high_u8(w));
+            u16::from(lo) | (u16::from(hi) << 8)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn unpack_vbyte_4(
+        v: uint8x16_t,
+        shuf_idx: usize,
+        m_lo: uint32x4_t,
+        m_mid: uint32x4_t,
+        m_hi: uint32x4_t,
+    ) -> uint32x4_t {
+        unsafe {
+            let shuf = vld1q_u8(SHUF_123[shuf_idx].as_ptr());
+            let lanes = vreinterpretq_u32_u8(vqtbl1q_u8(v, shuf));
+            let lo = vandq_u32(lanes, m_lo);
+            let mid = vshrq_n_u32::<1>(vandq_u32(lanes, m_mid));
+            let hi = vshrq_n_u32::<2>(vandq_u32(lanes, m_hi));
+            vorrq_u32(vorrq_u32(lo, mid), hi)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn prefix_sum_u32x4(v: uint32x4_t) -> uint32x4_t {
+        unsafe {
+            let zero = vdupq_n_u32(0);
+            let s1 = vaddq_u32(v, vextq_u32::<3>(zero, v));
+            vaddq_u32(s1, vextq_u32::<2>(zero, s1))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn prefix_sum_s32x4(v: int32x4_t) -> int32x4_t {
+        unsafe {
+            let zero = vdupq_n_s32(0);
+            let s1 = vaddq_s32(v, vextq_s32::<3>(zero, v));
+            vaddq_s32(s1, vextq_s32::<2>(zero, s1))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn zigzag_u32x4_to_s32x4(v: uint32x4_t) -> int32x4_t {
+        unsafe {
+            let half = vreinterpretq_s32_u32(vshrq_n_u32::<1>(v));
+            let lsb = vreinterpretq_s32_u32(vandq_u32(v, vdupq_n_u32(1)));
+            veorq_s32(half, vnegq_s32(lsb))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_delta_u32x4(deltas: uint32x4_t, prev: &mut u32, dst: *mut u32) {
+        unsafe {
+            let psum = prefix_sum_u32x4(deltas);
+            let res = vaddq_u32(psum, vdupq_n_u32(*prev));
+            vst1q_u32(dst, res);
+            *prev = vgetq_lane_u32::<3>(res);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_unsigned_i64x4(
+        deltas: uint32x4_t,
+        scale_u32: u32,
+        prev: &mut i64,
+        dst: *mut i64,
+    ) {
+        unsafe {
+            let psum = prefix_sum_u32x4(deltas);
+            let (d_lo, d_hi) = if scale_u32 == 1 {
+                (
+                    vreinterpretq_s64_u64(vmovl_u32(vget_low_u32(psum))),
+                    vreinterpretq_s64_u64(vmovl_u32(vget_high_u32(psum))),
+                )
+            } else {
+                let vs = vdup_n_u32(scale_u32);
+                (
+                    vreinterpretq_s64_u64(vmull_u32(vget_low_u32(psum), vs)),
+                    vreinterpretq_s64_u64(vmull_u32(vget_high_u32(psum), vs)),
+                )
+            };
+            let vprev = vdupq_n_s64(*prev);
+            let r_lo = vaddq_s64(vprev, d_lo);
+            let r_hi = vaddq_s64(vprev, d_hi);
+            vst1q_s64(dst, r_lo);
+            vst1q_s64(dst.add(2), r_hi);
+            *prev = vgetq_lane_s64::<1>(r_hi);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_zigzag_i64x4(deltas: uint32x4_t, prev: &mut i64, dst: *mut i64) {
+        unsafe {
+            let psum = prefix_sum_s32x4(zigzag_u32x4_to_s32x4(deltas));
+            let vprev = vdupq_n_s64(*prev);
+            let r_lo = vaddq_s64(vprev, vmovl_s32(vget_low_s32(psum)));
+            let r_hi = vaddq_s64(vprev, vmovl_s32(vget_high_s32(psum)));
+            vst1q_s64(dst, r_lo);
+            vst1q_s64(dst.add(2), r_hi);
+            *prev = vgetq_lane_s64::<1>(r_hi);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_zigzag_u64x4_nonzero(
+        deltas: uint32x4_t,
+        prev: &mut u64,
+        dst: *mut u64,
+    ) -> bool {
+        unsafe {
+            let psum = prefix_sum_s32x4(zigzag_u32x4_to_s32x4(deltas));
+            let vprev = vdupq_n_u64(*prev);
+            let r_lo = vaddq_u64(vprev, vreinterpretq_u64_s64(vmovl_s32(vget_low_s32(psum))));
+            let r_hi = vaddq_u64(vprev, vreinterpretq_u64_s64(vmovl_s32(vget_high_s32(psum))));
+            let any_zero = vorrq_u64(vceqzq_u64(r_lo), vceqzq_u64(r_hi));
+            if vmaxvq_u32(vreinterpretq_u32_u64(any_zero)) != 0 {
+                return false;
+            }
+            vst1q_u64(dst, r_lo);
+            vst1q_u64(dst.add(2), r_hi);
+            *prev = vgetq_lane_u64::<1>(r_hi);
+            true
+        }
+    }
+
+    pub(super) unsafe fn decode_uvarint_u32_slice(src: &[u8], out: &mut [u32]) -> Option<usize> {
+        let src_len = src.len();
+        let n = out.len();
+        let src_ptr = src.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+        unsafe {
+            let weights = vld1q_u8(MSB_WEIGHTS.as_ptr());
+            let m_lo = vdupq_n_u32(0x0000_007f);
+            let m_mid = vdupq_n_u32(0x0000_7f00);
+            let m_hi = vdupq_n_u32(0x007f_0000);
+            while pos + 16 <= src_len && out_idx + 4 <= n {
+                let v = vld1q_u8(src_ptr.add(pos));
+                let m16 = movemask_msb_16(v, weights);
+                if m16 == 0 && out_idx + 16 <= n {
+                    let lo16 = vmovl_u8(vget_low_u8(v));
+                    let hi16 = vmovl_u8(vget_high_u8(v));
+                    vst1q_u32(out_ptr.add(out_idx), vmovl_u16(vget_low_u16(lo16)));
+                    vst1q_u32(out_ptr.add(out_idx + 4), vmovl_u16(vget_high_u16(lo16)));
+                    vst1q_u32(out_ptr.add(out_idx + 8), vmovl_u16(vget_low_u16(hi16)));
+                    vst1q_u32(out_ptr.add(out_idx + 12), vmovl_u16(vget_high_u16(hi16)));
+                    pos += 16;
+                    out_idx += 16;
+                    continue;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    *out_ptr.add(out_idx) = scalar::decode_uvarint_u32_one(src, &mut pos)?;
+                    out_idx += 1;
+                    continue;
+                }
+                let vals = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                vst1q_u32(out_ptr.add(out_idx), vals);
+                out_idx += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        scalar::decode_uvarint_u32_tail(src, pos, &mut out[out_idx..])
+    }
+
+    pub(super) unsafe fn decode_delta_u32_all(src: &[u8], out: &mut Vec<u32>) -> bool {
+        let src_len = src.len();
+        let src_ptr = src.as_ptr();
+        let mut pos = 0usize;
+        let mut prev = 0u32;
+        let mut buf = [0u32; 128];
+        let mut buf_len = 0usize;
+        let max_safe_4 = u32::MAX - MAX_4_LANE_VBYTE_SUM as u32;
+        let max_safe_16 = u32::MAX - MAX_16_ASCII_VBYTE_SUM as u32;
+        out.reserve((src_len / 2).min(4096));
+        unsafe {
+            let weights = vld1q_u8(MSB_WEIGHTS.as_ptr());
+            let m_lo = vdupq_n_u32(0x0000_007f);
+            let m_mid = vdupq_n_u32(0x0000_7f00);
+            let m_hi = vdupq_n_u32(0x007f_0000);
+            let buf_ptr = buf.as_mut_ptr();
+            while pos + 16 <= src_len {
+                if buf_len > 112 {
+                    out.extend_from_slice(&buf[..buf_len]);
+                    buf_len = 0;
+                }
+                let v = vld1q_u8(src_ptr.add(pos));
+                let m16 = movemask_msb_16(v, weights);
+                if m16 == 0 {
+                    if prev > max_safe_16 {
+                        break;
+                    }
+                    let lo16 = vmovl_u8(vget_low_u8(v));
+                    let hi16 = vmovl_u8(vget_high_u8(v));
+                    store_delta_u32x4(
+                        vmovl_u16(vget_low_u16(lo16)),
+                        &mut prev,
+                        buf_ptr.add(buf_len),
+                    );
+                    store_delta_u32x4(
+                        vmovl_u16(vget_high_u16(lo16)),
+                        &mut prev,
+                        buf_ptr.add(buf_len + 4),
+                    );
+                    store_delta_u32x4(
+                        vmovl_u16(vget_low_u16(hi16)),
+                        &mut prev,
+                        buf_ptr.add(buf_len + 8),
+                    );
+                    store_delta_u32x4(
+                        vmovl_u16(vget_high_u16(hi16)),
+                        &mut prev,
+                        buf_ptr.add(buf_len + 12),
+                    );
+                    buf_len += 16;
+                    pos += 16;
+                    continue;
+                }
+                if prev > max_safe_4 {
+                    break;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    let Some(delta) = scalar::decode_uvarint_u32_one(src, &mut pos) else {
+                        return false;
+                    };
+                    let Some(next) = prev.checked_add(delta) else {
+                        return false;
+                    };
+                    prev = next;
+                    buf[buf_len] = prev;
+                    buf_len += 1;
+                    continue;
+                }
+                let deltas = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                store_delta_u32x4(deltas, &mut prev, buf_ptr.add(buf_len));
+                buf_len += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        if buf_len > 0 {
+            out.extend_from_slice(&buf[..buf_len]);
+        }
+        scalar::decode_delta_u32_tail(src, pos, prev, out)
+    }
+
+    unsafe fn decode_unsigned_delta_i64(
+        src: &[u8],
+        init_prev: i64,
+        scale: u64,
+        out: &mut [i64],
+    ) -> Option<usize> {
+        let Some(scale_u32) = u32::try_from(scale).ok() else {
+            return scalar::decode_uvarint_u64_delta_i64_tail(src, 0, init_prev, scale, true, out);
+        };
+        let max_safe_4 = MAX_4_LANE_VBYTE_SUM
+            .checked_mul(scale)
+            .and_then(|v| i64::try_from(v).ok())
+            .map(|v| i64::MAX - v);
+        let max_safe_16 = MAX_16_ASCII_VBYTE_SUM
+            .checked_mul(scale)
+            .and_then(|v| i64::try_from(v).ok())
+            .map(|v| i64::MAX - v);
+        let src_len = src.len();
+        let n = out.len();
+        let src_ptr = src.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+        let mut prev = init_prev;
+        unsafe {
+            let weights = vld1q_u8(MSB_WEIGHTS.as_ptr());
+            let m_lo = vdupq_n_u32(0x0000_007f);
+            let m_mid = vdupq_n_u32(0x0000_7f00);
+            let m_hi = vdupq_n_u32(0x007f_0000);
+            while pos + 16 <= src_len && out_idx + 4 <= n {
+                let v = vld1q_u8(src_ptr.add(pos));
+                let m16 = movemask_msb_16(v, weights);
+                if m16 == 0 && out_idx + 16 <= n {
+                    let Some(limit) = max_safe_16 else {
+                        break;
+                    };
+                    if prev > limit {
+                        break;
+                    }
+                    let lo16 = vmovl_u8(vget_low_u8(v));
+                    let hi16 = vmovl_u8(vget_high_u8(v));
+                    store_unsigned_i64x4(
+                        vmovl_u16(vget_low_u16(lo16)),
+                        scale_u32,
+                        &mut prev,
+                        out_ptr.add(out_idx),
+                    );
+                    store_unsigned_i64x4(
+                        vmovl_u16(vget_high_u16(lo16)),
+                        scale_u32,
+                        &mut prev,
+                        out_ptr.add(out_idx + 4),
+                    );
+                    store_unsigned_i64x4(
+                        vmovl_u16(vget_low_u16(hi16)),
+                        scale_u32,
+                        &mut prev,
+                        out_ptr.add(out_idx + 8),
+                    );
+                    store_unsigned_i64x4(
+                        vmovl_u16(vget_high_u16(hi16)),
+                        scale_u32,
+                        &mut prev,
+                        out_ptr.add(out_idx + 12),
+                    );
+                    pos += 16;
+                    out_idx += 16;
+                    continue;
+                }
+                if max_safe_4.is_none_or(|limit| prev > limit) {
+                    break;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    let raw = scalar::decode_uvarint_u64_one(src, &mut pos)?;
+                    let scaled = if scale == 1 {
+                        raw
+                    } else {
+                        raw.checked_mul(scale)?
+                    };
+                    prev = prev.checked_add(i64::try_from(scaled).ok()?)?;
+                    *out_ptr.add(out_idx) = prev;
+                    out_idx += 1;
+                    continue;
+                }
+                let deltas = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                store_unsigned_i64x4(deltas, scale_u32, &mut prev, out_ptr.add(out_idx));
+                out_idx += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        scalar::decode_uvarint_u64_delta_i64_tail(src, pos, prev, scale, true, &mut out[out_idx..])
+    }
+
+    unsafe fn decode_zigzag_delta_i64(
+        src: &[u8],
+        init_prev: i64,
+        out: &mut [i64],
+    ) -> Option<usize> {
+        let src_len = src.len();
+        let n = out.len();
+        let src_ptr = src.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+        let mut prev = init_prev;
+        unsafe {
+            let weights = vld1q_u8(MSB_WEIGHTS.as_ptr());
+            let m_lo = vdupq_n_u32(0x0000_007f);
+            let m_mid = vdupq_n_u32(0x0000_7f00);
+            let m_hi = vdupq_n_u32(0x007f_0000);
+            while pos + 16 <= src_len && out_idx + 4 <= n {
+                let v = vld1q_u8(src_ptr.add(pos));
+                let m16 = movemask_msb_16(v, weights);
+                if m16 == 0 && out_idx + 16 <= n {
+                    let lo16 = vmovl_u8(vget_low_u8(v));
+                    let hi16 = vmovl_u8(vget_high_u8(v));
+                    store_zigzag_i64x4(
+                        vmovl_u16(vget_low_u16(lo16)),
+                        &mut prev,
+                        out_ptr.add(out_idx),
+                    );
+                    store_zigzag_i64x4(
+                        vmovl_u16(vget_high_u16(lo16)),
+                        &mut prev,
+                        out_ptr.add(out_idx + 4),
+                    );
+                    store_zigzag_i64x4(
+                        vmovl_u16(vget_low_u16(hi16)),
+                        &mut prev,
+                        out_ptr.add(out_idx + 8),
+                    );
+                    store_zigzag_i64x4(
+                        vmovl_u16(vget_high_u16(hi16)),
+                        &mut prev,
+                        out_ptr.add(out_idx + 12),
+                    );
+                    pos += 16;
+                    out_idx += 16;
+                    continue;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    let raw = scalar::decode_uvarint_u64_one(src, &mut pos)?;
+                    prev = prev.wrapping_add(scalar::zigzag_decode_u64(raw));
+                    *out_ptr.add(out_idx) = prev;
+                    out_idx += 1;
+                    continue;
+                }
+                let deltas = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                store_zigzag_i64x4(deltas, &mut prev, out_ptr.add(out_idx));
+                out_idx += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        scalar::decode_uvarint_u64_delta_i64_tail(src, pos, prev, 1, false, &mut out[out_idx..])
+    }
+
+    pub(super) unsafe fn decode_uvarint_u64_delta_i64(
+        src: &[u8],
+        init_prev: i64,
+        scale: u64,
+        unsigned: bool,
+        out: &mut [i64],
+    ) -> Option<usize> {
+        unsafe {
+            if unsigned {
+                decode_unsigned_delta_i64(src, init_prev, scale, out)
+            } else {
+                decode_zigzag_delta_i64(src, init_prev, out)
+            }
+        }
+    }
+
+    pub(super) unsafe fn decode_zigzag_u64_delta_nonzero(
+        src: &[u8],
+        init_prev: u64,
+        out: &mut [u64],
+    ) -> Option<usize> {
+        let src_len = src.len();
+        let n = out.len();
+        let src_ptr = src.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+        let mut prev = init_prev;
+        unsafe {
+            let weights = vld1q_u8(MSB_WEIGHTS.as_ptr());
+            let m_lo = vdupq_n_u32(0x0000_007f);
+            let m_mid = vdupq_n_u32(0x0000_7f00);
+            let m_hi = vdupq_n_u32(0x007f_0000);
+            while pos + 16 <= src_len && out_idx + 4 <= n {
+                let v = vld1q_u8(src_ptr.add(pos));
+                let m16 = movemask_msb_16(v, weights);
+                if m16 == 0 && out_idx + 16 <= n {
+                    let lo16 = vmovl_u8(vget_low_u8(v));
+                    let hi16 = vmovl_u8(vget_high_u8(v));
+                    if !store_zigzag_u64x4_nonzero(
+                        vmovl_u16(vget_low_u16(lo16)),
+                        &mut prev,
+                        out_ptr.add(out_idx),
+                    ) || !store_zigzag_u64x4_nonzero(
+                        vmovl_u16(vget_high_u16(lo16)),
+                        &mut prev,
+                        out_ptr.add(out_idx + 4),
+                    ) || !store_zigzag_u64x4_nonzero(
+                        vmovl_u16(vget_low_u16(hi16)),
+                        &mut prev,
+                        out_ptr.add(out_idx + 8),
+                    ) || !store_zigzag_u64x4_nonzero(
+                        vmovl_u16(vget_high_u16(hi16)),
+                        &mut prev,
+                        out_ptr.add(out_idx + 12),
+                    ) {
+                        return None;
+                    }
+                    pos += 16;
+                    out_idx += 16;
+                    continue;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    let raw = scalar::decode_uvarint_u64_one(src, &mut pos)?;
+                    prev = prev.wrapping_add(scalar::zigzag_decode_u64(raw).cast_unsigned());
+                    if prev == 0 {
+                        return None;
+                    }
+                    *out_ptr.add(out_idx) = prev;
+                    out_idx += 1;
+                    continue;
+                }
+                let deltas = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                if !store_zigzag_u64x4_nonzero(deltas, &mut prev, out_ptr.add(out_idx)) {
+                    return None;
+                }
+                out_idx += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        scalar::decode_zigzag_u64_delta_nonzero_tail(src, pos, prev, &mut out[out_idx..])
+    }
+
+    #[inline(always)]
+    unsafe fn mask_cmp_i64<const GE: bool>(values: &[i64], threshold: i64) -> u64 {
+        const W0: [u64; 2] = [1, 2];
+        const W1: [u64; 2] = [4, 8];
+        const W2: [u64; 2] = [16, 32];
+        const W3: [u64; 2] = [64, 128];
+
+        let n = values.len().min(64);
+        let ptr = values.as_ptr();
+        let mut out = 0u64;
+        let mut i = 0usize;
+        unsafe {
+            let vthresh = vdupq_n_s64(threshold);
+            let w0 = vld1q_u64(W0.as_ptr());
+            let w1 = vld1q_u64(W1.as_ptr());
+            let w2 = vld1q_u64(W2.as_ptr());
+            let w3 = vld1q_u64(W3.as_ptr());
+            while i + 8 <= n {
+                let (c0, c1, c2, c3) = if GE {
+                    (
+                        vcgeq_s64(vld1q_s64(ptr.add(i)), vthresh),
+                        vcgeq_s64(vld1q_s64(ptr.add(i + 2)), vthresh),
+                        vcgeq_s64(vld1q_s64(ptr.add(i + 4)), vthresh),
+                        vcgeq_s64(vld1q_s64(ptr.add(i + 6)), vthresh),
+                    )
+                } else {
+                    (
+                        vcleq_s64(vld1q_s64(ptr.add(i)), vthresh),
+                        vcleq_s64(vld1q_s64(ptr.add(i + 2)), vthresh),
+                        vcleq_s64(vld1q_s64(ptr.add(i + 4)), vthresh),
+                        vcleq_s64(vld1q_s64(ptr.add(i + 6)), vthresh),
+                    )
+                };
+                let acc = vorrq_u64(
+                    vorrq_u64(vandq_u64(c0, w0), vandq_u64(c1, w1)),
+                    vorrq_u64(vandq_u64(c2, w2), vandq_u64(c3, w3)),
+                );
+                out |= vaddvq_u64(acc) << i;
+                i += 8;
+            }
+            while i + 2 <= n {
+                let c = if GE {
+                    vcgeq_s64(vld1q_s64(ptr.add(i)), vthresh)
+                } else {
+                    vcleq_s64(vld1q_s64(ptr.add(i)), vthresh)
+                };
+                out |= vaddvq_u64(vandq_u64(c, w0)) << i;
+                i += 2;
+            }
+            if i < n {
+                let v = *ptr.add(i);
+                let ok = if GE { v >= threshold } else { v <= threshold };
+                if ok {
+                    out |= 1u64 << i;
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) unsafe fn mask_ge_i64(values: &[i64], threshold: i64) -> u64 {
+        unsafe { mask_cmp_i64::<true>(values, threshold) }
+    }
+
+    pub(super) unsafe fn mask_le_i64(values: &[i64], threshold: i64) -> u64 {
+        unsafe { mask_cmp_i64::<false>(values, threshold) }
+    }
 
     pub(super) unsafe fn probe_u64_mask_128(words: &[u64], mask: u64) -> u128 {
         const W0: [u64; 2] = [1, 2];
@@ -1018,12 +2045,553 @@ mod neon {
 #[allow(clippy::cast_ptr_alignment)]
 mod avx2 {
     use core::arch::x86_64::{
-        __m256i, _mm256_and_si256, _mm256_castsi256_pd, _mm256_cmpeq_epi8, _mm256_cmpeq_epi64,
-        _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_movemask_pd, _mm256_or_si256,
-        _mm256_set1_epi8, _mm256_set1_epi64x,
+        __m128i, __m256i, _mm_add_epi32, _mm_and_si128, _mm_extract_epi32, _mm_extract_epi64,
+        _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi32, _mm_setzero_si128,
+        _mm_shuffle_epi8, _mm_slli_si128, _mm_srli_epi32, _mm_srli_si128, _mm_storeu_si128,
+        _mm_sub_epi32, _mm_xor_si128, _mm256_add_epi64, _mm256_and_si256, _mm256_castsi256_pd,
+        _mm256_cmpeq_epi8, _mm256_cmpeq_epi64, _mm256_cmpgt_epi64, _mm256_cvtepi32_epi64,
+        _mm256_cvtepu8_epi32, _mm256_cvtepu32_epi64, _mm256_extracti128_si256, _mm256_loadu_si256,
+        _mm256_movemask_epi8, _mm256_movemask_pd, _mm256_mul_epu32, _mm256_or_si256,
+        _mm256_set1_epi8, _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_storeu_si256,
     };
 
-    use super::{ByteFinder, MODE_DUAL, MODE_EXACT, MODE_MASK1, scalar};
+    use super::{
+        ByteFinder, MAX_4_LANE_VBYTE_SUM, MAX_16_ASCII_VBYTE_SUM, META_123, MODE_DUAL, MODE_EXACT,
+        MODE_MASK1, SHUF_123, scalar,
+    };
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn unpack_vbyte_4(
+        v: __m128i,
+        shuf_idx: usize,
+        m_lo: __m128i,
+        m_mid: __m128i,
+        m_hi: __m128i,
+    ) -> __m128i {
+        unsafe {
+            let shuf = _mm_loadu_si128(SHUF_123[shuf_idx].as_ptr().cast::<__m128i>());
+            let lanes = _mm_shuffle_epi8(v, shuf);
+            let lo = _mm_and_si128(lanes, m_lo);
+            let mid = _mm_srli_epi32::<1>(_mm_and_si128(lanes, m_mid));
+            let hi = _mm_srli_epi32::<2>(_mm_and_si128(lanes, m_hi));
+            _mm_or_si128(_mm_or_si128(lo, mid), hi)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn prefix_sum_epi32(v: __m128i) -> __m128i {
+        let s1 = _mm_add_epi32(v, _mm_slli_si128::<4>(v));
+        _mm_add_epi32(s1, _mm_slli_si128::<8>(s1))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn zigzag_epi32(v: __m128i) -> __m128i {
+        let half = _mm_srli_epi32::<1>(v);
+        let lsb = _mm_and_si128(v, _mm_set1_epi32(1));
+        let sign = _mm_sub_epi32(_mm_setzero_si128(), lsb);
+        _mm_xor_si128(half, sign)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_delta_u32x4(deltas: __m128i, prev: &mut u32, dst: *mut u32) {
+        unsafe {
+            let psum = prefix_sum_epi32(deltas);
+            let res = _mm_add_epi32(psum, _mm_set1_epi32((*prev).cast_signed()));
+            _mm_storeu_si128(dst.cast::<__m128i>(), res);
+            *prev = _mm_extract_epi32::<3>(res).cast_unsigned();
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_unsigned_i64x4(deltas: __m128i, scale_u32: u32, prev: &mut i64, dst: *mut i64) {
+        unsafe {
+            let psum = prefix_sum_epi32(deltas);
+            let wide = _mm256_cvtepu32_epi64(psum);
+            let scaled = if scale_u32 == 1 {
+                wide
+            } else {
+                _mm256_mul_epu32(wide, _mm256_set1_epi64x(i64::from(scale_u32)))
+            };
+            let res = _mm256_add_epi64(_mm256_set1_epi64x(*prev), scaled);
+            _mm256_storeu_si256(dst.cast::<__m256i>(), res);
+            *prev = _mm_extract_epi64::<1>(_mm256_extracti128_si256::<1>(res));
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_zigzag_i64x4(deltas: __m128i, prev: &mut i64, dst: *mut i64) {
+        unsafe {
+            let psum = prefix_sum_epi32(zigzag_epi32(deltas));
+            let wide = _mm256_cvtepi32_epi64(psum);
+            let res = _mm256_add_epi64(_mm256_set1_epi64x(*prev), wide);
+            _mm256_storeu_si256(dst.cast::<__m256i>(), res);
+            *prev = _mm_extract_epi64::<1>(_mm256_extracti128_si256::<1>(res));
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_zigzag_u64x4_nonzero(deltas: __m128i, prev: &mut u64, dst: *mut u64) -> bool {
+        unsafe {
+            let psum = prefix_sum_epi32(zigzag_epi32(deltas));
+            let wide = _mm256_cvtepi32_epi64(psum);
+            let res = _mm256_add_epi64(_mm256_set1_epi64x((*prev).cast_signed()), wide);
+            let eq = _mm256_cmpeq_epi64(res, _mm256_setzero_si256());
+            if _mm256_movemask_pd(_mm256_castsi256_pd(eq)) != 0 {
+                return false;
+            }
+            _mm256_storeu_si256(dst.cast::<__m256i>(), res);
+            *prev = _mm_extract_epi64::<1>(_mm256_extracti128_si256::<1>(res)).cast_unsigned();
+            true
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn decode_uvarint_u32_slice(src: &[u8], out: &mut [u32]) -> Option<usize> {
+        let src_len = src.len();
+        let n = out.len();
+        let src_ptr = src.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+        unsafe {
+            let m_lo = _mm_set1_epi32(0x0000_007f);
+            let m_mid = _mm_set1_epi32(0x0000_7f00);
+            let m_hi = _mm_set1_epi32(0x007f_0000);
+            while pos + 16 <= src_len && out_idx + 4 <= n {
+                let v = _mm_loadu_si128(src_ptr.add(pos).cast::<__m128i>());
+                let m16 = _mm_movemask_epi8(v).cast_unsigned() as u16;
+                if m16 == 0 && out_idx + 16 <= n {
+                    let lo8 = _mm256_cvtepu8_epi32(v);
+                    let hi8 = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(v));
+                    _mm256_storeu_si256(out_ptr.add(out_idx).cast::<__m256i>(), lo8);
+                    _mm256_storeu_si256(out_ptr.add(out_idx + 8).cast::<__m256i>(), hi8);
+                    pos += 16;
+                    out_idx += 16;
+                    continue;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    *out_ptr.add(out_idx) = scalar::decode_uvarint_u32_one(src, &mut pos)?;
+                    out_idx += 1;
+                    continue;
+                }
+                let vals = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                _mm_storeu_si128(out_ptr.add(out_idx).cast::<__m128i>(), vals);
+                out_idx += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        scalar::decode_uvarint_u32_tail(src, pos, &mut out[out_idx..])
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn decode_delta_u32_all(src: &[u8], out: &mut Vec<u32>) -> bool {
+        let src_len = src.len();
+        let src_ptr = src.as_ptr();
+        let mut pos = 0usize;
+        let mut prev = 0u32;
+        let mut buf = [0u32; 128];
+        let mut buf_len = 0usize;
+        let max_safe_4 = u32::MAX - MAX_4_LANE_VBYTE_SUM as u32;
+        let max_safe_16 = u32::MAX - MAX_16_ASCII_VBYTE_SUM as u32;
+        out.reserve((src_len / 2).min(4096));
+        unsafe {
+            let m_lo = _mm_set1_epi32(0x0000_007f);
+            let m_mid = _mm_set1_epi32(0x0000_7f00);
+            let m_hi = _mm_set1_epi32(0x007f_0000);
+            let buf_ptr = buf.as_mut_ptr();
+            while pos + 16 <= src_len {
+                if buf_len > 112 {
+                    out.extend_from_slice(&buf[..buf_len]);
+                    buf_len = 0;
+                }
+                let v = _mm_loadu_si128(src_ptr.add(pos).cast::<__m128i>());
+                let m16 = _mm_movemask_epi8(v).cast_unsigned() as u16;
+                if m16 == 0 {
+                    if prev > max_safe_16 {
+                        break;
+                    }
+                    let lo8 = _mm256_cvtepu8_epi32(v);
+                    let hi8 = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(v));
+                    store_delta_u32x4(
+                        _mm256_extracti128_si256::<0>(lo8),
+                        &mut prev,
+                        buf_ptr.add(buf_len),
+                    );
+                    store_delta_u32x4(
+                        _mm256_extracti128_si256::<1>(lo8),
+                        &mut prev,
+                        buf_ptr.add(buf_len + 4),
+                    );
+                    store_delta_u32x4(
+                        _mm256_extracti128_si256::<0>(hi8),
+                        &mut prev,
+                        buf_ptr.add(buf_len + 8),
+                    );
+                    store_delta_u32x4(
+                        _mm256_extracti128_si256::<1>(hi8),
+                        &mut prev,
+                        buf_ptr.add(buf_len + 12),
+                    );
+                    buf_len += 16;
+                    pos += 16;
+                    continue;
+                }
+                if prev > max_safe_4 {
+                    break;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    let Some(delta) = scalar::decode_uvarint_u32_one(src, &mut pos) else {
+                        return false;
+                    };
+                    let Some(next) = prev.checked_add(delta) else {
+                        return false;
+                    };
+                    prev = next;
+                    buf[buf_len] = prev;
+                    buf_len += 1;
+                    continue;
+                }
+                let deltas = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                store_delta_u32x4(deltas, &mut prev, buf_ptr.add(buf_len));
+                buf_len += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        if buf_len > 0 {
+            out.extend_from_slice(&buf[..buf_len]);
+        }
+        scalar::decode_delta_u32_tail(src, pos, prev, out)
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn decode_unsigned_delta_i64(
+        src: &[u8],
+        init_prev: i64,
+        scale: u64,
+        out: &mut [i64],
+    ) -> Option<usize> {
+        let Some(scale_u32) = u32::try_from(scale).ok() else {
+            return scalar::decode_uvarint_u64_delta_i64_tail(src, 0, init_prev, scale, true, out);
+        };
+        let max_safe_4 = MAX_4_LANE_VBYTE_SUM
+            .checked_mul(scale)
+            .and_then(|v| i64::try_from(v).ok())
+            .map(|v| i64::MAX - v);
+        let max_safe_16 = MAX_16_ASCII_VBYTE_SUM
+            .checked_mul(scale)
+            .and_then(|v| i64::try_from(v).ok())
+            .map(|v| i64::MAX - v);
+        let src_len = src.len();
+        let n = out.len();
+        let src_ptr = src.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+        let mut prev = init_prev;
+        unsafe {
+            let m_lo = _mm_set1_epi32(0x0000_007f);
+            let m_mid = _mm_set1_epi32(0x0000_7f00);
+            let m_hi = _mm_set1_epi32(0x007f_0000);
+            while pos + 16 <= src_len && out_idx + 4 <= n {
+                let v = _mm_loadu_si128(src_ptr.add(pos).cast::<__m128i>());
+                let m16 = _mm_movemask_epi8(v).cast_unsigned() as u16;
+                if m16 == 0 && out_idx + 16 <= n {
+                    let Some(limit) = max_safe_16 else {
+                        break;
+                    };
+                    if prev > limit {
+                        break;
+                    }
+                    let lo8 = _mm256_cvtepu8_epi32(v);
+                    let hi8 = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(v));
+                    store_unsigned_i64x4(
+                        _mm256_extracti128_si256::<0>(lo8),
+                        scale_u32,
+                        &mut prev,
+                        out_ptr.add(out_idx),
+                    );
+                    store_unsigned_i64x4(
+                        _mm256_extracti128_si256::<1>(lo8),
+                        scale_u32,
+                        &mut prev,
+                        out_ptr.add(out_idx + 4),
+                    );
+                    store_unsigned_i64x4(
+                        _mm256_extracti128_si256::<0>(hi8),
+                        scale_u32,
+                        &mut prev,
+                        out_ptr.add(out_idx + 8),
+                    );
+                    store_unsigned_i64x4(
+                        _mm256_extracti128_si256::<1>(hi8),
+                        scale_u32,
+                        &mut prev,
+                        out_ptr.add(out_idx + 12),
+                    );
+                    pos += 16;
+                    out_idx += 16;
+                    continue;
+                }
+                if max_safe_4.is_none_or(|limit| prev > limit) {
+                    break;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    let raw = scalar::decode_uvarint_u64_one(src, &mut pos)?;
+                    let scaled = if scale == 1 {
+                        raw
+                    } else {
+                        raw.checked_mul(scale)?
+                    };
+                    prev = prev.checked_add(i64::try_from(scaled).ok()?)?;
+                    *out_ptr.add(out_idx) = prev;
+                    out_idx += 1;
+                    continue;
+                }
+                let deltas = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                store_unsigned_i64x4(deltas, scale_u32, &mut prev, out_ptr.add(out_idx));
+                out_idx += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        scalar::decode_uvarint_u64_delta_i64_tail(src, pos, prev, scale, true, &mut out[out_idx..])
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn decode_zigzag_delta_i64(
+        src: &[u8],
+        init_prev: i64,
+        out: &mut [i64],
+    ) -> Option<usize> {
+        let src_len = src.len();
+        let n = out.len();
+        let src_ptr = src.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+        let mut prev = init_prev;
+        unsafe {
+            let m_lo = _mm_set1_epi32(0x0000_007f);
+            let m_mid = _mm_set1_epi32(0x0000_7f00);
+            let m_hi = _mm_set1_epi32(0x007f_0000);
+            while pos + 16 <= src_len && out_idx + 4 <= n {
+                let v = _mm_loadu_si128(src_ptr.add(pos).cast::<__m128i>());
+                let m16 = _mm_movemask_epi8(v).cast_unsigned() as u16;
+                if m16 == 0 && out_idx + 16 <= n {
+                    let lo8 = _mm256_cvtepu8_epi32(v);
+                    let hi8 = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(v));
+                    store_zigzag_i64x4(
+                        _mm256_extracti128_si256::<0>(lo8),
+                        &mut prev,
+                        out_ptr.add(out_idx),
+                    );
+                    store_zigzag_i64x4(
+                        _mm256_extracti128_si256::<1>(lo8),
+                        &mut prev,
+                        out_ptr.add(out_idx + 4),
+                    );
+                    store_zigzag_i64x4(
+                        _mm256_extracti128_si256::<0>(hi8),
+                        &mut prev,
+                        out_ptr.add(out_idx + 8),
+                    );
+                    store_zigzag_i64x4(
+                        _mm256_extracti128_si256::<1>(hi8),
+                        &mut prev,
+                        out_ptr.add(out_idx + 12),
+                    );
+                    pos += 16;
+                    out_idx += 16;
+                    continue;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    let raw = scalar::decode_uvarint_u64_one(src, &mut pos)?;
+                    prev = prev.wrapping_add(scalar::zigzag_decode_u64(raw));
+                    *out_ptr.add(out_idx) = prev;
+                    out_idx += 1;
+                    continue;
+                }
+                let deltas = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                store_zigzag_i64x4(deltas, &mut prev, out_ptr.add(out_idx));
+                out_idx += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        scalar::decode_uvarint_u64_delta_i64_tail(src, pos, prev, 1, false, &mut out[out_idx..])
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn decode_uvarint_u64_delta_i64(
+        src: &[u8],
+        init_prev: i64,
+        scale: u64,
+        unsigned: bool,
+        out: &mut [i64],
+    ) -> Option<usize> {
+        unsafe {
+            if unsigned {
+                decode_unsigned_delta_i64(src, init_prev, scale, out)
+            } else {
+                decode_zigzag_delta_i64(src, init_prev, out)
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn decode_zigzag_u64_delta_nonzero(
+        src: &[u8],
+        init_prev: u64,
+        out: &mut [u64],
+    ) -> Option<usize> {
+        let src_len = src.len();
+        let n = out.len();
+        let src_ptr = src.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+        let mut prev = init_prev;
+        unsafe {
+            let m_lo = _mm_set1_epi32(0x0000_007f);
+            let m_mid = _mm_set1_epi32(0x0000_7f00);
+            let m_hi = _mm_set1_epi32(0x007f_0000);
+            while pos + 16 <= src_len && out_idx + 4 <= n {
+                let v = _mm_loadu_si128(src_ptr.add(pos).cast::<__m128i>());
+                let m16 = _mm_movemask_epi8(v).cast_unsigned() as u16;
+                if m16 == 0 && out_idx + 16 <= n {
+                    let lo8 = _mm256_cvtepu8_epi32(v);
+                    let hi8 = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(v));
+                    if !store_zigzag_u64x4_nonzero(
+                        _mm256_extracti128_si256::<0>(lo8),
+                        &mut prev,
+                        out_ptr.add(out_idx),
+                    ) || !store_zigzag_u64x4_nonzero(
+                        _mm256_extracti128_si256::<1>(lo8),
+                        &mut prev,
+                        out_ptr.add(out_idx + 4),
+                    ) || !store_zigzag_u64x4_nonzero(
+                        _mm256_extracti128_si256::<0>(hi8),
+                        &mut prev,
+                        out_ptr.add(out_idx + 8),
+                    ) || !store_zigzag_u64x4_nonzero(
+                        _mm256_extracti128_si256::<1>(hi8),
+                        &mut prev,
+                        out_ptr.add(out_idx + 12),
+                    ) {
+                        return None;
+                    }
+                    pos += 16;
+                    out_idx += 16;
+                    continue;
+                }
+                let idx = usize::from(m16 & 0x0fff);
+                let meta = META_123[idx];
+                if meta == 0 {
+                    let raw = scalar::decode_uvarint_u64_one(src, &mut pos)?;
+                    prev = prev.wrapping_add(scalar::zigzag_decode_u64(raw).cast_unsigned());
+                    if prev == 0 {
+                        return None;
+                    }
+                    *out_ptr.add(out_idx) = prev;
+                    out_idx += 1;
+                    continue;
+                }
+                let deltas = unpack_vbyte_4(v, idx, m_lo, m_mid, m_hi);
+                if !store_zigzag_u64x4_nonzero(deltas, &mut prev, out_ptr.add(out_idx)) {
+                    return None;
+                }
+                out_idx += usize::from(meta >> 4);
+                pos += usize::from(meta & 0x0f);
+            }
+        }
+        scalar::decode_zigzag_u64_delta_nonzero_tail(src, pos, prev, &mut out[out_idx..])
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mask_cmp_i64<const GE: bool>(values: &[i64], threshold: i64) -> u64 {
+        let n = values.len().min(64);
+        let ptr = values.as_ptr();
+        let mut out = 0u64;
+        let mut i = 0usize;
+        unsafe {
+            let vthresh = _mm256_set1_epi64x(threshold);
+            while i + 16 <= n {
+                let v0 = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
+                let v1 = _mm256_loadu_si256(ptr.add(i + 4).cast::<__m256i>());
+                let v2 = _mm256_loadu_si256(ptr.add(i + 8).cast::<__m256i>());
+                let v3 = _mm256_loadu_si256(ptr.add(i + 12).cast::<__m256i>());
+                let (g0, g1, g2, g3) = if GE {
+                    (
+                        _mm256_cmpgt_epi64(vthresh, v0),
+                        _mm256_cmpgt_epi64(vthresh, v1),
+                        _mm256_cmpgt_epi64(vthresh, v2),
+                        _mm256_cmpgt_epi64(vthresh, v3),
+                    )
+                } else {
+                    (
+                        _mm256_cmpgt_epi64(v0, vthresh),
+                        _mm256_cmpgt_epi64(v1, vthresh),
+                        _mm256_cmpgt_epi64(v2, vthresh),
+                        _mm256_cmpgt_epi64(v3, vthresh),
+                    )
+                };
+                let m0 = (!_mm256_movemask_pd(_mm256_castsi256_pd(g0)).cast_unsigned()) & 0xf;
+                let m1 = (!_mm256_movemask_pd(_mm256_castsi256_pd(g1)).cast_unsigned()) & 0xf;
+                let m2 = (!_mm256_movemask_pd(_mm256_castsi256_pd(g2)).cast_unsigned()) & 0xf;
+                let m3 = (!_mm256_movemask_pd(_mm256_castsi256_pd(g3)).cast_unsigned()) & 0xf;
+                out |= u64::from(m0 | (m1 << 4) | (m2 << 8) | (m3 << 12)) << i;
+                i += 16;
+            }
+            while i + 4 <= n {
+                let vec = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
+                let cmp = if GE {
+                    _mm256_cmpgt_epi64(vthresh, vec)
+                } else {
+                    _mm256_cmpgt_epi64(vec, vthresh)
+                };
+                let bits = (!_mm256_movemask_pd(_mm256_castsi256_pd(cmp)).cast_unsigned()) & 0xf;
+                out |= u64::from(bits) << i;
+                i += 4;
+            }
+            while i < n {
+                let val = *ptr.add(i);
+                let ok = if GE {
+                    val >= threshold
+                } else {
+                    val <= threshold
+                };
+                if ok {
+                    out |= 1u64 << i;
+                }
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn mask_ge_i64(values: &[i64], threshold: i64) -> u64 {
+        unsafe { mask_cmp_i64::<true>(values, threshold) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn mask_le_i64(values: &[i64], threshold: i64) -> u64 {
+        unsafe { mask_cmp_i64::<false>(values, threshold) }
+    }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn probe_u64_mask_128(words: &[u64], mask: u64) -> u128 {
@@ -1796,6 +3364,375 @@ mod tests {
             assert_eq!(
                 got, want,
                 "prop mismatch seed={seed} case={case} len={len} mask={mask:#x}"
+            );
+        }
+    }
+
+    fn encode_uvarint_test(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    fn zigzag_encode_test(v: i64) -> u64 {
+        ((v << 1) ^ (v >> 63)).cast_unsigned()
+    }
+
+    fn gen_varint_u64(rng: &mut SplitMix64, width_mode: usize) -> u64 {
+        match width_mode {
+            0 => rng.next_u64() & 0x7f,
+            1 => rng.next_u64() & 0x3fff,
+            2 => rng.next_u64() & 0x001f_ffff,
+            3 => rng.next_u64() & 0x0fff_ffff,
+            4 => u64::from(rng.next_u64() as u32),
+            5 => rng.next_u64() & 0x0003_ffff_ffff_ffff,
+            _ => rng.next_u64(),
+        }
+    }
+
+    #[test]
+    fn differential_vbyte_u32_and_delta_u32_boundaries_and_overflow() {
+        let mut rng = SplitMix64::new(fuzz_seed().wrapping_add(0x2001));
+
+        for len in 0usize..=65 {
+            for mode in [0usize, 1, 2, 4] {
+                let mut src = Vec::with_capacity(len * 5);
+                for _ in 0..len {
+                    encode_uvarint_test(gen_varint_u64(&mut rng, mode), &mut src);
+                }
+                let mut got = vec![0u32; len];
+                let mut want = vec![0u32; len];
+                assert_eq!(
+                    decode_uvarint_u32_slice(&src, &mut got),
+                    scalar::decode_uvarint_u32_slice(&src, &mut want),
+                    "u32 slice mismatch len={len} mode={mode}"
+                );
+                assert_eq!(got, want);
+
+                let mut got_d = vec![77u32];
+                let mut want_d = vec![77u32];
+                let ok_got = decode_delta_u32_all(&src, &mut got_d);
+                let ok_want = scalar::decode_delta_u32_all(&src, &mut want_d);
+                assert_eq!(
+                    ok_got, ok_want,
+                    "delta u32 ok mismatch len={len} mode={mode}"
+                );
+                if ok_got {
+                    assert_eq!(got_d, want_d);
+                } else {
+                    assert_eq!(
+                        got_d,
+                        vec![77u32],
+                        "failed decode_delta_u32_all must roll back"
+                    );
+                }
+            }
+        }
+
+        let mut ovf = Vec::new();
+        for _ in 0..20 {
+            encode_uvarint_test(1, &mut ovf);
+        }
+        encode_uvarint_test(u64::from(u32::MAX - 25), &mut ovf);
+        for _ in 0..20 {
+            encode_uvarint_test(1, &mut ovf);
+        }
+        let mut got_ovf = vec![99u32];
+        let mut want_ovf = vec![99u32];
+        assert!(!decode_delta_u32_all(&ovf, &mut got_ovf));
+        assert!(!scalar::decode_delta_u32_all(&ovf, &mut want_ovf));
+        assert_eq!(got_ovf, vec![99u32]);
+
+        for prefix in 0..=20 {
+            let mut src = vec![5u8; prefix];
+            encode_uvarint_test(1u64 << 32, &mut src);
+            src.extend_from_slice(&[1u8; 20]);
+            let mut got = vec![0u32; prefix + 5];
+            let mut want = vec![0u32; prefix + 5];
+            assert_eq!(decode_uvarint_u32_slice(&src, &mut got), None);
+            assert_eq!(scalar::decode_uvarint_u32_slice(&src, &mut want), None);
+            let mut d = Vec::new();
+            assert!(!decode_delta_u32_all(&src, &mut d));
+            assert!(d.is_empty());
+        }
+    }
+
+    #[test]
+    fn prop_vbyte_u32_and_delta_u32_match_scalar() {
+        let cases = fuzz_cases(1_000);
+        let mut rng = SplitMix64::new(fuzz_seed().wrapping_add(0x2011));
+        for case in 0..cases {
+            let count = rng.gen_range(96);
+            let mut src = Vec::new();
+            let mix = case % 6;
+            for _ in 0..count {
+                let v = match mix {
+                    0 => rng.next_u64() & 0x7f,
+                    1 => {
+                        let w = rng.gen_range(3);
+                        gen_varint_u64(&mut rng, w)
+                    }
+                    2 => {
+                        let w = rng.gen_range(5);
+                        gen_varint_u64(&mut rng, w)
+                    }
+                    3 => {
+                        let w = rng.gen_range(7);
+                        gen_varint_u64(&mut rng, w)
+                    }
+                    4 => u64::from(u32::MAX),
+                    _ => {
+                        if rng.gen_range(8) == 0 {
+                            u64::MAX
+                        } else {
+                            rng.next_u64() & 0x3fff
+                        }
+                    }
+                };
+                encode_uvarint_test(v, &mut src);
+            }
+            if case % 7 == 0 && !src.is_empty() {
+                let trunc = rng.gen_range(src.len());
+                src.truncate(trunc);
+            } else if case % 7 == 1 {
+                src.extend_from_slice(&[0xff; 11]);
+            }
+            let out_len = rng.gen_range(count + 4);
+            let mut got = vec![0u32; out_len];
+            let mut want = vec![0u32; out_len];
+            let r_got = decode_uvarint_u32_slice(&src, &mut got);
+            let r_want = scalar::decode_uvarint_u32_slice(&src, &mut want);
+            assert_eq!(r_got, r_want, "u32 slice case={case}");
+            if r_got.is_some() {
+                assert_eq!(got, want, "u32 slice values case={case}");
+            }
+
+            let mut gd = Vec::new();
+            let mut wd = Vec::new();
+            let ok_g = decode_delta_u32_all(&src, &mut gd);
+            let ok_w = scalar::decode_delta_u32_all(&src, &mut wd);
+            assert_eq!(ok_g, ok_w, "delta u32 ok case={case}");
+            if ok_g {
+                assert_eq!(gd, wd, "delta u32 values case={case}");
+            } else {
+                assert!(gd.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn differential_delta_i64_and_zigzag_nonzero_boundaries() {
+        let mut rng = SplitMix64::new(fuzz_seed().wrapping_add(0x2002));
+        let init_i64s = [
+            i64::MIN,
+            i64::MIN + 100,
+            -1_000_000,
+            0,
+            1_700_000_000_000,
+            i64::MAX - 10_000_000,
+            i64::MAX - 10,
+            i64::MAX,
+        ];
+        let scales = [0u64, 1, 1_000, 1_000_000, u64::from(u32::MAX), 1u64 << 40];
+
+        for len in 0usize..=65 {
+            for &unsigned in &[true, false] {
+                let scale = if unsigned {
+                    scales[len % scales.len()]
+                } else {
+                    1
+                };
+                let init = init_i64s[len % init_i64s.len()];
+                let mut src = Vec::new();
+                for j in 0..len {
+                    let v = if len % 3 == 0 {
+                        rng.next_u64() & 0x7f
+                    } else if j % 9 == 0 {
+                        gen_varint_u64(&mut rng, 6)
+                    } else {
+                        let w = rng.gen_range(3);
+                        gen_varint_u64(&mut rng, w)
+                    };
+                    encode_uvarint_test(v, &mut src);
+                }
+                let mut got = vec![0i64; len];
+                let mut want = vec![0i64; len];
+                let rg = decode_uvarint_u64_delta_i64(&src, init, scale, unsigned, &mut got);
+                let rw =
+                    scalar::decode_uvarint_u64_delta_i64(&src, init, scale, unsigned, &mut want);
+                assert_eq!(
+                    rg, rw,
+                    "delta_i64 len={len} unsigned={unsigned} scale={scale}"
+                );
+                if rg.is_some() {
+                    assert_eq!(got, want);
+                }
+
+                let init_u = init.cast_unsigned();
+                let mut got_u = vec![0u64; len];
+                let mut want_u = vec![0u64; len];
+                let rgu = decode_zigzag_u64_delta_nonzero(&src, init_u, &mut got_u);
+                let rwu = scalar::decode_zigzag_u64_delta_nonzero(&src, init_u, &mut want_u);
+                assert_eq!(rgu, rwu, "zigzag_nonzero len={len}");
+                if rgu.is_some() {
+                    assert_eq!(got_u, want_u);
+                }
+            }
+        }
+
+        for zero_pos in 0usize..=24 {
+            let len = 32usize;
+            let mut src = Vec::new();
+            let mut acc = 10u64;
+            for i in 0..len {
+                let delta: i64 = if i == zero_pos { -acc.cast_signed() } else { 1 };
+                acc = acc.wrapping_add(delta.cast_unsigned());
+                encode_uvarint_test(zigzag_encode_test(delta), &mut src);
+            }
+            let mut got = vec![0u64; len];
+            let mut want = vec![0u64; len];
+            assert_eq!(decode_zigzag_u64_delta_nonzero(&src, 10, &mut got), None);
+            assert_eq!(
+                scalar::decode_zigzag_u64_delta_nonzero(&src, 10, &mut want),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn prop_delta_i64_and_zigzag_nonzero_match_scalar() {
+        let cases = fuzz_cases(1_000);
+        let mut rng = SplitMix64::new(fuzz_seed().wrapping_add(0x2012));
+        let init_i64s = [
+            i64::MIN,
+            i64::MIN + 100,
+            -1_000_000,
+            0,
+            1_700_000_000_000,
+            i64::MAX - 10_000_000,
+            i64::MAX - 10,
+            i64::MAX,
+        ];
+        let scales = [0u64, 1, 1_000, 1_000_000, u64::from(u32::MAX), 1u64 << 40];
+
+        for case in 0..cases {
+            let len = rng.gen_range(80);
+            let unsigned = rng.gen_bool();
+            let scale = scales[rng.gen_range(scales.len())];
+            let init = if case % 4 == 0 {
+                init_i64s[rng.gen_range(init_i64s.len())]
+            } else {
+                rng.next_u64().cast_signed()
+            };
+            let mut src = Vec::new();
+            for _ in 0..len {
+                let raw = match case % 5 {
+                    0 => rng.next_u64() & 0x7f,
+                    1 => {
+                        let w = rng.gen_range(3);
+                        gen_varint_u64(&mut rng, w)
+                    }
+                    2 => {
+                        let w = rng.gen_range(7);
+                        gen_varint_u64(&mut rng, w)
+                    }
+                    3 => zigzag_encode_test((rng.next_u64() % 200).cast_signed() - 100),
+                    _ => u64::MAX,
+                };
+                encode_uvarint_test(raw, &mut src);
+            }
+            if case % 9 == 0 && !src.is_empty() {
+                let t = rng.gen_range(src.len());
+                src.truncate(t);
+            }
+            let mut got = vec![0i64; len];
+            let mut want = vec![0i64; len];
+            let rg = decode_uvarint_u64_delta_i64(&src, init, scale, unsigned, &mut got);
+            let rw = scalar::decode_uvarint_u64_delta_i64(&src, init, scale, unsigned, &mut want);
+            assert_eq!(rg, rw, "rand delta_i64 case={case}");
+            if rg.is_some() {
+                assert_eq!(got, want, "rand delta_i64 vals case={case}");
+            }
+
+            let init_u = if case % 5 == 0 {
+                0
+            } else {
+                init.cast_unsigned()
+            };
+            let mut got_u = vec![0u64; len];
+            let mut want_u = vec![0u64; len];
+            let rgu = decode_zigzag_u64_delta_nonzero(&src, init_u, &mut got_u);
+            let rwu = scalar::decode_zigzag_u64_delta_nonzero(&src, init_u, &mut want_u);
+            assert_eq!(rgu, rwu, "rand zigzag_nonzero case={case}");
+            if rgu.is_some() {
+                assert_eq!(got_u, want_u, "rand zigzag_nonzero vals case={case}");
+            }
+        }
+    }
+
+    #[test]
+    fn differential_mask_ge_and_le_i64_match_scalar_across_extremes() {
+        let seed = fuzz_seed().wrapping_add(0x2003);
+        let cases = fuzz_cases(1_500);
+        let mut rng = SplitMix64::new(seed);
+        let extremes = [
+            i64::MIN,
+            i64::MIN + 1,
+            -1_000_000_000,
+            -1,
+            0,
+            1,
+            1_000_000_000,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+
+        let mut vals = Vec::with_capacity(72);
+        for len in (0usize..=65).chain([70usize]) {
+            vals.clear();
+            for i in 0..len {
+                vals.push(extremes[i % extremes.len()]);
+            }
+            for &thresh in &extremes {
+                let ge = mask_ge_i64(&vals, thresh);
+                let ge_w = scalar::mask_ge_i64(&vals, thresh);
+                assert_eq!(ge, ge_w, "mask_ge mismatch len={len} thresh={thresh}");
+                let le = mask_le_i64(&vals, thresh);
+                let le_w = scalar::mask_le_i64(&vals, thresh);
+                assert_eq!(le, le_w, "mask_le mismatch len={len} thresh={thresh}");
+                if len < 64 {
+                    assert_eq!(ge >> len, 0);
+                    assert_eq!(le >> len, 0);
+                }
+            }
+        }
+
+        for case in 0..cases {
+            let len = rng.gen_range(70);
+            vals.clear();
+            for _ in 0..len {
+                let v = match rng.gen_range(4) {
+                    0 => extremes[rng.gen_range(extremes.len())],
+                    _ => rng.next_u64().cast_signed(),
+                };
+                vals.push(v);
+            }
+            let thresh = if case % 3 == 0 {
+                extremes[rng.gen_range(extremes.len())]
+            } else {
+                rng.next_u64().cast_signed()
+            };
+            assert_eq!(
+                mask_ge_i64(&vals, thresh),
+                scalar::mask_ge_i64(&vals, thresh),
+                "prop mask_ge case={case}"
+            );
+            assert_eq!(
+                mask_le_i64(&vals, thresh),
+                scalar::mask_le_i64(&vals, thresh),
+                "prop mask_le case={case}"
             );
         }
     }

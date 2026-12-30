@@ -163,7 +163,7 @@ async fn api_auth_rbac_source_isolation_and_declarative_shapes_end_to_end() {
         Config::default(),
         Arc::clone(&store) as Arc<dyn JournalWriter>,
         Arc::clone(&store) as Arc<dyn JournalReader>,
-        store.state() as Arc<dyn State>,
+        store.state().unwrap() as Arc<dyn State>,
         Arc::new(MemoryFiles::default()) as Arc<dyn Files>,
     )
     .unwrap()
@@ -196,6 +196,7 @@ async fn api_auth_rbac_source_isolation_and_declarative_shapes_end_to_end() {
                 Some(vec!["other"]),
             ),
         ],
+        ..ApiServerConfig::default()
     };
     let api = ApiServerHandle::start(api_cfg, handle.client())
         .await
@@ -360,6 +361,7 @@ async fn api_ndjson_streaming_partial_error_and_atomic_mode() {
             max_events_body_bytes: 16 << 20,
             max_file_upload_bytes: 16 << 20,
             tokens: vec![make_token("admin", token, Capabilities::ALL, None)],
+            ..ApiServerConfig::default()
         },
         handle.client(),
     )
@@ -425,6 +427,7 @@ async fn api_file_upload_expect_100_continue_checksum_range_and_xss_headers() {
             max_events_body_bytes: 16 << 20,
             max_file_upload_bytes: 32 << 20,
             tokens: vec![make_token("files", token, Capabilities::ALL, None)],
+            ..ApiServerConfig::default()
         },
         handle.client(),
     )
@@ -551,6 +554,7 @@ async fn http_security_rejects_smuggling_oversized_headers_and_validates_config_
                 Capabilities::ALL,
                 None,
             )],
+            ..ApiServerConfig::default()
         },
         handle.client(),
     )
@@ -598,6 +602,7 @@ async fn http_security_rejects_smuggling_oversized_headers_and_validates_config_
                 max_events_body_bytes: 1 << 20,
                 max_file_upload_bytes: 1 << 20,
                 tokens: Vec::new(),
+                ..ApiServerConfig::default()
             },
             handle.client(),
         )
@@ -620,6 +625,7 @@ async fn http_security_rejects_smuggling_oversized_headers_and_validates_config_
                     Capabilities::ALL,
                     None,
                 )],
+                ..ApiServerConfig::default()
             },
             handle.client(),
         )
@@ -761,13 +767,12 @@ async fn api_chunked_file_piped_full_and_partial_range_download_survives_reopen(
         let api = ApiServerHandle::start(
             ApiServerConfig {
                 bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-                tls: None,
-                allow_insecure_non_loopback: false,
                 max_connections: 16,
                 max_concurrent_uploads: 4,
                 max_events_body_bytes: 16 << 20,
                 max_file_upload_bytes: 32 << 20,
                 tokens: vec![make_token("files", token, Capabilities::ALL, None)],
+                ..ApiServerConfig::default()
             },
             handle.client(),
         )
@@ -818,13 +823,12 @@ async fn api_chunked_file_piped_full_and_partial_range_download_survives_reopen(
     let api2 = ApiServerHandle::start(
         ApiServerConfig {
             bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            tls: None,
-            allow_insecure_non_loopback: false,
             max_connections: 16,
             max_concurrent_uploads: 4,
             max_events_body_bytes: 16 << 20,
             max_file_upload_bytes: 32 << 20,
             tokens: vec![make_token("files", token, Capabilities::ALL, None)],
+            ..ApiServerConfig::default()
         },
         handle2.client(),
     )
@@ -883,7 +887,7 @@ fn build_chunked_body(raw: &[u8], chunk_sizes: &[usize]) -> Vec<u8> {
 async fn ndjson_zero_dom_streaming_utf8_splits_crlf_multibatch_partial_error_and_oversized() {
     let journal = Arc::new(kernel::MemoryJournal::default());
     let handle = Kernel::new(
-        NodeId::from_public_key(b"api-c3-hub"),
+        NodeId::from_public_key(b"api-ndjson-hub"),
         Registry::default(),
         Config::default(),
         Arc::clone(&journal) as Arc<dyn JournalWriter>,
@@ -894,7 +898,7 @@ async fn ndjson_zero_dom_streaming_utf8_splits_crlf_multibatch_partial_error_and
     .unwrap()
     .start();
 
-    let token = "c3-ndjson-secret-token-123456";
+    let token = "ndjson-secret-token-123456";
     let api = ApiServerHandle::start(
         ApiServerConfig {
             bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -905,6 +909,7 @@ async fn ndjson_zero_dom_streaming_utf8_splits_crlf_multibatch_partial_error_and
             max_events_body_bytes: 32 << 20,
             max_file_upload_bytes: 16 << 20,
             tokens: vec![make_token("admin", token, Capabilities::ALL, None)],
+            ..ApiServerConfig::default()
         },
         handle.client(),
     )
@@ -1140,7 +1145,7 @@ async fn borrowed_query_streaming_10k_coalesced_chunks_empty_latest_and_early_di
     let codecs = Arc::new(build_codecs(Some(dir.path())).unwrap());
     let store = Arc::new(Store::open(StoreConfig::new(dir.path()), codecs, Vec::new()).unwrap());
 
-    let node = NodeId::from_public_key(b"c8-query-hub");
+    let node = NodeId::from_public_key(b"borrowed-query-hub");
     let src = InstanceName::try_from("src").unwrap();
     let stream = Stream::try_from("chat").unwrap();
     let kind = Kind::try_from("msg").unwrap();
@@ -1179,13 +1184,13 @@ async fn borrowed_query_streaming_10k_coalesced_chunks_empty_latest_and_early_di
         Config::default(),
         Arc::clone(&store) as Arc<dyn JournalWriter>,
         Arc::clone(&store) as Arc<dyn JournalReader>,
-        store.state() as Arc<dyn State>,
+        store.state().unwrap() as Arc<dyn State>,
         Arc::new(kernel::MemoryFiles::default()) as Arc<dyn Files>,
     )
     .unwrap()
     .start();
 
-    let token = "c8-query-secret-token-123456";
+    let token = "borrowed-query-secret-token-123456";
     let api = ApiServerHandle::start(
         ApiServerConfig {
             bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1196,6 +1201,7 @@ async fn borrowed_query_streaming_10k_coalesced_chunks_empty_latest_and_early_di
             max_events_body_bytes: 16 << 20,
             max_file_upload_bytes: 16 << 20,
             tokens: vec![make_token("reader", token, Capabilities::ALL, None)],
+            ..ApiServerConfig::default()
         },
         handle.client(),
     )
@@ -1375,6 +1381,7 @@ async fn multiline_pretty_json_payload_stays_single_ndjson_line() {
             max_events_body_bytes: 16 << 20,
             max_file_upload_bytes: 16 << 20,
             tokens: vec![make_token("admin", token, Capabilities::ALL, None)],
+            ..ApiServerConfig::default()
         },
         handle.client(),
     )
@@ -1619,7 +1626,7 @@ async fn http_client_and_cli_url_mode_against_loopback_dev_server() {
         FileStore::open_with_manifest(
             FileStoreConfig::new(dir.path()),
             Arc::clone(&codecs),
-            store.manifest_arc(),
+            store.manifest_arc().unwrap(),
         )
         .unwrap(),
     );
@@ -1632,7 +1639,7 @@ async fn http_client_and_cli_url_mode_against_loopback_dev_server() {
         Config::default(),
         Arc::clone(&store) as Arc<dyn JournalWriter>,
         Arc::clone(&store) as Arc<dyn JournalReader>,
-        store.state() as Arc<dyn State>,
+        store.state().unwrap() as Arc<dyn State>,
         files,
     )
     .unwrap()
@@ -1648,6 +1655,7 @@ async fn http_client_and_cli_url_mode_against_loopback_dev_server() {
             max_events_body_bytes: 16 << 20,
             max_file_upload_bytes: 32 << 20,
             tokens: Vec::new(),
+            ..ApiServerConfig::default()
         },
         handle.client(),
     )
@@ -2001,7 +2009,7 @@ fn stalled_uploads_do_not_starve_ingest_or_queries_under_single_worker_blocking_
         let files = FileStore::open_with_manifest(
             FileStoreConfig::new(dir.path()),
             Arc::clone(&codecs),
-            store.manifest_arc(),
+            store.manifest_arc().unwrap(),
         )
         .unwrap();
 
@@ -2011,7 +2019,7 @@ fn stalled_uploads_do_not_starve_ingest_or_queries_under_single_worker_blocking_
             Config::default(),
             Arc::clone(&store) as Arc<dyn JournalWriter>,
             Arc::clone(&store) as Arc<dyn JournalReader>,
-            store.state() as Arc<dyn State>,
+            store.state().unwrap() as Arc<dyn State>,
             Arc::new(files) as Arc<dyn Files>,
         )
         .unwrap()
@@ -2027,6 +2035,7 @@ fn stalled_uploads_do_not_starve_ingest_or_queries_under_single_worker_blocking_
             max_events_body_bytes: 16 << 20,
             max_file_upload_bytes: 32 << 20,
             tokens: vec![make_token("admin", token, Capabilities::ALL, None)],
+            ..ApiServerConfig::default()
         };
         assert_eq!(api_cfg.clamp_uploads_for_blocking_cap(64, true), Some(256));
         assert_eq!(api_cfg.max_concurrent_uploads, 16);
@@ -2259,7 +2268,7 @@ impl JournalReader for ControlledWarmReader {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn wave4c_http_inline_warm_fast_path_matches_blocking_and_rolls_back_partial_bail() {
+async fn http_inline_warm_fast_path_matches_blocking_and_rolls_back_partial_bail() {
     let dir = tempfile::tempdir().unwrap();
     let codecs = Arc::new(build_codecs(Some(dir.path())).unwrap());
     let store = Arc::new(
@@ -2287,7 +2296,7 @@ async fn wave4c_http_inline_warm_fast_path_matches_blocking_and_rolls_back_parti
             at: Timestamp::from_millis(1_700_000_000_000 + idx * 1_000),
             ingested_at: Timestamp::from_millis(1_700_000_000_500 + idx * 1_000),
             origin: Some(Origin {
-                node: NodeId::from_public_key(b"wave4c-origin"),
+                node: NodeId::from_public_key(b"inline-warm-origin"),
                 sequence: Sequence::FIRST.plus(idx.cast_unsigned()),
             }),
             parent: None,
@@ -2332,12 +2341,12 @@ async fn wave4c_http_inline_warm_fast_path_matches_blocking_and_rolls_back_parti
     });
 
     let handle = Kernel::new(
-        NodeId::from_public_key(b"wave4c-http-node"),
+        NodeId::from_public_key(b"inline-warm-http-node"),
         Registry::default(),
         Config::default(),
         Arc::clone(&store) as Arc<dyn JournalWriter>,
         reader as Arc<dyn JournalReader>,
-        store.state() as Arc<dyn State>,
+        store.state().unwrap() as Arc<dyn State>,
         Arc::new(MemoryFiles::default()) as Arc<dyn Files>,
     )
     .unwrap()
@@ -2352,6 +2361,7 @@ async fn wave4c_http_inline_warm_fast_path_matches_blocking_and_rolls_back_parti
         max_events_body_bytes: 16 << 20,
         max_file_upload_bytes: 16 << 20,
         tokens: Vec::new(),
+        ..ApiServerConfig::default()
     };
     let api = ApiServerHandle::start(api_cfg, handle.client())
         .await
@@ -2412,6 +2422,105 @@ async fn wave4c_http_inline_warm_fast_path_matches_blocking_and_rolls_back_parti
     assert_eq!(warm_calls.load(Ordering::Relaxed), 4);
     assert_eq!(blocking_calls.load(Ordering::Relaxed), 4);
     assert_eq!(rollback_bodies, blocking_bodies);
+
+    api.stop().await;
+    handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn depth4_pipelined_ndjson_partial_error_and_chunked_accounting() {
+    let journal = Arc::new(kernel::MemoryJournal::default());
+    let handle = Kernel::new(
+        NodeId::from_public_key(b"api-pipelined-ndjson-hub"),
+        Registry::default(),
+        Config::default(),
+        Arc::clone(&journal) as Arc<dyn JournalWriter>,
+        Arc::clone(&journal) as Arc<dyn JournalReader>,
+        Arc::new(kernel::MemoryState::default()),
+        Arc::new(kernel::MemoryFiles::default()),
+    )
+    .unwrap()
+    .start();
+
+    let token = "pipelined-ndjson-token-123456";
+    let api = ApiServerHandle::start(
+        ApiServerConfig {
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tls: None,
+            allow_insecure_non_loopback: false,
+            max_connections: 16,
+            max_concurrent_uploads: 4,
+            max_events_body_bytes: 32 << 20,
+            max_file_upload_bytes: 16 << 20,
+            tokens: vec![make_token("admin", token, Capabilities::ALL, None)],
+            ..ApiServerConfig::default()
+        },
+        handle.client(),
+    )
+    .await
+    .unwrap();
+    let addr = api.local_addr();
+
+    // 7 distinct source runs force 7 pipelined commits (> NDJSON_COMMIT_PIPELINE = 4),
+    // followed by a malformed line on line 85 to verify strict FIFO partial-error accounting.
+    let mut raw_ndjson = Vec::new();
+    for batch_idx in 0..7usize {
+        for item_idx in 0..12usize {
+            raw_ndjson.extend_from_slice(
+                format!(
+                    "{{\"source\":\"src_{batch_idx}\",\"stream\":\"s1\",\"kind\":\"msg\",\"payload\":\"b{batch_idx}-i{item_idx}-🚀\"}}\n"
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    raw_ndjson.extend_from_slice(b"{not-valid-json}\n");
+
+    // Send over chunked transfer encoding with tiny 19-byte chunks so lines split across
+    // `fill_buf_chunk` / `consume_chunk` boundaries AND across multi-byte UTF-8 sequences.
+    let mut chunked_req = format!(
+        "POST /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    for piece in raw_ndjson.chunks(19) {
+        chunked_req.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+        chunked_req.extend_from_slice(piece);
+        chunked_req.extend_from_slice(b"\r\n");
+    }
+    chunked_req.extend_from_slice(b"0\r\n\r\n");
+
+    let reply = send_raw_http(addr, &chunked_req).await;
+    assert_eq!(reply.status, 400);
+    let json: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(json["failedLine"], 85);
+    assert_eq!(json["accepted"], 84);
+    assert_eq!(json["firstSequence"], 1);
+    assert_eq!(json["lastSequence"], 84);
+
+    // Also verify a clean multi-batch (> 4 batches) streaming ingest succeeds with exact counts.
+    let mut clean_ndjson = Vec::new();
+    for batch_idx in 0..6usize {
+        for item_idx in 0..5usize {
+            clean_ndjson.extend_from_slice(
+                format!(
+                    "{{\"source\":\"ok_{batch_idx}\",\"stream\":\"s2\",\"kind\":\"msg\",\"payload\":{{\"b\":{batch_idx},\"i\":{item_idx}}}}}\n"
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    let mut clean_req = format!(
+        "POST /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        clean_ndjson.len()
+    )
+    .into_bytes();
+    clean_req.extend_from_slice(&clean_ndjson);
+    let clean_reply = send_raw_http(addr, &clean_req).await;
+    assert_eq!(clean_reply.status, 200);
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean_reply.body).unwrap();
+    assert_eq!(clean_json["accepted"], 30);
+    assert_eq!(clean_json["firstSequence"], 85);
+    assert_eq!(clean_json["lastSequence"], 114);
 
     api.stop().await;
     handle.stop().await.unwrap();

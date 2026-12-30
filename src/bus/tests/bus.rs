@@ -1121,7 +1121,7 @@ impl Shape for CountingNonMediaShape {
 #[tokio::test]
 async fn unix_skips_zstd_mtls_compresses_and_vectored_burst_round_trips() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("enola-c4.sock");
+    let sock = dir.path().join("enola-unix.sock");
     let hub_secret = NodeSecret::generate().unwrap();
     let admin_secret = NodeSecret::generate().unwrap();
     let hub_pub = hub_secret.public_key().unwrap();
@@ -1616,7 +1616,7 @@ async fn relay_sender_reconnect_replays_without_duplicates_and_clears_errored_st
         .unwrap();
 
     let first_wave: Vec<Draft> = (0..100)
-        .map(|i| post_draft(&format!("wave1-{i}"), None, None))
+        .map(|i| post_draft(&format!("batch1-{i}"), None, None))
         .collect();
     let seq1 = src
         .context()
@@ -1662,7 +1662,7 @@ async fn relay_sender_reconnect_replays_without_duplicates_and_clears_errored_st
     hub_k1.stop().await.unwrap();
 
     let second_wave: Vec<Draft> = (0..150)
-        .map(|i| post_draft(&format!("wave2-{i}"), None, None))
+        .map(|i| post_draft(&format!("batch2-{i}"), None, None))
         .collect();
     let seq2 = src
         .context()
@@ -2639,4 +2639,132 @@ async fn full_duplex_saturation_preempts_credits_without_timeout_or_drops() {
     client.close();
     bus_handle.stop().await;
     kernel_handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn relay_sender_uploads_missing_media_concurrently_with_shared_pacer_before_batch() {
+    let hub_secret = NodeSecret::generate().unwrap();
+    let edge_secret = Arc::new(NodeSecret::generate().unwrap());
+    let hub_pub = hub_secret.public_key().unwrap();
+    let edge_pub = edge_secret.public_key().unwrap();
+
+    let mut hub_registry = Registry::default();
+    hub_registry.register_shape(FileRefShape);
+    let hub = start_node(hub_pub.node_id(), hub_registry, "");
+    let trusted = trust_one(
+        edge_pub,
+        PeerRole::RelayEdge,
+        PeerRole::RelayEdge.default_capabilities(),
+    );
+    let (bus_handle, addr) = BusServer::new(
+        hub.handle.client(),
+        trusted,
+        RelayReceiverConfig {
+            dedup_window_capacity: 1024,
+            enforce_media_present: true,
+        },
+    )
+    .start(None, Some((localhost_any(), &hub_secret)))
+    .await
+    .unwrap();
+    let addr = addr.unwrap();
+
+    let spool = Arc::new(SpoolTracker::new(vec!["relay_concurrent".to_owned()]));
+    let spool_c = Arc::clone(&spool);
+    let edge_secret_c = Arc::clone(&edge_secret);
+    let mut edge_registry = Registry::default();
+    edge_registry.register_shape(FileRefShape);
+    edge_registry
+        .subscriber(
+            Manifest::static_new(
+                "relay_concurrent",
+                "1.0.0",
+                Capabilities::READ_FILES,
+                &[],
+                &[],
+            ),
+            move |_| {
+                Ok(Box::new(RelaySender::new(RelaySenderConfig {
+                    name: "relay_concurrent".to_owned(),
+                    endpoints: vec![RelayEndpoint::Mtls {
+                        addr,
+                        server_key: hub_pub,
+                    }],
+                    secret: Arc::clone(&edge_secret_c),
+                    shapes: vec![Arc::new(FileRefShape)],
+                    max_bandwidth_bps: Some(20 * 1024 * 1024),
+                    spool: Some(Arc::clone(&spool_c)),
+                    start_position: StartPosition::Earliest,
+                })))
+            },
+        )
+        .unwrap();
+
+    let edge = start_node(
+        edge_pub.node_id(),
+        edge_registry,
+        "[modules.relay_concurrent]\n",
+    );
+    let source = edge
+        .handle
+        .client()
+        .register_dynamic(
+            InstanceName::try_from("collector").unwrap(),
+            &Manifest::static_new("collector", "1.0.0", Capabilities::EMIT, POST_KINDS, &[]),
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+    // Emit 12 distinct media files in a single batch (> MAX_CONCURRENT_RELAY_UPLOADS = 6).
+    let mut expected_files = Vec::with_capacity(12);
+    let mut drafts = Vec::with_capacity(12);
+    for idx in 0..12u8 {
+        let mut bytes = vec![0u8; 96 * 1024];
+        for (pos, slot) in bytes.iter_mut().enumerate() {
+            *slot = u8::try_from((pos.wrapping_mul(17) ^ usize::from(idx).wrapping_mul(53)) & 0xff)
+                .unwrap();
+        }
+        let saved = edge.files.put_bytes(&bytes, MediaHint::Raw).unwrap();
+        drafts.push(post_draft(
+            &format!("file:{}", saved.hash),
+            Some(1_700_000_010_000 + i64::from(idx)),
+            None,
+        ));
+        expected_files.push((saved.hash, bytes));
+    }
+    let first_seq = source
+        .context()
+        .emit_batch(drafts, IngressLane::Live)
+        .await
+        .unwrap()
+        .unwrap();
+    let last_seq = first_seq.plus(11);
+
+    timeout(Duration::from_secs(10), async {
+        while spool.min_acked() < Some(last_seq) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("concurrent 12-file relay upload did not complete");
+
+    for (hash, expected) in &expected_files {
+        let got = hub.files.get_bytes(hash).unwrap().unwrap().bytes;
+        assert_eq!(&got, expected);
+    }
+    let hub_events = hub
+        .journal
+        .read_after(
+            None,
+            NonZeroUsize::new(32).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(hub_events.len(), 12);
+
+    drop(source);
+    edge.handle.stop().await.unwrap();
+    bus_handle.stop().await;
+    hub.handle.stop().await.unwrap();
 }

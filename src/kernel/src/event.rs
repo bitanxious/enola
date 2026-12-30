@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 const MAX_NAME_BYTES: usize = 64;
 const MAX_LABEL_BYTES: usize = 256;
 const INLINE_STR_CAP: usize = 22;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 pub const MAX_PAYLOAD_BYTES: usize = 4 << 20;
 
@@ -153,7 +155,8 @@ impl fmt::Display for SmallStr {
 
 macro_rules! label_type {
     ($name:ident) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+        #[serde(try_from = "String")]
         pub struct $name(SmallStr);
 
         impl TryFrom<&str> for $name {
@@ -166,6 +169,20 @@ macro_rules! label_type {
                 Err(LabelError {
                     length: label.len(),
                 })
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = LabelError;
+
+            fn try_from(label: String) -> Result<Self, LabelError> {
+                Self::try_from(label.as_str())
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_ref())
             }
         }
 
@@ -220,6 +237,12 @@ macro_rules! name_type {
             }
         }
 
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_ref())
+            }
+        }
+
         impl $name {
             /// Returns the underlying UTF-8 bytes without re-validating.
             #[inline]
@@ -247,6 +270,14 @@ name_type!(Kind);
 label_type!(Stream);
 label_type!(Key);
 
+impl Kind {
+    /// Returns `true` when this event kind represents a deletion tombstone (`*deleted`).
+    #[inline]
+    pub fn is_tombstone(&self) -> bool {
+        self.as_bytes().ends_with(b"deleted")
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeId([u8; 16]);
 
@@ -267,7 +298,8 @@ pub struct Origin {
     pub sequence: Sequence,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StreamId {
     pub source: InstanceName,
     pub stream: Stream,
@@ -281,9 +313,13 @@ pub struct Cursor {
 
 #[derive(Clone)]
 enum PayloadRepr {
-    Owned(Arc<[u8]>),
     Slice {
         buf: Arc<[u8]>,
+        start: u32,
+        len: u32,
+    },
+    VecSlice {
+        buf: Arc<Vec<u8>>,
         start: u32,
         len: u32,
     },
@@ -658,11 +694,25 @@ impl Payload {
         Some(Self(PayloadRepr::Slice { buf, start, len }))
     }
 
+    pub fn from_shared_vec(buf: Arc<Vec<u8>>, start: usize, len: usize) -> Option<Self> {
+        let end = start.checked_add(len)?;
+        if end > buf.len() {
+            return None;
+        }
+        let start = u32::try_from(start).ok()?;
+        let len = u32::try_from(len).ok()?;
+        Some(Self(PayloadRepr::VecSlice { buf, start, len }))
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
-            PayloadRepr::Owned(buf) => buf.as_ref(),
             PayloadRepr::Slice { buf, start, len } => {
+                let s = *start as usize;
+                let e = s + (*len as usize);
+                buf.get(s..e).unwrap_or(&[])
+            }
+            PayloadRepr::VecSlice { buf, start, len } => {
                 let s = *start as usize;
                 let e = s + (*len as usize);
                 buf.get(s..e).unwrap_or(&[])
@@ -677,13 +727,24 @@ impl Payload {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    pub fn backing_capacity(&self) -> usize {
+        match &self.0 {
+            PayloadRepr::Slice { buf, .. } => buf.len(),
+            PayloadRepr::VecSlice { buf, .. } => buf.capacity(),
+        }
+    }
 }
 
 impl Default for Payload {
     fn default() -> Self {
         static EMPTY: OnceLock<Arc<[u8]>> = OnceLock::new();
         let buf = EMPTY.get_or_init(|| Arc::from(&[][..]));
-        Self(PayloadRepr::Owned(Arc::clone(buf)))
+        Self(PayloadRepr::Slice {
+            buf: Arc::clone(buf),
+            start: 0,
+            len: 0,
+        })
     }
 }
 
@@ -703,19 +764,36 @@ impl Eq for Payload {}
 
 impl From<Vec<u8>> for Payload {
     fn from(bytes: Vec<u8>) -> Self {
-        Self(PayloadRepr::Owned(Arc::from(bytes)))
+        if let Ok(len) = u32::try_from(bytes.len()) {
+            Self(PayloadRepr::VecSlice {
+                buf: Arc::new(bytes),
+                start: 0,
+                len,
+            })
+        } else {
+            Self(PayloadRepr::Slice {
+                buf: Arc::from(bytes),
+                start: 0,
+                len: u32::MAX,
+            })
+        }
     }
 }
 
 impl From<&[u8]> for Payload {
     fn from(bytes: &[u8]) -> Self {
-        Self(PayloadRepr::Owned(Arc::from(bytes)))
+        Self::from(Arc::<[u8]>::from(bytes))
     }
 }
 
 impl From<Arc<[u8]>> for Payload {
     fn from(bytes: Arc<[u8]>) -> Self {
-        Self(PayloadRepr::Owned(bytes))
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        Self(PayloadRepr::Slice {
+            buf: bytes,
+            start: 0,
+            len,
+        })
     }
 }
 
@@ -757,6 +835,38 @@ pub fn check_name(name: &str) -> Result<(), NameError> {
     })
 }
 
+/// Computes the canonical 0..=255 routing bucket for a `(source, stream)` pair.
+#[inline]
+pub fn stream_bucket_parts(source: &str, stream: &str) -> u8 {
+    let mut h = fnv64(FNV_OFFSET, source.as_bytes());
+    h = fnv64(h, &[0u8]);
+    h = fnv64(h, stream.as_bytes());
+    u8::try_from(splitmix64_bucket(h) & 0xff).unwrap_or(0)
+}
+
+/// Computes the canonical 0..=255 routing bucket for `stream`.
+#[inline]
+pub fn stream_bucket(stream: &StreamId) -> u8 {
+    stream_bucket_parts(stream.source.as_ref(), stream.stream.as_ref())
+}
+
+#[inline]
+fn fnv64(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+#[inline]
+const fn splitmix64_bucket(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,6 +889,15 @@ mod tests {
         let slab: Arc<[u8]> = Arc::from(b"hello world".as_slice());
         let slice = Payload::from_shared_slice(slab, 6, 5).unwrap();
         assert_eq!(slice.as_ref(), b"world");
+
+        let vec_slab = Arc::new(b"zero-copy shared vec payload".to_vec());
+        let vec_slice = Payload::from_shared_vec(Arc::clone(&vec_slab), 10, 10).unwrap();
+        assert_eq!(vec_slice.as_ref(), b"shared vec");
+        assert!(Payload::from_shared_vec(Arc::clone(&vec_slab), 25, 10).is_none());
+        let owned_vec = Payload::from(b"direct vec move".to_vec());
+        assert_eq!(owned_vec.as_ref(), b"direct vec move");
+        assert_eq!(owned_vec, Payload::from(b"direct vec move".as_slice()));
+
         let id = NodeId::from_public_key(b"public-key");
         assert_eq!(id.to_string().len(), 32);
     }

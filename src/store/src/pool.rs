@@ -108,6 +108,12 @@ impl Drop for BackgroundDoneGuard {
 }
 
 impl PoolHandle {
+    /// Signals cancellation without blocking.
+    #[cfg(feature = "files")]
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
     /// Signals cancellation, waits for completion, and returns whether the task finished cleanly.
     pub(crate) fn cancel_and_join(&self) -> bool {
         self.cancel.store(true, Ordering::Release);
@@ -149,6 +155,7 @@ impl SegmentWorkerPool {
         Self { shared, workers }
     }
 
+    #[cfg(test)]
     pub(crate) fn run_batch(
         &self,
         count: usize,

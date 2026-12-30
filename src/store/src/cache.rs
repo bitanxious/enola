@@ -312,6 +312,16 @@ where
 
     /// Removes all entries matching `pred` across every shard and clears ghost rings.
     pub fn remove_where(&self, mut pred: impl FnMut(K) -> bool) {
+        self.remove_where_entry(|k, _| pred(k));
+    }
+
+    /// Removes all entries whose cached value matches `pred` across every shard.
+    #[cfg(any(test, feature = "files"))]
+    pub fn remove_where_value(&self, mut pred: impl FnMut(&V) -> bool) {
+        self.remove_where_entry(|_, v| pred(v));
+    }
+
+    fn remove_where_entry(&self, mut pred: impl FnMut(K, &V) -> bool) {
         if !self.enabled {
             return;
         }
@@ -328,7 +338,7 @@ where
             for (slot, removed) in removed_slots.iter_mut().enumerate() {
                 if tag_byte(tags, slot) != 0
                     && let Some(entry) = read.slots[slot].load().as_ref()
-                    && pred(entry.key)
+                    && pred(entry.key, entry.value.as_ref())
                 {
                     tags = set_tag_byte(tags, slot, 0);
                     clear_mask |= 1u8 << slot;
@@ -792,10 +802,15 @@ mod tests {
         cache.remove(99_999, splitmix64(99_999));
         assert_eq!(cache.approx_bytes(), 15 * 500);
 
-        // Remove half via predicate, then drain the rest.
+        // Remove half via predicate, then drain by value predicate.
         cache.remove_where(|k| k % 2 == 0);
         assert_eq!(cache.approx_bytes(), 7 * 500);
-        cache.remove_where(|_| true);
+        // Remaining values: 30, 50, 70, 90, 110, 130, 150 -> removing > 100 leaves 4 entries.
+        cache.remove_where_value(|v| *v > 100);
+        assert_eq!(cache.approx_bytes(), 4 * 500);
+        assert!(cache.get(9, splitmix64(9)).is_some());
+        assert!(cache.get(11, splitmix64(11)).is_none());
+        cache.remove_where_value(|_| true);
         assert_eq!(cache.approx_bytes(), 0);
     }
 

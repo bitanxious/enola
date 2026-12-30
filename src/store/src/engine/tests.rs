@@ -12,7 +12,7 @@ use crate::wal::{FRAME_BATCH_META_BYTES, MAX_FRAME_BYTES, pre_encode_events};
 use super::catalog::{LiveCatalog, SegmentEntry};
 use super::compact::{resolve_compaction_workers, split_worker_budget};
 use super::query::{IngestedWindowProbes, QueryPlan, SELECTIVE_BYPASS_MAX};
-use super::write::{MAX_GROUP_COMMIT_BYTES, chunks_from_stored};
+use super::write::MAX_GROUP_COMMIT_BYTES;
 use super::*;
 
 #[test]
@@ -38,31 +38,46 @@ fn compaction_worker_resolution_and_flat_budget_invariants() {
 }
 
 #[test]
-fn chunks_from_stored_groups_contiguous_and_gapped_runs() {
-    let mk = |seq: u64| StoredEvent {
-        sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
-        event: Event {
-            source: InstanceName::try_from("src").unwrap(),
-            kind: Kind::try_from("post").unwrap(),
-            version: 1,
-            stream: Stream::try_from("room").unwrap(),
-            key: None,
-            at: Timestamp::from_millis(i64::try_from(seq).unwrap()),
-            ingested_at: Timestamp::from_millis(i64::try_from(seq).unwrap()),
-            origin: None,
-            parent: None,
-            dedup_key: None,
-            payload: kernel::Payload::from(format!("ev-{seq}").into_bytes()),
-        },
+fn hot_state_from_recovered_wal_chunks_splits_gapped_and_large_runs() {
+    let mk_ev = |id: u64| Event {
+        source: InstanceName::try_from("src").unwrap(),
+        kind: Kind::try_from("post").unwrap(),
+        version: 1,
+        stream: Stream::try_from("room").unwrap(),
+        key: None,
+        at: Timestamp::from_millis(i64::try_from(id).unwrap()),
+        ingested_at: Timestamp::from_millis(i64::try_from(id).unwrap()),
+        origin: None,
+        parent: None,
+        dedup_key: None,
+        payload: kernel::Payload::from(format!("ev-{id}").into_bytes()),
     };
-    let chunks = chunks_from_stored(vec![mk(1), mk(2), mk(3), mk(10), mk(11), mk(25)]);
-    assert_eq!(chunks.len(), 3);
-    assert_eq!(chunks[0].first_seq.get(), 1);
-    assert_eq!(chunks[0].events().len(), 3);
-    assert_eq!(chunks[1].first_seq.get(), 10);
-    assert_eq!(chunks[1].events().len(), 2);
-    assert_eq!(chunks[2].first_seq.get(), 25);
-    assert_eq!(chunks[2].events().len(), 1);
+    let c1 = WalChunk::from_arc(
+        Sequence::new(NonZeroU64::new(1).unwrap()),
+        Arc::new(vec![mk_ev(1), mk_ev(2), mk_ev(3)]),
+    );
+    let c2 = WalChunk::from_arc(
+        Sequence::new(NonZeroU64::new(10).unwrap()),
+        Arc::new(vec![mk_ev(10), mk_ev(11)]),
+    );
+    let c3 = WalChunk::from_arc(
+        Sequence::new(NonZeroU64::new(25).unwrap()),
+        Arc::new(vec![mk_ev(25)]),
+    );
+    let hot = HotState::from_recovered_wal_chunks(vec![(
+        1,
+        PathBuf::from("00000000000000000001.elog"),
+        vec![c1, c2, c3],
+        6,
+    )]);
+    assert_eq!(hot.total_events, 6);
+    assert_eq!(hot.pages.len(), 3);
+    assert_eq!(hot.pages[0].first_seq.get(), 1);
+    assert_eq!(hot.pages[0].len(), 3);
+    assert_eq!(hot.pages[1].first_seq.get(), 10);
+    assert_eq!(hot.pages[1].len(), 2);
+    assert_eq!(hot.pages[2].first_seq.get(), 25);
+    assert_eq!(hot.pages[2].len(), 1);
 }
 
 #[test]
@@ -99,25 +114,26 @@ fn leader_drain_admits_single_waiter_exceeding_max_group_commit_bytes() {
     assert!(pre.bytes.len() > MAX_GROUP_COMMIT_BYTES);
     assert!(pre.bytes.len() <= MAX_FRAME_BYTES - FRAME_BATCH_META_BYTES);
 
-    let wal_guard = store.inner.write.wal.lock();
+    let local = store.inner.local().unwrap();
+    let wal_guard = local.write.wal.lock();
 
     let s1 = Arc::clone(&store);
     let leader_event = vec![mk_ev(100, b"leader".to_vec())];
     let h_leader = std::thread::spawn(move || s1.append_shared(Arc::new(leader_event)));
-    while !store.inner.write.group_commit.lock().leader_active {
+    while !local.write.group_commit.lock().leader_active {
         std::thread::yield_now();
     }
 
     let s2 = Arc::clone(&store);
     let h_oversized = std::thread::spawn(move || s2.append_shared(Arc::new(oversized_batch)));
-    while store.inner.write.group_commit.lock().waiters.is_empty() {
+    while local.write.group_commit.lock().queued_waiters() == 0 {
         std::thread::yield_now();
     }
 
     let s3 = Arc::clone(&store);
     let tail_event = vec![mk_ev(2_000, b"tail".to_vec())];
     let h_tail = std::thread::spawn(move || s3.append_shared(Arc::new(tail_event)));
-    while store.inner.write.group_commit.lock().waiters.len() < 2 {
+    while local.write.group_commit.lock().queued_waiters() < 2 {
         std::thread::yield_now();
     }
 
@@ -219,7 +235,7 @@ fn select_store_segments(
         .select_segments(
             query,
             &QueryPlan::build(query),
-            &store.inner.manifest,
+            Some(&store.inner.local().unwrap().manifest),
             &mut local,
             &mut remote,
         )
@@ -242,7 +258,13 @@ fn collect_catalog_ids(catalog: &LiveCatalog) -> Vec<SegmentId> {
 
 fn assert_catalog_matches_manifest(store: &Store, sample_queries: &[Query]) {
     let live_cat = store.inner.read.catalog.load();
-    let raw = store.inner.manifest.live_segments_with_filters().unwrap();
+    let raw = store
+        .inner
+        .local()
+        .unwrap()
+        .manifest
+        .live_segments_with_filters()
+        .unwrap();
     let rebuilt_items: Vec<(SegmentMeta, Option<SegmentFilter>)> = raw
         .into_iter()
         .map(|(meta, blob)| {
@@ -255,7 +277,7 @@ fn assert_catalog_matches_manifest(store: &Store, sample_queries: &[Query]) {
         })
         .collect();
     let fresh_leases = LeaseTable::new();
-    let rebuilt = LiveCatalog::from_manifest_items(rebuilt_items, &fresh_leases);
+    let rebuilt = LiveCatalog::from_hydrated_items(rebuilt_items, Some(&fresh_leases));
 
     assert_eq!(live_cat.total_segments(), rebuilt.total_segments());
     assert_eq!(live_cat.hot.total_segments, rebuilt.hot.total_segments);
@@ -275,7 +297,7 @@ fn assert_catalog_matches_manifest(store: &Store, sample_queries: &[Query]) {
             .select_segments(
                 query,
                 &plan,
-                &store.inner.manifest,
+                Some(&store.inner.local().unwrap().manifest),
                 &mut a_local,
                 &mut a_remote,
             )
@@ -284,7 +306,7 @@ fn assert_catalog_matches_manifest(store: &Store, sample_queries: &[Query]) {
             .select_segments(
                 query,
                 &plan,
-                &store.inner.manifest,
+                Some(&store.inner.local().unwrap().manifest),
                 &mut b_local,
                 &mut b_remote,
             )
@@ -370,6 +392,8 @@ fn expanded_reader_cache_holds_over_512_segments_without_thrashing() {
     assert_eq!(segs.len(), 1);
     let live_meta = store_zero
         .inner
+        .local()
+        .unwrap()
         .manifest
         .live_segments()
         .unwrap()
@@ -480,9 +504,7 @@ fn strip_manifest_segment_filters(
     let mut legacy_filter = SegmentFilter::decode(&raw_legacy_blob).unwrap();
     legacy_filter.kinds = LabelFilter::Unknown;
     legacy_filter.sources = LabelFilter::Unknown;
-    legacy_filter.fts_fuse = None;
-    legacy_filter.sender_fuse = None;
-    legacy_filter.parent_fuse = None;
+    legacy_filter.streams = LabelFilter::Unknown;
     legacy_filter.has_short_text = false;
     legacy_filter.ascii_chars = [0, 0];
     legacy_filter.key_range = crate::segment::SegmentKeyRange::Unknown;
@@ -620,7 +642,7 @@ fn fuse8_and_legacy_bloom_segments_coexist_and_prune_accurately() {
 
 fn verify_fenced_batch_seal_rollback(store: &Store, data_dir: &Path, sample_queries: &[Query]) {
     let before_fenced_ids = collect_catalog_ids(&store.inner.read.catalog.load());
-    store.inner.manifest.set_epoch(2).unwrap();
+    store.inner.local().unwrap().manifest.set_epoch(2).unwrap();
     for i in 0..3i64 {
         store
             .append(&[mk_store_event(
@@ -665,6 +687,8 @@ fn verify_l2_to_l3_cow_sharing(store: &Store, sample_queries: &[Query]) {
         let before_cat = store.inner.read.catalog.load_full();
         let l2_ready = store
             .inner
+            .local()
+            .unwrap()
             .manifest
             .live_segments()
             .unwrap()
@@ -676,7 +700,14 @@ fn verify_l2_to_l3_cow_sharing(store: &Store, sample_queries: &[Query]) {
             break;
         }
         let after_cat = store.inner.read.catalog.load_full();
-        if l2_ready >= store.inner.config.l2_bucket_compaction_trigger {
+        if l2_ready
+            >= store
+                .inner
+                .local()
+                .unwrap()
+                .config
+                .l2_bucket_compaction_trigger
+        {
             assert!(Arc::ptr_eq(&before_cat.hot, &after_cat.hot));
             let mut untouched_shared = 0usize;
             for b in 0..256usize {
@@ -751,6 +782,8 @@ fn incremental_live_catalog_matches_manifest_rebuild_across_seals_compactions_ev
 
     let evict_target = store
         .inner
+        .local()
+        .unwrap()
         .manifest
         .live_segments()
         .unwrap()
@@ -759,6 +792,8 @@ fn incremental_live_catalog_matches_manifest_rebuild_across_seals_compactions_ev
         .unwrap();
     store
         .inner
+        .local()
+        .unwrap()
         .manifest
         .update_segment_replicas_fenced(1, evict_target.seg_id, 0)
         .unwrap();
@@ -899,7 +934,7 @@ fn codecs_with_chat_all() -> Arc<Codecs> {
     Arc::new(codecs)
 }
 
-fn seed_q5_store_events(store: &Store, target_parent: kernel::Origin) {
+fn seed_lazy_soa_store_events(store: &Store, target_parent: kernel::Origin) {
     let mut batch = Vec::new();
     for i in 0..80i64 {
         let kind = if i % 15 == 14 { "post.deleted" } else { "post" };
@@ -940,7 +975,7 @@ fn seed_q5_store_events(store: &Store, target_parent: kernel::Origin) {
 #[allow(clippy::too_many_lines)]
 fn cold_lazy_vs_hot_soa_equivalence_across_codecs_overlays_and_selective_bypass() {
     let target_parent = kernel::Origin {
-        node: NodeId::from_public_key(b"q5-store-parent"),
+        node: NodeId::from_public_key(b"lazy-soa-store-parent"),
         sequence: Sequence::new(NonZeroU64::new(7).unwrap()),
     };
     let stream = StreamId {
@@ -967,8 +1002,8 @@ fn cold_lazy_vs_hot_soa_equivalence_across_codecs_overlays_and_selective_bypass(
 
         let hot = Store::open(cfg_hot, Arc::clone(&codecs), shapes.clone()).unwrap();
         let cold = Store::open(cfg_cold, Arc::clone(&codecs), shapes.clone()).unwrap();
-        seed_q5_store_events(&hot, target_parent);
-        seed_q5_store_events(&cold, target_parent);
+        seed_lazy_soa_store_events(&hot, target_parent);
+        seed_lazy_soa_store_events(&cold, target_parent);
 
         let queries = vec![
             Query {
@@ -1036,7 +1071,7 @@ fn cold_lazy_vs_hot_soa_equivalence_across_codecs_overlays_and_selective_bypass(
             })
             .unwrap();
         assert_eq!(selective_res.len(), 2);
-        let segs = hot.inner.manifest.live_segments().unwrap();
+        let segs = hot.inner.local().unwrap().manifest.live_segments().unwrap();
         for seg in &segs {
             for bid in 0..8u32 {
                 assert!(
@@ -1116,6 +1151,8 @@ fn backfill_latest_and_newest_of_early_stop_without_opening_older_segments() {
     store.compact_all().unwrap();
     let l3_segs: Vec<SegmentId> = store
         .inner
+        .local()
+        .unwrap()
         .manifest
         .live_segments()
         .unwrap()
@@ -1257,7 +1294,7 @@ fn query_locality_coordinated_early_stop_and_ingested_fine_bloom_tightening() {
         .select_segments(
             &q,
             &QueryPlan::build(&q),
-            &store.inner.manifest,
+            Some(&store.inner.local().unwrap().manifest),
             &mut local_hits,
             &mut remote_hits,
         )
@@ -1314,7 +1351,7 @@ fn query_locality_coordinated_early_stop_and_ingested_fine_bloom_tightening() {
         .select_segments(
             &narrow_miss_q,
             &QueryPlan::build(&narrow_miss_q),
-            &store.inner.manifest,
+            Some(&store.inner.local().unwrap().manifest),
             &mut fine_only_hits_local,
             &mut fine_only_hits_remote,
         )
@@ -1424,7 +1461,7 @@ fn cost_ordered_intersection_mixed_heavy_row_sender_and_ingested_gates() {
     let store = Store::open(cfg, codecs, shapes.clone()).unwrap();
 
     let target_parent = kernel::Origin {
-        node: NodeId::from_public_key(b"q7-parent"),
+        node: NodeId::from_public_key(b"cost-intersect-parent"),
         sequence: Sequence::new(NonZeroU64::new(33).unwrap()),
     };
 
@@ -1912,7 +1949,7 @@ fn probe_ingested_fine_bloom_not_loosened_by_coarse_hit() {
         .select_segments(
             &q,
             &plan,
-            &store.inner.manifest,
+            Some(&store.inner.local().unwrap().manifest),
             &mut local_hits,
             &mut remote_hits,
         )
@@ -1987,7 +2024,13 @@ fn short_text_unigram_bigram_and_ascii_mask_prune_without_opening_segments() {
     drop(store);
 
     let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
-    let segs = reopened.inner.manifest.live_segments().unwrap();
+    let segs = reopened
+        .inner
+        .local()
+        .unwrap()
+        .manifest
+        .live_segments()
+        .unwrap();
     assert!(segs.len() >= 2);
 
     let nl_q = text_query("\n");
@@ -2051,7 +2094,13 @@ fn short_text_unicode_folding_and_legacy_segment_coexistence() {
             .unwrap();
         let _ = store.seal_wal().unwrap();
     }
-    let segs = store.inner.manifest.live_segments().unwrap();
+    let segs = store
+        .inner
+        .local()
+        .unwrap()
+        .manifest
+        .live_segments()
+        .unwrap();
     assert_eq!(segs.len(), 5);
     drop(store);
 
@@ -2234,7 +2283,14 @@ fn false_positive_text_block_uses_ghost_admission_before_caching() {
     }
     store.append(&batch).unwrap();
     let _ = store.seal_wal().unwrap();
-    let seg_id = store.inner.manifest.live_segments().unwrap()[0].seg_id;
+    let seg_id = store
+        .inner
+        .local()
+        .unwrap()
+        .manifest
+        .live_segments()
+        .unwrap()[0]
+        .seg_id;
     let bhash = hash_seg_u32(seg_id, 0);
 
     assert!(store.query(&text_query("sold")).unwrap().is_empty());
@@ -2325,6 +2381,12 @@ fn store_caches_track_approx_bytes_and_respect_byte_budgets() {
         .unwrap();
     assert_eq!(latest.len(), 80);
     assert!(store.inner.read.readers.approx_bytes() > 0);
+    // First cold `latest` bypasses full CachedBlock allocation via ghost admission.
+    assert_eq!(store.inner.read.blocks.approx_bytes(), 0);
+    let latest_warm = store
+        .latest(&stream, None, NonZeroUsize::new(80).unwrap())
+        .unwrap();
+    assert_eq!(latest_warm, latest);
     assert!(store.inner.read.blocks.approx_bytes() > 0);
     assert!(store.inner.read.blocks.approx_bytes() <= 64 * 1024);
 
@@ -2337,7 +2399,14 @@ fn store_caches_track_approx_bytes_and_respect_byte_budgets() {
     assert_eq!(found.len(), 1);
     assert!(store.inner.read.key_filters.approx_bytes() > 0);
 
-    let seg_id = store.inner.manifest.live_segments().unwrap()[0].seg_id;
+    let seg_id = store
+        .inner
+        .local()
+        .unwrap()
+        .manifest
+        .live_segments()
+        .unwrap()[0]
+        .seg_id;
     store.inner.evict_segment_id_caches(seg_id);
     assert_eq!(store.inner.read.readers.approx_bytes(), 0);
     assert_eq!(store.inner.read.blocks.approx_bytes(), 0);
@@ -2432,6 +2501,7 @@ fn geometric_l3_compaction_skips_large_l3_on_small_l2_and_merges_four_same_tier_
     let mut ts = 1_000i64;
     let mut seed = 1u64;
 
+    let manifest = store.manifest().unwrap();
     for (wave_idx, (events_per_seal, payload_len)) in wave_specs.into_iter().enumerate() {
         total_events += seed_two_l2_wave(
             &store,
@@ -2442,7 +2512,7 @@ fn geometric_l3_compaction_skips_large_l3_on_small_l2_and_merges_four_same_tier_
             &mut seed,
         );
 
-        let before_l2_to_l3 = store.inner.manifest.live_segments().unwrap();
+        let before_l2_to_l3 = manifest.live_segments().unwrap();
         let l2_batch_bytes: u64 = before_l2_to_l3
             .iter()
             .filter(|s| s.level == SegmentLevel::L2)
@@ -2468,7 +2538,7 @@ fn geometric_l3_compaction_skips_large_l3_on_small_l2_and_merges_four_same_tier_
         }
 
         assert!(store.compact_step().unwrap());
-        let after_l2_to_l3 = store.inner.manifest.live_segments().unwrap();
+        let after_l2_to_l3 = manifest.live_segments().unwrap();
         let live_l3s: Vec<&SegmentMeta> = after_l2_to_l3
             .iter()
             .filter(|s| s.level == SegmentLevel::L3)
@@ -2490,7 +2560,7 @@ fn geometric_l3_compaction_skips_large_l3_on_small_l2_and_merges_four_same_tier_
 
     assert_eq!(preserved_l3_ids.len(), 4);
     assert!(store.compact_step().unwrap());
-    let after_tier_merge = store.inner.manifest.live_segments().unwrap();
+    let after_tier_merge = manifest.live_segments().unwrap();
     assert_eq!(after_tier_merge.len(), 1);
     assert_eq!(after_tier_merge[0].level, SegmentLevel::L3);
     assert!(!preserved_l3_ids.contains(&after_tier_merge[0].seg_id));
@@ -2671,7 +2741,7 @@ fn clean_shutdown_skips_segment_sweep_and_crash_boot_sweeps_old_orphans_safely()
     let manifest_path = dir.path().join("manifest.db");
 
     let store1 = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
-    assert_eq!(store1.inner.boot_gen, 1);
+    assert_eq!(store1.inner.local().unwrap().boot_gen, 1);
     store1
         .append(&[
             mk_store_event("src", "room", "post", None, 1_000, None, "live-one"),
@@ -2682,6 +2752,8 @@ fn clean_shutdown_skips_segment_sweep_and_crash_boot_sweeps_old_orphans_safely()
     assert_eq!(sealed_ids.len(), 1);
     let live_meta = store1
         .inner
+        .local()
+        .unwrap()
         .manifest
         .live_segments()
         .unwrap()
@@ -2702,8 +2774,8 @@ fn clean_shutdown_skips_segment_sweep_and_crash_boot_sweeps_old_orphans_safely()
     fs::write(&legacy_tmp, b"legacy-tmp").unwrap();
 
     let store2 = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
-    assert_eq!(store2.inner.boot_gen, 2);
-    assert!(store2.inner.orphan_sweep.lock().is_none());
+    assert_eq!(store2.inner.local().unwrap().boot_gen, 2);
+    assert!(store2.inner.local().unwrap().orphan_sweep.lock().is_none());
     assert!(clean_boot_canary.exists());
     assert!(legacy_tmp.exists());
     assert_eq!(read_manifest_meta(&manifest_path, "clean_shutdown"), "0");
@@ -2733,9 +2805,11 @@ fn clean_shutdown_skips_segment_sweep_and_crash_boot_sweeps_old_orphans_safely()
     fs::write(&current_gen_tmp, b"in-flight-current-boot-tmp").unwrap();
 
     let store3 = Store::open(cfg, codecs, Vec::new()).unwrap();
-    assert_eq!(store3.inner.boot_gen, 3);
+    assert_eq!(store3.inner.local().unwrap().boot_gen, 3);
     let sweep_clean = store3
         .inner
+        .local()
+        .unwrap()
         .orphan_sweep
         .lock()
         .as_ref()
@@ -2844,7 +2918,7 @@ fn cache_usage_reports_live_bytes_and_saturating_total() {
 }
 
 #[test]
-fn wave4a_unicode_dual_slab_straddle_reentrant_scratch_and_many_trigrams() {
+fn unicode_dual_slab_straddle_reentrant_scratch_and_many_trigrams() {
     let dir = tempfile::tempdir().unwrap();
     let codecs = Arc::new(Codecs::default());
     let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
@@ -2954,7 +3028,7 @@ fn wave4a_unicode_dual_slab_straddle_reentrant_scratch_and_many_trigrams() {
 }
 
 #[test]
-fn wave4b_multi_segment_cold_waves_preserve_order_and_limit_stop() {
+fn multi_segment_cold_waves_preserve_order_and_limit_stop() {
     use std::cell::Cell;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2976,7 +3050,7 @@ fn wave4b_multi_segment_cold_waves_preserve_order_and_limit_stop() {
                 Some(&format!("k-{seg_i}-{row}")),
                 100_000 + seg_i * 1_000 + row * 10,
                 None,
-                &format!("s=42|t=wave4bmarker seg {seg_i} row {row}"),
+                &format!("s=42|t=coldwavemarker seg {seg_i} row {row}"),
             ));
         }
         store.append(&batch).unwrap();
@@ -2986,7 +3060,7 @@ fn wave4b_multi_segment_cold_waves_preserve_order_and_limit_stop() {
 
     let cold_visit = Store::open(cfg.clone(), Arc::clone(&codecs), shapes.clone()).unwrap();
     let q_limited = Query {
-        text: Some("wave4bmarker".to_owned()),
+        text: Some("coldwavemarker".to_owned()),
         sender: Some(42),
         limit: 25,
         ..Query::default()
@@ -3016,7 +3090,7 @@ fn wave4b_multi_segment_cold_waves_preserve_order_and_limit_stop() {
     cold_stop
         .visit_query(
             &Query {
-                text: Some("wave4bmarker".to_owned()),
+                text: Some("coldwavemarker".to_owned()),
                 limit: 100,
                 ..Query::default()
             },
@@ -3031,7 +3105,7 @@ fn wave4b_multi_segment_cold_waves_preserve_order_and_limit_stop() {
 }
 
 #[test]
-fn wave4b_single_segment_cold_block_waves_match_warm() {
+fn single_segment_cold_block_waves_match_warm() {
     let single_dir = tempfile::tempdir().unwrap();
     let codecs = Arc::new(Codecs::default());
     let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
@@ -3073,7 +3147,7 @@ fn wave4b_single_segment_cold_block_waves_match_warm() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn wave4c_warm_fast_path_cold_miss_warm_hit_and_caps() {
+fn warm_fast_path_cold_miss_warm_hit_and_caps() {
     let dir = tempfile::tempdir().unwrap();
     let codecs = Arc::new(Codecs::default());
     let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
@@ -3263,7 +3337,7 @@ fn wave4c_warm_fast_path_cold_miss_warm_hit_and_caps() {
 }
 
 #[test]
-fn wave4c_warm_fast_path_text_only_rejects_mismatch_and_bails_on_match() {
+fn warm_fast_path_text_only_rejects_mismatch_and_bails_on_match() {
     let sid_a = StreamId {
         source: InstanceName::try_from("src").unwrap(),
         stream: Stream::try_from("room-a").unwrap(),
@@ -3367,7 +3441,7 @@ fn wave4c_warm_fast_path_text_only_rejects_mismatch_and_bails_on_match() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn wave4d_wait_free_paged_hot_buffer_rolls_prunes_and_rejects_text_straddles() {
+fn wait_free_paged_hot_buffer_rolls_prunes_and_rejects_text_straddles() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = StoreConfig::new(dir.path());
     cfg.wal_rotate_bytes = 64 << 10;
@@ -3390,7 +3464,7 @@ fn wave4d_wait_free_paged_hot_buffer_rolls_prunes_and_rejects_text_straddles() {
             .unwrap();
     }
     {
-        let state = store.inner.write.hot.load();
+        let state = store.inner.local().unwrap().write.hot.load();
         assert_eq!(state.pages.len(), 1);
         assert_eq!(state.tail.chunks.len(), 0);
         assert_eq!(state.total_events, 16);
@@ -3439,7 +3513,7 @@ fn wave4d_wait_free_paged_hot_buffer_rolls_prunes_and_rejects_text_straddles() {
         )])
         .unwrap();
 
-    let state = store.inner.write.hot.load();
+    let state = store.inner.local().unwrap().write.hot.load();
     assert_eq!(state.pages.len(), 3);
     assert_eq!(state.tail.event_count, 1);
     assert_eq!(state.total_events, 617);
@@ -3560,7 +3634,7 @@ fn wave4d_wait_free_paged_hot_buffer_rolls_prunes_and_rejects_text_straddles() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn wave4e_segment_key_pruning_and_overlay_gated_find_early_stop() {
+fn segment_key_pruning_and_overlay_gated_find_early_stop() {
     let dir = tempfile::tempdir().unwrap();
     let codecs = Arc::new(Codecs::default());
     let mut cfg = StoreConfig::new(dir.path());
@@ -4019,4 +4093,1246 @@ fn try_streams_warm_snapshot_order_includes_streams_across_seal() {
 
     done.store(true, std::sync::atomic::Ordering::Release);
     reader.join().unwrap();
+}
+
+#[test]
+fn slab_planes_threshold_stream_pruning_and_simd_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.l0_compaction_trigger = 16;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    // Seal 4 distinct small bloom-only segments (< SLAB_PLANE_MIN_BLOOMS = 5):
+    // bit-planes must stay unallocated (None) while pruning remains exact.
+    let extreme_times = [i64::MIN / 2, -1_000, 1_000, i64::MAX / 2];
+    for (idx, &ts_ms) in extreme_times.iter().enumerate() {
+        let stream = format!("stream-plane-{idx}");
+        let mut ev = mk_store_event(
+            "src",
+            &stream,
+            "post",
+            Some(&format!("k-{idx}")),
+            ts_ms,
+            None,
+            &format!("uniquetok{idx:02} body"),
+        );
+        ev.ingested_at = Timestamp::from_millis(ts_ms);
+        store.append(&[ev]).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+
+    let cat4 = store.inner.read.catalog.load();
+    assert_eq!(cat4.hot.slabs.len(), 1);
+    assert!(cat4.hot.slabs[0].fts_planes.is_none());
+    assert!(cat4.hot.slabs[0].ingested_planes.is_none());
+    assert_eq!(cat4.hot.slabs[0].stream_planes.len(), 4);
+
+    // Stream pruning across query, latest, find, newest_of without opening non-matching segments.
+    store.inner.read.readers.remove_where(|_| true);
+    let sid2 = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("stream-plane-2").unwrap(),
+    };
+    let q_stream = Query {
+        stream: Some(sid2),
+        text: Some("uniquetok02".to_owned()),
+        ..Query::default()
+    };
+    assert_eq!(store.query(&q_stream).unwrap().len(), 1);
+    assert!(store.inner.read.readers.approx_bytes() > 0);
+    let miss_sid = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("nonexistent-stream").unwrap(),
+    };
+    let q_miss_stream = Query {
+        stream: Some(miss_sid.clone()),
+        ..Query::default()
+    };
+    store.inner.read.readers.remove_where(|_| true);
+    assert!(store.query(&q_miss_stream).unwrap().is_empty());
+    assert!(
+        store
+            .latest(&miss_sid, None, NonZeroUsize::new(4).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .find(&miss_sid, &Key::try_from("k-0").unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.inner.read.readers.approx_bytes(), 0);
+
+    // SIMD bounds pruning across extreme i64::MIN/2..i64::MAX/2 timestamps.
+    let q_extreme_hi = Query {
+        since: Some(Timestamp::from_millis(i64::MAX / 2)),
+        ..Query::default()
+    };
+    let hi_rows = store.query(&q_extreme_hi).unwrap();
+    assert_eq!(hi_rows.len(), 1);
+    assert_eq!(hi_rows[0].event.at.as_millis(), i64::MAX / 2);
+
+    let q_extreme_lo = Query {
+        until: Some(Timestamp::from_millis(i64::MIN / 2)),
+        ..Query::default()
+    };
+    let lo_rows = store.query(&q_extreme_lo).unwrap();
+    assert_eq!(lo_rows.len(), 1);
+    assert_eq!(lo_rows[0].event.at.as_millis(), i64::MIN / 2);
+
+    // Seal a 5th bloom segment -> hits SLAB_PLANE_MIN_BLOOMS = 5 and allocates bit-planes!
+    store
+        .append(&[mk_store_event(
+            "src",
+            "stream-plane-4",
+            "post",
+            Some("k-4"),
+            2_000,
+            None,
+            "uniquetok04 fifth",
+        )])
+        .unwrap();
+    let _ = store.seal_wal().unwrap();
+    let cat5 = store.inner.read.catalog.load();
+    assert!(cat5.hot.slabs[0].fts_planes.is_some());
+    let q_tok4 = Query {
+        text: Some("uniquetok04".to_owned()),
+        ..Query::default()
+    };
+    assert_eq!(store.query(&q_tok4).unwrap().len(), 1);
+}
+
+#[test]
+fn lazy_segment_iter_skips_older_cold_bucket_hydration_on_bounded_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+
+    let (_chosen_streams, _total_events) = seed_four_distinct_cold_buckets(&cfg, &codecs);
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    let hydrated = || {
+        reopened
+            .inner
+            .read
+            .catalog
+            .load()
+            .hydrated_cold_bucket_count()
+    };
+    assert_eq!(hydrated(), 0);
+
+    // Bounded global query (limit = 1) should hydrate ONLY the newest cold bucket(s) needed
+    // to produce the top event, leaving older cold buckets unhydrated!
+    let top1 = reopened
+        .query(&Query {
+            limit: 1,
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(top1.len(), 1);
+    assert_eq!(
+        hydrated(),
+        1,
+        "expected LazySegmentIter to hydrate only the newest cold bucket on limit=1"
+    );
+}
+
+#[test]
+fn oneshot_cold_lookup_and_ghost_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.block_events = 32;
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+
+    // Generate enough unique trigrams (> 1,500) so the segment exceeds 64 KiB (posting pages
+    // are on disk rather than inlined in the small-L0 tail).
+    let mut batch = Vec::with_capacity(900);
+    for i in 0..900usize {
+        let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+        let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+        let c = char::from(b'a' + u8::try_from((i * 7 + 3) % 26).unwrap());
+        let extra = if i == 450 {
+            "oneshotneedle450"
+        } else {
+            "fillerword"
+        };
+        batch.push(mk_store_event(
+            "src",
+            "room-oneshot",
+            "post",
+            Some(&format!("k-{i:04}")),
+            1_700_000_000_000 + i64::try_from(i * 10).unwrap(),
+            None,
+            &format!("{extra} {a}{b}{c}{i:04} z{c}{b}{a}q payload_padding_{i:04}_abcdefghij"),
+        ));
+    }
+    store.append(&batch).unwrap();
+    let sealed = store.seal_wal().unwrap();
+    assert_eq!(sealed.len(), 1);
+    drop(store);
+
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    assert_eq!(reopened.inner.read.posting_pages.approx_bytes(), 0);
+
+    // 1st cold query on a single-trigram term ("zxx" / 3-char needle -> 1 uncached term on 1 page):
+    // ghost ring has not seen this page -> runs OneShot lookup -> 0 posting_pages cached!
+    let q_hit = Query {
+        text: Some("450".to_owned()),
+        ..Query::default()
+    };
+    let first_hits = reopened.query(&q_hit).unwrap();
+    assert!(!first_hits.is_empty());
+    assert_eq!(
+        reopened.inner.read.posting_pages.approx_bytes(),
+        0,
+        "first cold single-term touch must use OneShot lookup without admitting full page"
+    );
+
+    // 2nd query on the same posting page -> ghost hit -> promotes full page into posting_pages!
+    let second_hits = reopened.query(&q_hit).unwrap();
+    assert_eq!(second_hits.len(), first_hits.len());
+    assert!(
+        reopened.inner.read.posting_pages.approx_bytes() > 0,
+        "second touch on ghost-recorded page must admit full DecodedPostingPage"
+    );
+}
+
+struct EngineCountingCodec {
+    full_decodes: Arc<std::sync::atomic::AtomicUsize>,
+    prefix_decodes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl kernel::Codec for EngineCountingCodec {
+    fn id(&self) -> kernel::CodecId {
+        kernel::CodecId(44)
+    }
+
+    fn name(&self) -> &'static str {
+        "engine-count"
+    }
+
+    fn encode(&self, block: &[u8]) -> Result<Vec<u8>, kernel::CodecError> {
+        let mut out = Vec::with_capacity(block.len());
+        let z = crate::postings::zstd_compress_tl(block, 3).unwrap_or_else(|| block.to_vec());
+        if z.len() < block.len() {
+            out.push(1);
+            out.extend_from_slice(&z);
+        } else {
+            out.push(0);
+            out.extend_from_slice(block);
+        }
+        Ok(out)
+    }
+
+    fn decode(&self, packed: &[u8], raw_size: usize) -> Result<Vec<u8>, kernel::CodecError> {
+        self.full_decodes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (&tag, body) = packed
+            .split_first()
+            .ok_or(kernel::CodecError::Damaged("empty"))?;
+        if tag == 0 {
+            return Ok(body.to_vec());
+        }
+        crate::postings::zstd_decompress_tl(body, raw_size)
+            .ok_or(kernel::CodecError::Damaged("zstd"))
+    }
+
+    fn decode_prefix_into(
+        &self,
+        packed: &[u8],
+        raw_size: usize,
+        prefix_size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), kernel::CodecError> {
+        let want = prefix_size.min(raw_size);
+        if want >= raw_size {
+            *out = self.decode(packed, raw_size)?;
+            return Ok(());
+        }
+        self.prefix_decodes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (&tag, body) = packed
+            .split_first()
+            .ok_or(kernel::CodecError::Damaged("empty"))?;
+        if tag == 0 {
+            if body.len() != raw_size {
+                return Err(kernel::CodecError::Damaged("len"));
+            }
+            out.clear();
+            out.extend_from_slice(&body[..want]);
+            return Ok(());
+        }
+        if crate::postings::zstd_decompress_prefix_tl_into(body, raw_size, want, out) {
+            Ok(())
+        } else {
+            Err(kernel::CodecError::Damaged("zstd prefix"))
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn multigran_query_parity_universal_minigroup_rare_bigram_cold_and_warm() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 256;
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.block_cache_entries = 128;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    // 20 blocks (5,120 events): triggers Universal, MiniGroup16, promoted Row, and rare bigram.
+    let mut batch = Vec::with_capacity(20 * 256);
+    for blk in 0..20usize {
+        for row in 0..256usize {
+            let idx = blk * 256 + row;
+            let mut body = format!(
+                "universalalpha commonphrase filler_row_{idx:04} block_{blk:02} padding text"
+            );
+            if blk == 3 && row == 5 {
+                body.push_str(" universalalpha qx");
+            }
+            if blk < 10 && row < 10 {
+                body.push_str(" promorowterm");
+            }
+            if blk < 4 && row < 70 {
+                body.push_str(" mgclustered");
+            }
+            let mut ev = mk_store_event(
+                "src",
+                "room-multigran",
+                "post",
+                None,
+                1_700_000_000_000 + i64::try_from(idx * 10).unwrap(),
+                None,
+                &body,
+            );
+            ev.ingested_at =
+                Timestamp::from_millis(1_800_000_000_000 + i64::try_from(idx).unwrap());
+            batch.push(ev);
+        }
+    }
+    store.append(&batch).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    // Verify all 4 posting granularities return exact results on cold AND warm paths.
+    let cases: [(&str, usize); 7] = [
+        ("universalalpha", 20 * 256),
+        ("universalalpha zzzabsent", 0),
+        ("universalalpha qx", 1),
+        ("qx", 1),
+        ("promorowterm", 100),
+        ("mgclustered", 4 * 70),
+        ("promorowterm mgclustered", 4 * 10),
+    ];
+
+    for (needle, expected_len) in cases {
+        // Cold scan (clear block cache first).
+        store.inner.read.blocks.remove_where(|_| true);
+        let q = Query {
+            text: Some(needle.to_owned()),
+            ..Query::default()
+        };
+        let cold = store.query(&q).unwrap();
+        assert_eq!(
+            cold.len(),
+            expected_len,
+            "cold mismatch for needle={needle}"
+        );
+
+        // Warm scan with limit <= INLINE_MAX_LIMIT after warming caches.
+        let lim_q = Query {
+            text: Some(needle.to_owned()),
+            limit: expected_len.clamp(1, 32),
+            ..Query::default()
+        };
+        let _ = store.query(&lim_q).unwrap();
+        let _ = store.query(&lim_q).unwrap();
+        let mut warm_seqs = Vec::new();
+        let warm_status = store
+            .try_visit_query_warm(&lim_q, &mut |stored| {
+                warm_seqs.push(stored.sequence);
+                true
+            })
+            .unwrap();
+        if warm_status == kernel::WarmVisit::Complete {
+            assert_eq!(
+                warm_seqs.len(),
+                expected_len.min(lim_q.limit),
+                "warm mismatch for needle={needle}"
+            );
+        }
+    }
+
+    // MiniGroup16 + IngestedIndex intersection check.
+    let ing_q = Query {
+        text: Some("mgclustered".to_owned()),
+        ingested_since: Some(Timestamp::from_millis(1_800_000_000_000)),
+        ingested_until: Some(Timestamp::from_millis(1_800_000_000_050)),
+        ..Query::default()
+    };
+    let ing_hits = store.query(&ing_q).unwrap();
+    assert_eq!(ing_hits.len(), 51);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn lazy_multi_seg_latest_and_empty_hot_fast_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let full_decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prefix_decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut codecs = Codecs::default();
+    codecs
+        .add(EngineCountingCodec {
+            full_decodes: Arc::clone(&full_decodes),
+            prefix_decodes: Arc::clone(&prefix_decodes),
+        })
+        .unwrap();
+    let codecs = Arc::new(codecs);
+
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 8;
+    cfg.text_codec = "engine-count".to_owned();
+    cfg.l0_compaction_trigger = 1;
+    cfg.l1_compaction_trigger = 1;
+    cfg.l2_bucket_compaction_trigger = 4;
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.block_cache_entries = 256;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    let stream = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("chat-latest").unwrap(),
+    };
+
+    // Segment A (older, compacted to L2 so EngineCountingCodec encodes Text!):
+    // 140 blocks * 8 = 1,120 events (spans 2 BlockMeta pages since PAGE_BLOCKS=128!),
+    // timestamps 1_000..=3_238 (step 2).
+    let mut older_events = Vec::with_capacity(140 * 8);
+    for i in 0..(140 * 8usize) {
+        older_events.push(mk_store_event(
+            "src",
+            "chat-latest",
+            "post",
+            None,
+            1_000 + i64::try_from(i * 2).unwrap(),
+            None,
+            &format!("segment A old message {i:04} padding payload text for compression "),
+        ));
+    }
+    store.append(&older_events).unwrap();
+    store.compact_all().unwrap();
+    let seg_a_list = store
+        .inner
+        .local()
+        .unwrap()
+        .manifest
+        .live_segments()
+        .unwrap();
+    assert_eq!(seg_a_list.len(), 1);
+    assert_eq!(seg_a_list[0].level, SegmentLevel::L2);
+    let seg_a_id = seg_a_list[0].seg_id;
+
+    // Segment B (newer L0): 32 events with timestamps 2_800..=4_040 plus an exact winner at 3_237.
+    let mut newer_events = Vec::with_capacity(33);
+    for i in 0..32usize {
+        newer_events.push(mk_store_event(
+            "src",
+            "chat-latest",
+            "post",
+            None,
+            2_800 + i64::try_from(i * 40).unwrap(),
+            None,
+            &format!("segment B newer message {i:04} padding payload text for compression "),
+        ));
+    }
+    newer_events.push(mk_store_event(
+        "src",
+        "chat-latest",
+        "post",
+        None,
+        3_237,
+        None,
+        "segment B exact winner at 3237",
+    ));
+    store.append(&newer_events).unwrap();
+    let sealed_b = store.seal_wal().unwrap();
+    assert_eq!(sealed_b.len(), 1);
+
+    // before=(3_238, FIRST) excludes Seg A's 3_238 (seq > FIRST) while Seg A still has
+    // meta.latest_at=3_238 >= Seg B's 3_237 -> visit_latest MUST open Seg A, yet Seg B (3_237)
+    // beats Seg A (3_236)!
+    let before_overlap = Cursor {
+        at: Timestamp::from_millis(3_238),
+        sequence: Sequence::FIRST,
+    };
+
+    store.inner.read.blocks.remove_where(|_| true);
+    store.inner.read.readers.remove_where(|_| true);
+    full_decodes.store(0, std::sync::atomic::Ordering::SeqCst);
+    prefix_decodes.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let overlap_top1 = store
+        .latest(&stream, Some(before_overlap), NonZeroUsize::new(1).unwrap())
+        .unwrap();
+    assert_eq!(overlap_top1.len(), 1);
+    assert_eq!(overlap_top1[0].event.at.as_millis(), 3_237);
+
+    // Segment A WAS opened by the heap (latest_at=3_238 >= 3_237), loaded ONLY 1 of its 2
+    // BlockMeta pages, and decoded ZERO Text bytes (only Times+Sequences)!
+    let reader_a = store
+        .inner
+        .read
+        .readers
+        .get(seg_a_id, hash_seg_id(seg_a_id))
+        .expect("Segment A should have been opened by heap");
+    assert_eq!(
+        reader_a.loaded_page_count(),
+        1,
+        "lazy reverse BlockMeta cursor must load only the tail page of Segment A"
+    );
+    assert_eq!(
+        full_decodes.load(std::sync::atomic::Ordering::SeqCst)
+            + prefix_decodes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "lazy multi-segment latest must NOT decode Text/Rest on losing Segment A (only Times+Sequences)"
+    );
+
+    // Now query limit=10 spanning into Segment A: Segment A now WINS rows and decodes via prefix/lazy!
+    let mixed = store
+        .latest(
+            &stream,
+            Some(before_overlap),
+            NonZeroUsize::new(10).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(mixed.len(), 10);
+    assert_eq!(mixed[0].event.at.as_millis(), 3_237);
+    assert_eq!(mixed[1].event.at.as_millis(), 3_236);
+    for pair in mixed.windows(2) {
+        assert!(Cursor::of(&pair[0]) > Cursor::of(&pair[1]));
+    }
+    assert!(
+        full_decodes.load(std::sync::atomic::Ordering::SeqCst)
+            + prefix_decodes.load(std::sync::atomic::Ordering::SeqCst)
+            >= 1,
+        "Segment A must decode Text when it actually wins rows"
+    );
+
+    // Per-stream empty-hot fast path even when WAL has unsealed events for another stream!
+    let stream_c = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("only-seg-c").unwrap(),
+    };
+    let isolated_events: Vec<Event> = (0..16i64)
+        .map(|i| {
+            mk_store_event(
+                "src",
+                "only-seg-c",
+                "post",
+                None,
+                5_000 + i * 10,
+                None,
+                &format!("stream c payload {i:02} repeated padding "),
+            )
+        })
+        .collect();
+    store.append(&isolated_events).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    // Append unsealed hot WAL events to a DIFFERENT stream!
+    store
+        .append(&[mk_store_event(
+            "src",
+            "unrelated-hot-stream",
+            "post",
+            None,
+            9_000,
+            None,
+            "hot wal event for another stream",
+        )])
+        .unwrap();
+
+    store.inner.read.blocks.remove_where(|_| true);
+    let c_cold = store
+        .latest(&stream_c, None, NonZeroUsize::new(5).unwrap())
+        .unwrap();
+    assert_eq!(c_cold.len(), 5);
+    assert_eq!(c_cold[0].event.at.as_millis(), 5_150);
+    // 1st cold single-segment latest bypassed CachedBlock admission via visit_latest_single_segment!
+    assert_eq!(store.inner.read.blocks.approx_bytes(), 0);
+
+    // 2nd call warms stream_c's block; then try_visit_latest_warm completes inline despite hot WAL!
+    let c_warm_prep = store
+        .latest(&stream_c, None, NonZeroUsize::new(5).unwrap())
+        .unwrap();
+    assert_eq!(c_warm_prep, c_cold);
+    let mut warm_seen = Vec::new();
+    let warm_status = store
+        .try_visit_latest_warm(&stream_c, None, NonZeroUsize::new(5).unwrap(), &mut |ev| {
+            warm_seen.push(ev.at.as_millis());
+            true
+        })
+        .unwrap();
+    assert_eq!(warm_status, kernel::WarmVisit::Complete);
+    assert_eq!(warm_seen, vec![5_150, 5_140, 5_130, 5_120, 5_110]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn block_scheduler_prefers_warm_and_dense_cold_blocks_on_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let full_decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prefix_decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut codecs = Codecs::default();
+    codecs
+        .add(EngineCountingCodec {
+            full_decodes: Arc::clone(&full_decodes),
+            prefix_decodes: Arc::clone(&prefix_decodes),
+        })
+        .unwrap();
+    let codecs = Arc::new(codecs);
+
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 32;
+    cfg.text_codec = "engine-count".to_owned();
+    cfg.l0_compaction_trigger = 1;
+    cfg.l1_compaction_trigger = 1;
+    cfg.l2_bucket_compaction_trigger = 4;
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.block_cache_entries = 128;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    // 12 blocks * 32 rows = 384 rows, compacted to L2 so EngineCountingCodec encodes Text!
+    // - Blocks 0..11: 1 match each for "knapsackhit" (row 0); block 3 will be pre-warmed.
+    // - Block 11: 20 matches (rows 0..20) — dense cold block!
+    let mut batch = Vec::with_capacity(12 * 32);
+    for blk in 0..12usize {
+        for row in 0..32usize {
+            let idx = blk * 32 + row;
+            let hit = (blk < 11 && row == 0) || (blk == 11 && row < 20);
+            let tag = if hit { "knapsackhit" } else { "ordinarymsg" };
+            let warm_marker = if blk == 3 && row == 0 {
+                " warmblockthreeonly"
+            } else {
+                ""
+            };
+            batch.push(mk_store_event(
+                "src",
+                "room-sched",
+                "post",
+                None,
+                1_700_000_000_000 + i64::try_from(idx * 10).unwrap(),
+                None,
+                &format!("{tag}{warm_marker} payload row {idx:04} repeated padding words "),
+            ));
+        }
+    }
+    store.append(&batch).unwrap();
+    store.compact_all().unwrap();
+    let live = store
+        .inner
+        .local()
+        .unwrap()
+        .manifest
+        .live_segments()
+        .unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].level, SegmentLevel::L2);
+    let seg_meta = &live[0];
+
+    // 1. Pre-warm ONLY block 3 into read.blocks (within limit=1 window of remaining*4 = 4 hits!).
+    store.inner.read.blocks.remove_where(|_| true);
+    let reader = store.inner.open_segment(seg_meta).unwrap();
+    let blk3_meta = reader.block_meta_by_id(3).unwrap().unwrap();
+    let _ = store
+        .inner
+        .read_block_cached(seg_meta.seg_id, &reader, &blk3_meta)
+        .unwrap();
+
+    // Query with limit=1 must visit warm block 3 FIRST -> 0 cold text decodes!
+    full_decodes.store(0, std::sync::atomic::Ordering::SeqCst);
+    prefix_decodes.store(0, std::sync::atomic::Ordering::SeqCst);
+    let hit1 = store
+        .query(&Query {
+            text: Some("knapsackhit".to_owned()),
+            limit: 1,
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(hit1.len(), 1);
+    assert!(
+        std::str::from_utf8(hit1[0].event.payload.as_ref())
+            .unwrap()
+            .contains("warmblockthreeonly")
+    );
+    assert_eq!(
+        full_decodes.load(std::sync::atomic::Ordering::SeqCst)
+            + prefix_decodes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "block scheduler must serve warm block 3 before decoding any cold block"
+    );
+
+    // 2. Evict all blocks; query with limit=10 (window target = 40 -> pulls all 12 blocks!)
+    // must prioritize dense block 11 (20 hits) BEFORE sparse blocks 0..10, completing in
+    // strictly fewer than 10 cold block decodes (and >= 1 proving counting codec is active)!
+    store.inner.read.blocks.remove_where(|_| true);
+    full_decodes.store(0, std::sync::atomic::Ordering::SeqCst);
+    prefix_decodes.store(0, std::sync::atomic::Ordering::SeqCst);
+    let hit10 = store
+        .query(&Query {
+            text: Some("knapsackhit".to_owned()),
+            limit: 10,
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(hit10.len(), 10);
+    let cold_decodes = full_decodes.load(std::sync::atomic::Ordering::SeqCst)
+        + prefix_decodes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (1..10).contains(&cold_decodes),
+        "dense-first block scheduling must decode 1..10 blocks for limit=10, got {cold_decodes}"
+    );
+
+    // 3. Unlimited query (limit=0) returns all 31 matching rows in ascending sequence order.
+    let all_hits = store
+        .query(&Query {
+            text: Some("knapsackhit".to_owned()),
+            limit: 0,
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(all_hits.len(), 31);
+    assert!(all_hits.windows(2).all(|w| w[0].sequence < w[1].sequence));
+}
+
+#[test]
+fn concurrent_group_commit_with_wal_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 4 << 10; // Force frequent rotations during active group-commit rounds.
+    let store = Arc::new(Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap());
+
+    let threads = 12usize;
+    let per_thread = 25usize;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let s = Arc::clone(&store);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let mut assigned = Vec::with_capacity(per_thread);
+            for i in 0..per_thread {
+                let ev = Event {
+                    source: InstanceName::try_from("gc").unwrap(),
+                    kind: Kind::try_from("post").unwrap(),
+                    version: 1,
+                    stream: Stream::try_from(format!("s-{}", t % 4).as_str()).unwrap(),
+                    key: None,
+                    at: Timestamp::from_millis(10_000 + i64::try_from(t * 1_000 + i).unwrap()),
+                    ingested_at: Timestamp::from_millis(
+                        10_000 + i64::try_from(t * 1_000 + i).unwrap(),
+                    ),
+                    origin: None,
+                    parent: None,
+                    dedup_key: None,
+                    payload: kernel::Payload::from(
+                        format!("thread-{t:02}-iter-{i:02}-{}", "x".repeat(128)).into_bytes(),
+                    ),
+                };
+                let first = s.append_shared(Arc::new(vec![ev])).unwrap();
+                assigned.push(first.get());
+            }
+            assigned
+        }));
+    }
+
+    let mut all_seqs = Vec::with_capacity(threads * per_thread);
+    for h in handles {
+        all_seqs.extend(h.join().unwrap());
+    }
+    all_seqs.sort_unstable();
+    let expected: Vec<u64> = (1..=(threads * per_thread) as u64).collect();
+    assert_eq!(all_seqs, expected);
+    assert_eq!(
+        store.last().unwrap().map(Sequence::get),
+        Some((threads * per_thread) as u64)
+    );
+    // Multiple WAL files must have been rotated during the test.
+    let wal_count = fs::read_dir(dir.path().join("wal"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("elog"))
+        .count();
+    assert!(wal_count >= 2, "expected WAL rotations, found {wal_count}");
+
+    drop(store);
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    assert_eq!(
+        reopened.last().unwrap().map(Sequence::get),
+        Some((threads * per_thread) as u64)
+    );
+    let rows = reopened
+        .read_after(
+            None,
+            NonZeroUsize::new(500).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), threads * per_thread);
+    assert!(
+        rows.iter()
+            .enumerate()
+            .all(|(i, s)| s.sequence.get() == i as u64 + 1)
+    );
+}
+
+#[test]
+fn flattened_l2_and_legacy_bxx_reopen_compat() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.l0_compaction_trigger = 1;
+    cfg.l1_compaction_trigger = 1;
+    cfg.l2_bucket_compaction_trigger = 2;
+    cfg.block_events = 32;
+
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+    let mk_batch = |round: u64| -> Vec<Event> {
+        (0..6u64)
+            .map(|s| Event {
+                source: InstanceName::try_from("flatl2").unwrap(),
+                kind: Kind::try_from("post").unwrap(),
+                version: 1,
+                stream: Stream::try_from(format!("room-{s}").as_str()).unwrap(),
+                key: None,
+                at: Timestamp::from_millis(i64::try_from(round * 100 + s).unwrap()),
+                ingested_at: Timestamp::from_millis(i64::try_from(round * 100 + s).unwrap()),
+                origin: None,
+                parent: None,
+                dedup_key: None,
+                payload: kernel::Payload::from(format!("flatl2-r{round}-s{s}").into_bytes()),
+            })
+            .collect()
+    };
+
+    // Round 1: L0 -> L1 -> L2 produces flattened blocks/L2/{seg_id:08}.eblk files.
+    store.append(&mk_batch(1)).unwrap();
+    store.compact_all().unwrap();
+
+    let snap1 = store.snapshot().unwrap();
+    let l2_segs: Vec<SegmentMeta> = snap1
+        .segments
+        .iter()
+        .filter(|m| m.level == SegmentLevel::L2)
+        .cloned()
+        .collect();
+    assert!(!l2_segs.is_empty());
+    for seg in &l2_segs {
+        let expected_rel = format!("blocks/L2/{:08}.eblk", seg.seg_id.0);
+        assert_eq!(seg.rel_path, expected_rel);
+        assert!(dir.path().join(&seg.rel_path).exists());
+    }
+
+    // Relocate one L2 segment into a legacy `blocks/L2/bXX/{seg_id:08}.eblk` path in manifest.db
+    // to verify 100% reopen + query + L2->L3 compaction compatibility with legacy bucketed directories.
+    let orig = l2_segs[0].clone();
+    let bucket = orig.bucket.unwrap();
+    let new_id = store.manifest().unwrap().alloc_segment_id();
+    let legacy_rel = format!("blocks/L2/b{bucket:02x}/{:08}.eblk", new_id.0);
+    let legacy_abs = dir.path().join(&legacy_rel);
+    fs::create_dir_all(legacy_abs.parent().unwrap()).unwrap();
+    fs::copy(dir.path().join(&orig.rel_path), &legacy_abs).unwrap();
+    let filter_blob = store
+        .manifest()
+        .unwrap()
+        .filter_blobs_for(&[orig.seg_id])
+        .unwrap()
+        .remove(&orig.seg_id)
+        .unwrap();
+    let mut legacy_meta = orig.clone();
+    legacy_meta.seg_id = new_id;
+    legacy_meta.rel_path = legacy_rel.clone();
+    store
+        .manifest()
+        .unwrap()
+        .commit_compaction(
+            store.writer_epoch(),
+            &[orig.seg_id],
+            &[(&legacy_meta, filter_blob.as_slice())],
+        )
+        .unwrap();
+    drop(store);
+
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    let before_l3 = reopened.query(&Query::default()).unwrap();
+    assert_eq!(before_l3.len(), 6);
+
+    // Round 2: new L2 segment joins legacy bucket -> triggers L2 -> L3 compaction!
+    reopened.append(&mk_batch(2)).unwrap();
+    reopened.compact_all().unwrap();
+
+    let snap2 = reopened.snapshot().unwrap();
+    let l3_segs: Vec<&SegmentMeta> = snap2
+        .segments
+        .iter()
+        .filter(|m| m.level == SegmentLevel::L3)
+        .collect();
+    assert!(!l3_segs.is_empty());
+    for seg in &l3_segs {
+        let b = seg.bucket.unwrap();
+        assert_eq!(
+            seg.rel_path,
+            format!("blocks/L3/b{b:02x}/{:08}.eblk", seg.seg_id.0)
+        );
+        assert!(dir.path().join(&seg.rel_path).exists());
+    }
+    let after_l3 = reopened.query(&Query::default()).unwrap();
+    assert_eq!(after_l3.len(), 12);
+}
+
+#[test]
+fn cold_segment_wave_with_overlap_dedup_does_not_short_read_under_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.l0_compaction_trigger = 100;
+    cfg.block_events = 32;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    // Segment 1 (oldest): 2 matching events (seq 1..=2).
+    let seg1: Vec<Event> = (0..2i64)
+        .map(|i| {
+            mk_store_event(
+                "src",
+                "room-wave",
+                "post",
+                None,
+                1_000 + i * 10,
+                None,
+                &format!("coldwavehit seg1 row {i}"),
+            )
+        })
+        .collect();
+    store.append(&seg1).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    // Segment 2 (middle): 0 matching events (forces wave across multiple cold segments).
+    let seg2: Vec<Event> = (0..2i64)
+        .map(|i| {
+            mk_store_event(
+                "src",
+                "room-wave",
+                "post",
+                None,
+                2_000 + i * 10,
+                None,
+                &format!("coldwavehit seg2 row {i}"),
+            )
+        })
+        .collect();
+    store.append(&seg2).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    // Segment 3 (newest): 6 matching events (seq 5..=10).
+    let seg3: Vec<Event> = (0..6i64)
+        .map(|i| {
+            mk_store_event(
+                "src",
+                "room-wave",
+                "post",
+                None,
+                3_000 + i * 10,
+                None,
+                &format!("coldwavehit seg3 row {i}"),
+            )
+        })
+        .collect();
+    store.append(&seg3).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    // Evict all cached segment readers so `has_cold_segment_wave` triggers a parallel cold wave.
+    store.inner.read.readers.remove_where(|_| true);
+
+    // Mark the first 3 rows of segment 3 (seq 5, 6, 7) and all of segment 2 (seq 3, 4) as
+    // already emitted via overlap_seen, and request limit = 4.
+    // Without expanding wave_limit by overlap_seen.len(), segment 3 would stop after 4 rows
+    // (seq 5, 6, 7, 8 -> only 1 non-overlapping) and segment 2 would return only overlapped rows,
+    // causing a short read (3 instead of 4)!
+    let mut overlap: HashSet<Sequence, crate::index::FastBuildHasher> =
+        HashSet::with_hasher(crate::index::FastBuildHasher);
+    for raw in [3u64, 4, 5, 6, 7] {
+        overlap.insert(Sequence::new(NonZeroU64::new(raw).unwrap()));
+    }
+
+    let query = Query {
+        text: Some("coldwavehit".to_owned()),
+        limit: 4,
+        ..Query::default()
+    };
+    let (used_cold_wave, got) = store
+        .inner
+        .visit_cold_wave_with_overlap_for_test(&query, 4, &mut overlap)
+        .unwrap();
+    if crate::pool::effective_threads(12) > 1 {
+        assert!(used_cold_wave, "expected multi-segment parallel cold wave");
+    }
+    assert_eq!(
+        got.len(),
+        4,
+        "cold wave with overlap_seen must not short-read: got {got:?}"
+    );
+    let raw_seqs: Vec<u64> = got.iter().map(|s| s.get()).collect();
+    assert_eq!(raw_seqs, vec![8, 9, 10, 1]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn aggregate_deduplicates_exact_hot_and_segment_sequence_overlap() {
+    use kernel::{
+        AggregateQuery, AggregateResult, AggregateSpec, BiTemporalView, DistinctField, Extracted,
+        GroupField, GroupKey, KindVersion, QueryBudget, Shape,
+    };
+
+    struct OverlapShape;
+    impl Shape for OverlapShape {
+        fn kind(&self) -> KindVersion {
+            KindVersion::static_new("post", 1)
+        }
+        fn extract(&self, payload: &[u8], out: &mut Extracted) {
+            if let Ok(s) = std::str::from_utf8(payload)
+                && let Some(rest) = s.strip_prefix("s=")
+                && let Some(sep) = rest.find("|t=")
+                && let Ok(sender) = rest[..sep].parse::<i64>()
+            {
+                out.sender = Some(sender);
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let store = Store::open(
+        StoreConfig::new(dir.path()),
+        codecs,
+        vec![Arc::new(OverlapShape)],
+    )
+    .unwrap();
+
+    // Append 10 events across two sources/streams/kinds/senders.
+    let mut batch = Vec::new();
+    for i in 0..10i64 {
+        let src = if i % 2 == 0 { "alpha" } else { "beta" };
+        let stm = if i < 5 { "room-1" } else { "room-2" };
+        let kind = if i % 3 == 0 { "post" } else { "note" };
+        let sender = if i % 2 == 0 { 100 } else { -7 };
+        batch.push(mk_store_event(
+            src,
+            stm,
+            kind,
+            None,
+            1_000 + i * 250,
+            None,
+            &format!("s={sender}|t=overlap row {i}"),
+        ));
+    }
+    store.append(&batch).unwrap();
+
+    // Capture the HotState containing seqs 1..=10 BEFORE seal_wal trims it.
+    let overlapping_hot = store.inner.local().unwrap().write.hot.load_full();
+    assert_eq!(overlapping_hot.total_events, 10);
+
+    // Seal into an L0 segment containing seqs 1..=10, then re-publish `overlapping_hot`
+    // to simulate a concurrent reader observing both the sealed segment and pre-trim WAL!
+    store.seal_wal().unwrap();
+    store
+        .inner
+        .local()
+        .unwrap()
+        .write
+        .hot
+        .store(overlapping_hot);
+
+    // Every aggregate spec MUST return exact counts over 10 rows (ZERO double-counting!).
+    let count_res = store
+        .aggregate(&AggregateQuery {
+            filter: None,
+            view: BiTemporalView::default(),
+            spec: AggregateSpec::Count,
+            budget: QueryBudget::default(),
+            allowed_sources: None,
+        })
+        .unwrap();
+    assert_eq!(count_res, AggregateResult::Count { count: 10 });
+
+    let by_source = store
+        .aggregate(&AggregateQuery {
+            filter: None,
+            view: BiTemporalView::default(),
+            spec: AggregateSpec::GroupBy {
+                field: GroupField::Source,
+            },
+            budget: QueryBudget::default(),
+            allowed_sources: None,
+        })
+        .unwrap();
+    let AggregateResult::GroupBy { groups, truncated } = by_source else {
+        panic!("expected GroupBy");
+    };
+    assert!(!truncated);
+    let total_grouped: u64 = groups.iter().map(|g| g.count).sum();
+    assert_eq!(total_grouped, 10);
+
+    let by_kind = store
+        .aggregate(&AggregateQuery {
+            filter: None,
+            view: BiTemporalView::default(),
+            spec: AggregateSpec::GroupBy {
+                field: GroupField::Kind,
+            },
+            budget: QueryBudget::default(),
+            allowed_sources: None,
+        })
+        .unwrap();
+    let AggregateResult::GroupBy { groups, .. } = by_kind else {
+        panic!("expected GroupBy");
+    };
+    assert_eq!(groups.iter().map(|g| g.count).sum::<u64>(), 10);
+
+    let by_sender = store
+        .aggregate(&AggregateQuery {
+            filter: None,
+            view: BiTemporalView::default(),
+            spec: AggregateSpec::GroupBy {
+                field: GroupField::Sender,
+            },
+            budget: QueryBudget::default(),
+            allowed_sources: None,
+        })
+        .unwrap();
+    let AggregateResult::GroupBy { groups, .. } = by_sender else {
+        panic!("expected GroupBy");
+    };
+    // Only `post` matches TestShape (4 events: i=0,3,6,9 -> senders 100,-7,100,-7 -> 2 each).
+    let sender_map: HashMap<GroupKey, u64> = groups.into_iter().map(|g| (g.key, g.count)).collect();
+    assert_eq!(sender_map.get(&GroupKey::Sender(100)), Some(&2));
+    assert_eq!(sender_map.get(&GroupKey::Sender(-7)), Some(&2));
+
+    let hist = store
+        .aggregate(&AggregateQuery {
+            filter: None,
+            view: BiTemporalView::default(),
+            spec: AggregateSpec::TimeHistogram { bucket_ms: 1_000 },
+            budget: QueryBudget::default(),
+            allowed_sources: None,
+        })
+        .unwrap();
+    let AggregateResult::TimeHistogram { buckets, .. } = hist else {
+        panic!("expected TimeHistogram");
+    };
+    assert_eq!(buckets.iter().map(|b| b.count).sum::<u64>(), 10);
+
+    let distinct = store
+        .aggregate(&AggregateQuery {
+            filter: None,
+            view: BiTemporalView::default(),
+            spec: AggregateSpec::CountDistinct {
+                field: DistinctField::Stream,
+            },
+            budget: QueryBudget::default(),
+            allowed_sources: None,
+        })
+        .unwrap();
+    assert_eq!(
+        distinct,
+        AggregateResult::CountDistinct {
+            count: 4,
+            approximate: false
+        }
+    );
+}
+
+#[test]
+fn regex_non_ascii_fold_omits_ascii_chars_mask_and_writer_sets_folded_bits() {
+    use super::filter::{CompiledFilter, PruneNode};
+
+    // Case-insensitive "kilo" folds U+212A (Kelvin Sign) -> 'k', so ascii_chars_mask MUST be None
+    // for backward compatibility with legacy segments while retaining fts_terms.
+    let kilo = CompiledFilter::compile(&kernel::FilterExpr::TextRegex {
+        pattern: "kilo".to_owned(),
+        case_insensitive: true,
+    })
+    .unwrap();
+    match kilo.prune_node() {
+        PruneNode::TextTerms {
+            fts_terms,
+            ascii_chars_mask,
+            ..
+        } => {
+            assert!(!fts_terms.is_empty());
+            assert_eq!(*ascii_chars_mask, None);
+        }
+        other => panic!("expected TextTerms prune node, got {other:?}"),
+    }
+
+    // Pure ASCII-only case-insensitive "hello" (no non-ASCII code point folds to h/e/l/o) keeps ascii_chars_mask.
+    let hello = CompiledFilter::compile(&kernel::FilterExpr::TextRegex {
+        pattern: "hello".to_owned(),
+        case_insensitive: true,
+    })
+    .unwrap();
+    match hello.prune_node() {
+        PruneNode::TextTerms {
+            ascii_chars_mask, ..
+        } => {
+            assert!(ascii_chars_mask.is_some());
+        }
+        other => panic!("expected TextTerms prune node, got {other:?}"),
+    }
+
+    // Newly written segment containing "\u{212a}ilo" sets the 'k' bit in SegmentMeta.ascii_chars.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_default(dir.path()).unwrap();
+    store
+        .append(&[Event {
+            source: InstanceName::try_from("alpha").unwrap(),
+            stream: Stream::try_from("s").unwrap(),
+            kind: Kind::try_from("post").unwrap(),
+            version: 1,
+            key: None,
+            at: Timestamp::from_millis(1_000),
+            ingested_at: Timestamp::from_millis(1_000),
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: kernel::Payload::from("\u{212a}ilo".as_bytes()),
+        }])
+        .unwrap();
+    store.seal_wal().unwrap();
+
+    let catalog = store.inner.read.catalog.load_full();
+    let mut k_bit_set = false;
+    catalog.for_each_segment(|entry| {
+        let reader = store.inner.open_segment(&entry.meta).unwrap();
+        let mask = reader.ascii_chars();
+        let b = b'k' as usize;
+        if (mask[b >> 6] & (1u64 << (b & 63))) != 0 {
+            k_bit_set = true;
+        }
+        true
+    });
+    assert!(
+        k_bit_set,
+        "new segment must index folded 'k' into ascii_chars"
+    );
 }
