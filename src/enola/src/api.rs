@@ -1,28 +1,44 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::future::Future;
+use std::io;
+#[cfg(feature = "files")]
+use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+#[cfg(feature = "files")]
 use std::time::Duration;
+use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use kernel::{
-    Capabilities, Cursor, DedupKey, Draft, FileHash, IngressLane, InstanceName, KernelClient, Key,
-    Kind, MAX_PAYLOAD_BYTES, MediaHint, NodeId, Origin, Payload, Query, Sequence, StoredEvent,
-    Stream, StreamId, Timestamp,
+    Capabilities, Cursor, Draft, IngressLane, InstanceName, KernelClient, Key, Kind,
+    MAX_PAYLOAD_BYTES, NodeId, Origin, Payload, Query, Sequence, StoredEvent, StoredEventRef,
+    Stream, StreamId, Timestamp, WarmVisit,
 };
+#[cfg(feature = "files")]
+use kernel::{FileHash, MediaHint};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "files")]
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::mpsc;
+#[cfg(feature = "files")]
+use tokio::sync::{Semaphore, oneshot};
+#[cfg(feature = "files")]
 use tokio::time::timeout;
 
 use crate::config::{ApiSection, ResolvedApiToken};
 use crate::http::{
-    BodyError, BoxFuture, HttpBody, HttpHandler, HttpResponse, HttpServerConfig, HttpServerHandle,
+    BodyError, HttpBody, HttpHandler, HttpResponse, HttpServerConfig, HttpServerHandle,
     HttpTlsConfig, HttpWriter, RequestHead, ct_eq_32, format_chunk_header, sha256_bytes,
 };
-use crate::shapes::{parse_dedup_hex, parse_file_hash_hex};
+#[cfg(feature = "files")]
+use crate::shapes::parse_file_hash_hex;
+use crate::shapes::{
+    SWAR_BACKSLASH, SWAR_QUOTE, compact_json_into, parse_dedup_hex, swar_has_byte, swar_has_ctrl,
+};
 
 const DEFAULT_QUERY_LIMIT: usize = 100;
 const DEFAULT_LATEST_LIMIT: usize = 50;
@@ -36,16 +52,26 @@ const FIRST_CHUNK_FLUSH_BYTES: usize = 4 << 10;
 const STREAM_CHUNK_FLUSH_BYTES: usize = 64 << 10;
 const CHUNK_PREFIX_RESERVE: usize = 18;
 const QUERY_PIPE_BUFFERS: usize = 4;
+#[cfg(feature = "files")]
 const STREAM_FILE_CHUNK_BYTES: usize = 64 << 10;
+#[cfg(feature = "files")]
 const DOWNLOAD_PIPE_BUFFERS: usize = 4;
+#[cfg(feature = "files")]
 const UPLOAD_PIPE_CHUNKS: usize = 8;
+#[cfg(feature = "files")]
 const UPLOAD_SEM_TIMEOUT: Duration = Duration::from_secs(5);
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const EVENT_JSON_SCRATCH_TRIM_CAP: usize = 256 << 10;
+
+thread_local! {
+    static EVENT_JSON_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Debug, Clone)]
 pub struct ApiServerConfig {
     pub bind: SocketAddr,
     pub tls: Option<HttpTlsConfig>,
+    pub allow_insecure_non_loopback: bool,
     pub max_connections: usize,
     pub max_concurrent_uploads: usize,
     pub max_events_body_bytes: u64,
@@ -122,76 +148,10 @@ pub struct IngestBatchBuilder {
     last_kind: Option<Kind>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HexNode(NodeId);
-
-#[derive(Debug, Clone, Copy)]
-struct HexDedup(DedupKey);
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum PayloadJsonRef<'a> {
-    Raw(&'a serde_json::value::RawValue),
-    Compact(serde_json::Value),
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OriginJsonRef {
-    node: HexNode,
-    sequence: u64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StoredEventJsonRef<'a> {
-    sequence: u64,
-    source: &'a str,
-    stream: &'a str,
-    kind: &'a str,
-    version: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key: Option<&'a str>,
-    at: i64,
-    ingested_at: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    origin: Option<OriginJsonRef>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parent: Option<OriginJsonRef>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dedup_key: Option<HexDedup>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_text: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_base64: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_json: Option<PayloadJsonRef<'a>>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StreamJsonRef<'a> {
-    source: &'a str,
-    stream: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StreamsResponseRef<'a> {
-    streams: &'a [StreamJsonRef<'a>],
-}
-
 type InFlightCommit = (
     usize,
     tokio::task::JoinHandle<Result<(u64, Option<Sequence>), String>>,
 );
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CursorJson {
-    at: i64,
-    sequence: u64,
-}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -221,6 +181,7 @@ struct ErrorJson<'a> {
     error: &'a str,
 }
 
+#[cfg(feature = "files")]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FileSavedJson {
@@ -271,16 +232,21 @@ struct ModuleStatusJson {
 struct ApiHandler {
     kernel: KernelClient,
     tokens: Vec<ResolvedApiToken>,
+    local_dev_token: Option<ResolvedApiToken>,
+    #[cfg(feature = "files")]
     upload_sem: Arc<Semaphore>,
     max_events_body_bytes: u64,
+    #[cfg(feature = "files")]
     max_file_upload_bytes: u64,
 }
 
+#[cfg(feature = "files")]
 enum UploadMsg {
     Chunk(Vec<u8>),
     Finish,
 }
 
+#[cfg(feature = "files")]
 struct ChannelUploadReader {
     rx: mpsc::Receiver<UploadMsg>,
     current: Vec<u8>,
@@ -290,96 +256,40 @@ struct ChannelUploadReader {
     finished: bool,
 }
 
+#[cfg(feature = "files")]
 #[derive(Clone, Copy)]
 enum ByteRange {
     Full,
     Partial { start: u64, end: u64 },
 }
 
-enum Route {
+enum Route<'a> {
     Healthz,
     Status,
     Events,
     Streams,
     StreamLatest {
-        source: String,
-        stream: String,
+        source: &'a str,
+        stream: &'a str,
     },
     StreamKey {
-        source: String,
-        stream: String,
-        key: String,
+        source: &'a str,
+        stream: &'a str,
+        key: &'a str,
     },
     FilesUpload,
+    #[cfg(feature = "files")]
     FileByHash {
-        hash: String,
+        hash: &'a str,
     },
+    #[cfg(not(feature = "files"))]
+    FileByHash,
     NotFound,
 }
 
 impl<'de> Deserialize<'de> for BorrowedJsonStr<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserialize_cow(deserializer).map(Self)
-    }
-}
-
-impl Serialize for HexNode {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_hex16(self.0.as_bytes(), serializer)
-    }
-}
-
-impl Serialize for HexDedup {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_hex16(self.0.as_bytes(), serializer)
-    }
-}
-
-impl<'a> StoredEventJsonRef<'a> {
-    pub fn from_event(stored: &'a StoredEvent, always_base64: bool, parse_json: bool) -> Self {
-        let ev = &stored.event;
-        let raw = ev.payload.as_ref();
-        let utf8 = std::str::from_utf8(raw).ok();
-        let payload_base64 = if always_base64 || utf8.is_none() {
-            Some(encode_base64(raw))
-        } else {
-            None
-        };
-        let payload_json = if parse_json {
-            if raw.iter().any(|&b| b == b'\n' || b == b'\r') {
-                serde_json::from_slice::<serde_json::Value>(raw)
-                    .ok()
-                    .map(PayloadJsonRef::Compact)
-            } else {
-                serde_json::from_slice::<&'a serde_json::value::RawValue>(raw)
-                    .ok()
-                    .map(PayloadJsonRef::Raw)
-            }
-        } else {
-            None
-        };
-        Self {
-            sequence: stored.sequence.get(),
-            source: ev.source.as_ref(),
-            stream: ev.stream.as_ref(),
-            kind: ev.kind.as_ref(),
-            version: ev.version,
-            key: ev.key.as_ref().map(AsRef::as_ref),
-            at: ev.at.as_millis(),
-            ingested_at: ev.ingested_at.as_millis(),
-            origin: ev.origin.map(|o| OriginJsonRef {
-                node: HexNode(o.node),
-                sequence: o.sequence.get(),
-            }),
-            parent: ev.parent.map(|p| OriginJsonRef {
-                node: HexNode(p.node),
-                sequence: p.sequence.get(),
-            }),
-            dedup_key: ev.dedup_key.map(HexDedup),
-            payload_text: utf8,
-            payload_base64,
-            payload_json,
-        }
     }
 }
 
@@ -659,6 +569,7 @@ impl ApiServerConfig {
         Self {
             bind: section.listen,
             tls,
+            allow_insecure_non_loopback: section.allow_insecure_non_loopback,
             max_connections: section.max_connections,
             max_concurrent_uploads: section.max_concurrent_uploads,
             max_events_body_bytes: section.max_events_body_mib.saturating_mul(1 << 20),
@@ -666,18 +577,69 @@ impl ApiServerConfig {
             tokens,
         }
     }
+
+    /// Clamps `max_concurrent_uploads` so concurrent HTTP uploads preserve Tokio blocking-pool
+    /// headroom for queries, `StateDb`, and WAL I/O.
+    ///
+    /// Returns `Some(previous)` when the configured limit was reduced.
+    pub fn clamp_uploads_for_blocking_cap(
+        &mut self,
+        blocking_cap: usize,
+        bus_enabled: bool,
+    ) -> Option<usize> {
+        let cap = if bus_enabled {
+            (blocking_cap / 4).max(1)
+        } else {
+            (blocking_cap / 2).max(1)
+        };
+        let previous = self.max_concurrent_uploads;
+        let clamped = previous.clamp(1, cap);
+        self.max_concurrent_uploads = clamped;
+        (clamped < previous).then_some(previous)
+    }
 }
 
 impl ApiServerHandle {
     pub async fn start(config: ApiServerConfig, kernel: KernelClient) -> Result<Self> {
+        if !config.bind.ip().is_loopback() {
+            if config.tokens.is_empty() {
+                return Err(anyhow!(
+                    "refusing to serve unauthenticated api on non-loopback address {}; configure [[api.tokens]]",
+                    config.bind
+                ));
+            }
+            if config.tls.is_none() && !config.allow_insecure_non_loopback {
+                return Err(anyhow!(
+                    "refusing to bind cleartext api on non-loopback address {}; configure tls or set allowInsecureNonLoopback = true",
+                    config.bind
+                ));
+            }
+        }
+        let local_dev_token = if config.bind.ip().is_loopback() && config.tokens.is_empty() {
+            tracing::warn!(
+                bind = %config.bind,
+                "http api running in unauthenticated loopback dev mode; configure [[api.tokens]] before exposing externally"
+            );
+            Some(ResolvedApiToken {
+                name: "local-dev".to_owned(),
+                sha256: [0u8; 32],
+                capabilities: Capabilities::ALL,
+                allowed_sources: None,
+            })
+        } else {
+            None
+        };
         let mut http_cfg = HttpServerConfig::new(config.bind);
         http_cfg.max_connections = config.max_connections;
         http_cfg.tls = config.tls;
         let handler = Arc::new(ApiHandler {
             kernel,
             tokens: config.tokens,
+            local_dev_token,
+            #[cfg(feature = "files")]
             upload_sem: Arc::new(Semaphore::new(config.max_concurrent_uploads.max(1))),
             max_events_body_bytes: config.max_events_body_bytes,
+            #[cfg(feature = "files")]
             max_file_upload_bytes: config.max_file_upload_bytes,
         });
         let inner = HttpServerHandle::start(http_cfg, handler).await?;
@@ -693,6 +655,7 @@ impl ApiServerHandle {
     }
 }
 
+#[cfg(feature = "files")]
 impl Read for ChannelUploadReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.finished {
@@ -738,7 +701,10 @@ impl Read for ChannelUploadReader {
 }
 
 impl ApiHandler {
-    fn authenticate(&self, head: &RequestHead) -> Option<&ResolvedApiToken> {
+    fn authenticate(&self, head: &RequestHead<'_>) -> Option<&ResolvedApiToken> {
+        if self.tokens.is_empty() {
+            return self.local_dev_token.as_ref();
+        }
         let raw = head.bearer_token()?;
         let digest = sha256_bytes(raw.as_bytes());
         let mut matched: Option<&ResolvedApiToken> = None;
@@ -752,11 +718,11 @@ impl ApiHandler {
 
     async fn dispatch<'a, 'b>(
         &'a self,
-        head: RequestHead,
+        head: RequestHead<'a>,
         body: &'a mut HttpBody<'b>,
         writer: &'a mut HttpWriter<'b>,
     ) -> bool {
-        let route = match_route(&head.path);
+        let route = match_route(head.path.as_ref());
         if matches!(route, Route::Healthz) {
             if head.method != "GET" && head.method != "HEAD" {
                 return send_json_error(
@@ -767,8 +733,16 @@ impl ApiHandler {
                 )
                 .await;
             }
-            let resp = HttpResponse::json("200 OK", br#"{"status":"ok"}"#.to_vec());
-            return writer.write_response(&resp, false).await.is_ok();
+            return writer
+                .write_response_parts(
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    &[],
+                    br#"{"status":"ok"}"#,
+                    false,
+                )
+                .await
+                .is_ok();
         }
 
         let Some(token) = self.authenticate(&head) else {
@@ -782,7 +756,7 @@ impl ApiHandler {
             Route::Healthz => false,
             Route::Status => self.handle_status(&head, token, writer).await,
             Route::Streams => self.handle_streams(&head, token, writer).await,
-            Route::Events => match head.method.as_str() {
+            Route::Events => match head.method {
                 "POST" => self.handle_ingest(&head, token, body, writer).await,
                 "GET" | "HEAD" => self.handle_query(&head, token, writer).await,
                 _ => {
@@ -791,7 +765,7 @@ impl ApiHandler {
                 }
             },
             Route::StreamLatest { source, stream } => {
-                self.handle_latest(&head, token, &source, &stream, writer)
+                self.handle_latest(&head, token, source, stream, writer)
                     .await
             }
             Route::StreamKey {
@@ -799,36 +773,60 @@ impl ApiHandler {
                 stream,
                 key,
             } => {
-                self.handle_find(&head, token, &source, &stream, &key, writer)
+                self.handle_find(&head, token, source, stream, key, writer)
                     .await
             }
             Route::FilesUpload => {
-                if head.method != "POST" {
-                    return send_json_error(
+                #[cfg(feature = "files")]
+                {
+                    if head.method != "POST" {
+                        return send_json_error(
+                            writer,
+                            "405 Method Not Allowed",
+                            "method not allowed",
+                            true,
+                        )
+                        .await;
+                    }
+                    self.handle_file_upload(&head, token, body, writer).await
+                }
+                #[cfg(not(feature = "files"))]
+                {
+                    send_json_error(
                         writer,
-                        "405 Method Not Allowed",
-                        "method not allowed",
+                        "501 Not Implemented",
+                        "file storage is disabled; rebuild with --features files",
                         true,
                     )
-                    .await;
+                    .await
                 }
-                self.handle_file_upload(&head, token, body, writer).await
             }
-            Route::FileByHash { hash } => match head.method.as_str() {
-                "HEAD" => self.handle_file_head(token, &hash, writer).await,
-                "GET" => self.handle_file_get(&head, token, &hash, writer).await,
+            #[cfg(feature = "files")]
+            Route::FileByHash { hash } => match head.method {
+                "HEAD" => self.handle_file_head(token, hash, writer).await,
+                "GET" => self.handle_file_get(&head, token, hash, writer).await,
                 _ => {
                     send_json_error(writer, "405 Method Not Allowed", "method not allowed", true)
                         .await
                 }
             },
+            #[cfg(not(feature = "files"))]
+            Route::FileByHash => {
+                send_json_error(
+                    writer,
+                    "501 Not Implemented",
+                    "file storage is disabled; rebuild with --features files",
+                    true,
+                )
+                .await
+            }
             Route::NotFound => send_json_error(writer, "404 Not Found", "not found", true).await,
         }
     }
 
     async fn handle_status(
         &self,
-        head: &RequestHead,
+        head: &RequestHead<'_>,
         token: &ResolvedApiToken,
         writer: &mut HttpWriter<'_>,
     ) -> bool {
@@ -887,7 +885,7 @@ impl ApiHandler {
 
     async fn handle_streams(
         &self,
-        head: &RequestHead,
+        head: &RequestHead<'_>,
         token: &ResolvedApiToken,
         writer: &mut HttpWriter<'_>,
     ) -> bool {
@@ -904,10 +902,33 @@ impl ApiHandler {
             )
             .await;
         }
-        let reader = Arc::clone(self.kernel.journal());
-        let streams = match tokio::task::spawn_blocking(move || reader.streams()).await {
-            Ok(Ok(list)) => list,
-            Ok(Err(err)) => {
+        let streams = match self.kernel.journal().try_streams_warm() {
+            Ok(Some(list)) => list,
+            Ok(None) => {
+                let reader = Arc::clone(self.kernel.journal());
+                match tokio::task::spawn_blocking(move || reader.streams()).await {
+                    Ok(Ok(list)) => list,
+                    Ok(Err(err)) => {
+                        return send_json_error(
+                            writer,
+                            "500 Internal Server Error",
+                            &err.to_string(),
+                            true,
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        return send_json_error(
+                            writer,
+                            "500 Internal Server Error",
+                            "streams task interrupted",
+                            true,
+                        )
+                        .await;
+                    }
+                }
+            }
+            Err(err) => {
                 return send_json_error(
                     writer,
                     "500 Internal Server Error",
@@ -916,30 +937,40 @@ impl ApiHandler {
                 )
                 .await;
             }
-            Err(_) => {
-                return send_json_error(
-                    writer,
-                    "500 Internal Server Error",
-                    "streams task interrupted",
-                    true,
-                )
-                .await;
-            }
         };
-        let filtered: Vec<StreamJsonRef<'_>> = streams
-            .iter()
-            .filter(|sid| token_allows_source(token, &sid.source))
-            .map(|sid| StreamJsonRef {
-                source: sid.source.as_ref(),
-                stream: sid.stream.as_ref(),
-            })
-            .collect();
-        send_json_ok(writer, &StreamsResponseRef { streams: &filtered }).await
+        let mut out = Vec::with_capacity(64 + streams.len().saturating_mul(48));
+        out.extend_from_slice(br#"{"streams":["#);
+        let mut first = true;
+        for sid in &streams {
+            if !token_allows_source(token, &sid.source) {
+                continue;
+            }
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            out.extend_from_slice(br#"{"source":"#);
+            write_json_str(&mut out, sid.source.as_ref());
+            out.extend_from_slice(br#","stream":"#);
+            write_json_str(&mut out, sid.stream.as_ref());
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"]}");
+        writer
+            .write_response_parts(
+                "200 OK",
+                "application/json; charset=utf-8",
+                &[],
+                &out,
+                false,
+            )
+            .await
+            .is_ok()
     }
 
     async fn handle_ingest(
         &self,
-        head: &RequestHead,
+        head: &RequestHead<'_>,
         token: &ResolvedApiToken,
         body: &mut HttpBody<'_>,
         writer: &mut HttpWriter<'_>,
@@ -1297,9 +1328,10 @@ impl ApiHandler {
         send_json_ok(writer, &summary).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_query(
         &self,
-        head: &RequestHead,
+        head: &RequestHead<'_>,
         token: &ResolvedApiToken,
         writer: &mut HttpWriter<'_>,
     ) -> bool {
@@ -1343,8 +1375,8 @@ impl ApiHandler {
         if allowed_filter.is_some() {
             query.limit = 0;
         }
-        let reader = Arc::clone(self.kernel.journal());
         if format_ndjson {
+            let reader = Arc::clone(self.kernel.journal());
             return stream_ndjson_query(
                 reader,
                 query,
@@ -1356,23 +1388,73 @@ impl ApiHandler {
             )
             .await;
         }
-        let body = match tokio::task::spawn_blocking(move || {
-            encode_query_json_blocking(
-                reader.as_ref(),
-                &query,
-                allowed_filter.as_deref(),
-                target_limit,
-                raw_b64,
-                parse_json,
-            )
-        })
-        .await
-        {
-            Ok(Ok(Ok(body))) => body,
-            Ok(Ok(Err(msg))) => {
-                return send_json_error(writer, "500 Internal Server Error", msg, true).await;
+
+        let mut out = Vec::with_capacity(target_limit.min(256).saturating_mul(256).max(512));
+        out.extend_from_slice(br#"{"events":["#);
+        let checkpoint = out.len();
+        let mut count = 0usize;
+        let started = Instant::now();
+        let warm_res = self
+            .kernel
+            .journal()
+            .try_visit_query_warm(&query, &mut |stored| {
+                if let Some(allowed) = allowed_filter.as_deref()
+                    && !allowed.contains(stored.source)
+                {
+                    return true;
+                }
+                if count > 0 {
+                    out.push(b',');
+                }
+                write_stored_event_ref_json_into(&mut out, stored, raw_b64, parse_json);
+                count += 1;
+                count < target_limit
+            });
+
+        let (body, query_ns) = match warm_res {
+            Ok(WarmVisit::Complete) => {
+                let query_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                out.extend_from_slice(b"]}");
+                (out, query_ns)
             }
-            Ok(Err(err)) => {
+            Ok(WarmVisit::NeedsBlocking) => {
+                out.truncate(checkpoint);
+                let reader = Arc::clone(self.kernel.journal());
+                match tokio::task::spawn_blocking(move || {
+                    encode_query_json_blocking(
+                        reader.as_ref(),
+                        &query,
+                        allowed_filter.as_deref(),
+                        target_limit,
+                        raw_b64,
+                        parse_json,
+                        out,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        return send_json_error(
+                            writer,
+                            "500 Internal Server Error",
+                            &err.to_string(),
+                            true,
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        return send_json_error(
+                            writer,
+                            "500 Internal Server Error",
+                            "query task interrupted",
+                            true,
+                        )
+                        .await;
+                    }
+                }
+            }
+            Err(err) => {
                 return send_json_error(
                     writer,
                     "500 Internal Server Error",
@@ -1381,25 +1463,25 @@ impl ApiHandler {
                 )
                 .await;
             }
-            Err(_) => {
-                return send_json_error(
-                    writer,
-                    "500 Internal Server Error",
-                    "query task interrupted",
-                    true,
-                )
-                .await;
-            }
         };
+        let mut ns_buf = [0u8; 24];
+        let ns_str = format_u64_ascii_str(query_ns, &mut ns_buf);
         writer
-            .write_response(&HttpResponse::json("200 OK", body), false)
+            .write_response_parts(
+                "200 OK",
+                "application/json; charset=utf-8",
+                &[("X-Enola-Query-Ns", ns_str)],
+                &body,
+                false,
+            )
             .await
             .is_ok()
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_latest(
         &self,
-        head: &RequestHead,
+        head: &RequestHead<'_>,
         token: &ResolvedApiToken,
         source_raw: &str,
         stream_raw: &str,
@@ -1438,47 +1520,70 @@ impl ApiHandler {
             Err(msg) => return send_json_error(writer, "400 Bad Request", &msg, false).await,
         };
         let sid = StreamId { source, stream };
-        let reader = Arc::clone(self.kernel.journal());
-        let body = match tokio::task::spawn_blocking(move || {
-            let mut out = Vec::with_capacity(4 << 10);
-            out.extend_from_slice(br#"{"events":["#);
-            let mut count = 0usize;
-            let mut last_cursor: Option<CursorJson> = None;
-            let mut ser_err = false;
-            reader.visit_latest(&sid, before, limit, &mut |stored| {
-                if count > 0 {
-                    out.push(b',');
-                }
-                if write_stored_event_json(&mut out, stored, raw_b64, parse_json).is_err() {
-                    ser_err = true;
-                    return false;
-                }
-                last_cursor = Some(CursorJson {
-                    at: stored.event.at.as_millis(),
-                    sequence: stored.sequence.get(),
+
+        let mut out = Vec::with_capacity(limit.get().min(256).saturating_mul(256).max(512));
+        out.extend_from_slice(br#"{"events":["#);
+        let checkpoint = out.len();
+        let mut count = 0usize;
+        let mut last_cursor: Option<(i64, u64)> = None;
+        let started = Instant::now();
+        let warm_res =
+            self.kernel
+                .journal()
+                .try_visit_latest_warm(&sid, before, limit, &mut |stored| {
+                    if count > 0 {
+                        out.push(b',');
+                    }
+                    write_stored_event_ref_json_into(&mut out, stored, raw_b64, parse_json);
+                    last_cursor = Some((stored.at.as_millis(), stored.sequence.get()));
+                    count += 1;
+                    true
                 });
-                count += 1;
-                true
-            })?;
-            if ser_err {
-                return Ok::<Result<Vec<u8>, &'static str>, kernel::StorageError>(Err(
-                    "failed to encode json response",
-                ));
+
+        let (body, query_ns) = match warm_res {
+            Ok(WarmVisit::Complete) => {
+                let query_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                write_latest_trailer(&mut out, last_cursor);
+                (out, query_ns)
             }
-            out.extend_from_slice(br#"],"nextCursor":"#);
-            if serde_json::to_writer(&mut out, &last_cursor).is_err() {
-                return Ok(Err("failed to encode json response"));
+            Ok(WarmVisit::NeedsBlocking) => {
+                out.truncate(checkpoint);
+                let reader = Arc::clone(self.kernel.journal());
+                match tokio::task::spawn_blocking(move || {
+                    encode_latest_json_blocking(
+                        reader.as_ref(),
+                        &sid,
+                        before,
+                        limit,
+                        raw_b64,
+                        parse_json,
+                        out,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        return send_json_error(
+                            writer,
+                            "500 Internal Server Error",
+                            &err.to_string(),
+                            true,
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        return send_json_error(
+                            writer,
+                            "500 Internal Server Error",
+                            "latest task interrupted",
+                            true,
+                        )
+                        .await;
+                    }
+                }
             }
-            out.push(b'}');
-            Ok(Ok(out))
-        })
-        .await
-        {
-            Ok(Ok(Ok(body))) => body,
-            Ok(Ok(Err(msg))) => {
-                return send_json_error(writer, "500 Internal Server Error", msg, true).await;
-            }
-            Ok(Err(err)) => {
+            Err(err) => {
                 return send_json_error(
                     writer,
                     "500 Internal Server Error",
@@ -1487,25 +1592,25 @@ impl ApiHandler {
                 )
                 .await;
             }
-            Err(_) => {
-                return send_json_error(
-                    writer,
-                    "500 Internal Server Error",
-                    "latest task interrupted",
-                    true,
-                )
-                .await;
-            }
         };
+        let mut ns_buf = [0u8; 24];
+        let ns_str = format_u64_ascii_str(query_ns, &mut ns_buf);
         writer
-            .write_response(&HttpResponse::json("200 OK", body), false)
+            .write_response_parts(
+                "200 OK",
+                "application/json; charset=utf-8",
+                &[("X-Enola-Query-Ns", ns_str)],
+                &body,
+                false,
+            )
             .await
             .is_ok()
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_find(
         &self,
-        head: &RequestHead,
+        head: &RequestHead<'_>,
         token: &ResolvedApiToken,
         source_raw: &str,
         stream_raw: &str,
@@ -1546,38 +1651,60 @@ impl ApiHandler {
         let raw_b64 = query_bool(head, "raw");
         let parse_json = query_bool(head, "jsonPayload");
         let sid = StreamId { source, stream };
-        let reader = Arc::clone(self.kernel.journal());
-        let body = match tokio::task::spawn_blocking(move || {
-            let mut out = Vec::with_capacity(4 << 10);
-            out.extend_from_slice(br#"{"events":["#);
-            let mut count = 0usize;
-            let mut ser_err = false;
-            reader.visit_find(&sid, &key, &mut |stored| {
+
+        let mut out = Vec::with_capacity(4 << 10);
+        out.extend_from_slice(br#"{"events":["#);
+        let checkpoint = out.len();
+        let mut count = 0usize;
+        let started = Instant::now();
+        let warm_res = self
+            .kernel
+            .journal()
+            .try_visit_find_warm(&sid, &key, &mut |stored| {
                 if count > 0 {
                     out.push(b',');
                 }
-                if write_stored_event_json(&mut out, stored, raw_b64, parse_json).is_err() {
-                    ser_err = true;
-                    return false;
-                }
+                write_stored_event_ref_json_into(&mut out, stored, raw_b64, parse_json);
                 count += 1;
                 true
-            })?;
-            if ser_err {
-                return Ok::<Result<Vec<u8>, &'static str>, kernel::StorageError>(Err(
-                    "failed to encode json response",
-                ));
+            });
+
+        let (body, query_ns) = match warm_res {
+            Ok(WarmVisit::Complete) => {
+                let query_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                out.extend_from_slice(b"]}");
+                (out, query_ns)
             }
-            out.extend_from_slice(b"]}");
-            Ok(Ok(out))
-        })
-        .await
-        {
-            Ok(Ok(Ok(body))) => body,
-            Ok(Ok(Err(msg))) => {
-                return send_json_error(writer, "500 Internal Server Error", msg, true).await;
+            Ok(WarmVisit::NeedsBlocking) => {
+                out.truncate(checkpoint);
+                let reader = Arc::clone(self.kernel.journal());
+                match tokio::task::spawn_blocking(move || {
+                    encode_find_json_blocking(reader.as_ref(), &sid, &key, raw_b64, parse_json, out)
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        return send_json_error(
+                            writer,
+                            "500 Internal Server Error",
+                            &err.to_string(),
+                            true,
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        return send_json_error(
+                            writer,
+                            "500 Internal Server Error",
+                            "find task interrupted",
+                            true,
+                        )
+                        .await;
+                    }
+                }
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 return send_json_error(
                     writer,
                     "500 Internal Server Error",
@@ -1586,26 +1713,26 @@ impl ApiHandler {
                 )
                 .await;
             }
-            Err(_) => {
-                return send_json_error(
-                    writer,
-                    "500 Internal Server Error",
-                    "find task interrupted",
-                    true,
-                )
-                .await;
-            }
         };
+        let mut ns_buf = [0u8; 24];
+        let ns_str = format_u64_ascii_str(query_ns, &mut ns_buf);
         writer
-            .write_response(&HttpResponse::json("200 OK", body), false)
+            .write_response_parts(
+                "200 OK",
+                "application/json; charset=utf-8",
+                &[("X-Enola-Query-Ns", ns_str)],
+                &body,
+                false,
+            )
             .await
             .is_ok()
     }
 
+    #[cfg(feature = "files")]
     #[allow(clippy::too_many_lines)]
     async fn handle_file_upload(
         &self,
-        head: &RequestHead,
+        head: &RequestHead<'_>,
         token: &ResolvedApiToken,
         body: &mut HttpBody<'_>,
         writer: &mut HttpWriter<'_>,
@@ -1743,6 +1870,7 @@ impl ApiHandler {
         }
     }
 
+    #[cfg(feature = "files")]
     async fn handle_file_head(
         &self,
         token: &ResolvedApiToken,
@@ -1799,9 +1927,10 @@ impl ApiHandler {
             .is_ok()
     }
 
+    #[cfg(feature = "files")]
     async fn handle_file_get(
         &self,
-        head: &RequestHead,
+        head: &RequestHead<'_>,
         token: &ResolvedApiToken,
         hash_hex: &str,
         writer: &mut HttpWriter<'_>,
@@ -1866,38 +1995,299 @@ impl ApiHandler {
 impl HttpHandler for ApiHandler {
     fn handle<'a, 'b>(
         &'a self,
-        head: RequestHead,
+        head: RequestHead<'a>,
         body: &'a mut HttpBody<'b>,
         writer: &'a mut HttpWriter<'b>,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(self.dispatch(head, body, writer))
+    ) -> impl Future<Output = bool> + Send + 'a {
+        self.dispatch(head, body, writer)
     }
 }
 
+/// Directly appends a [`StoredEvent`] as compact camelCase JSON into `out`.
+pub fn write_stored_event_json_into(
+    out: &mut Vec<u8>,
+    stored: &StoredEvent,
+    always_base64: bool,
+    parse_json: bool,
+) {
+    write_stored_event_ref_json_into(out, stored.as_ref(), always_base64, parse_json);
+}
+
+/// Directly appends a borrowed [`StoredEventRef`] as compact camelCase JSON into `out`.
+pub fn write_stored_event_ref_json_into(
+    out: &mut Vec<u8>,
+    stored: StoredEventRef<'_>,
+    always_base64: bool,
+    parse_json: bool,
+) {
+    out.extend_from_slice(br#"{"sequence":"#);
+    write_u64_ascii(out, stored.sequence.get());
+    out.extend_from_slice(br#","source":"#);
+    write_json_str(out, stored.source.as_ref());
+    out.extend_from_slice(br#","stream":"#);
+    write_json_str(out, stored.stream.as_ref());
+    out.extend_from_slice(br#","kind":"#);
+    write_json_str(out, stored.kind.as_ref());
+    out.extend_from_slice(br#","version":"#);
+    write_u64_ascii(out, u64::from(stored.version));
+    if let Some(key) = stored.key {
+        out.extend_from_slice(br#","key":"#);
+        write_json_str(out, key);
+    }
+    out.extend_from_slice(br#","at":"#);
+    write_i64_ascii(out, stored.at.as_millis());
+    out.extend_from_slice(br#","ingestedAt":"#);
+    write_i64_ascii(out, stored.ingested_at.as_millis());
+    if let Some(origin) = stored.origin {
+        out.extend_from_slice(br#","origin":{"node":""#);
+        write_hex16(out, origin.node.as_bytes());
+        out.extend_from_slice(br#"","sequence":"#);
+        write_u64_ascii(out, origin.sequence.get());
+        out.push(b'}');
+    }
+    if let Some(parent) = stored.parent {
+        out.extend_from_slice(br#","parent":{"node":""#);
+        write_hex16(out, parent.node.as_bytes());
+        out.extend_from_slice(br#"","sequence":"#);
+        write_u64_ascii(out, parent.sequence.get());
+        out.push(b'}');
+    }
+    if let Some(dedup) = stored.dedup_key {
+        out.extend_from_slice(br#","dedupKey":""#);
+        write_hex16(out, dedup.as_bytes());
+        out.push(b'"');
+    }
+    let raw = stored.payload;
+    let utf8 = std::str::from_utf8(raw).ok();
+    if let Some(text) = utf8 {
+        out.extend_from_slice(br#","payloadText":"#);
+        write_json_str(out, text);
+    }
+    if always_base64 || utf8.is_none() {
+        out.extend_from_slice(br#","payloadBase64":""#);
+        write_base64_into(out, raw);
+        out.push(b'"');
+    }
+    if parse_json && utf8.is_some() {
+        let ckpt = out.len();
+        out.extend_from_slice(br#","payloadJson":"#);
+        if !compact_json_into(raw, out) {
+            out.truncate(ckpt);
+        }
+    }
+    out.push(b'}');
+}
+
+/// Serializes a [`StoredEvent`] as compact JSON directly to `writer`.
 pub fn write_stored_event_json<W: io::Write>(
     writer: W,
     stored: &StoredEvent,
     always_base64: bool,
     parse_json: bool,
-) -> serde_json::Result<()> {
-    serde_json::to_writer(
-        writer,
-        &StoredEventJsonRef::from_event(stored, always_base64, parse_json),
-    )
+) -> io::Result<()> {
+    write_stored_event_ref_json(writer, stored.as_ref(), always_base64, parse_json)
 }
 
-fn serialize_hex16<S: serde::Serializer>(
-    bytes: &[u8; 16],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
+/// Serializes a borrowed [`StoredEventRef`] as compact JSON directly to `writer`.
+pub fn write_stored_event_ref_json<W: io::Write>(
+    mut writer: W,
+    stored: StoredEventRef<'_>,
+    always_base64: bool,
+    parse_json: bool,
+) -> io::Result<()> {
+    EVENT_JSON_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            write_stored_event_ref_json_into(&mut buf, stored, always_base64, parse_json);
+            let res = writer.write_all(&buf);
+            if buf.capacity() > EVENT_JSON_SCRATCH_TRIM_CAP {
+                *buf = Vec::new();
+            }
+            return res;
+        }
+        let mut buf = Vec::with_capacity(256);
+        write_stored_event_ref_json_into(&mut buf, stored, always_base64, parse_json);
+        writer.write_all(&buf)
+    })
+}
+
+fn write_json_str(out: &mut Vec<u8>, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    out.reserve(bytes.len() + 2);
+    out.push(b'"');
+    let mut start = 0usize;
+    let mut pos = 0usize;
+
+    while pos + 8 <= bytes.len() {
+        if let Ok(chunk) = <[u8; 8]>::try_from(&bytes[pos..pos + 8]) {
+            let word = u64::from_le_bytes(chunk);
+            let mask = swar_has_ctrl(word)
+                | swar_has_byte(word, SWAR_QUOTE)
+                | swar_has_byte(word, SWAR_BACKSLASH);
+            if mask == 0 {
+                pos += 8;
+                continue;
+            }
+            let hit = pos + ((mask.trailing_zeros() as usize) >> 3);
+            if hit > start {
+                out.extend_from_slice(&bytes[start..hit]);
+            }
+            write_json_escaped_byte(out, bytes[hit], HEX);
+            pos = hit + 1;
+            start = pos;
+        }
+    }
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if pos > start {
+                out.extend_from_slice(&bytes[start..pos]);
+            }
+            write_json_escaped_byte(out, b, HEX);
+            pos += 1;
+            start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    out.push(b'"');
+}
+
+#[inline]
+fn write_json_escaped_byte(out: &mut Vec<u8>, b: u8, hex: &[u8; 16]) {
+    match b {
+        b'"' => out.extend_from_slice(br#"\""#),
+        b'\\' => out.extend_from_slice(br"\\"),
+        0x08 => out.extend_from_slice(br"\b"),
+        0x0c => out.extend_from_slice(br"\f"),
+        b'\n' => out.extend_from_slice(br"\n"),
+        b'\r' => out.extend_from_slice(br"\r"),
+        b'\t' => out.extend_from_slice(br"\t"),
+        other => {
+            out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                hex[usize::from(other >> 4)],
+                hex[usize::from(other & 0x0f)],
+            ]);
+        }
+    }
+}
+
+#[inline]
+fn format_u64_ascii(mut n: u64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+        return &buf[pos..];
+    }
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[pos..]
+}
+
+#[inline]
+fn format_u64_ascii_str(n: u64, buf: &mut [u8; 24]) -> &str {
+    std::str::from_utf8(format_u64_ascii(n, buf)).unwrap_or("0")
+}
+
+#[inline]
+fn write_u64_ascii(out: &mut Vec<u8>, n: u64) {
+    let mut buf = [0u8; 24];
+    out.extend_from_slice(format_u64_ascii(n, &mut buf));
+}
+
+#[inline]
+fn write_i64_ascii(out: &mut Vec<u8>, n: i64) {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    let mut mag = n.unsigned_abs();
+    if mag == 0 {
+        out.push(b'0');
+        return;
+    }
+    while mag > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+#[inline]
+fn write_hex16(out: &mut Vec<u8>, bytes: &[u8; 16]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut buf = [0u8; 32];
     for (idx, &b) in bytes.iter().enumerate() {
         buf[idx * 2] = HEX[usize::from(b >> 4)];
         buf[idx * 2 + 1] = HEX[usize::from(b & 0x0f)];
     }
-    let text = std::str::from_utf8(&buf).unwrap_or("");
-    serializer.serialize_str(text)
+    out.extend_from_slice(&buf);
+}
+
+fn write_base64_into(out: &mut Vec<u8>, input: &[u8]) {
+    if input.is_empty() {
+        return;
+    }
+    out.reserve(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.extend_from_slice(&[
+            B64_TABLE[((n >> 18) & 0x3f) as usize],
+            B64_TABLE[((n >> 12) & 0x3f) as usize],
+            B64_TABLE[((n >> 6) & 0x3f) as usize],
+            B64_TABLE[(n & 0x3f) as usize],
+        ]);
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 1 {
+        let n = u32::from(rem[0]) << 16;
+        out.extend_from_slice(&[
+            B64_TABLE[((n >> 18) & 0x3f) as usize],
+            B64_TABLE[((n >> 12) & 0x3f) as usize],
+            b'=',
+            b'=',
+        ]);
+    } else if rem.len() == 2 {
+        let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+        out.extend_from_slice(&[
+            B64_TABLE[((n >> 18) & 0x3f) as usize],
+            B64_TABLE[((n >> 12) & 0x3f) as usize],
+            B64_TABLE[((n >> 6) & 0x3f) as usize],
+            b'=',
+        ]);
+    }
+}
+
+fn write_latest_trailer(out: &mut Vec<u8>, last_cursor: Option<(i64, u64)>) {
+    match last_cursor {
+        Some((at, sequence)) => {
+            out.extend_from_slice(br#"],"nextCursor":{"at":"#);
+            write_i64_ascii(out, at);
+            out.extend_from_slice(br#","sequence":"#);
+            write_u64_ascii(out, sequence);
+            out.extend_from_slice(b"}}");
+        }
+        None => {
+            out.extend_from_slice(br#"],"nextCursor":null}"#);
+        }
+    }
 }
 
 fn deserialize_cow<'de, D>(deserializer: D) -> Result<Cow<'de, str>, D::Error>
@@ -2027,6 +2417,7 @@ pub fn parse_origin_str(raw: &str) -> Result<Origin, String> {
     Ok(Origin { node, sequence })
 }
 
+#[cfg(feature = "files")]
 pub fn parse_media_hint(raw: &str) -> Result<MediaHint, String> {
     match raw.to_ascii_lowercase().as_str() {
         "auto" => Ok(MediaHint::Auto),
@@ -2048,26 +2439,9 @@ pub fn parse_ingress_lane(raw: &str) -> Result<IngressLane, String> {
 }
 
 pub fn encode_base64(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(B64_TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64_TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(B64_TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    write_base64_into(&mut out, input);
+    String::from_utf8(out).unwrap_or_default()
 }
 
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
@@ -2107,35 +2481,41 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-fn match_route(path: &str) -> Route {
+fn match_route(path: &str) -> Route<'_> {
     if path == "/healthz" {
         return Route::Healthz;
     }
     let trimmed = path.strip_prefix('/').unwrap_or(path);
-    let segs: Vec<&str> = trimmed.split('/').collect();
-    match segs.as_slice() {
+    let mut segs = [""; 6];
+    let mut count = 0usize;
+    for part in trimmed.split('/') {
+        if count == segs.len() {
+            return Route::NotFound;
+        }
+        segs[count] = part;
+        count += 1;
+    }
+    match &segs[..count] {
         ["v1", "status"] => Route::Status,
         ["v1", "events"] => Route::Events,
         ["v1", "streams"] => Route::Streams,
         ["v1", "streams", source, stream, "latest"] if !source.is_empty() && !stream.is_empty() => {
-            Route::StreamLatest {
-                source: (*source).to_owned(),
-                stream: (*stream).to_owned(),
-            }
+            Route::StreamLatest { source, stream }
         }
         ["v1", "streams", source, stream, "keys", key]
             if !source.is_empty() && !stream.is_empty() && !key.is_empty() =>
         {
             Route::StreamKey {
-                source: (*source).to_owned(),
-                stream: (*stream).to_owned(),
-                key: (*key).to_owned(),
+                source,
+                stream,
+                key,
             }
         }
         ["v1", "files"] => Route::FilesUpload,
-        ["v1", "files", hash] if !hash.is_empty() => Route::FileByHash {
-            hash: (*hash).to_owned(),
-        },
+        #[cfg(feature = "files")]
+        ["v1", "files", hash] if !hash.is_empty() => Route::FileByHash { hash },
+        #[cfg(not(feature = "files"))]
+        ["v1", "files", hash] if !hash.is_empty() => Route::FileByHash,
         _ => Route::NotFound,
     }
 }
@@ -2148,7 +2528,7 @@ fn token_allows_source(token: &ResolvedApiToken, source: &InstanceName) -> bool 
 }
 
 fn parse_ingest_params(
-    head: &RequestHead,
+    head: &RequestHead<'_>,
 ) -> Result<(IngestDefaults, IngressLane, bool, bool), String> {
     let source = head
         .query_param("source")
@@ -2408,7 +2788,7 @@ async fn commit_prepared_runs(
     })
 }
 
-fn parse_query_params(head: &RequestHead) -> Result<(Query, bool, bool, bool), String> {
+fn parse_query_params(head: &RequestHead<'_>) -> Result<(Query, bool, bool, bool), String> {
     let source = head
         .query_param("source")
         .map(|s| InstanceName::try_from(s).map_err(|e| e.to_string()))
@@ -2494,7 +2874,7 @@ fn parse_query_params(head: &RequestHead) -> Result<(Query, bool, bool, bool), S
 }
 
 fn parse_latest_params(
-    head: &RequestHead,
+    head: &RequestHead<'_>,
 ) -> Result<(Option<Cursor>, NonZeroUsize, bool, bool), String> {
     let before = match (head.query_param("beforeAt"), head.query_param("beforeSeq")) {
         (None, None) => None,
@@ -2526,6 +2906,7 @@ fn parse_latest_params(
     ))
 }
 
+#[cfg(feature = "files")]
 fn file_headers(
     meta: &kernel::FileMeta,
     content_range: Option<String>,
@@ -2553,6 +2934,7 @@ fn file_headers(
     headers
 }
 
+#[cfg(feature = "files")]
 fn parse_byte_range(header: &str, total: u64) -> Option<ByteRange> {
     if total == 0 {
         return None;
@@ -2590,7 +2972,7 @@ fn parse_byte_range(header: &str, total: u64) -> Option<ByteRange> {
     Some(ByteRange::Partial { start, end })
 }
 
-fn query_bool(head: &RequestHead, key: &str) -> bool {
+fn query_bool(head: &RequestHead<'_>, key: &str) -> bool {
     head.query_param(key)
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
@@ -2681,32 +3063,75 @@ fn encode_query_json_blocking(
     target_limit: usize,
     raw_b64: bool,
     parse_json: bool,
-) -> Result<Result<Vec<u8>, &'static str>, kernel::StorageError> {
-    let mut out = Vec::with_capacity(4 << 10);
-    out.extend_from_slice(br#"{"events":["#);
+    mut out: Vec<u8>,
+) -> Result<(Vec<u8>, u64), kernel::StorageError> {
     let mut count = 0usize;
-    let mut ser_err = false;
+    let started = Instant::now();
     reader.visit_query(query, &mut |stored| {
         if let Some(allowed) = allowed_filter
-            && !allowed.contains(&stored.event.source)
+            && !allowed.contains(stored.source)
         {
             return true;
         }
         if count > 0 {
             out.push(b',');
         }
-        if write_stored_event_json(&mut out, stored, raw_b64, parse_json).is_err() {
-            ser_err = true;
-            return false;
-        }
+        write_stored_event_ref_json_into(&mut out, stored, raw_b64, parse_json);
         count += 1;
         count < target_limit
     })?;
-    if ser_err {
-        return Ok(Err("failed to encode json response"));
-    }
+    let query_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     out.extend_from_slice(b"]}");
-    Ok(Ok(out))
+    Ok((out, query_ns))
+}
+
+fn encode_latest_json_blocking(
+    reader: &dyn kernel::JournalReader,
+    sid: &StreamId,
+    before: Option<kernel::Cursor>,
+    limit: NonZeroUsize,
+    raw_b64: bool,
+    parse_json: bool,
+    mut out: Vec<u8>,
+) -> Result<(Vec<u8>, u64), kernel::StorageError> {
+    let mut count = 0usize;
+    let mut last_cursor: Option<(i64, u64)> = None;
+    let started = Instant::now();
+    reader.visit_latest(sid, before, limit, &mut |stored| {
+        if count > 0 {
+            out.push(b',');
+        }
+        write_stored_event_ref_json_into(&mut out, stored, raw_b64, parse_json);
+        last_cursor = Some((stored.at.as_millis(), stored.sequence.get()));
+        count += 1;
+        true
+    })?;
+    let query_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    write_latest_trailer(&mut out, last_cursor);
+    Ok((out, query_ns))
+}
+
+fn encode_find_json_blocking(
+    reader: &dyn kernel::JournalReader,
+    sid: &StreamId,
+    key: &Key,
+    raw_b64: bool,
+    parse_json: bool,
+    mut out: Vec<u8>,
+) -> Result<(Vec<u8>, u64), kernel::StorageError> {
+    let mut count = 0usize;
+    let started = Instant::now();
+    reader.visit_find(sid, key, &mut |stored| {
+        if count > 0 {
+            out.push(b',');
+        }
+        write_stored_event_ref_json_into(&mut out, stored, raw_b64, parse_json);
+        count += 1;
+        true
+    })?;
+    let query_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    out.extend_from_slice(b"]}");
+    Ok((out, query_ns))
 }
 
 fn take_query_buf(free_rx: &mut mpsc::Receiver<Vec<u8>>, allocated: &mut usize) -> Option<Vec<u8>> {
@@ -2757,19 +3182,15 @@ fn pump_ndjson_query_blocking(
 
     let mut sent = 0usize;
     let mut sent_first_chunk = false;
-    let mut ser_err: Option<String> = None;
     let mut closed = false;
 
     let res = reader.visit_query(query, &mut |stored| {
         if let Some(allowed) = allowed_filter
-            && !allowed.contains(&stored.event.source)
+            && !allowed.contains(stored.source)
         {
             return true;
         }
-        if write_stored_event_json(&mut cur_buf, stored, raw_b64, parse_json).is_err() {
-            ser_err = Some("failed to encode json row".to_owned());
-            return false;
-        }
+        write_stored_event_ref_json_into(&mut cur_buf, stored, raw_b64, parse_json);
         cur_buf.push(b'\n');
         sent += 1;
         let threshold = if sent_first_chunk {
@@ -2802,12 +3223,6 @@ fn pump_ndjson_query_blocking(
     if let Err(err) = res {
         if !closed {
             let _ = data_tx.blocking_send(Err(err.to_string()));
-        }
-        return;
-    }
-    if let Some(msg) = ser_err {
-        if !closed {
-            let _ = data_tx.blocking_send(Err(msg));
         }
         return;
     }
@@ -2897,6 +3312,7 @@ async fn stream_ndjson_query(
     false
 }
 
+#[cfg(feature = "files")]
 fn pump_file_range_blocking(
     mut reader: kernel::FileReader,
     start: u64,
@@ -2950,6 +3366,7 @@ fn pump_file_range_blocking(
     }
 }
 
+#[cfg(feature = "files")]
 async fn stream_file_range(
     reader: kernel::FileReader,
     meta: kernel::FileMeta,
@@ -3040,7 +3457,7 @@ async fn stream_file_range(
     writer.flush().await.is_ok()
 }
 
-fn parse_node_id_hex(hex: &str) -> Result<NodeId, String> {
+pub fn parse_node_id_hex(hex: &str) -> Result<NodeId, String> {
     if hex.len() != 32 {
         return Err("node id must be 32 hex characters".to_owned());
     }
@@ -3190,6 +3607,8 @@ const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use kernel::DedupKey;
+
     use super::*;
 
     #[test]
@@ -3370,6 +3789,175 @@ mod tests {
         for len in [0usize, 1, 15, 16, 255, 4_096, 65_536, usize::MAX] {
             let formatted = format_chunk_header(len, &mut hdr);
             assert_eq!(formatted, format!("{len:x}\r\n").as_bytes());
+        }
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RefOriginJson {
+        node: String,
+        sequence: u64,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RefStoredEventJson<'a> {
+        sequence: u64,
+        source: &'a str,
+        stream: &'a str,
+        kind: &'a str,
+        version: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        key: Option<&'a str>,
+        at: i64,
+        ingested_at: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        origin: Option<RefOriginJson>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent: Option<RefOriginJson>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dedup_key: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload_text: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload_base64: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload_json: Option<serde_json::Value>,
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn write_stored_event_ref_json_into_matches_serde_json_byte_exact() {
+        let origin_node = NodeId::from_public_key(b"ref-origin");
+        let parent_node = NodeId::from_public_key(b"ref-parent");
+        let dedup = DedupKey::of(b"ref-dedup");
+
+        // Build a string containing every single control char 0x00..=0x1f plus quotes, backslashes,
+        // slashes, 0x7f DEL, and multi-byte UTF-8 across every SWAR 8-byte alignment offset.
+        let mut all_ctrl = String::new();
+        for pad in 0..9usize {
+            all_ctrl.push_str(&"a".repeat(pad));
+            all_ctrl.push('"');
+            all_ctrl.push('\\');
+            all_ctrl.push('/');
+            all_ctrl.push('\x7f');
+        }
+        for b in 0u8..0x20 {
+            all_ctrl.push(char::from(b));
+            all_ctrl.push_str("1234567");
+        }
+        all_ctrl.push_str("héllo привет 世界 🚀🎉 tail");
+
+        let payloads: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("all_ctrl_and_unicode", all_ctrl.into_bytes()),
+            ("compact_json", br#"{"a":1,"b":"hi\n\"\\","c":[true,false,null]}"#.to_vec()),
+            (
+                "multiline_json",
+                b"{\n  \"alpha\" : [ 1, 2, 3 ],\r\n  \"beta\" : { \"nested\": \"ok \\\"yes\\\"\" }\n}"
+                    .to_vec(),
+            ),
+            ("json_null", b"null".to_vec()),
+            ("json_bool", b"  true  \n".to_vec()),
+            ("json_num", b" -42.5e+2 ".to_vec()),
+            ("invalid_json", b"{\"unterminated\": [1, 2".to_vec()),
+            ("binary_raw", vec![0x00, 0x01, 0x80, 0xff, 0xfe, 0x7f, 0x42]),
+            ("binary_1byte", vec![0xff]),
+            ("binary_2bytes", vec![0xfe, 0xff]),
+        ];
+
+        let timestamps = [
+            (i64::MIN, i64::MAX),
+            (-1, 0),
+            (0, 1_700_000_000_000),
+            (i64::MAX, i64::MIN),
+        ];
+
+        for (p_idx, (label, payload)) in payloads.iter().enumerate() {
+            let (at_ms, ing_ms) = timestamps[p_idx % timestamps.len()];
+            for with_meta in [false, true] {
+                let stored = StoredEvent {
+                    sequence: Sequence::new(NonZeroU64::new((p_idx as u64) + 1).unwrap()),
+                    event: kernel::Event {
+                        source: InstanceName::try_from("app_1").unwrap(),
+                        kind: Kind::try_from("msg.v1").unwrap(),
+                        version: u16::try_from((p_idx % 5) + 1).unwrap(),
+                        stream: Stream::try_from("room-1").unwrap(),
+                        key: with_meta.then(|| Key::try_from("k\"\\1\x01").unwrap()),
+                        at: Timestamp::from_millis(at_ms),
+                        ingested_at: Timestamp::from_millis(ing_ms),
+                        origin: with_meta.then_some(Origin {
+                            node: origin_node,
+                            sequence: Sequence::new(NonZeroU64::new(77).unwrap()),
+                        }),
+                        parent: with_meta.then_some(Origin {
+                            node: parent_node,
+                            sequence: Sequence::new(NonZeroU64::new(12).unwrap()),
+                        }),
+                        dedup_key: with_meta.then_some(dedup),
+                        payload: Payload::from(payload.as_slice()),
+                    },
+                };
+
+                for always_base64 in [false, true] {
+                    for parse_json in [false, true] {
+                        let mut got = Vec::new();
+                        write_stored_event_ref_json_into(
+                            &mut got,
+                            stored.as_ref(),
+                            always_base64,
+                            parse_json,
+                        );
+                        assert!(
+                            !got.contains(&b'\n') && !got.contains(&b'\r'),
+                            "direct emitter emitted raw newline for {label}"
+                        );
+
+                        let utf8 = std::str::from_utf8(payload).ok();
+                        let ref_val = RefStoredEventJson {
+                            sequence: stored.sequence.get(),
+                            source: stored.event.source.as_ref(),
+                            stream: stored.event.stream.as_ref(),
+                            kind: stored.event.kind.as_ref(),
+                            version: stored.event.version,
+                            key: stored.event.key.as_ref().map(AsRef::as_ref),
+                            at: stored.event.at.as_millis(),
+                            ingested_at: stored.event.ingested_at.as_millis(),
+                            origin: stored.event.origin.map(|o| RefOriginJson {
+                                node: o.node.to_string(),
+                                sequence: o.sequence.get(),
+                            }),
+                            parent: stored.event.parent.map(|p| RefOriginJson {
+                                node: p.node.to_string(),
+                                sequence: p.sequence.get(),
+                            }),
+                            dedup_key: stored.event.dedup_key.map(|d| d.to_string()),
+                            payload_text: utf8,
+                            payload_base64: (always_base64 || utf8.is_none())
+                                .then(|| encode_base64(payload)),
+                            payload_json: if parse_json && utf8.is_some() {
+                                serde_json::from_slice::<serde_json::Value>(payload).ok()
+                            } else {
+                                None
+                            },
+                        };
+                        let want = serde_json::to_vec(&ref_val).unwrap();
+                        if *label == "json_num" && parse_json {
+                            // `compact_json_into` preserves verbatim RFC 8259 numeric spelling `-42.5e+2`
+                            // whereas `serde_json::Value` normalizes floats to `-4250.0`.
+                            let got_v: serde_json::Value = serde_json::from_slice(&got).unwrap();
+                            let want_v: serde_json::Value = serde_json::from_slice(&want).unwrap();
+                            assert_eq!(got_v, want_v, "semantic mismatch for {label}");
+                        } else {
+                            assert_eq!(
+                                String::from_utf8_lossy(&got),
+                                String::from_utf8_lossy(&want),
+                                "byte-exact mismatch for label={label} with_meta={with_meta} always_b64={always_base64} parse_json={parse_json}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

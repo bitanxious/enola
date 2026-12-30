@@ -84,3 +84,39 @@ pub(crate) fn decompress_zstd_bounded(body: &[u8], max_bytes: usize) -> Option<V
     limited.read_to_end(&mut out).ok()?;
     (out.len() <= max_bytes).then_some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use kernel::Codecs;
+
+    use super::*;
+
+    #[test]
+    fn zstd_codec_and_default_register_round_trip() {
+        let mut codecs = Codecs::default();
+        crate::register(&mut codecs).unwrap();
+
+        let zstd = codecs.named("zstd").unwrap();
+        assert_eq!(zstd.id(), ZSTD);
+
+        for sample in [
+            b"".as_slice(),
+            b"short",
+            &b"enola columnar zstd payload repeated ".repeat(64),
+        ] {
+            let packed = zstd.encode(sample).unwrap();
+            let decoded = codecs.decode(ZSTD, &packed, sample.len()).unwrap();
+            assert_eq!(decoded, sample);
+        }
+
+        let packed = zstd.encode(b"exact length check").unwrap();
+        assert!(matches!(
+            codecs.decode(ZSTD, &packed, 4),
+            Err(CodecError::Damaged(_))
+        ));
+        assert!(matches!(
+            codecs.decode(ZSTD, b"not-zstd-frame", 10),
+            Err(CodecError::Damaged(_))
+        ));
+    }
+}

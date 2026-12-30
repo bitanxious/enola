@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use tokio::task;
 
 use crate::event::{
-    Cursor, Event, InstanceName, Key, Kind, Origin, Sequence, StoredEvent, StreamId, Timestamp,
+    Cursor, Event, InstanceName, Key, Kind, Origin, Sequence, StoredEvent, StoredEventRef,
+    StreamId, Timestamp,
 };
 
 type Entries = HashMap<(String, String), Vec<u8>>;
@@ -52,6 +53,15 @@ pub enum ReplayOrder {
     #[default]
     StrictSequence,
     SegmentOrder,
+}
+
+/// Outcome of attempting a cache-resident, non-blocking journal read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmVisit {
+    /// Read completed entirely from RAM without blocking I/O.
+    Complete,
+    /// Read hit an uncached resource or inline scan bound and must run on a blocking thread.
+    NeedsBlocking,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -140,10 +150,10 @@ pub trait JournalReader: Send + Sync + 'static {
         stream: &StreamId,
         before: Option<Cursor>,
         limit: NonZeroUsize,
-        visit: &mut dyn FnMut(&StoredEvent) -> bool,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         for entry in self.latest(stream, before, limit)? {
-            if !visit(&entry) {
+            if !visit(entry.as_ref()) {
                 break;
             }
         }
@@ -154,10 +164,10 @@ pub trait JournalReader: Send + Sync + 'static {
         &self,
         stream: &StreamId,
         key: &Key,
-        visit: &mut dyn FnMut(&StoredEvent) -> bool,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         for entry in self.find(stream, key)? {
-            if !visit(&entry) {
+            if !visit(entry.as_ref()) {
                 break;
             }
         }
@@ -167,10 +177,10 @@ pub trait JournalReader: Send + Sync + 'static {
     fn visit_query(
         &self,
         query: &Query,
-        visit: &mut dyn FnMut(&StoredEvent) -> bool,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         for entry in self.query(query)? {
-            if !visit(&entry) {
+            if !visit(entry.as_ref()) {
                 break;
             }
         }
@@ -182,14 +192,49 @@ pub trait JournalReader: Send + Sync + 'static {
         position: Option<Sequence>,
         limit: NonZeroUsize,
         order: ReplayOrder,
-        visit: &mut dyn FnMut(&StoredEvent) -> bool,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         for entry in self.read_after(position, limit, order)? {
-            if !visit(&entry) {
+            if !visit(entry.as_ref()) {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Attempts to visit matching events for `query` purely from RAM without blocking I/O.
+    fn try_visit_query_warm(
+        &self,
+        _query: &Query,
+        _visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
+    ) -> Result<WarmVisit, StorageError> {
+        Ok(WarmVisit::NeedsBlocking)
+    }
+
+    /// Attempts to visit the latest events for `stream` purely from RAM without blocking I/O.
+    fn try_visit_latest_warm(
+        &self,
+        _stream: &StreamId,
+        _before: Option<Cursor>,
+        _limit: NonZeroUsize,
+        _visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
+    ) -> Result<WarmVisit, StorageError> {
+        Ok(WarmVisit::NeedsBlocking)
+    }
+
+    /// Attempts to visit events matching `(stream, key)` purely from RAM without blocking I/O.
+    fn try_visit_find_warm(
+        &self,
+        _stream: &StreamId,
+        _key: &Key,
+        _visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
+    ) -> Result<WarmVisit, StorageError> {
+        Ok(WarmVisit::NeedsBlocking)
+    }
+
+    /// Attempts to list known streams purely from RAM without blocking I/O.
+    fn try_streams_warm(&self) -> Result<Option<Vec<StreamId>>, StorageError> {
+        Ok(None)
     }
 }
 

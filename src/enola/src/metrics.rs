@@ -9,7 +9,7 @@ use kernel::KernelClient;
 use store::Store;
 
 use crate::http::{
-    BoxFuture, HttpBody, HttpHandler, HttpResponse, HttpServerConfig, HttpServerHandle, HttpWriter,
+    HttpBody, HttpHandler, HttpResponse, HttpServerConfig, HttpServerHandle, HttpWriter,
     RequestHead,
 };
 use crate::maintenance::MaintenanceStats;
@@ -34,41 +34,58 @@ pub struct MetricsServerHandle {
 }
 
 impl HttpHandler for MetricsHandler {
-    fn handle<'a, 'b>(
+    async fn handle<'a, 'b>(
         &'a self,
-        head: RequestHead,
+        head: RequestHead<'a>,
         _body: &'a mut HttpBody<'b>,
         writer: &'a mut HttpWriter<'b>,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            if head.method != "GET" && head.method != "HEAD" {
-                let _ = writer
-                    .write_response(
-                        &HttpResponse::text("405 Method Not Allowed", "method not allowed\n"),
-                        true,
-                    )
-                    .await;
-                return false;
+    ) -> bool {
+        if head.method != "GET" && head.method != "HEAD" {
+            let _ = writer
+                .write_response_parts(
+                    "405 Method Not Allowed",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"method not allowed\n",
+                    true,
+                )
+                .await;
+            return false;
+        }
+        match head.path.as_ref() {
+            "/healthz" => writer
+                .write_response_parts("200 OK", "text/plain; charset=utf-8", &[], b"ok\n", false)
+                .await
+                .is_ok(),
+            "/readyz" => {
+                let (status, body) = if self.source.ready.load(Ordering::Acquire) {
+                    ("200 OK", b"ready\n".as_slice())
+                } else {
+                    ("503 Service Unavailable", b"not ready\n".as_slice())
+                };
+                writer
+                    .write_response_parts(status, "text/plain; charset=utf-8", &[], body, false)
+                    .await
+                    .is_ok()
             }
-            let resp = match head.path.as_str() {
-                "/healthz" => HttpResponse::text("200 OK", "ok\n"),
-                "/readyz" => {
-                    if self.source.ready.load(Ordering::Acquire) {
-                        HttpResponse::text("200 OK", "ready\n")
-                    } else {
-                        HttpResponse::text("503 Service Unavailable", "not ready\n")
-                    }
-                }
-                "/metrics" => HttpResponse {
-                    status: "200 OK",
-                    content_type: "text/plain; version=0.0.4; charset=utf-8",
-                    extra_headers: Vec::new(),
-                    body: render_openmetrics(&self.source).into_bytes(),
-                },
-                _ => HttpResponse::text("404 Not Found", "not found\n"),
-            };
-            writer.write_response(&resp, false).await.is_ok()
-        })
+            "/metrics" => {
+                let body = render_openmetrics(&self.source);
+                writer
+                    .write_response_parts(
+                        "200 OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        &[],
+                        body.as_bytes(),
+                        false,
+                    )
+                    .await
+                    .is_ok()
+            }
+            _ => {
+                let resp = HttpResponse::text("404 Not Found", "not found\n");
+                writer.write_response(&resp, false).await.is_ok()
+            }
+        }
     }
 }
 
@@ -126,12 +143,16 @@ pub fn render_openmetrics(source: &MetricsSource) -> String {
             "enola_store_unsealed_events {}",
             health.unsealed_events
         );
-        if let Ok(packs) = store.manifest().live_packs() {
-            let _ = writeln!(out, "enola_store_live_packs {}", packs.len());
-        }
-        if let Ok(dicts) = store.manifest().live_dicts() {
-            let _ = writeln!(out, "enola_store_live_dicts {}", dicts.len());
-        }
+        let _ = writeln!(
+            out,
+            "enola_store_live_packs {}",
+            store.manifest().live_pack_count()
+        );
+        let _ = writeln!(
+            out,
+            "enola_store_live_dicts {}",
+            store.manifest().live_dict_count()
+        );
     }
     let m = &source.maintenance;
     let _ = writeln!(

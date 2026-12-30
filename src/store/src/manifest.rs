@@ -1,18 +1,24 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use kernel::{NodeId, Sequence, Timestamp};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::pack::PackId;
+pub const REPLICA_BIT_LOCAL: u64 = 1 << 0;
+pub const REPLICA_BIT_R2: u64 = 1 << 63;
 
-const SCHEMA_VERSION: i64 = 4;
+const HASH_BUF_BYTES: usize = 256 << 10;
+const SEG_ID_STRIDE: u64 = 1_024;
+const SCHEMA_VERSION: i64 = 5;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -35,8 +41,12 @@ const SCHEMA: &str = "
         earliest_ingested_at INTEGER NOT NULL,
         latest_ingested_at INTEGER NOT NULL,
         replicas INTEGER NOT NULL DEFAULT 1,
-        filter_blob BLOB NOT NULL DEFAULT X'',
         live INTEGER NOT NULL DEFAULT 1
+    );
+
+    CREATE TABLE IF NOT EXISTS segment_filters (
+        seg_id INTEGER PRIMARY KEY,
+        filter_blob BLOB NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_segments_live_level_bucket
@@ -75,6 +85,53 @@ const SCHEMA: &str = "
         created_at_ms INTEGER NOT NULL DEFAULT 0
     );
 ";
+const MIGRATE_SEGMENTS_V4_TO_V5: &str = "
+    INSERT OR IGNORE INTO segment_filters (seg_id, filter_blob)
+    SELECT seg_id, filter_blob
+    FROM segments
+    WHERE length(filter_blob) > 0;
+
+    DROP TABLE IF EXISTS segments_v5;
+    CREATE TABLE segments_v5 (
+        seg_id INTEGER PRIMARY KEY,
+        level INTEGER NOT NULL,
+        bucket INTEGER,
+        path TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 BLOB NOT NULL,
+        event_count INTEGER NOT NULL,
+        min_seq INTEGER NOT NULL,
+        max_seq INTEGER NOT NULL,
+        earliest_at INTEGER NOT NULL,
+        latest_at INTEGER NOT NULL,
+        earliest_ingested_at INTEGER NOT NULL,
+        latest_ingested_at INTEGER NOT NULL,
+        replicas INTEGER NOT NULL DEFAULT 1,
+        live INTEGER NOT NULL DEFAULT 1
+    );
+
+    INSERT INTO segments_v5 (
+        seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
+        min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
+        latest_ingested_at, replicas, live
+    )
+    SELECT
+        seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
+        min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
+        latest_ingested_at, replicas, live
+    FROM segments;
+
+    DROP TABLE segments;
+    ALTER TABLE segments_v5 RENAME TO segments;
+
+    CREATE INDEX IF NOT EXISTS idx_segments_live_level_bucket
+        ON segments(live, level, bucket, seg_id);
+    CREATE INDEX IF NOT EXISTS idx_segments_live_seq
+        ON segments(live, min_seq, max_seq);
+    CREATE INDEX IF NOT EXISTS idx_segments_live_time
+        ON segments(live, earliest_at, latest_at);
+";
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -93,6 +150,9 @@ pub enum ManifestError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SegmentId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PackId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -170,6 +230,14 @@ pub struct ManifestSnapshot {
     pub dicts: Vec<DictMeta>,
 }
 
+/// Boot recovery metadata atomically recorded when a [`Store`](crate::Store) opens a manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootState {
+    pub was_clean: bool,
+    pub boot_gen: u64,
+    pub seg_id_floor: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PartitionLease {
@@ -214,9 +282,20 @@ pub struct SegmentLease {
 
 pub struct ManifestDb {
     conn: Mutex<Connection>,
+    read_conn: Mutex<Connection>,
     partition: PartitionSpec,
     next_segment_id: AtomicU64,
+    seg_id_hi: AtomicU64,
     next_pack_id: AtomicU64,
+    live_pack_count: AtomicUsize,
+    live_dict_count: AtomicUsize,
+    pending_purges: Mutex<Vec<SegmentId>>,
+}
+
+impl fmt::Display for PackId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
 }
 
 impl Default for PartitionSpec {
@@ -309,6 +388,29 @@ impl LeaseTable {
             seg_id,
             table: Arc::clone(self),
         }
+    }
+
+    /// Acquires leases for all provided segment ids while holding the lease table lock once.
+    pub fn acquire_batch(
+        self: &Arc<Self>,
+        seg_ids: impl IntoIterator<Item = SegmentId>,
+    ) -> Vec<SegmentLease> {
+        let iter = seg_ids.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut leases = Vec::with_capacity(lower);
+        let mut slots = self.slots.lock();
+        for seg_id in iter {
+            let slot = slots.entry(seg_id).or_insert(LeaseSlot {
+                count: 0,
+                retired_path: None,
+            });
+            slot.count = slot.count.saturating_add(1);
+            leases.push(SegmentLease {
+                seg_id,
+                table: Arc::clone(self),
+            });
+        }
+        leases
     }
 
     pub fn retire(&self, seg_id: SegmentId, abs_path: PathBuf) -> bool {
@@ -420,6 +522,9 @@ impl ManifestDb {
                     [],
                 )?;
             }
+            if version > 0 && version < 5 && table_has_column(&tx, "segments", "filter_blob")? {
+                tx.execute_batch(MIGRATE_SEGMENTS_V4_TO_V5)?;
+            }
             init_meta(&tx, partition, initial_epoch.max(1))?;
             tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             tx.commit()?;
@@ -449,12 +554,70 @@ impl ManifestDb {
             })?
             .cast_unsigned();
         let next_pack = stored_next_pack.max(max_pack.saturating_add(1)).max(1);
+        let live_pack_count =
+            query_count_usize(&conn, "SELECT COUNT(*) FROM packs WHERE live = 1")?;
+        let live_dict_count = query_count_usize(&conn, "SELECT COUNT(*) FROM dicts")?;
+        let read_conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        read_conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(read_conn),
             partition,
             next_segment_id: AtomicU64::new(next_id),
+            seg_id_hi: AtomicU64::new(next_id),
             next_pack_id: AtomicU64::new(next_pack),
+            live_pack_count: AtomicUsize::new(live_pack_count),
+            live_dict_count: AtomicUsize::new(live_dict_count),
+            pending_purges: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Atomically starts a [`Store`](crate::Store) boot session, advancing `boot_gen`,
+    /// reserving the initial hi-lo segment id window, and clearing `clean_shutdown`.
+    pub fn begin_store_boot(&self) -> Result<BootState, ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let was_clean = get_meta_u64_optional(&tx, "clean_shutdown")?.unwrap_or(0) == 1;
+        let prev_gen = get_meta_u64_optional(&tx, "boot_gen")?.unwrap_or(0);
+        let boot_gen = prev_gen.saturating_add(1).max(1);
+        let stored_next = get_meta_u64_optional(&tx, "next_segment_id")?.unwrap_or(1);
+        let cur_next = self.next_segment_id.load(Ordering::Acquire);
+        let seg_id_floor = cur_next.max(stored_next).max(1);
+        let new_hi = seg_id_floor.saturating_add(SEG_ID_STRIDE);
+        set_meta_u64(&tx, "clean_shutdown", 0)?;
+        set_meta_u64(&tx, "boot_gen", boot_gen)?;
+        set_meta_u64(&tx, "next_segment_id", new_hi)?;
+        tx.commit()?;
+        self.next_segment_id
+            .fetch_max(seg_id_floor, Ordering::AcqRel);
+        self.seg_id_hi.fetch_max(new_hi, Ordering::AcqRel);
+        Ok(BootState {
+            was_clean,
+            boot_gen,
+            seg_id_floor,
+        })
+    }
+
+    /// Flushes deferred retired segment purges and marks the manifest cleanly shut down.
+    pub fn mark_clean_shutdown(&self) -> Result<(), ManifestError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let drained_purges = self.drain_pending_purges_into_tx(&tx)?;
+        if let Err(err) = set_meta_u64(&tx, "clean_shutdown", 1) {
+            self.requeue_pending_purges(drained_purges);
+            return Err(err);
+        }
+        if let Err(err) = tx.commit() {
+            self.requeue_pending_purges(drained_purges);
+            return Err(ManifestError::Sqlite(err));
+        }
+        Ok(())
     }
 
     pub fn advance_pack_id(&self, min_next: u64) {
@@ -462,8 +625,14 @@ impl ManifestDb {
             .fetch_max(min_next.max(1), Ordering::AcqRel);
     }
 
+    /// Returns the persisted `max_assigned_seq` watermark from `meta` without scanning `segments`.
+    pub fn meta_max_assigned_seq(&self) -> Result<u64, ManifestError> {
+        let conn = self.read_conn.lock();
+        Ok(get_meta_u64_optional(&conn, "max_assigned_seq")?.unwrap_or(0))
+    }
+
     pub fn max_assigned_sequence(&self) -> Result<Option<Sequence>, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let meta_val = get_meta_u64(&conn, "max_assigned_seq").unwrap_or(0);
         let seg_val: u64 = conn
             .query_row(
@@ -480,13 +649,23 @@ impl ManifestDb {
         self.partition
     }
 
+    /// Returns the number of live packs without acquiring any `SQLite` lock.
+    pub fn live_pack_count(&self) -> usize {
+        self.live_pack_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of registered compression dictionaries without acquiring any `SQLite` lock.
+    pub fn live_dict_count(&self) -> usize {
+        self.live_dict_count.load(Ordering::Acquire)
+    }
+
     pub fn epoch(&self) -> Result<u64, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         get_meta_u64(&conn, "epoch")
     }
 
     pub fn generation(&self) -> Result<u64, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         get_meta_u64(&conn, "manifest_gen")
     }
 
@@ -506,7 +685,37 @@ impl ManifestDb {
     }
 
     pub fn alloc_segment_id(&self) -> SegmentId {
-        SegmentId(self.next_segment_id.fetch_add(1, Ordering::AcqRel))
+        let id = self.next_segment_id.fetch_add(1, Ordering::AcqRel);
+        let needed = id.saturating_add(1);
+        if needed >= self.seg_id_hi.load(Ordering::Acquire) {
+            self.reserve_segment_id_window(needed);
+        }
+        SegmentId(id)
+    }
+
+    fn reserve_segment_id_window(&self, needed: u64) {
+        let mut conn = self.conn.lock();
+        let current_hi = self.seg_id_hi.load(Ordering::Acquire);
+        if needed < current_hi {
+            return;
+        }
+        let cur = self
+            .next_segment_id
+            .load(Ordering::Acquire)
+            .max(needed)
+            .max(current_hi);
+        let new_hi = cur.saturating_add(SEG_ID_STRIDE);
+        let persisted = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(ManifestError::Sqlite)
+            .and_then(|tx| {
+                set_meta_u64(&tx, "next_segment_id", new_hi)?;
+                tx.commit()?;
+                Ok(())
+            });
+        if persisted.is_ok() {
+            self.seg_id_hi.fetch_max(new_hi, Ordering::AcqRel);
+        }
     }
 
     pub fn alloc_pack_id(&self) -> PackId {
@@ -543,6 +752,7 @@ impl ManifestDb {
         set_meta_u64(&tx, "next_pack_id", next_id)?;
         let generation = bump_generation(&tx)?;
         tx.commit()?;
+        self.live_pack_count.fetch_add(1, Ordering::Release);
         Ok(generation)
     }
 
@@ -576,8 +786,10 @@ impl ManifestDb {
                 dict.created_at_ms,
             ],
         )?;
+        let dict_count = query_count_usize(&tx, "SELECT COUNT(*) FROM dicts")?;
         let generation = bump_generation(&tx)?;
         tx.commit()?;
+        self.live_dict_count.store(dict_count, Ordering::Release);
         Ok(generation)
     }
 
@@ -595,7 +807,7 @@ impl ManifestDb {
     }
 
     pub fn live_dicts(&self) -> Result<Vec<DictMeta>, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let mut stmt = conn.prepare_cached(
             "SELECT dict_id, path, size_bytes, sha256, replicas, created_at_ms
              FROM dicts
@@ -669,17 +881,20 @@ impl ManifestDb {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_epoch(&tx, writer_epoch)?;
-        tx.execute(
-            "UPDATE packs SET live = 0 WHERE pack_id = ?1",
+        let changed = tx.execute(
+            "UPDATE packs SET live = 0 WHERE pack_id = ?1 AND live = 1",
             params![pack_id.0.cast_signed()],
         )?;
         let generation = bump_generation(&tx)?;
         tx.commit()?;
+        if changed > 0 {
+            self.live_pack_count.fetch_sub(changed, Ordering::Release);
+        }
         Ok(generation)
     }
 
     pub fn live_packs(&self) -> Result<Vec<PackMeta>, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let mut stmt = conn.prepare_cached(
             "SELECT pack_id, path, epoch, size_bytes, sha256, entry_count, replicas, created_at_ms
              FROM packs
@@ -695,7 +910,7 @@ impl ManifestDb {
     }
 
     pub fn known_pack_ids(&self) -> Result<HashSet<PackId>, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let mut stmt = conn.prepare_cached("SELECT pack_id FROM packs")?;
         let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
         let mut set = HashSet::new();
@@ -706,7 +921,7 @@ impl ManifestDb {
     }
 
     pub fn sealed_wals(&self) -> Result<HashSet<u64>, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let mut stmt = conn.prepare_cached("SELECT wal_id FROM wal_sealed")?;
         let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
         let mut set = HashSet::new();
@@ -768,10 +983,16 @@ impl ManifestDb {
         let next_id = self
             .next_segment_id
             .load(Ordering::Acquire)
+            .max(self.seg_id_hi.load(Ordering::Acquire))
             .max(max_seg_id.saturating_add(1));
         set_meta_u64(&tx, "next_segment_id", next_id)?;
         let generation = bump_generation(&tx)?;
-        tx.commit()?;
+        let drained_purges = self.drain_pending_purges_into_tx(&tx)?;
+        if let Err(err) = tx.commit() {
+            self.requeue_pending_purges(drained_purges);
+            return Err(ManifestError::Sqlite(err));
+        }
+        self.seg_id_hi.fetch_max(next_id, Ordering::AcqRel);
         Ok(generation)
     }
 
@@ -786,24 +1007,21 @@ impl ManifestDb {
         check_epoch(&tx, writer_epoch)?;
         let mut max_added = 0u64;
         let mut max_seq_seen = get_meta_u64(&tx, "max_assigned_seq").unwrap_or(0);
-        for &old in retire {
-            let old_max: Option<i64> = tx
-                .query_row(
-                    "SELECT max_seq FROM segments WHERE seg_id = ?1 AND live = 1",
-                    params![old.0.cast_signed()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(old_max) = old_max else {
-                return Err(ManifestError::Corrupt("compaction input already retired"));
-            };
-            max_seq_seen = max_seq_seen.max(old_max.cast_unsigned());
-            let changed = tx.execute(
-                "UPDATE segments SET live = 0 WHERE seg_id = ?1 AND live = 1",
-                params![old.0.cast_signed()],
+        {
+            let mut retire_stmt = tx.prepare_cached(
+                "UPDATE segments SET live = 0 WHERE seg_id = ?1 AND live = 1 RETURNING max_seq",
             )?;
-            if changed != 1 {
-                return Err(ManifestError::Corrupt("compaction input already retired"));
+            let mut del_filter_stmt =
+                tx.prepare_cached("DELETE FROM segment_filters WHERE seg_id = ?1")?;
+            for &old in retire {
+                let old_max: Option<i64> = retire_stmt
+                    .query_row(params![old.0.cast_signed()], |row| row.get(0))
+                    .optional()?;
+                let Some(old_max) = old_max else {
+                    return Err(ManifestError::Corrupt("compaction input already retired"));
+                };
+                max_seq_seen = max_seq_seen.max(old_max.cast_unsigned());
+                del_filter_stmt.execute(params![old.0.cast_signed()])?;
             }
         }
         for &(seg, filter_blob) in add {
@@ -815,11 +1033,40 @@ impl ManifestDb {
         let next_id = self
             .next_segment_id
             .load(Ordering::Acquire)
+            .max(self.seg_id_hi.load(Ordering::Acquire))
             .max(max_added.saturating_add(1));
         set_meta_u64(&tx, "next_segment_id", next_id)?;
         let generation = bump_generation(&tx)?;
-        tx.commit()?;
+        let drained_purges = self.drain_pending_purges_into_tx(&tx)?;
+        if let Err(err) = tx.commit() {
+            self.requeue_pending_purges(drained_purges);
+            return Err(ManifestError::Sqlite(err));
+        }
+        self.seg_id_hi.fetch_max(next_id, Ordering::AcqRel);
         Ok(generation)
+    }
+
+    /// Enqueues a retired segment id for deferred manifest row deletion without performing I/O.
+    pub fn enqueue_retired_purge(&self, seg_id: SegmentId) {
+        self.pending_purges.lock().push(seg_id);
+    }
+
+    /// Flushes all deferred retired segment purges in a single `SQLite` transaction.
+    pub fn flush_pending_purges(&self) -> Result<(), ManifestError> {
+        if self.pending_purges.lock().is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let drained_purges = self.drain_pending_purges_into_tx(&tx)?;
+        if drained_purges.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) = tx.commit() {
+            self.requeue_pending_purges(drained_purges);
+            return Err(ManifestError::Sqlite(err));
+        }
+        Ok(())
     }
 
     pub fn purge_retired(&self, seg_ids: &[SegmentId]) -> Result<(), ManifestError> {
@@ -828,34 +1075,58 @@ impl ManifestDb {
         }
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut stmt =
-                tx.prepare_cached("DELETE FROM segments WHERE live = 0 AND seg_id = ?1")?;
-            for &seg_id in seg_ids {
-                stmt.execute(params![seg_id.0.cast_signed()])?;
-            }
-        }
+        delete_retired_segments(&tx, seg_ids)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn live_segments(&self) -> Result<Vec<SegmentMeta>, ManifestError> {
-        Ok(self
-            .live_segments_with_filters()?
-            .into_iter()
-            .map(|(meta, _)| meta)
-            .collect())
-    }
-
-    pub fn live_segments_with_filters(&self) -> Result<Vec<(SegmentMeta, Vec<u8>)>, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let mut stmt = conn.prepare_cached(
             "SELECT seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
                     min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
-                    latest_ingested_at, replicas, filter_blob
+                    latest_ingested_at, replicas
              FROM segments
              WHERE live = 1
              ORDER BY level DESC, bucket ASC, seg_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_segment)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Scans all live segment metadata sequentially without sorting or joining `segment_filters`.
+    pub fn live_segments_unordered(&self) -> Result<Vec<SegmentMeta>, ManifestError> {
+        let conn = self.read_conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
+                    min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
+                    latest_ingested_at, replicas
+             FROM segments
+             WHERE live = 1",
+        )?;
+        let rows = stmt.query_map([], row_to_segment)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn live_segments_with_filters(&self) -> Result<Vec<(SegmentMeta, Vec<u8>)>, ManifestError> {
+        let conn = self.read_conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT s.seg_id, s.level, s.bucket, s.path, s.epoch, s.size_bytes, s.sha256,
+                    s.event_count, s.min_seq, s.max_seq, s.earliest_at, s.latest_at,
+                    s.earliest_ingested_at, s.latest_ingested_at, s.replicas,
+                    COALESCE(f.filter_blob, X'')
+             FROM segments s
+             LEFT JOIN segment_filters f ON f.seg_id = s.seg_id
+             WHERE s.live = 1
+             ORDER BY s.level DESC, s.bucket ASC, s.seg_id ASC",
         )?;
         let rows = stmt.query_map([], row_to_segment_with_filter)?;
         let mut out = Vec::new();
@@ -865,8 +1136,38 @@ impl ManifestDb {
         Ok(out)
     }
 
+    /// Loads non-empty encoded segment filters for the requested segment ids from `segment_filters`.
+    pub fn filter_blobs_for(
+        &self,
+        seg_ids: &[SegmentId],
+    ) -> Result<HashMap<SegmentId, Vec<u8>>, ManifestError> {
+        if seg_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut conn = self.read_conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut out = HashMap::with_capacity(seg_ids.len());
+        {
+            let mut stmt =
+                tx.prepare_cached("SELECT filter_blob FROM segment_filters WHERE seg_id = ?1")?;
+            for &seg_id in seg_ids {
+                if let Some(blob) = stmt
+                    .query_row(params![seg_id.0.cast_signed()], |row| {
+                        row.get::<_, Vec<u8>>(0)
+                    })
+                    .optional()?
+                    && !blob.is_empty()
+                {
+                    out.insert(seg_id, blob);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn retired_paths(&self) -> Result<Vec<(SegmentId, String)>, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let mut stmt = conn.prepare_cached("SELECT seg_id, path FROM segments WHERE live = 0")?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -882,7 +1183,7 @@ impl ManifestDb {
     }
 
     pub fn max_sequence(&self) -> Result<Option<Sequence>, ManifestError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn.lock();
         let max_val: Option<i64> = conn
             .query_row(
                 "SELECT MAX(max_seq) FROM segments WHERE live = 1",
@@ -895,7 +1196,7 @@ impl ManifestDb {
     }
 
     pub fn snapshot(&self) -> Result<ManifestSnapshot, ManifestError> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.read_conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let epoch = get_meta_u64(&tx, "epoch")?;
         let generation = get_meta_u64(&tx, "manifest_gen")?;
@@ -904,14 +1205,14 @@ impl ManifestDb {
             let mut stmt = tx.prepare_cached(
                 "SELECT seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
                         min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
-                        latest_ingested_at, replicas, filter_blob
+                        latest_ingested_at, replicas
                  FROM segments
                  WHERE live = 1
                  ORDER BY level DESC, bucket ASC, seg_id ASC",
             )?;
-            let rows = stmt.query_map([], row_to_segment_with_filter)?;
+            let rows = stmt.query_map([], row_to_segment)?;
             for row in rows {
-                segments.push(row?.0);
+                segments.push(row?);
             }
         }
         let mut packs = Vec::new();
@@ -949,6 +1250,30 @@ impl ManifestDb {
             dicts,
         })
     }
+
+    fn drain_pending_purges_into_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<Vec<SegmentId>, ManifestError> {
+        let pending = {
+            let mut queue = self.pending_purges.lock();
+            if queue.is_empty() {
+                return Ok(Vec::new());
+            }
+            std::mem::take(&mut *queue)
+        };
+        if let Err(err) = delete_retired_segments(tx, &pending) {
+            self.requeue_pending_purges(pending);
+            return Err(err);
+        }
+        Ok(pending)
+    }
+
+    fn requeue_pending_purges(&self, purged: Vec<SegmentId>) {
+        if !purged.is_empty() {
+            self.pending_purges.lock().extend(purged);
+        }
+    }
 }
 
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, ManifestError> {
@@ -976,6 +1301,8 @@ fn init_meta(
         ("next_segment_id", "1".to_owned()),
         ("next_pack_id", "1".to_owned()),
         ("max_assigned_seq", "0".to_owned()),
+        ("clean_shutdown", "0".to_owned()),
+        ("boot_gen", "0".to_owned()),
     ];
     for (key, value) in defaults {
         conn.execute(
@@ -1007,21 +1334,53 @@ fn bump_generation(conn: &Connection) -> Result<u64, ManifestError> {
 }
 
 fn get_meta_u64(conn: &Connection, key: &str) -> Result<u64, ManifestError> {
-    let text: String = conn.query_row(
-        "SELECT value FROM meta WHERE key = ?1",
-        params![key],
-        |row| row.get(0),
-    )?;
+    let mut stmt = conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
+    let text: String = stmt.query_row(params![key], |row| row.get(0))?;
     text.parse::<u64>()
         .map_err(|_| ManifestError::Corrupt("invalid u64 meta entry"))
 }
 
+fn get_meta_u64_optional(conn: &Connection, key: &str) -> Result<Option<u64>, ManifestError> {
+    let mut stmt = conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
+    let Some(text) = stmt
+        .query_row(params![key], |row| row.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    text.parse::<u64>()
+        .map(Some)
+        .map_err(|_| ManifestError::Corrupt("invalid u64 meta entry"))
+}
+
 fn set_meta_u64(conn: &Connection, key: &str, value: u64) -> Result<(), ManifestError> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![key, value.to_string()],
     )?;
+    stmt.execute(params![key, value.to_string()])?;
+    Ok(())
+}
+
+fn query_count_usize(conn: &Connection, sql: &str) -> Result<usize, ManifestError> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let count = stmt.query_row([], |row| row.get::<_, i64>(0))?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
+}
+
+fn delete_retired_segments(conn: &Connection, seg_ids: &[SegmentId]) -> Result<(), ManifestError> {
+    let mut seg_stmt =
+        conn.prepare_cached("DELETE FROM segments WHERE live = 0 AND seg_id = ?1")?;
+    let mut filter_stmt = conn.prepare_cached(
+        "DELETE FROM segment_filters
+         WHERE seg_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM segments WHERE seg_id = ?1 AND live = 1)",
+    )?;
+    for &seg_id in seg_ids {
+        let id = seg_id.0.cast_signed();
+        seg_stmt.execute(params![id])?;
+        filter_stmt.execute(params![id])?;
+    }
     Ok(())
 }
 
@@ -1030,31 +1389,36 @@ fn insert_segment(
     seg: &SegmentMeta,
     filter_blob: &[u8],
 ) -> Result<(), ManifestError> {
-    conn.execute(
+    let mut seg_stmt = conn.prepare_cached(
         "INSERT INTO segments (
             seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
             min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
-            latest_ingested_at, replicas, filter_blob, live
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1)",
-        params![
-            seg.seg_id.0.cast_signed(),
-            i64::from(seg.level as u8),
-            seg.bucket.map(i64::from),
-            seg.rel_path,
-            seg.epoch.cast_signed(),
-            seg.size_bytes.cast_signed(),
-            seg.sha256.as_slice(),
-            seg.event_count.cast_signed(),
-            seg.min_seq.get().cast_signed(),
-            seg.max_seq.get().cast_signed(),
-            seg.earliest_at.as_millis(),
-            seg.latest_at.as_millis(),
-            seg.earliest_ingested_at.as_millis(),
-            seg.latest_ingested_at.as_millis(),
-            seg.replicas.cast_signed(),
-            filter_blob,
-        ],
+            latest_ingested_at, replicas, live
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1)",
     )?;
+    seg_stmt.execute(params![
+        seg.seg_id.0.cast_signed(),
+        i64::from(seg.level as u8),
+        seg.bucket.map(i64::from),
+        seg.rel_path,
+        seg.epoch.cast_signed(),
+        seg.size_bytes.cast_signed(),
+        seg.sha256.as_slice(),
+        seg.event_count.cast_signed(),
+        seg.min_seq.get().cast_signed(),
+        seg.max_seq.get().cast_signed(),
+        seg.earliest_at.as_millis(),
+        seg.latest_at.as_millis(),
+        seg.earliest_ingested_at.as_millis(),
+        seg.latest_ingested_at.as_millis(),
+        seg.replicas.cast_signed(),
+    ])?;
+    if !filter_blob.is_empty() {
+        let mut filter_stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO segment_filters (seg_id, filter_blob) VALUES (?1, ?2)",
+        )?;
+        filter_stmt.execute(params![seg.seg_id.0.cast_signed(), filter_blob])?;
+    }
     Ok(())
 }
 
@@ -1105,7 +1469,7 @@ fn row_to_dict(row: &rusqlite::Row<'_>) -> rusqlite::Result<DictMeta> {
     })
 }
 
-fn row_to_segment_with_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SegmentMeta, Vec<u8>)> {
+fn row_to_segment(row: &rusqlite::Row<'_>) -> rusqlite::Result<SegmentMeta> {
     let seg_id = SegmentId(row.get::<_, i64>(0)?.cast_unsigned());
     let level_num = row.get::<_, i64>(1)?;
     let level = SegmentLevel::from_i64(level_num).ok_or(rusqlite::Error::InvalidQuery)?;
@@ -1131,27 +1495,49 @@ fn row_to_segment_with_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Segm
     let earliest_ingested_at = Timestamp::from_millis(row.get(12)?);
     let latest_ingested_at = Timestamp::from_millis(row.get(13)?);
     let replicas = row.get::<_, i64>(14)?.cast_unsigned();
-    let filter_blob: Vec<u8> = row.get(15)?;
-    Ok((
-        SegmentMeta {
-            seg_id,
-            level,
-            bucket,
-            rel_path,
-            epoch,
-            size_bytes,
-            sha256,
-            event_count,
-            min_seq,
-            max_seq,
-            earliest_at,
-            latest_at,
-            earliest_ingested_at,
-            latest_ingested_at,
-            replicas,
-        },
-        filter_blob,
-    ))
+    Ok(SegmentMeta {
+        seg_id,
+        level,
+        bucket,
+        rel_path,
+        epoch,
+        size_bytes,
+        sha256,
+        event_count,
+        min_seq,
+        max_seq,
+        earliest_at,
+        latest_at,
+        earliest_ingested_at,
+        latest_ingested_at,
+        replicas,
+    })
+}
+
+fn row_to_segment_with_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SegmentMeta, Vec<u8>)> {
+    Ok((row_to_segment(row)?, row.get(15)?))
+}
+
+/// Streams a file from disk and returns its byte length and SHA-256 digest.
+pub fn hash_file_path_streaming(path: &Path) -> io::Result<(u64, [u8; 32])> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let sha = hash_file_streaming(&mut file)?;
+    Ok((size, sha))
+}
+
+fn hash_file_streaming(file: &mut File) -> io::Result<[u8; 32]> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
 }
 
 #[cfg(test)]
@@ -1276,5 +1662,435 @@ mod tests {
         assert_eq!(db.live_segments().unwrap().len(), 3);
         assert!(!db.sealed_wals().unwrap().contains(&6));
         assert!(!db.sealed_wals().unwrap().contains(&7));
+    }
+
+    const V4_TEST_SCHEMA: &str = "
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE segments (
+            seg_id INTEGER PRIMARY KEY,
+            level INTEGER NOT NULL,
+            bucket INTEGER,
+            path TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            sha256 BLOB NOT NULL,
+            event_count INTEGER NOT NULL,
+            min_seq INTEGER NOT NULL,
+            max_seq INTEGER NOT NULL,
+            earliest_at INTEGER NOT NULL,
+            latest_at INTEGER NOT NULL,
+            earliest_ingested_at INTEGER NOT NULL,
+            latest_ingested_at INTEGER NOT NULL,
+            replicas INTEGER NOT NULL DEFAULT 1,
+            filter_blob BLOB NOT NULL DEFAULT X'',
+            live INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX idx_segments_live_level_bucket
+            ON segments(live, level, bucket, seg_id);
+        CREATE INDEX idx_segments_live_seq
+            ON segments(live, min_seq, max_seq);
+        CREATE INDEX idx_segments_live_time
+            ON segments(live, earliest_at, latest_at);
+        CREATE TABLE wal_sealed (
+            wal_id INTEGER PRIMARY KEY,
+            seg_id INTEGER NOT NULL
+        );
+        CREATE TABLE packs (
+            pack_id INTEGER PRIMARY KEY,
+            path TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            sha256 BLOB NOT NULL,
+            entry_count INTEGER NOT NULL,
+            replicas INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL DEFAULT 0,
+            live INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE dicts (
+            dict_id BLOB PRIMARY KEY,
+            path TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            sha256 BLOB NOT NULL,
+            replicas INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        PRAGMA user_version = 4;
+    ";
+
+    struct V4SegmentRow<'a> {
+        id: i64,
+        level: i64,
+        bucket: Option<i64>,
+        path: &'a str,
+        tag: u8,
+        lo: i64,
+        hi: i64,
+        blob: &'a [u8],
+        live: i64,
+    }
+
+    fn seed_v4_manifest_db(db_path: &Path) {
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute_batch(V4_TEST_SCHEMA).unwrap();
+        init_meta(&conn, PartitionSpec::default(), 1).unwrap();
+        set_meta_u64(&conn, "next_segment_id", 5).unwrap();
+        set_meta_u64(&conn, "max_assigned_seq", 40).unwrap();
+        let insert_v4 = "INSERT INTO segments (
+            seg_id, level, bucket, path, epoch, size_bytes, sha256, event_count,
+            min_seq, max_seq, earliest_at, latest_at, earliest_ingested_at,
+            latest_ingested_at, replicas, filter_blob, live
+         ) VALUES (?1, ?2, ?3, ?4, 1, 1024, ?5, 10, ?6, ?7, 100, 200, 100, 200, 1, ?8, ?9)";
+        let rows = [
+            V4SegmentRow {
+                id: 1,
+                level: 0,
+                bucket: None,
+                path: "blocks/L0/00000001.eblk",
+                tag: 1,
+                lo: 1,
+                hi: 10,
+                blob: b"filter-one",
+                live: 1,
+            },
+            V4SegmentRow {
+                id: 2,
+                level: 3,
+                bucket: Some(7),
+                path: "blocks/L3/b07/00000002.eblk",
+                tag: 2,
+                lo: 11,
+                hi: 20,
+                blob: b"filter-two",
+                live: 1,
+            },
+            V4SegmentRow {
+                id: 3,
+                level: 3,
+                bucket: Some(9),
+                path: "blocks/L3/b09/00000003.eblk",
+                tag: 3,
+                lo: 21,
+                hi: 30,
+                blob: b"",
+                live: 1,
+            },
+            V4SegmentRow {
+                id: 4,
+                level: 0,
+                bucket: None,
+                path: "blocks/L0/00000004.eblk",
+                tag: 4,
+                lo: 31,
+                hi: 40,
+                blob: b"retired-filter",
+                live: 0,
+            },
+        ];
+        for r in rows {
+            conn.execute(
+                insert_v4,
+                params![
+                    r.id,
+                    r.level,
+                    r.bucket,
+                    r.path,
+                    [r.tag; 32].as_slice(),
+                    r.lo,
+                    r.hi,
+                    r.blob,
+                    r.live
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn migrates_v4_inline_filter_blobs_to_v5_segment_filters_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manifest.db");
+        seed_v4_manifest_db(&db_path);
+
+        let db = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            let version: i64 = raw
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 5);
+            assert!(!table_has_column(&raw, "segments", "filter_blob").unwrap());
+            let migrated_count: i64 = raw
+                .query_row("SELECT COUNT(*) FROM segment_filters", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(migrated_count, 3);
+        }
+
+        let with_filters = db.live_segments_with_filters().unwrap();
+        assert_eq!(with_filters.len(), 3);
+        assert_eq!(with_filters[0].0.seg_id, SegmentId(2));
+        assert_eq!(with_filters[0].1, b"filter-two");
+        assert_eq!(with_filters[1].0.seg_id, SegmentId(3));
+        assert!(with_filters[1].1.is_empty());
+        assert_eq!(with_filters[2].0.seg_id, SegmentId(1));
+        assert_eq!(with_filters[2].1, b"filter-one");
+
+        let blobs = db
+            .filter_blobs_for(&[SegmentId(1), SegmentId(2), SegmentId(3), SegmentId(99)])
+            .unwrap();
+        assert_eq!(blobs.len(), 2);
+        assert_eq!(blobs.get(&SegmentId(1)).unwrap(), b"filter-one");
+        assert_eq!(blobs.get(&SegmentId(2)).unwrap(), b"filter-two");
+        assert!(!blobs.contains_key(&SegmentId(3)));
+        assert!(!blobs.contains_key(&SegmentId(99)));
+        assert_eq!(db.live_segments().unwrap().len(), 3);
+        assert_eq!(db.snapshot().unwrap().segments.len(), 3);
+        drop(db);
+
+        let reopened = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        let reopened_filters = reopened.live_segments_with_filters().unwrap();
+        assert_eq!(reopened_filters, with_filters);
+        assert_eq!(
+            reopened
+                .filter_blobs_for(&[SegmentId(1), SegmentId(2)])
+                .unwrap(),
+            blobs
+        );
+    }
+
+    #[test]
+    fn live_pack_and_dict_counts_stay_exact_across_mutations_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manifest.db");
+        let db = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        assert_eq!(db.live_pack_count(), 0);
+        assert_eq!(db.live_dict_count(), 0);
+
+        let mk_pack = |id: u64| PackMeta {
+            pack_id: PackId(id),
+            rel_path: format!("packs/{id:08}.epck"),
+            epoch: 1,
+            size_bytes: 512,
+            sha256: [u8::try_from(id).unwrap(); 32],
+            entry_count: 4,
+            replicas: REPLICA_BIT_LOCAL,
+            created_at_ms: 1_000,
+        };
+        let mk_dict = |tag: u8| DictMeta {
+            dict_id: [tag; 8],
+            rel_path: format!("dicts/{tag:02x}.zdict"),
+            size_bytes: 4_096,
+            sha256: [tag; 32],
+            replicas: REPLICA_BIT_LOCAL,
+            created_at_ms: 1_000,
+        };
+
+        db.commit_sealed_pack(1, &mk_pack(1)).unwrap();
+        db.commit_sealed_pack(1, &mk_pack(2)).unwrap();
+        assert_eq!(db.live_pack_count(), 2);
+        assert_eq!(db.live_packs().unwrap().len(), 2);
+
+        db.retire_pack(1, PackId(1)).unwrap();
+        assert_eq!(db.live_pack_count(), 1);
+        db.retire_pack(1, PackId(1)).unwrap();
+        assert_eq!(db.live_pack_count(), 1);
+
+        db.commit_dict(1, &mk_dict(0xAA)).unwrap();
+        assert_eq!(db.live_dict_count(), 1);
+        db.commit_dict(1, &mk_dict(0xAA)).unwrap();
+        assert_eq!(db.live_dict_count(), 1);
+        db.commit_dict(1, &mk_dict(0xBB)).unwrap();
+        assert_eq!(db.live_dict_count(), 2);
+        assert_eq!(db.live_dicts().unwrap().len(), 2);
+
+        db.set_epoch(2).unwrap();
+        assert!(db.commit_sealed_pack(1, &mk_pack(3)).is_err());
+        assert!(db.retire_pack(1, PackId(2)).is_err());
+        assert!(db.commit_dict(1, &mk_dict(0xCC)).is_err());
+        assert_eq!(db.live_pack_count(), 1);
+        assert_eq!(db.live_dict_count(), 2);
+        drop(db);
+
+        let reopened = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        assert_eq!(reopened.live_pack_count(), 1);
+        assert_eq!(reopened.live_dict_count(), 2);
+        assert_eq!(reopened.live_packs().unwrap().len(), 1);
+        assert_eq!(reopened.live_dicts().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn deferred_retired_purges_flush_explicitly_and_piggyback_on_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            ManifestDb::open(&dir.path().join("manifest.db"), PartitionSpec::default(), 1).unwrap();
+        let mk_meta = |id: u64, seq_lo: u64, seq_hi: u64| SegmentMeta {
+            seg_id: SegmentId(id),
+            level: SegmentLevel::L0,
+            bucket: None,
+            rel_path: format!("blocks/L0/{id:08}.eblk"),
+            epoch: 1,
+            size_bytes: 256,
+            sha256: [u8::try_from(id).unwrap(); 32],
+            event_count: seq_hi - seq_lo + 1,
+            min_seq: Sequence::new(NonZeroU64::new(seq_lo).unwrap()),
+            max_seq: Sequence::new(NonZeroU64::new(seq_hi).unwrap()),
+            earliest_at: Timestamp::from_millis(100),
+            latest_at: Timestamp::from_millis(200),
+            earliest_ingested_at: Timestamp::from_millis(100),
+            latest_ingested_at: Timestamp::from_millis(200),
+            replicas: REPLICA_BIT_LOCAL,
+        };
+
+        let m1 = mk_meta(1, 1, 10);
+        let m2 = mk_meta(2, 11, 20);
+        let m3 = mk_meta(3, 21, 30);
+        db.commit_sealed_wal_batch(1, &[(1, &m1, b"f1"), (2, &m2, b"f2"), (3, &m3, b"f3")])
+            .unwrap();
+
+        let m4 = mk_meta(4, 1, 10);
+        db.commit_compaction(1, &[SegmentId(1)], &[(&m4, b"f4")])
+            .unwrap();
+        assert_eq!(db.retired_paths().unwrap().len(), 1);
+        assert!(db.filter_blobs_for(&[SegmentId(1)]).unwrap().is_empty());
+
+        db.enqueue_retired_purge(SegmentId(1));
+        assert_eq!(db.retired_paths().unwrap().len(), 1);
+        db.flush_pending_purges().unwrap();
+        assert!(db.retired_paths().unwrap().is_empty());
+
+        let m5 = mk_meta(5, 11, 20);
+        db.commit_compaction(1, &[SegmentId(2)], &[(&m5, b"f5")])
+            .unwrap();
+        db.enqueue_retired_purge(SegmentId(2));
+        let m6 = mk_meta(6, 31, 40);
+        db.commit_sealed_wal(1, 4, &m6, b"f6").unwrap();
+        assert!(db.retired_paths().unwrap().is_empty());
+
+        let m7 = mk_meta(7, 21, 30);
+        db.commit_compaction(1, &[SegmentId(3)], &[(&m7, b"f7")])
+            .unwrap();
+        db.enqueue_retired_purge(SegmentId(3));
+        let m8 = mk_meta(8, 1, 10);
+        db.commit_compaction(1, &[SegmentId(4)], &[(&m8, b"f8")])
+            .unwrap();
+        let retired = db.retired_paths().unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].0, SegmentId(4));
+    }
+
+    #[test]
+    fn boot_state_hilo_segment_id_window_batch_leases_and_clean_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manifest.db");
+        let db = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+
+        let boot1 = db.begin_store_boot().unwrap();
+        assert!(!boot1.was_clean);
+        assert_eq!(boot1.boot_gen, 1);
+        assert_eq!(boot1.seg_id_floor, 1);
+        assert_eq!(db.meta_max_assigned_seq().unwrap(), 0);
+
+        let first_id = db.alloc_segment_id();
+        assert_eq!(first_id, SegmentId(1));
+        let meta = SegmentMeta {
+            seg_id: first_id,
+            level: SegmentLevel::L0,
+            bucket: None,
+            rel_path: "blocks/L0/00000001.eblk".to_owned(),
+            epoch: 1,
+            size_bytes: 128,
+            sha256: [1; 32],
+            event_count: 5,
+            min_seq: Sequence::FIRST,
+            max_seq: Sequence::new(NonZeroU64::new(5).unwrap()),
+            earliest_at: Timestamp::from_millis(10),
+            latest_at: Timestamp::from_millis(20),
+            earliest_ingested_at: Timestamp::from_millis(10),
+            latest_ingested_at: Timestamp::from_millis(20),
+            replicas: REPLICA_BIT_LOCAL,
+        };
+        db.commit_sealed_wal(1, 1, &meta, b"f1").unwrap();
+        assert_eq!(db.meta_max_assigned_seq().unwrap(), 5);
+        assert_eq!(db.live_segments_unordered().unwrap().len(), 1);
+        assert_eq!(
+            get_meta_u64(&db.read_conn.lock(), "next_segment_id").unwrap(),
+            1 + SEG_ID_STRIDE
+        );
+
+        let mut last_allocated = first_id;
+        for _ in 0..SEG_ID_STRIDE {
+            last_allocated = db.alloc_segment_id();
+        }
+        assert_eq!(last_allocated, SegmentId(1 + SEG_ID_STRIDE));
+        assert!(get_meta_u64(&db.read_conn.lock(), "next_segment_id").unwrap() > last_allocated.0);
+
+        let file_a = dir.path().join("00000010.eblk");
+        let file_b = dir.path().join("00000011.eblk");
+        fs::write(&file_a, b"a").unwrap();
+        fs::write(&file_b, b"b").unwrap();
+        let leases = LeaseTable::new();
+        let batch = leases.acquire_batch([SegmentId(10), SegmentId(11)]);
+        assert_eq!(batch.len(), 2);
+        assert!(!leases.retire(SegmentId(10), file_a.clone()));
+        assert!(!leases.retire(SegmentId(11), file_b.clone()));
+        assert!(file_a.exists());
+        assert!(file_b.exists());
+        drop(batch);
+        assert!(!file_a.exists());
+        assert!(!file_b.exists());
+
+        db.mark_clean_shutdown().unwrap();
+        drop(db);
+
+        let reopened = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        let boot2 = reopened.begin_store_boot().unwrap();
+        assert!(boot2.was_clean);
+        assert_eq!(boot2.boot_gen, 2);
+        assert!(boot2.seg_id_floor > last_allocated.0);
+    }
+
+    #[test]
+    fn reserve_segment_id_window_keeps_seg_id_hi_unchanged_on_sqlite_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manifest.db");
+        let db = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        let _ = db.begin_store_boot().unwrap();
+
+        let initial_hi = db.seg_id_hi.load(Ordering::Acquire);
+        assert_eq!(initial_hi, 1 + SEG_ID_STRIDE);
+
+        // Put the write connection in query_only mode to simulate a SQLite write error.
+        db.conn
+            .lock()
+            .execute_batch("PRAGMA query_only = ON;")
+            .unwrap();
+        for _ in 0..SEG_ID_STRIDE {
+            let _ = db.alloc_segment_id();
+        }
+        assert_eq!(
+            db.seg_id_hi.load(Ordering::Acquire),
+            initial_hi,
+            "seg_id_hi must not advance when persisting next_segment_id fails"
+        );
+        assert_eq!(
+            get_meta_u64(&db.read_conn.lock(), "next_segment_id").unwrap(),
+            initial_hi
+        );
+
+        // Re-enable writes; the next allocation must retry and persist the new watermark.
+        db.conn
+            .lock()
+            .execute_batch("PRAGMA query_only = OFF;")
+            .unwrap();
+        let next_seg = db.alloc_segment_id();
+        let updated_hi = db.seg_id_hi.load(Ordering::Acquire);
+        assert!(updated_hi > next_seg.0);
+        assert_eq!(
+            get_meta_u64(&db.read_conn.lock(), "next_segment_id").unwrap(),
+            updated_hi
+        );
     }
 }

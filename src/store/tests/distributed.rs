@@ -1,13 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use bus::{
     BusServer, BusServerHandle, NodePublicKey, NodeSecret, PeerPolicy, PeerRole,
     RelayReceiverConfig, TrustedPeers,
@@ -21,12 +24,14 @@ use sha2::{Digest, Sha256};
 use store::{
     CloudflareR2Backend, DiskReadCache, DistributedStorage, DurabilityMode, FileStore,
     FileStoreConfig, LeaseStore, LocalFsBackend, LocalObjectHandler, ManifestDb, ManifestError,
-    ObjectKey, PackId, PartitionSpec, PeerNodeBackend, PeerNodeConfig, PeerTarget, PlacementPolicy,
-    R2Config, R2LeaseStore, sealed_pack_rel_path,
+    ObjectBackend, ObjectBackendError, ObjectKey, ObjectMeta, PackId, PartitionSpec,
+    PeerNodeBackend, PeerNodeConfig, PeerTarget, PlacementPolicy, PutCondition, R2Config,
+    R2LeaseStore, sealed_pack_rel_path,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinSet;
 
 fn codecs_full() -> Arc<Codecs> {
     let mut codecs = Codecs::default();
@@ -661,6 +666,804 @@ async fn already_sealed_active_recovery_chunked_peer_range_and_prefix_isolation(
             .unwrap()
             .is_none()
     );
+
+    peer.bus.stop().await;
+    peer.kernel.stop().await.unwrap();
+}
+
+struct SlowDeadBackend {
+    name: String,
+    delay: Duration,
+}
+
+#[async_trait]
+impl ObjectBackend for SlowDeadBackend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn put(
+        &self,
+        _key: &ObjectKey,
+        _bytes: &[u8],
+        _sha256: [u8; 32],
+    ) -> Result<ObjectMeta, ObjectBackendError> {
+        tokio::time::sleep(self.delay).await;
+        Err(ObjectBackendError::Timeout)
+    }
+
+    async fn put_file(
+        &self,
+        _key: &ObjectKey,
+        _path: &Path,
+        _size: u64,
+        _sha256: [u8; 32],
+    ) -> Result<ObjectMeta, ObjectBackendError> {
+        tokio::time::sleep(self.delay).await;
+        Err(ObjectBackendError::Timeout)
+    }
+
+    async fn put_conditional(
+        &self,
+        _key: &ObjectKey,
+        _bytes: &[u8],
+        _sha256: [u8; 32],
+        _condition: PutCondition,
+    ) -> Result<ObjectMeta, ObjectBackendError> {
+        tokio::time::sleep(self.delay).await;
+        Err(ObjectBackendError::Timeout)
+    }
+
+    async fn get_range(
+        &self,
+        _key: &ObjectKey,
+        _offset: u64,
+        _len: u32,
+    ) -> Result<Vec<u8>, ObjectBackendError> {
+        tokio::time::sleep(self.delay).await;
+        Err(ObjectBackendError::Timeout)
+    }
+
+    async fn get_all(
+        &self,
+        _key: &ObjectKey,
+    ) -> Result<(Vec<u8>, Option<String>), ObjectBackendError> {
+        tokio::time::sleep(self.delay).await;
+        Err(ObjectBackendError::Timeout)
+    }
+
+    async fn verify_sha256(
+        &self,
+        _key: &ObjectKey,
+        _expected_sha256: [u8; 32],
+    ) -> Result<u64, ObjectBackendError> {
+        tokio::time::sleep(self.delay).await;
+        Err(ObjectBackendError::Timeout)
+    }
+
+    async fn head(&self, _key: &ObjectKey) -> Result<Option<ObjectMeta>, ObjectBackendError> {
+        tokio::time::sleep(self.delay).await;
+        Err(ObjectBackendError::Timeout)
+    }
+
+    async fn delete(&self, _key: &ObjectKey) -> Result<bool, ObjectBackendError> {
+        tokio::time::sleep(self.delay).await;
+        Err(ObjectBackendError::Timeout)
+    }
+}
+
+struct NotifyingBackend {
+    name: String,
+    inner: Arc<LocalFsBackend>,
+    puts: AtomicUsize,
+    notify: Arc<Notify>,
+}
+
+impl NotifyingBackend {
+    fn new(name: &str, inner: Arc<LocalFsBackend>) -> Self {
+        Self {
+            name: name.to_owned(),
+            inner,
+            puts: AtomicUsize::new(0),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    async fn wait_for_puts(&self, target: usize, within: Duration) {
+        let deadline = Instant::now() + within;
+        while self.puts.load(Ordering::SeqCst) < target {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for {} puts on {}",
+                target,
+                self.name
+            );
+            let _ = tokio::time::timeout(rem, self.notify.notified()).await;
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectBackend for NotifyingBackend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        bytes: &[u8],
+        sha256: [u8; 32],
+    ) -> Result<ObjectMeta, ObjectBackendError> {
+        let meta = self.inner.put(key, bytes, sha256).await?;
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        Ok(meta)
+    }
+
+    async fn put_file(
+        &self,
+        key: &ObjectKey,
+        path: &Path,
+        size: u64,
+        sha256: [u8; 32],
+    ) -> Result<ObjectMeta, ObjectBackendError> {
+        let meta = self.inner.put_file(key, path, size, sha256).await?;
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        Ok(meta)
+    }
+
+    async fn put_conditional(
+        &self,
+        key: &ObjectKey,
+        bytes: &[u8],
+        sha256: [u8; 32],
+        condition: PutCondition,
+    ) -> Result<ObjectMeta, ObjectBackendError> {
+        self.inner
+            .put_conditional(key, bytes, sha256, condition)
+            .await
+    }
+
+    async fn get_range(
+        &self,
+        key: &ObjectKey,
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, ObjectBackendError> {
+        self.inner.get_range(key, offset, len).await
+    }
+
+    async fn get_all(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<(Vec<u8>, Option<String>), ObjectBackendError> {
+        self.inner.get_all(key).await
+    }
+
+    async fn verify_sha256(
+        &self,
+        key: &ObjectKey,
+        expected_sha256: [u8; 32],
+    ) -> Result<u64, ObjectBackendError> {
+        self.inner.verify_sha256(key, expected_sha256).await
+    }
+
+    async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>, ObjectBackendError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<bool, ObjectBackendError> {
+        self.inner.delete(key).await
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_then_async_replicates_healthy_peer_without_dead_peer_hol_and_get_all_hedges() {
+    let local_dir = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let r2_dir = tempfile::tempdir().unwrap();
+
+    let local = Arc::new(LocalFsBackend::new(local_dir.path()).unwrap());
+    let dead_peer = Arc::new(SlowDeadBackend {
+        name: "dead-peer".to_owned(),
+        delay: Duration::from_millis(600),
+    });
+    let healthy_peer = Arc::new(NotifyingBackend::new(
+        "healthy-peer",
+        Arc::new(LocalFsBackend::new(peer_dir.path()).unwrap()),
+    ));
+    let healthy_r2 = Arc::new(NotifyingBackend::new(
+        "healthy-r2",
+        Arc::new(LocalFsBackend::new(r2_dir.path()).unwrap()),
+    ));
+
+    let storage = DistributedStorage::new(
+        Some(local),
+        vec![
+            PeerTarget {
+                node_id: NodeId::from_public_key(b"dead-peer-node"),
+                weight: 100,
+                zone: "eu-west".to_owned(),
+                backend: Arc::clone(&dead_peer) as Arc<dyn ObjectBackend>,
+            },
+            PeerTarget {
+                node_id: NodeId::from_public_key(b"healthy-peer-node"),
+                weight: 100,
+                zone: "us-east".to_owned(),
+                backend: Arc::clone(&healthy_peer) as Arc<dyn ObjectBackend>,
+            },
+        ],
+        Some(Arc::clone(&healthy_r2) as Arc<dyn ObjectBackend>),
+        None,
+        PlacementPolicy {
+            vps_replicas: 2,
+            use_r2: true,
+            durability: DurabilityMode::LocalThenAsync,
+            hedge_delay: Duration::from_millis(20),
+            cache_max_bytes: 0,
+        },
+    );
+
+    let key_bytes = ObjectKey::try_from("blocks/L2/b00/00000001.eblk").unwrap();
+    let payload_bytes = b"parallel async replication bytes payload".repeat(32);
+    let sha_bytes: [u8; 32] = Sha256::digest(&payload_bytes).into();
+
+    let start = Instant::now();
+    storage
+        .put_immutable(&key_bytes, &payload_bytes, sha_bytes)
+        .await
+        .unwrap();
+    healthy_peer
+        .wait_for_puts(1, Duration::from_millis(300))
+        .await;
+    healthy_r2
+        .wait_for_puts(1, Duration::from_millis(300))
+        .await;
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "healthy targets must not block behind dead peer retries ({:?})",
+        start.elapsed()
+    );
+    assert_eq!(
+        healthy_peer.get_all(&key_bytes).await.unwrap().0,
+        payload_bytes
+    );
+    assert_eq!(
+        healthy_r2.get_all(&key_bytes).await.unwrap().0,
+        payload_bytes
+    );
+
+    let key_file = ObjectKey::try_from("files/packs/p0000000000000007.pack").unwrap();
+    let src_file_path = local_dir.path().join("upload_src.bin");
+    let file_bytes = b"parallel async file replication payload".repeat(64);
+    fs::write(&src_file_path, &file_bytes).unwrap();
+    let sha_file: [u8; 32] = Sha256::digest(&file_bytes).into();
+
+    let start_file = Instant::now();
+    storage
+        .put_file_immutable(&key_file, &src_file_path, file_bytes.len() as u64, sha_file)
+        .await
+        .unwrap();
+    healthy_peer
+        .wait_for_puts(2, Duration::from_millis(300))
+        .await;
+    healthy_r2
+        .wait_for_puts(2, Duration::from_millis(300))
+        .await;
+    assert!(
+        start_file.elapsed() < Duration::from_millis(400),
+        "healthy file targets must not block behind dead peer retries ({:?})",
+        start_file.elapsed()
+    );
+    assert_eq!(healthy_peer.get_all(&key_file).await.unwrap().0, file_bytes);
+
+    // Hedged get_all_verified fails over past dead primary peer to healthy R2 promptly.
+    let hedged_reader = DistributedStorage::new(
+        None,
+        vec![PeerTarget {
+            node_id: NodeId::from_public_key(b"dead-primary"),
+            weight: 100,
+            zone: "eu-west".to_owned(),
+            backend: dead_peer as Arc<dyn ObjectBackend>,
+        }],
+        Some(healthy_r2 as Arc<dyn ObjectBackend>),
+        None,
+        PlacementPolicy {
+            vps_replicas: 1,
+            use_r2: true,
+            durability: DurabilityMode::LocalThenAsync,
+            hedge_delay: Duration::from_millis(20),
+            cache_max_bytes: 0,
+        },
+    );
+    let hedge_start = Instant::now();
+    let got = hedged_reader
+        .get_all_verified(&key_file, sha_file)
+        .await
+        .unwrap();
+    assert_eq!(got, file_bytes);
+    assert!(
+        hedge_start.elapsed() < Duration::from_millis(350),
+        "get_all_verified should hedge past 600ms dead peer ({:?})",
+        hedge_start.elapsed()
+    );
+}
+
+#[derive(Default)]
+struct KeepAliveR2State {
+    objects: HashMap<String, (Vec<u8>, String)>,
+    uploads: HashMap<String, (String, BTreeMap<u32, Vec<u8>>)>,
+    next_upload_id: u64,
+    complete_part_order: Vec<u32>,
+}
+
+struct KeepAliveMockR2Server {
+    addr: SocketAddr,
+    state: Arc<Mutex<KeepAliveR2State>>,
+    tcp_accepts: Arc<AtomicUsize>,
+    max_concurrent_parts: Arc<AtomicUsize>,
+    close_after_response: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl KeepAliveMockR2Server {
+    async fn start() -> Self {
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(KeepAliveR2State::default()));
+        let tcp_accepts = Arc::new(AtomicUsize::new(0));
+        let in_flight_parts = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_parts = Arc::new(AtomicUsize::new(0));
+        let close_after_response = Arc::new(AtomicBool::new(false));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let st_clone = Arc::clone(&state);
+        let acc_clone = Arc::clone(&tcp_accepts);
+        let inf_clone = Arc::clone(&in_flight_parts);
+        let max_clone = Arc::clone(&max_concurrent_parts);
+        let cls_clone = Arc::clone(&close_after_response);
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    res = listener.accept() => res,
+                    _ = stop_rx.changed() => break,
+                };
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                acc_clone.fetch_add(1, Ordering::SeqCst);
+                let st = Arc::clone(&st_clone);
+                let inf = Arc::clone(&inf_clone);
+                let max_c = Arc::clone(&max_clone);
+                let cls = Arc::clone(&cls_clone);
+                tokio::spawn(async move {
+                    handle_keepalive_r2_conn(stream, st, inf, max_c, cls).await;
+                });
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            tcp_accepts,
+            max_concurrent_parts,
+            close_after_response,
+            stop_tx,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+}
+
+impl Drop for KeepAliveMockR2Server {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+async fn handle_keepalive_r2_conn(
+    mut stream: tokio::net::TcpStream,
+    state: Arc<Mutex<KeepAliveR2State>>,
+    in_flight_parts: Arc<AtomicUsize>,
+    max_concurrent_parts: Arc<AtomicUsize>,
+    close_after_response: Arc<AtomicBool>,
+) {
+    let (read_half, mut write_half) = stream.split();
+    let mut reader = BufReader::new(read_half);
+    loop {
+        let mut req_line = String::new();
+        match reader.read_line(&mut req_line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let parts: Vec<&str> = req_line.split_whitespace().collect();
+        if parts.len() < 2 {
+            return;
+        }
+        let method = parts[0].to_owned();
+        let target = parts[1].to_owned();
+
+        let mut headers: HashMap<String, String> = HashMap::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) if line == "\r\n" || line == "\n" => break,
+                Ok(_) => {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                }
+            }
+        }
+        let content_len = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut body).await.is_err() {
+            return;
+        }
+
+        let (path, query) = target
+            .split_once('?')
+            .map_or((target.as_str(), ""), |(p, q)| (p, q));
+
+        if method == "PUT"
+            && let Some((part_num, upload_id)) = parse_part_query(query)
+        {
+            let cur = in_flight_parts.fetch_add(1, Ordering::SeqCst) + 1;
+            max_concurrent_parts.fetch_max(cur, Ordering::SeqCst);
+            let delay_ms = if part_num == 1 { 80 } else { 20 };
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            in_flight_parts.fetch_sub(1, Ordering::SeqCst);
+
+            let etag = format!("\"part-{part_num}\"");
+            {
+                let mut guard = state.lock();
+                if let Some((_, parts_map)) = guard.uploads.get_mut(&upload_id) {
+                    parts_map.insert(part_num, body);
+                }
+            }
+            let resp = format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\n\r\n");
+            if write_half.write_all(resp.as_bytes()).await.is_err()
+                || write_half.flush().await.is_err()
+            {
+                return;
+            }
+            if close_after_response.load(Ordering::SeqCst) {
+                return;
+            }
+            continue;
+        }
+
+        let response = dispatch_keepalive_r2(&method, path, query, body, &state);
+        if write_half.write_all(&response).await.is_err() || write_half.flush().await.is_err() {
+            return;
+        }
+        if close_after_response.load(Ordering::SeqCst) {
+            return;
+        }
+    }
+}
+
+fn parse_part_query(query: &str) -> Option<(u32, String)> {
+    let mut part_num = None;
+    let mut upload_id = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "partNumber" => part_num = v.parse::<u32>().ok(),
+                "uploadId" => upload_id = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+    }
+    Some((part_num?, upload_id?))
+}
+
+fn parse_complete_part_numbers(xml: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<PartNumber>") {
+        let after = &rest[start + "<PartNumber>".len()..];
+        let Some(end) = after.find("</PartNumber>") else {
+            break;
+        };
+        if let Ok(num) = after[..end].trim().parse::<u32>() {
+            out.push(num);
+        }
+        rest = &after[end + "</PartNumber>".len()..];
+    }
+    out
+}
+
+fn dispatch_keepalive_r2(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: Vec<u8>,
+    state: &Mutex<KeepAliveR2State>,
+) -> Vec<u8> {
+    let mut guard = state.lock();
+    match method {
+        "POST" if query == "uploads=" => {
+            guard.next_upload_id += 1;
+            let uid = format!("uid-{}", guard.next_upload_id);
+            guard
+                .uploads
+                .insert(uid.clone(), (path.to_owned(), BTreeMap::new()));
+            let xml = format!(
+                "<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>"
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
+                xml.len()
+            )
+            .into_bytes()
+        }
+        "POST" if query.starts_with("uploadId=") => {
+            let uid = query.trim_start_matches("uploadId=");
+            let xml_str = String::from_utf8_lossy(&body);
+            let order = parse_complete_part_numbers(&xml_str);
+            guard.complete_part_order.clone_from(&order);
+            let Some((obj_path, mut parts_map)) = guard.uploads.remove(uid) else {
+                return b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+            };
+            let mut combined = Vec::new();
+            for num in &order {
+                if let Some(chunk) = parts_map.remove(num) {
+                    combined.extend_from_slice(&chunk);
+                }
+            }
+            let etag = format!("\"mp-{}\"", order.len());
+            guard.objects.insert(obj_path, (combined, etag.clone()));
+            format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+        }
+        "PUT" => {
+            let etag = format!("\"len-{}\"", body.len());
+            guard.objects.insert(path.to_owned(), (body, etag.clone()));
+            format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+        }
+        "GET" => {
+            let Some((data, etag)) = guard.objects.get(path) else {
+                return b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+            };
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
+                data.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(data);
+            out
+        }
+        "HEAD" => {
+            let Some((data, etag)) = guard.objects.get(path) else {
+                return b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
+                data.len()
+            )
+            .into_bytes()
+        }
+        "DELETE" => {
+            if let Some(uid) = query.strip_prefix("uploadId=") {
+                guard.uploads.remove(uid);
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else if guard.objects.remove(path).is_some() {
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        }
+        _ => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_keep_alive_pool_reuse_retry_on_closed_socket_multipart_and_pooled_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = KeepAliveMockR2Server::start().await;
+    let r2 = CloudflareR2Backend::new(R2Config::new(
+        server.endpoint(),
+        "enola-n7",
+        "AKIAN7TEST",
+        "SECRETN7TEST",
+    ))
+    .unwrap();
+
+    // 1. Keep-alive pool reuse across put_file (single), verify_sha256, get_all.
+    let small_path = dir.path().join("small.bin");
+    let small_data = b"pooled-r2-single-put-payload-".repeat(2_048);
+    let small_sha: [u8; 32] = Sha256::digest(&small_data).into();
+    fs::write(&small_path, &small_data).unwrap();
+    let k1 = ObjectKey::try_from("blocks/L2/b01/00000001.eblk").unwrap();
+    let k2 = ObjectKey::try_from("blocks/L2/b01/00000002.eblk").unwrap();
+
+    r2.put_file(&k1, &small_path, small_data.len() as u64, small_sha)
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.verify_sha256(&k1, small_sha).await.unwrap(),
+        small_data.len() as u64
+    );
+    assert_eq!(r2.get_all(&k1).await.unwrap().0, small_data);
+    r2.put_file(&k2, &small_path, small_data.len() as u64, small_sha)
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.verify_sha256(&k2, small_sha).await.unwrap(),
+        small_data.len() as u64
+    );
+    assert_eq!(
+        server.tcp_accepts.load(Ordering::SeqCst),
+        1,
+        "put_file_single, verify_sha256, and get_all should all reuse 1 pooled keep-alive socket"
+    );
+
+    // 2. Transparent 1-shot retry when pooled socket is closed silently after response.
+    server.close_after_response.store(true, Ordering::SeqCst);
+    let k3 = ObjectKey::try_from("blocks/L2/b01/00000003.eblk").unwrap();
+    r2.put_file(&k3, &small_path, small_data.len() as u64, small_sha)
+        .await
+        .unwrap();
+    // Server closed socket #1 right after sending 200 OK; next put_file retries on fresh socket.
+    r2.put_file(&k3, &small_path, small_data.len() as u64, small_sha)
+        .await
+        .unwrap();
+    // Server closed socket #2 right after sending 200 OK; verify_sha256 retries on fresh socket.
+    server.close_after_response.store(false, Ordering::SeqCst);
+    assert_eq!(
+        r2.verify_sha256(&k3, small_sha).await.unwrap(),
+        small_data.len() as u64
+    );
+    assert!(server.tcp_accepts.load(Ordering::SeqCst) >= 3);
+
+    // 3. 6-way concurrent multipart upload (97 MiB = 7 parts) + sorted part order + pooled verify.
+    let mp_size: usize = 97 << 20;
+    let mp_path = dir.path().join("multipart_97m.bin");
+    let mut mp_hasher = Sha256::new();
+    {
+        let mut f = fs::File::create(&mp_path).unwrap();
+        let mut chunk = vec![0u8; 1 << 20];
+        let last = chunk.len() - 1;
+        for mib in 0..97u8 {
+            chunk.fill(mib.wrapping_mul(37).wrapping_add(11));
+            chunk[0] = mib;
+            chunk[last] = !mib;
+            f.write_all(&chunk).unwrap();
+            mp_hasher.update(&chunk);
+        }
+        f.flush().unwrap();
+    }
+    let mp_sha: [u8; 32] = mp_hasher.finalize().into();
+    let mp_key = ObjectKey::try_from("blocks/L3/b00/00000099.eblk").unwrap();
+
+    let meta = r2
+        .put_file(&mp_key, &mp_path, mp_size as u64, mp_sha)
+        .await
+        .unwrap();
+    assert_eq!(meta.size, mp_size as u64);
+
+    let peak_parts = server.max_concurrent_parts.load(Ordering::SeqCst);
+    assert!(
+        (2..=6).contains(&peak_parts),
+        "expected concurrent multipart uploads in 2..=6, observed peak {peak_parts}"
+    );
+    assert_eq!(
+        server.state.lock().complete_part_order,
+        vec![1, 2, 3, 4, 5, 6, 7],
+        "CompleteMultipartUpload XML must list parts strictly ascending even when part 1 finishes last"
+    );
+
+    let accepts_before_verify = server.tcp_accepts.load(Ordering::SeqCst);
+    assert_eq!(
+        r2.verify_sha256(&mp_key, mp_sha).await.unwrap(),
+        mp_size as u64
+    );
+    assert_eq!(
+        server.tcp_accepts.load(Ordering::SeqCst),
+        accepts_before_verify,
+        "verify_sha256 should reuse a pooled keep-alive connection"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_node_pipelined_multichunk_range_all_and_verify_sha256() {
+    let peer_dir = tempfile::tempdir().unwrap();
+    let hub_secret = Arc::new(NodeSecret::generate().unwrap());
+    let hub_pub = hub_secret.public_key().unwrap();
+    let peer = start_storage_peer(peer_dir.path(), hub_pub).await;
+
+    let peer_backend = Arc::new(PeerNodeBackend::new(PeerNodeConfig {
+        name: "vps-pipeline".to_owned(),
+        node_id: peer.pub_key.node_id(),
+        addr: peer.addr,
+        server_key: peer.pub_key,
+        secret: Arc::clone(&hub_secret),
+        timeout: Duration::from_secs(15),
+    }));
+
+    // 13 MiB + 12345 bytes (> 3 chunks of 4 MiB) with position-varying bytes.
+    let total_len: usize = (13 << 20) + 12_345;
+    let mut blob = vec![0u8; total_len];
+    for (idx, byte) in blob.iter_mut().enumerate() {
+        *byte = u8::try_from(((idx.wrapping_mul(131)) ^ (idx >> 9) ^ (idx >> 17)) & 0xff).unwrap();
+    }
+    let blob_sha: [u8; 32] = Sha256::digest(&blob).into();
+    let key = ObjectKey::try_from("files/packs/p0000000000000013.pack").unwrap();
+
+    peer_backend.put(&key, &blob, blob_sha).await.unwrap();
+
+    // Full multi-chunk get_range.
+    let full_range = peer_backend
+        .get_range(&key, 0, u32::try_from(total_len).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(full_range, blob);
+
+    // Mid-object multi-chunk get_range spanning 3 chunks.
+    let mid_off: usize = 1_500_000;
+    let mid_len: usize = 9 << 20;
+    let mid_range = peer_backend
+        .get_range(&key, mid_off as u64, u32::try_from(mid_len).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(mid_range, blob[mid_off..mid_off + mid_len]);
+
+    // Multi-chunk get_range extending well past EOF truncates cleanly at exact object end.
+    let past_eof = peer_backend
+        .get_range(&key, 0, u32::try_from(total_len + (8 << 20)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(past_eof, blob);
+
+    // Pipelined get_all matches byte-for-byte.
+    let (all_bytes, _) = peer_backend.get_all(&key).await.unwrap();
+    assert_eq!(all_bytes, blob);
+
+    // Pipelined verify_sha256 matches exact digest and rejects wrong digest.
+    assert_eq!(
+        peer_backend.verify_sha256(&key, blob_sha).await.unwrap(),
+        total_len as u64
+    );
+    let mut bad_sha = blob_sha;
+    bad_sha[0] ^= 0xff;
+    assert!(matches!(
+        peer_backend.verify_sha256(&key, bad_sha).await,
+        Err(ObjectBackendError::ChecksumMismatch)
+    ));
+
+    // Concurrent readers exercise lock-free ArcSwapOption fast path simultaneously.
+    let mut tasks = JoinSet::new();
+    for worker in 0..8usize {
+        let backend = Arc::clone(&peer_backend);
+        let k = key.clone();
+        let off = worker * (1 << 20) + 123;
+        let len = 65_536usize;
+        let expected = blob[off..off + len].to_vec();
+        tasks.spawn(async move {
+            let got = backend
+                .get_range(&k, off as u64, u32::try_from(len).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(got, expected);
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        res.unwrap();
+    }
 
     peer.bus.stop().await;
     peer.kernel.stop().await.unwrap();

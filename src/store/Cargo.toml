@@ -6,30 +6,56 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+files = []
+mesh = [
+    "files",
+    "dep:async-trait",
+    "dep:bus",
+    "dep:ring",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:serde_json",
+    "dep:time",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tracing",
+    "dep:webpki-roots",
+]
+
 [dependencies]
 arc-swap = "1"
-async-trait = "0.1"
-bus = { path = "../bus" }
 crc32c = "0.6"
 kernel = { path = "../kernel" }
 parking_lot = "0.12"
-ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 sha2 = "0.10"
+store-simd = { path = "simd" }
 thiserror = "2"
-time = "0.3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-tracing = "0.1"
-webpki-roots = "0.26"
 zstd = "0.13"
+
+async-trait = { version = "0.1", optional = true }
+bus = { path = "../bus", optional = true }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+time = { version = "0.3", optional = true }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
+tracing = { version = "0.1", optional = true }
+webpki-roots = { version = "0.26", optional = true }
 
 [dev-dependencies]
 codec = { path = "../codec" }
-media = { path = "../media" }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[[test]]
+name = "distributed"
+required-features = ["mesh"]
+
+[[test]]
+name = "tiering"
+required-features = ["mesh"]

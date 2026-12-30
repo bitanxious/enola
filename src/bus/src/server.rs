@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use kernel::{
     Capabilities, Cursor, DedupKey, DeliveryMode, DynamicSession, Event, FileHash, HandleOutcome,
     IngressLane, InstanceName, Interest, KernelClient, Key, Manifest, MediaHint, NodeId, Query,
-    ReplayOrder, SavedFile, Sequence, StartPosition, StorageError, StoredEvent, StreamId,
+    ReplayOrder, SavedFile, Sequence, StartPosition, StorageError, StoredEvent, StoredEventRef,
+    StreamId,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -31,7 +32,7 @@ use crate::wire::{
     WireError, estimate_event_wire_bytes,
 };
 
-const INITIAL_CREDITS: u32 = 128;
+const INITIAL_CREDITS: u32 = 64;
 const FILE_PIPE_CHUNKS: usize = 8;
 const RELAY_PIPELINE_DEPTH: usize = 8;
 const EMIT_PIPELINE_DEPTH: usize = 8;
@@ -215,6 +216,13 @@ impl BusServer {
     #[must_use]
     pub fn with_object_handler(mut self, handler: Arc<dyn ObjectHandler>) -> Self {
         self.objects = Some(handler);
+        self
+    }
+
+    /// Bounds the number of concurrent streaming file and object uploads accepted by this server.
+    #[must_use]
+    pub fn with_max_concurrent_uploads(mut self, max: usize) -> Self {
+        self.upload_sem = Arc::new(Semaphore::new(max.max(1)));
         self
     }
 
@@ -1285,12 +1293,12 @@ async fn stream_query_frames(
 
 fn push_query_row(
     stream_id: u32,
-    stored: &StoredEvent,
+    stored: StoredEventRef<'_>,
     encoder: &mut QueryReplyEncoder,
     tx: &mpsc::Sender<Result<Frame, String>>,
     err_slot: &mut Option<String>,
 ) -> bool {
-    if encoder.should_flush(stored) {
+    if encoder.should_flush_ref(stored) {
         match encoder.take_frame(stream_id, false) {
             Ok(frame) => {
                 if tx.blocking_send(Ok(frame)).is_err() {
@@ -1303,7 +1311,7 @@ fn push_query_row(
             }
         }
     }
-    if let Err(err) = encoder.push(stored) {
+    if let Err(err) = encoder.push_ref(stored) {
         *err_slot = Some(err.to_string());
         return false;
     }

@@ -1,17 +1,31 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+//! Lock-free SWAR 8-way set-associative CLOCK+Ghost cache with optional byte budgeting.
 
-use arc_swap::{ArcSwap, Guard};
+use std::cmp::Ordering as CmpOrdering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+
+use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 
 const WAYS: usize = 8;
 const GHOST_LEN: usize = 8;
+const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+const NEIGHBOR_PROBES: usize = 2;
+const NEIGHBOR_LOCK_ATTEMPTS: usize = 8;
 
-struct WayTable<K, V> {
-    hashes: [u64; WAYS],
-    valid: u8,
-    referenced: [AtomicU8; WAYS],
-    entries: [Option<(K, Arc<V>)>; WAYS],
+struct SlotEntry<K, V> {
+    key: K,
+    hash: u64,
+    value: Arc<V>,
+}
+
+/// Cache-line-isolated read-mostly shard holding 8 packed `h2` tags, CLOCK bits, and atomic slots.
+#[repr(align(128))]
+struct ReadShard<K, V> {
+    tags: AtomicU64,
+    referenced: AtomicU8,
+    slots: [ArcSwapOption<SlotEntry<K, V>>; WAYS],
 }
 
 #[derive(Default)]
@@ -25,45 +39,37 @@ struct GhostRing {
 struct ShardWriteState {
     ghost: GhostRing,
     hand: u8,
+    slot_bytes: [u32; WAYS],
 }
 
+/// Cache-line-isolated writer metadata for a single shard.
 #[repr(align(128))]
-struct Shard<K, V> {
-    table: ArcSwap<WayTable<K, V>>,
-    write_mu: Mutex<ShardWriteState>,
+#[derive(Default)]
+struct WriteShard {
+    mu: Mutex<ShardWriteState>,
 }
 
+/// Sharded 8-way set-associative cache with lock-free SWAR reads and O(1) byte-budget eviction.
 pub(crate) struct ShardedArcCache<K, V> {
     enabled: bool,
     shard_mask: u64,
-    shards: Box<[Shard<K, V>]>,
+    max_bytes: usize,
+    total_bytes: AtomicUsize,
+    read_shards: Box<[ReadShard<K, V>]>,
+    write_shards: Box<[WriteShard]>,
 }
 
+/// Borrowed reference guard into a live cache slot without incrementing the value's `Arc` count.
 pub(crate) struct BorrowedHit<K, V> {
-    guard: Guard<Arc<WayTable<K, V>>>,
-    slot: usize,
+    guard: Guard<Option<Arc<SlotEntry<K, V>>>>,
 }
 
-impl<K: Clone, V> Clone for WayTable<K, V> {
-    fn clone(&self) -> Self {
-        Self {
-            hashes: self.hashes,
-            valid: self.valid,
-            referenced: std::array::from_fn(|i| {
-                AtomicU8::new(self.referenced[i].load(Ordering::Relaxed))
-            }),
-            entries: std::array::from_fn(|i| self.entries[i].clone()),
-        }
-    }
-}
-
-impl<K, V> Default for WayTable<K, V> {
+impl<K, V> Default for ReadShard<K, V> {
     fn default() -> Self {
         Self {
-            hashes: [0; WAYS],
-            valid: 0,
-            referenced: std::array::from_fn(|_| AtomicU8::new(0)),
-            entries: std::array::from_fn(|_| None),
+            tags: AtomicU64::new(0),
+            referenced: AtomicU8::new(0),
+            slots: std::array::from_fn(|_| ArcSwapOption::const_empty()),
         }
     }
 }
@@ -103,21 +109,11 @@ impl GhostRing {
     }
 }
 
-impl<K, V> Default for Shard<K, V> {
-    fn default() -> Self {
-        Self {
-            table: ArcSwap::from_pointee(WayTable::default()),
-            write_mu: Mutex::new(ShardWriteState::default()),
-        }
-    }
-}
-
 impl<K, V> BorrowedHit<K, V> {
+    /// Returns the cached value reference held by this slot guard.
     #[inline]
     pub fn get(&self) -> Option<&V> {
-        self.guard.entries[self.slot]
-            .as_ref()
-            .map(|(_, val)| val.as_ref())
+        self.guard.as_ref().map(|entry| entry.value.as_ref())
     }
 }
 
@@ -125,34 +121,55 @@ impl<K, V> ShardedArcCache<K, V>
 where
     K: Copy + Eq,
 {
+    /// Creates an entry-bounded cache with no byte cap (`max_bytes = usize::MAX`).
+    #[cfg(any(test, feature = "files", feature = "mesh"))]
     pub fn with_capacity(max_entries: usize) -> Self {
-        if max_entries == 0 {
+        Self::with_capacity_and_bytes(max_entries, usize::MAX)
+    }
+
+    /// Creates a cache bounded by both entry count and approximate byte budget.
+    pub fn with_capacity_and_bytes(max_entries: usize, max_bytes: usize) -> Self {
+        if max_entries == 0 || max_bytes == 0 {
             return Self {
                 enabled: false,
                 shard_mask: 0,
-                shards: Box::default(),
+                max_bytes: 0,
+                total_bytes: AtomicUsize::new(0),
+                read_shards: Box::default(),
+                write_shards: Box::default(),
             };
         }
         let num_shards = max_entries.div_ceil(WAYS).next_power_of_two().max(1);
-        let mut shards = Vec::with_capacity(num_shards);
+        let mut read_shards = Vec::with_capacity(num_shards);
+        let mut write_shards = Vec::with_capacity(num_shards);
         for _ in 0..num_shards {
-            shards.push(Shard::default());
+            read_shards.push(ReadShard::default());
+            write_shards.push(WriteShard::default());
         }
         Self {
             enabled: true,
             shard_mask: (num_shards as u64) - 1,
-            shards: shards.into_boxed_slice(),
+            max_bytes,
+            total_bytes: AtomicUsize::new(0),
+            read_shards: read_shards.into_boxed_slice(),
+            write_shards: write_shards.into_boxed_slice(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
-        self.shards.len() * WAYS
+        self.read_shards.len() * WAYS
     }
 
     #[cfg(test)]
     pub(crate) fn shard_count(&self) -> usize {
-        self.shards.len()
+        self.read_shards.len()
+    }
+
+    /// Returns the approximate total cached bytes tracked across all shards.
+    #[inline]
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -160,65 +177,47 @@ where
         usize::try_from(hash & self.shard_mask).unwrap_or(0)
     }
 
+    /// Looks up `(key, hash)` lock-free and returns a borrowed slot guard on hit.
     #[inline]
     pub fn get_borrowed(&self, key: K, hash: u64) -> Option<BorrowedHit<K, V>> {
         if !self.enabled {
             return None;
         }
-        let shard = &self.shards[self.shard_index(hash)];
-        let guard = shard.table.load();
-        let valid = guard.valid;
-        if valid == 0 {
-            return None;
-        }
-        for slot in 0..WAYS {
-            if (valid & (1u8 << slot)) != 0
-                && guard.hashes[slot] == hash
-                && let Some((k, _)) = &guard.entries[slot]
-                && *k == key
+        let read = &self.read_shards[self.shard_index(hash)];
+        let tags = read.tags.load(Ordering::Acquire);
+        let mut matches = swar_match_byte(tags, h2_tag(hash));
+        while matches != 0 {
+            let slot = (matches.trailing_zeros() as usize) >> 3;
+            matches &= matches - 1;
+            let guard = read.slots[slot].load();
+            if let Some(entry) = guard.as_ref()
+                && entry.hash == hash
+                && entry.key == key
             {
-                if guard.referenced[slot].load(Ordering::Relaxed) == 0 {
-                    guard.referenced[slot].store(1, Ordering::Relaxed);
+                let bit = 1u8 << slot;
+                if (read.referenced.load(Ordering::Relaxed) & bit) == 0 {
+                    read.referenced.fetch_or(bit, Ordering::Relaxed);
                 }
-                return Some(BorrowedHit { guard, slot });
+                return Some(BorrowedHit { guard });
             }
         }
         None
     }
 
+    /// Looks up `(key, hash)` lock-free and clones the cached `Arc<V>` on hit.
     #[inline]
     pub fn get(&self, key: K, hash: u64) -> Option<Arc<V>> {
-        if !self.enabled {
-            return None;
-        }
-        let shard = &self.shards[self.shard_index(hash)];
-        let guard = shard.table.load();
-        let valid = guard.valid;
-        if valid == 0 {
-            return None;
-        }
-        for slot in 0..WAYS {
-            if (valid & (1u8 << slot)) != 0
-                && guard.hashes[slot] == hash
-                && let Some((k, v)) = &guard.entries[slot]
-                && *k == key
-            {
-                if guard.referenced[slot].load(Ordering::Relaxed) == 0 {
-                    guard.referenced[slot].store(1, Ordering::Relaxed);
-                }
-                return Some(Arc::clone(v));
-            }
-        }
-        None
+        let hit = self.get_borrowed(key, hash)?;
+        hit.guard.as_ref().map(|entry| Arc::clone(&entry.value))
     }
 
+    /// Records `hash` in its shard's ghost ring and returns `true` if it was already present.
     #[inline]
     pub(crate) fn touch_ghost_admission(&self, hash: u64) -> bool {
         if !self.enabled {
             return false;
         }
-        let shard = &self.shards[self.shard_index(hash)];
-        let mut state = shard.write_mu.lock();
+        let mut state = self.write_shards[self.shard_index(hash)].mu.lock();
         if state.ghost.contains(hash) {
             return true;
         }
@@ -226,148 +225,361 @@ where
         false
     }
 
+    /// Inserts `(key, hash, value)` with zero byte-budget weight.
+    #[cfg(any(test, feature = "files", feature = "mesh"))]
     pub fn insert(&self, key: K, hash: u64, value: Arc<V>) {
+        self.insert_sized(key, hash, value, 0);
+    }
+
+    /// Inserts `(key, hash, value)` charged at `bytes`, enforcing CLOCK+Ghost and byte limits.
+    pub fn insert_sized(&self, key: K, hash: u64, value: Arc<V>, bytes: usize) {
         if !self.enabled {
             return;
         }
-        let shard = &self.shards[self.shard_index(hash)];
-        let mut state = shard.write_mu.lock();
-        let current = shard.table.load();
-        for slot in 0..WAYS {
-            if (current.valid & (1u8 << slot)) != 0
-                && current.hashes[slot] == hash
-                && current.entries[slot]
-                    .as_ref()
-                    .is_some_and(|(k, _)| *k == key)
-            {
-                let mut next = (**current).clone();
-                next.entries[slot] = Some((key, value));
-                next.referenced[slot] = AtomicU8::new(1);
-                shard.table.store(Arc::new(next));
+        if self.max_bytes < usize::MAX && bytes > (self.max_bytes / WAYS).max(1) {
+            return;
+        }
+        let bytes_u32 = u32::try_from(bytes).unwrap_or(u32::MAX);
+        let idx = self.shard_index(hash);
+        let need_neighbor_shed = {
+            let read = &self.read_shards[idx];
+            let mut state = self.write_shards[idx].mu.lock();
+            let mut tags = read.tags.load(Ordering::Relaxed);
+            let Some((slot, initial_ref)) = select_insert_slot(read, &mut state, tags, key, hash)
+            else {
                 return;
-            }
-        }
-        if current.valid != u8::MAX {
-            let free = (!current.valid).trailing_zeros() as usize;
-            let mut next = (**current).clone();
-            next.hashes[free] = hash;
-            next.valid |= 1u8 << free;
-            next.referenced[free] = AtomicU8::new(0);
-            next.entries[free] = Some((key, value));
-            shard.table.store(Arc::new(next));
-            return;
-        }
-        let in_ghost = state.ghost.take(hash);
-        let mut cold_victim = None;
-        for step in 0..WAYS {
-            let slot = (usize::from(state.hand) + step) & 7;
-            if current.referenced[slot].load(Ordering::Relaxed) == 0 {
-                cold_victim = Some(slot);
-                break;
-            }
-        }
-        let (victim, initial_ref) = if let Some(slot) = cold_victim {
-            state.hand = u8::try_from((slot + 1) & 7).unwrap_or(0);
-            (slot, u8::from(in_ghost))
-        } else if !in_ghost {
-            state.ghost.record(hash);
-            let hand = usize::from(state.hand);
-            current.referenced[hand].store(0, Ordering::Relaxed);
-            state.hand = (state.hand + 1) & 7;
-            return;
-        } else {
-            let mut chosen = usize::from(state.hand);
-            for _ in 0..=WAYS {
-                let slot = usize::from(state.hand);
-                state.hand = (state.hand + 1) & 7;
-                if current.referenced[slot].load(Ordering::Relaxed) == 0 {
-                    chosen = slot;
-                    break;
+            };
+            let old_bytes = state.slot_bytes[slot];
+            if self.max_bytes < usize::MAX {
+                let projected = self
+                    .total_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(old_bytes as usize)
+                    .saturating_add(bytes_u32 as usize);
+                if projected > self.max_bytes {
+                    tags = self.shed_shard_for_budget(
+                        read,
+                        &mut state,
+                        tags,
+                        Some(slot),
+                        old_bytes,
+                        bytes_u32,
+                    );
                 }
-                current.referenced[slot].store(0, Ordering::Relaxed);
             }
-            (chosen, 1u8)
+            self.store_slot(
+                read,
+                &mut state,
+                tags,
+                slot,
+                key,
+                hash,
+                value,
+                bytes_u32,
+                initial_ref,
+            );
+            self.max_bytes < usize::MAX && self.total_bytes.load(Ordering::Relaxed) > self.max_bytes
         };
-        let mut next = (**current).clone();
-        let evicted_hash = next.hashes[victim];
-        state.ghost.record(evicted_hash);
-        next.hashes[victim] = hash;
-        next.valid |= 1u8 << victim;
-        next.referenced[victim] = AtomicU8::new(initial_ref);
-        next.entries[victim] = Some((key, value));
-        shard.table.store(Arc::new(next));
+        if need_neighbor_shed {
+            self.shed_neighbors(idx);
+        }
     }
 
+    /// Removes `(key, hash)` if present and releases its tracked bytes.
     pub fn remove(&self, key: K, hash: u64) {
         if !self.enabled {
             return;
         }
-        let shard = &self.shards[self.shard_index(hash)];
-        let mut state = shard.write_mu.lock();
+        let idx = self.shard_index(hash);
+        let read = &self.read_shards[idx];
+        let mut state = self.write_shards[idx].mu.lock();
         let _ = state.ghost.take(hash);
-        let current = shard.table.load();
-        let mut hit = None;
-        for slot in 0..WAYS {
-            if (current.valid & (1u8 << slot)) != 0
-                && current.hashes[slot] == hash
-                && current.entries[slot]
-                    .as_ref()
-                    .is_some_and(|(k, _)| *k == key)
+        let tags = read.tags.load(Ordering::Relaxed);
+        let mut matches = swar_match_byte(tags, h2_tag(hash));
+        while matches != 0 {
+            let slot = (matches.trailing_zeros() as usize) >> 3;
+            matches &= matches - 1;
+            if read.slots[slot]
+                .load()
+                .as_ref()
+                .is_some_and(|entry| entry.hash == hash && entry.key == key)
             {
-                hit = Some(slot);
-                break;
+                let _ = self.clear_slot(read, &mut state, tags, slot);
+                return;
             }
-        }
-        if let Some(slot) = hit {
-            let mut next = (**current).clone();
-            next.valid &= !(1u8 << slot);
-            next.hashes[slot] = 0;
-            next.referenced[slot] = AtomicU8::new(0);
-            next.entries[slot] = None;
-            shard.table.store(Arc::new(next));
         }
     }
 
+    /// Removes all entries matching `pred` across every shard and clears ghost rings.
     pub fn remove_where(&self, mut pred: impl FnMut(K) -> bool) {
         if !self.enabled {
             return;
         }
-        for shard in &self.shards {
-            let mut state = shard.write_mu.lock();
+        for idx in 0..self.read_shards.len() {
+            let read = &self.read_shards[idx];
+            let mut state = self.write_shards[idx].mu.lock();
             state.ghost = GhostRing::default();
-            let cur = shard.table.load();
-            if cur.valid == 0 {
+            let mut tags = read.tags.load(Ordering::Relaxed);
+            if tags == 0 {
                 continue;
             }
-            let any = (0..WAYS).any(|slot| {
-                (cur.valid & (1u8 << slot)) != 0
-                    && cur.entries[slot].as_ref().is_some_and(|(k, _)| pred(*k))
-            });
-            if !any {
-                continue;
-            }
-            let mut next = (**cur).clone();
-            let mut changed = false;
-            for slot in 0..WAYS {
-                if (next.valid & (1u8 << slot)) != 0
-                    && next.entries[slot].as_ref().is_some_and(|(k, _)| pred(*k))
+            let mut clear_mask = 0u8;
+            let mut removed_slots = [false; WAYS];
+            for (slot, removed) in removed_slots.iter_mut().enumerate() {
+                if tag_byte(tags, slot) != 0
+                    && let Some(entry) = read.slots[slot].load().as_ref()
+                    && pred(entry.key)
                 {
-                    next.valid &= !(1u8 << slot);
-                    next.hashes[slot] = 0;
-                    next.referenced[slot] = AtomicU8::new(0);
-                    next.entries[slot] = None;
-                    changed = true;
+                    tags = set_tag_byte(tags, slot, 0);
+                    clear_mask |= 1u8 << slot;
+                    *removed = true;
                 }
             }
-            if changed {
-                shard.table.store(Arc::new(next));
+            if clear_mask == 0 {
+                continue;
+            }
+            read.tags.store(tags, Ordering::Release);
+            let mut freed_bytes = 0usize;
+            for (slot, removed) in removed_slots.into_iter().enumerate() {
+                if removed {
+                    read.slots[slot].store(None);
+                    freed_bytes += state.slot_bytes[slot] as usize;
+                    state.slot_bytes[slot] = 0;
+                }
+            }
+            read.referenced.fetch_and(!clear_mask, Ordering::Relaxed);
+            if freed_bytes > 0 {
+                self.total_bytes.fetch_sub(freed_bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn adjust_total_bytes(&self, old_bytes: u32, new_bytes: u32) {
+        match new_bytes.cmp(&old_bytes) {
+            CmpOrdering::Greater => {
+                self.total_bytes
+                    .fetch_add((new_bytes - old_bytes) as usize, Ordering::Relaxed);
+            }
+            CmpOrdering::Less => {
+                self.total_bytes
+                    .fetch_sub((old_bytes - new_bytes) as usize, Ordering::Relaxed);
+            }
+            CmpOrdering::Equal => {}
+        }
+    }
+
+    /// Publishes an entry into `slot`: store slot -> update ref bit -> publish tag (`Release`).
+    #[allow(clippy::too_many_arguments)]
+    fn store_slot(
+        &self,
+        read: &ReadShard<K, V>,
+        state: &mut ShardWriteState,
+        tags: u64,
+        slot: usize,
+        key: K,
+        hash: u64,
+        value: Arc<V>,
+        bytes_u32: u32,
+        initial_ref: bool,
+    ) {
+        read.slots[slot].store(Some(Arc::new(SlotEntry { key, hash, value })));
+        let bit = 1u8 << slot;
+        if initial_ref {
+            read.referenced.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            read.referenced.fetch_and(!bit, Ordering::Relaxed);
+        }
+        let next_tags = set_tag_byte(tags, slot, h2_tag(hash));
+        read.tags.store(next_tags, Ordering::Release);
+        let old_bytes = state.slot_bytes[slot];
+        state.slot_bytes[slot] = bytes_u32;
+        self.adjust_total_bytes(old_bytes, bytes_u32);
+    }
+
+    /// Clears `slot`: zero tag (`Release`) -> store `None` -> clear ref bit -> subtract bytes.
+    fn clear_slot(
+        &self,
+        read: &ReadShard<K, V>,
+        state: &mut ShardWriteState,
+        tags: u64,
+        slot: usize,
+    ) -> u64 {
+        let next_tags = set_tag_byte(tags, slot, 0);
+        read.tags.store(next_tags, Ordering::Release);
+        read.slots[slot].store(None);
+        read.referenced.fetch_and(!(1u8 << slot), Ordering::Relaxed);
+        let old_bytes = state.slot_bytes[slot];
+        state.slot_bytes[slot] = 0;
+        self.adjust_total_bytes(old_bytes, 0);
+        next_tags
+    }
+
+    fn shed_shard_for_budget(
+        &self,
+        read: &ReadShard<K, V>,
+        state: &mut ShardWriteState,
+        mut tags: u64,
+        exclude_slot: Option<usize>,
+        pending_old_bytes: u32,
+        pending_new_bytes: u32,
+    ) -> u64 {
+        while self
+            .total_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(pending_old_bytes as usize)
+            .saturating_add(pending_new_bytes as usize)
+            > self.max_bytes
+        {
+            let refs = read.referenced.load(Ordering::Relaxed);
+            let Some(victim) = pick_eviction_slot(tags, refs, state.hand, exclude_slot) else {
+                break;
+            };
+            if let Some(prev) = read.slots[victim].load().as_ref() {
+                state.ghost.record(prev.hash);
+            }
+            tags = self.clear_slot(read, state, tags, victim);
+            state.hand = u8::try_from((victim + 1) & 7).unwrap_or(0);
+        }
+        tags
+    }
+
+    fn shed_neighbors(&self, origin_idx: usize) {
+        let shard_count = self.read_shards.len();
+        if shard_count <= 1 {
+            return;
+        }
+        let mut evicted_shards = 0usize;
+        let mut lock_attempts = 0usize;
+        for step in 1..shard_count {
+            if self.total_bytes.load(Ordering::Relaxed) <= self.max_bytes
+                || evicted_shards >= NEIGHBOR_PROBES
+                || lock_attempts >= NEIGHBOR_LOCK_ATTEMPTS
+            {
+                break;
+            }
+            let probe = (origin_idx + step) & (shard_count - 1);
+            if self.read_shards[probe].tags.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            lock_attempts += 1;
+            let Some(mut state) = self.write_shards[probe].mu.try_lock() else {
+                continue;
+            };
+            let read = &self.read_shards[probe];
+            let tags = read.tags.load(Ordering::Relaxed);
+            if tags == 0 {
+                continue;
+            }
+            let next_tags = self.shed_shard_for_budget(read, &mut state, tags, None, 0, 0);
+            if next_tags != tags {
+                evicted_shards += 1;
             }
         }
     }
 }
 
+/// Maps top hash byte to `0x01..=0xff` so `0x00` always denotes an empty slot.
+#[inline]
+const fn h2_tag(hash: u64) -> u8 {
+    let byte = hash.to_be_bytes()[0];
+    if byte == 0 { 1 } else { byte }
+}
+
+#[inline]
+const fn tag_byte(tags: u64, slot: usize) -> u8 {
+    ((tags >> (slot * 8)) & 0xff) as u8
+}
+
+#[inline]
+const fn set_tag_byte(tags: u64, slot: usize, tag: u8) -> u64 {
+    let shift = slot * 8;
+    (tags & !(0xffu64 << shift)) | ((tag as u64) << shift)
+}
+
+#[inline]
+const fn swar_match_byte(tags: u64, byte: u8) -> u64 {
+    let diff = tags ^ (byte as u64).wrapping_mul(SWAR_ONES);
+    diff.wrapping_sub(SWAR_ONES) & !diff & SWAR_HIGH_BITS
+}
+
+#[inline]
+const fn swar_zero_bytes(tags: u64) -> u64 {
+    tags.wrapping_sub(SWAR_ONES) & !tags & SWAR_HIGH_BITS
+}
+
+fn select_insert_slot<K: Copy + Eq, V>(
+    read: &ReadShard<K, V>,
+    state: &mut ShardWriteState,
+    tags: u64,
+    key: K,
+    hash: u64,
+) -> Option<(usize, bool)> {
+    let mut matches = swar_match_byte(tags, h2_tag(hash));
+    while matches != 0 {
+        let slot = (matches.trailing_zeros() as usize) >> 3;
+        matches &= matches - 1;
+        if read.slots[slot]
+            .load()
+            .as_ref()
+            .is_some_and(|entry| entry.hash == hash && entry.key == key)
+        {
+            return Some((slot, true));
+        }
+    }
+    let empty_mask = swar_zero_bytes(tags);
+    if empty_mask != 0 {
+        let free = (empty_mask.trailing_zeros() as usize) >> 3;
+        return Some((free, false));
+    }
+    let in_ghost = state.ghost.take(hash);
+    let refs = read.referenced.load(Ordering::Relaxed);
+    let cold = !refs.rotate_right(u32::from(state.hand));
+    let (victim, initial_ref) = if cold != 0 {
+        let slot = (usize::from(state.hand) + cold.trailing_zeros() as usize) & 7;
+        state.hand = u8::try_from((slot + 1) & 7).unwrap_or(0);
+        (slot, in_ghost)
+    } else if !in_ghost {
+        state.ghost.record(hash);
+        read.referenced
+            .fetch_and(!(1u8 << state.hand), Ordering::Relaxed);
+        state.hand = (state.hand + 1) & 7;
+        return None;
+    } else {
+        let slot = usize::from(state.hand);
+        read.referenced.store(0, Ordering::Relaxed);
+        state.hand = (state.hand + 1) & 7;
+        (slot, true)
+    };
+    if let Some(prev) = read.slots[victim].load().as_ref() {
+        state.ghost.record(prev.hash);
+    }
+    Some((victim, initial_ref))
+}
+
+#[inline]
+fn pick_eviction_slot(tags: u64, refs: u8, hand: u8, exclude_slot: Option<usize>) -> Option<usize> {
+    let mut hot_fallback = None;
+    for step in 0..WAYS {
+        let slot = (usize::from(hand) + step) & 7;
+        if Some(slot) == exclude_slot || tag_byte(tags, slot) == 0 {
+            continue;
+        }
+        if (refs & (1u8 << slot)) == 0 {
+            return Some(slot);
+        }
+        if hot_fallback.is_none() {
+            hot_fallback = Some(slot);
+        }
+    }
+    hot_fallback
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
     use super::*;
     use crate::index::splitmix64;
 
@@ -376,9 +588,17 @@ mod tests {
         let disabled: ShardedArcCache<u64, u64> = ShardedArcCache::with_capacity(0);
         assert_eq!(disabled.shard_count(), 0);
         assert_eq!(disabled.capacity(), 0);
+        assert_eq!(disabled.approx_bytes(), 0);
         disabled.insert(1, splitmix64(1), Arc::new(10));
         assert!(disabled.get(1, splitmix64(1)).is_none());
         assert!(disabled.get_borrowed(1, splitmix64(1)).is_none());
+
+        let zero_bytes: ShardedArcCache<u64, u64> = ShardedArcCache::with_capacity_and_bytes(64, 0);
+        assert_eq!(zero_bytes.shard_count(), 0);
+        assert_eq!(zero_bytes.capacity(), 0);
+        zero_bytes.insert_sized(1, splitmix64(1), Arc::new(10), 64);
+        assert!(zero_bytes.get(1, splitmix64(1)).is_none());
+        assert_eq!(zero_bytes.approx_bytes(), 0);
 
         let large: ShardedArcCache<u64, u64> = ShardedArcCache::with_capacity(4_096);
         assert_eq!(large.shard_count(), 512);
@@ -481,5 +701,213 @@ mod tests {
             let h = splitmix64(k) & !0x7;
             assert!(cache.get(k, h).is_some());
         }
+    }
+
+    #[test]
+    fn byte_budget_enforcement_keeps_approx_bytes_bounded() {
+        let max_bytes = 16_384;
+        let cache: ShardedArcCache<u64, u64> =
+            ShardedArcCache::with_capacity_and_bytes(256, max_bytes);
+
+        // Spread large entries across all shards.
+        for key in 0..300u64 {
+            let hash = splitmix64(key);
+            cache.insert_sized(key, hash, Arc::new(key), 2_000);
+            assert!(
+                cache.approx_bytes() <= max_bytes,
+                "spread insert {key} exceeded byte budget: {} > {max_bytes}",
+                cache.approx_bytes()
+            );
+        }
+        assert!(cache.approx_bytes() > 0);
+
+        // Skewed inserts pinned to two shards still respect byte cap.
+        for key in 10_000..10_200u64 {
+            let shard = key & 1;
+            let hash = (splitmix64(key) & !0x1f) | shard;
+            cache.insert_sized(key, hash, Arc::new(key), 1_500);
+            assert!(
+                cache.approx_bytes() <= max_bytes,
+                "skewed insert {key} exceeded byte budget: {} > {max_bytes}",
+                cache.approx_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn giant_entry_bypass_skips_oversized_entries_without_evicting() {
+        let max_bytes = 8_192;
+        let cache: ShardedArcCache<u64, u64> =
+            ShardedArcCache::with_capacity_and_bytes(64, max_bytes);
+        let mut baseline = Vec::new();
+        for key in 0..4u64 {
+            let hash = splitmix64(key);
+            cache.insert_sized(key, hash, Arc::new(key), 1_024);
+            baseline.push((key, hash));
+        }
+        assert_eq!(cache.approx_bytes(), 4_096);
+
+        // Strictly above max_bytes / 8 (1_024) must be bypassed.
+        let giant_key = 999u64;
+        let giant_hash = splitmix64(giant_key);
+        cache.insert_sized(giant_key, giant_hash, Arc::new(giant_key), 1_025);
+        assert!(cache.get(giant_key, giant_hash).is_none());
+        assert_eq!(cache.approx_bytes(), 4_096);
+        for &(key, hash) in &baseline {
+            assert_eq!(cache.get(key, hash).as_deref(), Some(&key));
+        }
+
+        // Exact boundary (max_bytes / 8 == 1_024) is admitted.
+        let edge_key = 1_000u64;
+        let edge_hash = splitmix64(edge_key);
+        cache.insert_sized(edge_key, edge_hash, Arc::new(edge_key), 1_024);
+        assert_eq!(cache.get(edge_key, edge_hash).as_deref(), Some(&edge_key));
+        assert_eq!(cache.approx_bytes(), 5_120);
+    }
+
+    #[test]
+    fn exact_byte_accounting_across_insert_overwrite_remove_and_remove_where() {
+        let cache: ShardedArcCache<u64, u64> = ShardedArcCache::with_capacity_and_bytes(64, 65_536);
+
+        let keys: Vec<(u64, u64)> = (1..=16u64).map(|k| (k, splitmix64(k))).collect();
+        for &(k, h) in &keys {
+            cache.insert_sized(k, h, Arc::new(k * 10), 500);
+        }
+        assert_eq!(cache.approx_bytes(), 16 * 500);
+
+        // Overwrite with a larger size, then with a smaller size.
+        let (k0, h0) = keys[0];
+        cache.insert_sized(k0, h0, Arc::new(77), 1_200);
+        assert_eq!(cache.approx_bytes(), 15 * 500 + 1_200);
+        assert_eq!(cache.get(k0, h0).as_deref(), Some(&77));
+
+        cache.insert_sized(k0, h0, Arc::new(88), 300);
+        assert_eq!(cache.approx_bytes(), 15 * 500 + 300);
+        assert_eq!(cache.get(k0, h0).as_deref(), Some(&88));
+
+        // Remove single present key and one absent key.
+        cache.remove(k0, h0);
+        assert!(cache.get(k0, h0).is_none());
+        assert_eq!(cache.approx_bytes(), 15 * 500);
+        cache.remove(99_999, splitmix64(99_999));
+        assert_eq!(cache.approx_bytes(), 15 * 500);
+
+        // Remove half via predicate, then drain the rest.
+        cache.remove_where(|k| k % 2 == 0);
+        assert_eq!(cache.approx_bytes(), 7 * 500);
+        cache.remove_where(|_| true);
+        assert_eq!(cache.approx_bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_borrowed_reads_sized_inserts_and_removes_stay_consistent() {
+        let max_bytes = 32_768;
+        let cache = Arc::new(ShardedArcCache::<u64, u64>::with_capacity_and_bytes(
+            128, max_bytes,
+        ));
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+
+        for tid in 0..threads {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..2_000u64 {
+                    let key = ((tid as u64) * 13 + iter) % 256;
+                    let hash = splitmix64(key);
+                    let expected = key.wrapping_mul(31).wrapping_add(7);
+                    match iter % 5 {
+                        0 | 1 => {
+                            if let Some(hit) = cache.get_borrowed(key, hash) {
+                                assert_eq!(hit.get(), Some(&expected));
+                            }
+                        }
+                        2 => {
+                            cache.insert_sized(key, hash, Arc::new(expected), 1_024);
+                        }
+                        3 => {
+                            if let Some(val) = cache.get(key, hash) {
+                                assert_eq!(*val, expected);
+                            }
+                        }
+                        _ => {
+                            if iter % 40 == 4 {
+                                cache.remove(key, hash);
+                            } else {
+                                cache.insert_sized(key, hash, Arc::new(expected), 512);
+                            }
+                        }
+                    }
+                    // Concurrent inserts across threads may momentarily overshoot by in-flight writes.
+                    assert!(
+                        cache.approx_bytes() <= max_bytes + threads * 2_048,
+                        "concurrent approx_bytes blew up: {}",
+                        cache.approx_bytes()
+                    );
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        cache.remove_where(|_| true);
+        assert_eq!(cache.approx_bytes(), 0);
+    }
+
+    #[test]
+    fn swar_h2_tag_zero_mapping_and_collisions_stay_exact() {
+        assert_eq!(h2_tag(0), 1);
+        assert_eq!(h2_tag(0x00ff_ffff_ffff_ffff), 1);
+        assert_eq!(h2_tag(0x0100_0000_0000_0000), 1);
+        assert_eq!(h2_tag(0xff00_0000_0000_0000), 0xff);
+
+        // Single-shard cache where all keys share shard 0 and exercise h2 collisions + SWAR borrow.
+        let cache: ShardedArcCache<u64, u64> = ShardedArcCache::with_capacity_and_bytes(8, 16_384);
+        let h_zero = 0x0000_0000_0000_0010u64; // h2_tag -> 1
+        let h_one = 0x0100_0000_0000_0020u64; // h2_tag -> 1 (collides with h_zero)
+        let h_two = 0x0200_0000_0000_0030u64; // h2_tag -> 2 (diff with 1 == 3, diff with 3 == 1)
+        let h_three = 0x0300_0000_0000_0040u64; // h2_tag -> 3 (adjacent SWAR borrow candidate)
+        let h_same_hash_other_key = h_zero;
+
+        cache.insert_sized(1, h_zero, Arc::new(101), 256);
+        cache.insert_sized(2, h_one, Arc::new(202), 256);
+        cache.insert_sized(3, h_two, Arc::new(303), 256);
+        cache.insert_sized(4, h_three, Arc::new(404), 256);
+        cache.insert_sized(5, h_same_hash_other_key, Arc::new(505), 256);
+
+        assert_eq!(cache.approx_bytes(), 5 * 256);
+        assert_eq!(
+            cache.get_borrowed(1, h_zero).and_then(|h| h.get().copied()),
+            Some(101)
+        );
+        assert_eq!(
+            cache.get_borrowed(2, h_one).and_then(|h| h.get().copied()),
+            Some(202)
+        );
+        assert_eq!(
+            cache.get_borrowed(3, h_two).and_then(|h| h.get().copied()),
+            Some(303)
+        );
+        assert_eq!(
+            cache
+                .get_borrowed(4, h_three)
+                .and_then(|h| h.get().copied()),
+            Some(404)
+        );
+        assert_eq!(
+            cache
+                .get_borrowed(5, h_same_hash_other_key)
+                .and_then(|h| h.get().copied()),
+            Some(505)
+        );
+        assert!(cache.get(99, h_zero).is_none());
+
+        cache.remove(1, h_zero);
+        assert!(cache.get(1, h_zero).is_none());
+        assert_eq!(cache.get(5, h_same_hash_other_key).as_deref(), Some(&505));
+        assert_eq!(cache.approx_bytes(), 4 * 256);
     }
 }

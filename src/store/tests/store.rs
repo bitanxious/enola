@@ -1857,3 +1857,75 @@ fn l2_uses_encode_fast_and_l2_to_l3_upgrades_chat2_while_l3_passes_through() {
         .unwrap();
     assert_eq!(all.len(), total_events);
 }
+
+mod embedded_ergonomics {
+    use std::num::NonZeroUsize;
+
+    use store::{
+        DedupKey, Event, InstanceName, Key, Kind, NodeId, Origin, Query, Sequence, Store, Stream,
+        StreamId, Timestamp,
+    };
+
+    #[test]
+    fn embedded_quickstart_uses_only_store_imports_and_inherent_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_default(dir.path()).unwrap();
+        assert_eq!(store.last().unwrap(), None);
+
+        let origin = Origin {
+            node: NodeId::from_public_key(b"embedded-node"),
+            sequence: Sequence::FIRST,
+        };
+        let dedup = DedupKey::of(b"embedded-dedup");
+        let first_event = Event::new(
+            InstanceName::try_from("app").unwrap(),
+            Stream::try_from("chat-1").unwrap(),
+            Kind::try_from("message").unwrap(),
+            br#"{"body":"hello enola"}"#.as_slice(),
+        )
+        .with_key(Key::try_from("msg-1").unwrap())
+        .with_at(Timestamp::from_millis(1_700_000_000_000))
+        .with_origin(origin)
+        .with_dedup_key(dedup)
+        .with_version(2);
+        let child_event = Event::new(
+            InstanceName::try_from("app").unwrap(),
+            Stream::try_from("chat-1").unwrap(),
+            Kind::try_from("reply").unwrap(),
+            br#"{"body":"hello reply"}"#.as_slice(),
+        )
+        .with_at(Timestamp::from_millis(1_700_000_001_000))
+        .with_parent(origin);
+
+        let first_seq = store.append(&[first_event, child_event]).unwrap();
+        assert_eq!(first_seq, Sequence::FIRST);
+        assert_eq!(store.last().unwrap(), Some(Sequence::FIRST.plus(1)));
+
+        let hits = store
+            .query(&Query {
+                text: Some("hello enola".to_owned()),
+                limit: 10,
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].event.version, 2);
+        assert_eq!(hits[0].event.dedup_key, Some(dedup));
+
+        let sid = StreamId {
+            source: InstanceName::try_from("app").unwrap(),
+            stream: Stream::try_from("chat-1").unwrap(),
+        };
+        let found = store.find(&sid, &Key::try_from("msg-1").unwrap()).unwrap();
+        assert_eq!(found.len(), 1);
+
+        let latest = store
+            .latest(&sid, None, NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].event.parent, Some(origin));
+
+        let streams = store.streams().unwrap();
+        assert_eq!(streams, vec![sid]);
+    }
+}

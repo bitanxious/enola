@@ -1,0 +1,4022 @@
+use std::num::NonZeroUsize;
+
+use kernel::{
+    Cursor, Event, Extracted, InstanceName, JournalReader, JournalWriter, Key, Kind, Query,
+    ReplayOrder, StoredEvent, Stream, Timestamp,
+};
+
+use crate::index::stream_bucket_parts;
+use crate::segment::LabelFilter;
+use crate::wal::{FRAME_BATCH_META_BYTES, MAX_FRAME_BYTES, pre_encode_events};
+
+use super::catalog::{LiveCatalog, SegmentEntry};
+use super::compact::{resolve_compaction_workers, split_worker_budget};
+use super::query::{IngestedWindowProbes, QueryPlan, SELECTIVE_BYPASS_MAX};
+use super::write::{MAX_GROUP_COMMIT_BYTES, chunks_from_stored};
+use super::*;
+
+#[test]
+fn compaction_worker_resolution_and_flat_budget_invariants() {
+    let auto = resolve_compaction_workers(0);
+    assert!((1..=64).contains(&auto));
+    assert_eq!(resolve_compaction_workers(1), 1);
+    assert_eq!(resolve_compaction_workers(4), 4);
+    assert_eq!(resolve_compaction_workers(256), 128);
+
+    for budget in [0usize, 1, 2, 3, 4, 8, 16, 32, 64] {
+        for jobs in [0usize, 1, 2, 3, 4, 7, 8, 16, 64] {
+            let (outer, inner) = split_worker_budget(budget, jobs);
+            let eff_budget = budget.max(1);
+            assert!(outer >= 1);
+            assert!(inner >= 1);
+            assert!(outer * inner <= eff_budget);
+            if jobs >= eff_budget {
+                assert_eq!(inner, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn chunks_from_stored_groups_contiguous_and_gapped_runs() {
+    let mk = |seq: u64| StoredEvent {
+        sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+        event: Event {
+            source: InstanceName::try_from("src").unwrap(),
+            kind: Kind::try_from("post").unwrap(),
+            version: 1,
+            stream: Stream::try_from("room").unwrap(),
+            key: None,
+            at: Timestamp::from_millis(i64::try_from(seq).unwrap()),
+            ingested_at: Timestamp::from_millis(i64::try_from(seq).unwrap()),
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: kernel::Payload::from(format!("ev-{seq}").into_bytes()),
+        },
+    };
+    let chunks = chunks_from_stored(vec![mk(1), mk(2), mk(3), mk(10), mk(11), mk(25)]);
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(chunks[0].first_seq.get(), 1);
+    assert_eq!(chunks[0].events().len(), 3);
+    assert_eq!(chunks[1].first_seq.get(), 10);
+    assert_eq!(chunks[1].events().len(), 2);
+    assert_eq!(chunks[2].first_seq.get(), 25);
+    assert_eq!(chunks[2].events().len(), 1);
+}
+
+#[test]
+fn leader_drain_admits_single_waiter_exceeding_max_group_commit_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 20;
+    let store = Arc::new(Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap());
+
+    let mk_ev = |at: i64, payload: Vec<u8>| Event {
+        source: InstanceName::try_from("src").unwrap(),
+        kind: Kind::try_from("post").unwrap(),
+        version: 1,
+        stream: Stream::try_from("big").unwrap(),
+        key: None,
+        at: Timestamp::from_millis(at),
+        ingested_at: Timestamp::from_millis(at),
+        origin: None,
+        parent: None,
+        dedup_key: None,
+        payload: kernel::Payload::from(payload),
+    };
+
+    let oversized_batch: Vec<Event> = (0..5i64)
+        .map(|i| {
+            mk_ev(
+                1_000 + i,
+                vec![u8::try_from(i + 1).unwrap(); kernel::MAX_PAYLOAD_BYTES],
+            )
+        })
+        .collect();
+    let pre = pre_encode_events(&oversized_batch).unwrap();
+    assert!(pre.bytes.len() > MAX_GROUP_COMMIT_BYTES);
+    assert!(pre.bytes.len() <= MAX_FRAME_BYTES - FRAME_BATCH_META_BYTES);
+
+    let wal_guard = store.inner.write.wal.lock();
+
+    let s1 = Arc::clone(&store);
+    let leader_event = vec![mk_ev(100, b"leader".to_vec())];
+    let h_leader = std::thread::spawn(move || s1.append_shared(Arc::new(leader_event)));
+    while !store.inner.write.group_commit.lock().leader_active {
+        std::thread::yield_now();
+    }
+
+    let s2 = Arc::clone(&store);
+    let h_oversized = std::thread::spawn(move || s2.append_shared(Arc::new(oversized_batch)));
+    while store.inner.write.group_commit.lock().waiters.is_empty() {
+        std::thread::yield_now();
+    }
+
+    let s3 = Arc::clone(&store);
+    let tail_event = vec![mk_ev(2_000, b"tail".to_vec())];
+    let h_tail = std::thread::spawn(move || s3.append_shared(Arc::new(tail_event)));
+    while store.inner.write.group_commit.lock().waiters.len() < 2 {
+        std::thread::yield_now();
+    }
+
+    drop(wal_guard);
+
+    let seq_leader = h_leader.join().unwrap().unwrap();
+    let seq_oversized = h_oversized.join().unwrap().unwrap();
+    let seq_tail = h_tail.join().unwrap().unwrap();
+    assert_eq!(seq_leader.get(), 1);
+    assert_eq!(seq_oversized.get(), 2);
+    assert_eq!(seq_tail.get(), 7);
+    drop(store);
+
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    let rows = reopened
+        .read_after(
+            None,
+            NonZeroUsize::new(16).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[0].event.payload.as_ref(), b"leader");
+    for i in 0..5usize {
+        assert_eq!(
+            rows[1 + i].event.payload.as_ref().len(),
+            kernel::MAX_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            rows[1 + i].event.payload.as_ref()[0],
+            u8::try_from(i + 1).unwrap()
+        );
+    }
+    assert_eq!(rows[6].event.payload.as_ref(), b"tail");
+}
+
+struct EngineTestShape;
+
+impl Shape for EngineTestShape {
+    fn kind(&self) -> kernel::KindVersion {
+        kernel::KindVersion::static_new("post", 1)
+    }
+
+    fn extract(&self, payload: &[u8], out: &mut Extracted) {
+        let Ok(text) = std::str::from_utf8(payload) else {
+            return;
+        };
+        let Some(rest) = text.strip_prefix("s=") else {
+            return;
+        };
+        let Some(sep) = rest.find("|t=") else {
+            return;
+        };
+        if let Ok(sender) = rest[..sep].parse::<i64>() {
+            out.sender = Some(sender);
+        }
+        let start = "s=".len() + sep + "|t=".len();
+        if start < payload.len() {
+            out.text_spans.push(start..payload.len());
+        }
+    }
+}
+
+fn mk_store_event(
+    source: &str,
+    stream: &str,
+    kind: &str,
+    key: Option<&str>,
+    at_ms: i64,
+    parent: Option<kernel::Origin>,
+    payload: &str,
+) -> Event {
+    Event {
+        source: InstanceName::try_from(source).unwrap(),
+        kind: Kind::try_from(kind).unwrap(),
+        version: 1,
+        stream: Stream::try_from(stream).unwrap(),
+        key: key.map(|k| Key::try_from(k).unwrap()),
+        at: Timestamp::from_millis(at_ms),
+        ingested_at: Timestamp::from_millis(at_ms),
+        origin: None,
+        parent,
+        dedup_key: None,
+        payload: kernel::Payload::from(payload.as_bytes().to_vec()),
+    }
+}
+
+fn select_store_segments(
+    store: &Store,
+    query: &Query,
+) -> (Vec<Arc<SegmentEntry>>, Vec<Arc<SegmentEntry>>) {
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
+    store
+        .inner
+        .read
+        .catalog
+        .load()
+        .select_segments(
+            query,
+            &QueryPlan::build(query),
+            &store.inner.manifest,
+            &mut local,
+            &mut remote,
+        )
+        .unwrap();
+    (local, remote)
+}
+
+fn collect_catalog_ids(catalog: &LiveCatalog) -> Vec<SegmentId> {
+    let mut ids = Vec::new();
+    catalog.for_each_segment(|entry| {
+        ids.push(entry.meta.seg_id);
+        true
+    });
+    let raw_len = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), raw_len, "catalog contains duplicate segment ids");
+    ids
+}
+
+fn assert_catalog_matches_manifest(store: &Store, sample_queries: &[Query]) {
+    let live_cat = store.inner.read.catalog.load();
+    let raw = store.inner.manifest.live_segments_with_filters().unwrap();
+    let rebuilt_items: Vec<(SegmentMeta, Option<SegmentFilter>)> = raw
+        .into_iter()
+        .map(|(meta, blob)| {
+            let filter = if blob.is_empty() {
+                None
+            } else {
+                SegmentFilter::decode(&blob)
+            };
+            (meta, filter)
+        })
+        .collect();
+    let fresh_leases = LeaseTable::new();
+    let rebuilt = LiveCatalog::from_manifest_items(rebuilt_items, &fresh_leases);
+
+    assert_eq!(live_cat.total_segments(), rebuilt.total_segments());
+    assert_eq!(live_cat.hot.total_segments, rebuilt.hot.total_segments);
+    assert_eq!(live_cat.cold.total_segments, rebuilt.cold.total_segments);
+    assert_eq!(
+        collect_catalog_ids(&live_cat),
+        collect_catalog_ids(&rebuilt)
+    );
+
+    for query in sample_queries {
+        let plan = QueryPlan::build(query);
+        let mut a_local = Vec::new();
+        let mut a_remote = Vec::new();
+        let mut b_local = Vec::new();
+        let mut b_remote = Vec::new();
+        live_cat
+            .select_segments(
+                query,
+                &plan,
+                &store.inner.manifest,
+                &mut a_local,
+                &mut a_remote,
+            )
+            .unwrap();
+        rebuilt
+            .select_segments(
+                query,
+                &plan,
+                &store.inner.manifest,
+                &mut b_local,
+                &mut b_remote,
+            )
+            .unwrap();
+        let mut a_ids: Vec<SegmentId> = a_local
+            .iter()
+            .chain(a_remote.iter())
+            .map(|e| e.meta.seg_id)
+            .collect();
+        let mut b_ids: Vec<SegmentId> = b_local
+            .iter()
+            .chain(b_remote.iter())
+            .map(|e| e.meta.seg_id)
+            .collect();
+        a_ids.sort_unstable();
+        b_ids.sort_unstable();
+        assert_eq!(a_ids, b_ids);
+    }
+}
+
+#[test]
+fn expanded_reader_cache_holds_over_512_segments_without_thrashing() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 1;
+    cfg.reader_cache_entries = 1_024;
+    cfg.block_cache_entries = 2_048;
+    cfg.posting_page_cache_entries = 256;
+    cfg.ingested_page_cache_entries = 128;
+    cfg.key_filter_cache_entries = 64;
+    let store = Store::open(cfg, Arc::clone(&codecs), Vec::new()).unwrap();
+    assert_eq!(store.inner.read.readers.capacity(), 1_024);
+    assert_eq!(store.inner.read.readers.shard_count(), 128);
+    assert_eq!(store.inner.read.blocks.capacity(), 2_048);
+    assert_eq!(store.inner.read.posting_pages.capacity(), 256);
+    assert_eq!(store.inner.read.ingested_pages.capacity(), 128);
+    assert_eq!(store.inner.read.key_filters.capacity(), 64);
+
+    for i in 0..560i64 {
+        let ev = mk_store_event("src", "room", "post", None, 1_000 + i, None, "payload");
+        store.append(&[ev]).unwrap();
+    }
+    let sealed = store.seal_wal().unwrap();
+    assert_eq!(sealed.len(), 560);
+
+    let catalog = store.inner.read.catalog.load();
+    let mut metas = Vec::with_capacity(560);
+    catalog.for_each_segment(|entry| {
+        metas.push(entry.meta.clone());
+        true
+    });
+    for meta in &metas {
+        let _ = store.inner.open_segment(meta).unwrap();
+    }
+    let resident = metas
+        .iter()
+        .filter(|m| {
+            store
+                .inner
+                .read
+                .readers
+                .get(m.seg_id, hash_seg_id(m.seg_id))
+                .is_some()
+        })
+        .count();
+    assert!(
+        resident > 512,
+        "expected expanded reader cache to hold > 512 segments without thrashing, got {resident}/560"
+    );
+
+    let dir_zero = tempfile::tempdir().unwrap();
+    let mut cfg_zero = StoreConfig::new(dir_zero.path());
+    cfg_zero.reader_cache_entries = 0;
+    cfg_zero.block_cache_entries = 0;
+    let store_zero = Store::open(cfg_zero, codecs, Vec::new()).unwrap();
+    assert_eq!(store_zero.inner.read.readers.capacity(), 0);
+    assert_eq!(store_zero.inner.read.blocks.capacity(), 0);
+    store_zero
+        .append(&[mk_store_event("src", "r", "post", None, 1, None, "hi")])
+        .unwrap();
+    let segs = store_zero.seal_wal().unwrap();
+    assert_eq!(segs.len(), 1);
+    let live_meta = store_zero
+        .inner
+        .manifest
+        .live_segments()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let _ = store_zero.inner.open_segment(&live_meta).unwrap();
+    assert!(
+        store_zero
+            .inner
+            .read
+            .readers
+            .get(live_meta.seg_id, hash_seg_id(live_meta.seg_id))
+            .is_none()
+    );
+}
+
+#[test]
+fn live_catalog_prunes_kind_and_source_precisely_with_zero_false_negatives() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    let mut at = 1_000i64;
+    for s in 0..5 {
+        for k in 0..5 {
+            let src = format!("src-{s}");
+            let kind = format!("kind-{k}");
+            let ev = mk_store_event(&src, &format!("room-{s}-{k}"), &kind, None, at, None, "x");
+            at += 10;
+            store.append(&[ev]).unwrap();
+            let _ = store.seal_wal().unwrap();
+        }
+    }
+    let mixed = vec![
+        mk_store_event("src-2", "mixed", "kind-3", None, at, None, "m1"),
+        mk_store_event("src-4", "mixed", "kind-0", None, at + 1, None, "m2"),
+    ];
+    store.append(&mixed).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    let catalog = store.inner.read.catalog.load();
+    assert_eq!(catalog.total_segments(), 26);
+
+    let exact_q = Query {
+        source: Some(InstanceName::try_from("src-2").unwrap()),
+        kind: Some(Kind::try_from("kind-3").unwrap()),
+        ..Query::default()
+    };
+    let (hits, remote) = select_store_segments(&store, &exact_q);
+    assert_eq!(hits.len(), 2);
+    assert!(remote.is_empty());
+    assert_eq!(store.query(&exact_q).unwrap().len(), 2);
+
+    let kind_only = Query {
+        kind: Some(Kind::try_from("kind-4").unwrap()),
+        ..Query::default()
+    };
+    let (hits, _) = select_store_segments(&store, &kind_only);
+    assert_eq!(hits.len(), 5);
+    assert_eq!(store.query(&kind_only).unwrap().len(), 5);
+
+    let src_only = Query {
+        source: Some(InstanceName::try_from("src-1").unwrap()),
+        ..Query::default()
+    };
+    let (hits, _) = select_store_segments(&store, &src_only);
+    assert_eq!(hits.len(), 5);
+    assert_eq!(store.query(&src_only).unwrap().len(), 5);
+
+    let absent_q = Query {
+        kind: Some(Kind::try_from("does-not-exist").unwrap()),
+        ..Query::default()
+    };
+    let (hits, _) = select_store_segments(&store, &absent_q);
+    assert!(hits.is_empty());
+
+    store.compact_all().unwrap();
+    for s in 0..5 {
+        for k in 0..5 {
+            let q = Query {
+                source: Some(InstanceName::try_from(format!("src-{s}")).unwrap()),
+                kind: Some(Kind::try_from(format!("kind-{k}")).unwrap()),
+                ..Query::default()
+            };
+            let expected = usize::from((s == 2 && k == 3) || (s == 4 && k == 0)) + 1;
+            assert_eq!(store.query(&q).unwrap().len(), expected);
+        }
+    }
+}
+
+fn strip_manifest_segment_filters(
+    manifest_path: &Path,
+    legacy_seg: SegmentId,
+    nofilter_seg: SegmentId,
+) {
+    let conn = rusqlite::Connection::open(manifest_path).unwrap();
+    let raw_legacy_blob: Vec<u8> = conn
+        .query_row(
+            "SELECT filter_blob FROM segment_filters WHERE seg_id = ?1",
+            rusqlite::params![legacy_seg.0.cast_signed()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut legacy_filter = SegmentFilter::decode(&raw_legacy_blob).unwrap();
+    legacy_filter.kinds = LabelFilter::Unknown;
+    legacy_filter.sources = LabelFilter::Unknown;
+    legacy_filter.fts_fuse = None;
+    legacy_filter.sender_fuse = None;
+    legacy_filter.parent_fuse = None;
+    legacy_filter.has_short_text = false;
+    legacy_filter.ascii_chars = [0, 0];
+    legacy_filter.key_range = crate::segment::SegmentKeyRange::Unknown;
+    let stripped = legacy_filter.encode();
+    assert_eq!(stripped[0] & 0xc0, 0);
+    conn.execute(
+        "INSERT OR REPLACE INTO segment_filters (seg_id, filter_blob) VALUES (?1, ?2)",
+        rusqlite::params![legacy_seg.0.cast_signed(), stripped],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM segment_filters WHERE seg_id = ?1",
+        rusqlite::params![nofilter_seg.0.cast_signed()],
+    )
+    .unwrap();
+}
+
+fn build_fuse_store_events(count: u64) -> Vec<Event> {
+    let mut events = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for i in 0..count {
+        let sender = i64::try_from(20_000 + i).unwrap();
+        let parent = kernel::Origin {
+            node: NodeId::from_public_key(b"fuse-parent"),
+            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+        };
+        let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+        let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+        let body = format!("s={sender}|t=fuse{a}{b}idx{i:04}q");
+        events.push(mk_store_event(
+            "src-fuse",
+            "s-fuse",
+            "post",
+            None,
+            1_000 + i64::try_from(i).unwrap(),
+            Some(parent),
+            &body,
+        ));
+    }
+    events
+}
+
+#[test]
+fn fuse8_and_legacy_bloom_segments_coexist_and_prune_accurately() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 64;
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), shapes.clone()).unwrap();
+
+    store.append(&build_fuse_store_events(600)).unwrap();
+    let fuse_seg = store.seal_wal().unwrap()[0];
+
+    let cat = store.inner.read.catalog.load();
+    assert_eq!(cat.hot.slabs.len(), 1);
+    let slab = &cat.hot.slabs[0];
+    assert!(slab.fts_planes.is_none());
+    assert!(slab.sender_planes.is_none());
+    assert!(slab.parent_planes.is_none());
+    assert_ne!(slab.fts_fuse_mask, 0);
+    assert_ne!(slab.sender_fuse_mask, 0);
+    assert_ne!(slab.parent_fuse_mask, 0);
+
+    let legacy_parent = kernel::Origin {
+        node: NodeId::from_public_key(b"legacy-parent"),
+        sequence: Sequence::new(NonZeroU64::new(77).unwrap()),
+    };
+    store
+        .append(&[mk_store_event(
+            "src-legacy",
+            "s-legacy",
+            "post",
+            None,
+            5_000,
+            Some(legacy_parent),
+            "s=77777|t=legacybloomtoken",
+        )])
+        .unwrap();
+    let legacy_seg = store.seal_wal().unwrap()[0];
+
+    let nofilter_parent = kernel::Origin {
+        node: NodeId::from_public_key(b"nofilter-parent"),
+        sequence: Sequence::new(NonZeroU64::new(88).unwrap()),
+    };
+    store
+        .append(&[mk_store_event(
+            "src-nofilter",
+            "s-nofilter",
+            "post",
+            None,
+            6_000,
+            Some(nofilter_parent),
+            "s=88888|t=nofiltertoken",
+        )])
+        .unwrap();
+    let nofilter_seg = store.seal_wal().unwrap()[0];
+    drop(store);
+
+    strip_manifest_segment_filters(&dir.path().join("manifest.db"), legacy_seg, nofilter_seg);
+
+    let reopened = Store::open(cfg, codecs, shapes).unwrap();
+    let q_fuse = Query {
+        text: Some("fuseaaidx0000q".to_owned()),
+        sender: Some(20_000),
+        ..Query::default()
+    };
+    let (hits, _) = select_store_segments(&reopened, &q_fuse);
+    assert!(hits.iter().any(|e| e.meta.seg_id == fuse_seg));
+    assert_eq!(reopened.query(&q_fuse).unwrap().len(), 1);
+
+    let q_legacy = Query {
+        text: Some("legacybloomtoken".to_owned()),
+        sender: Some(77_777),
+        parent: Some(legacy_parent),
+        ..Query::default()
+    };
+    assert_eq!(reopened.query(&q_legacy).unwrap().len(), 1);
+
+    let q_nofilter = Query {
+        text: Some("nofiltertoken".to_owned()),
+        sender: Some(88_888),
+        parent: Some(nofilter_parent),
+        ..Query::default()
+    };
+    assert_eq!(reopened.query(&q_nofilter).unwrap().len(), 1);
+
+    let q_absent = Query {
+        text: Some("zzabsentxyznope".to_owned()),
+        ..Query::default()
+    };
+    let (hits, _) = select_store_segments(&reopened, &q_absent);
+    assert!(!hits.iter().any(|e| e.meta.seg_id == fuse_seg));
+    assert!(reopened.query(&q_absent).unwrap().is_empty());
+}
+
+fn verify_fenced_batch_seal_rollback(store: &Store, data_dir: &Path, sample_queries: &[Query]) {
+    let before_fenced_ids = collect_catalog_ids(&store.inner.read.catalog.load());
+    store.inner.manifest.set_epoch(2).unwrap();
+    for i in 0..3i64 {
+        store
+            .append(&[mk_store_event(
+                "edge-a",
+                "room-0",
+                "post",
+                None,
+                9_000 + i,
+                None,
+                "fenced wal rollback batch padding 0123456789abcdefghijklmnopqrstuvwxyz",
+            )])
+            .unwrap();
+    }
+    let seal_err = store.seal_wal().unwrap_err();
+    assert!(matches!(
+        seal_err,
+        StoreError::Manifest(ManifestError::FencedEpoch {
+            writer: 1,
+            actual: 2
+        })
+    ));
+    assert_eq!(
+        collect_catalog_ids(&store.inner.read.catalog.load()),
+        before_fenced_ids
+    );
+    assert!(store.health().unsealed_events >= 3);
+    let l0_files: Vec<_> = fs::read_dir(data_dir.join("blocks/L0"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(l0_files.is_empty());
+
+    store.set_writer_epoch(2);
+    assert!(!store.seal_wal().unwrap().is_empty());
+    assert_catalog_matches_manifest(store, sample_queries);
+}
+
+fn verify_l2_to_l3_cow_sharing(store: &Store, sample_queries: &[Query]) {
+    let target_bucket = stream_bucket_parts("edge-a", "room-0");
+    let mut saw_l2_to_l3 = false;
+    loop {
+        let before_cat = store.inner.read.catalog.load_full();
+        let l2_ready = store
+            .inner
+            .manifest
+            .live_segments()
+            .unwrap()
+            .iter()
+            .filter(|s| s.level == SegmentLevel::L2 && s.bucket == Some(target_bucket))
+            .count();
+        let did_step = store.compact_step().unwrap();
+        if !did_step {
+            break;
+        }
+        let after_cat = store.inner.read.catalog.load_full();
+        if l2_ready >= store.inner.config.l2_bucket_compaction_trigger {
+            assert!(Arc::ptr_eq(&before_cat.hot, &after_cat.hot));
+            let mut untouched_shared = 0usize;
+            for b in 0..256usize {
+                if Arc::ptr_eq(&before_cat.cold.buckets[b], &after_cat.cold.buckets[b]) {
+                    untouched_shared += 1;
+                }
+            }
+            assert!(untouched_shared >= 254);
+            saw_l2_to_l3 = true;
+        }
+        assert_catalog_matches_manifest(store, sample_queries);
+    }
+    assert!(saw_l2_to_l3);
+}
+
+#[test]
+fn incremental_live_catalog_matches_manifest_rebuild_across_seals_compactions_eviction_and_reopen()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 256;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+
+    let sample_queries = vec![
+        Query {
+            kind: Some(Kind::try_from("post").unwrap()),
+            ..Query::default()
+        },
+        Query {
+            source: Some(InstanceName::try_from("edge-b").unwrap()),
+            ..Query::default()
+        },
+        Query {
+            text: Some("batch".to_owned()),
+            ..Query::default()
+        },
+    ];
+
+    for round in 0..16i64 {
+        let cold_before = Arc::clone(&store.inner.read.catalog.load().cold);
+        for w in 0..2i64 {
+            let src = if (round + w) % 2 == 0 {
+                "edge-a"
+            } else {
+                "edge-b"
+            };
+            let ev = mk_store_event(
+                src,
+                &format!("room-{}", (round + w) % 2),
+                if w == 0 { "post" } else { "reply" },
+                Some(&format!("k-{round}-{w}")),
+                1_000 + round * 100 + w,
+                None,
+                &format!("batch payload padding {round}-{w} 0123456789abcdefghijklmnopqrstuvwxyz"),
+            );
+            store.append(&[ev]).unwrap();
+        }
+        assert!(!store.seal_wal().unwrap().is_empty());
+        assert!(Arc::ptr_eq(
+            &cold_before,
+            &store.inner.read.catalog.load().cold
+        ));
+        assert_catalog_matches_manifest(&store, &sample_queries);
+    }
+
+    verify_l2_to_l3_cow_sharing(&store, &sample_queries);
+    assert!(store.inner.read.catalog.load().cold.total_segments > 0);
+
+    let evict_target = store
+        .inner
+        .manifest
+        .live_segments()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.bucket.is_some())
+        .unwrap();
+    store
+        .inner
+        .manifest
+        .update_segment_replicas_fenced(1, evict_target.seg_id, 0)
+        .unwrap();
+    assert!(store.evict_local_segment(evict_target.seg_id, &evict_target.rel_path));
+    assert!(!dir.path().join(&evict_target.rel_path).exists());
+    assert_catalog_matches_manifest(&store, &sample_queries);
+
+    verify_fenced_batch_seal_rollback(&store, dir.path(), &sample_queries);
+    drop(store);
+
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    assert_catalog_matches_manifest(&reopened, &sample_queries);
+}
+
+fn run_concurrent_reader_loop(store: &Store, done: &AtomicBool) {
+    let sid = StreamId {
+        source: InstanceName::try_from("src-0").unwrap(),
+        stream: Stream::try_from("st-0").unwrap(),
+    };
+    let key = Key::try_from("key-0").unwrap();
+    let mut key_set = HashSet::new();
+    key_set.insert(key.clone());
+    while !done.load(Ordering::Acquire) {
+        let _ = store
+            .query(&Query {
+                kind: Some(Kind::try_from("post").unwrap()),
+                limit: 20,
+                ..Query::default()
+            })
+            .unwrap();
+        let _ = store
+            .latest(&sid, None, NonZeroUsize::new(10).unwrap())
+            .unwrap();
+        let _ = store.find(&sid, &key).unwrap();
+        let _ = store.newest_of(&sid, &key_set).unwrap();
+        let _ = store.streams().unwrap();
+        let _ = store.health();
+    }
+}
+
+#[test]
+fn concurrent_writes_seals_compactions_and_queries_keep_catalog_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 512;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+    let store = Arc::new(Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap());
+    let done = Arc::new(AtomicBool::new(false));
+
+    let total_events = 240i64;
+    let s_write = Arc::clone(&store);
+    let d_write = Arc::clone(&done);
+    let writer = std::thread::spawn(move || {
+        for i in 0..total_events {
+            let ev = mk_store_event(
+                if i % 2 == 0 { "src-0" } else { "src-1" },
+                &format!("st-{}", i % 4),
+                if i % 3 == 0 { "post" } else { "reply" },
+                Some(&format!("key-{}", i % 20)),
+                10_000 + i,
+                None,
+                &format!("concurrent event body {i:04} 0123456789abcdef"),
+            );
+            s_write.append(&[ev]).unwrap();
+        }
+        d_write.store(true, Ordering::Release);
+    });
+
+    let s_seal = Arc::clone(&store);
+    let d_seal = Arc::clone(&done);
+    let sealer = std::thread::spawn(move || {
+        while !d_seal.load(Ordering::Acquire) {
+            let _ = s_seal.seal_wal().unwrap();
+            std::thread::yield_now();
+        }
+    });
+
+    let s_compact = Arc::clone(&store);
+    let d_compact = Arc::clone(&done);
+    let compactor = std::thread::spawn(move || {
+        while !d_compact.load(Ordering::Acquire) {
+            let _ = s_compact.compact_step().unwrap();
+            std::thread::yield_now();
+        }
+    });
+
+    let s_read = Arc::clone(&store);
+    let d_read = Arc::clone(&done);
+    let reader = std::thread::spawn(move || run_concurrent_reader_loop(&s_read, &d_read));
+
+    writer.join().unwrap();
+    sealer.join().unwrap();
+    compactor.join().unwrap();
+    reader.join().unwrap();
+
+    let _ = store.seal_wal().unwrap();
+    while store.compact_step().unwrap() {}
+    let queries = vec![
+        Query {
+            kind: Some(Kind::try_from("post").unwrap()),
+            ..Query::default()
+        },
+        Query {
+            source: Some(InstanceName::try_from("src-1").unwrap()),
+            ..Query::default()
+        },
+    ];
+    assert_catalog_matches_manifest(&store, &queries);
+
+    let all = store
+        .read_after(
+            None,
+            NonZeroUsize::new(1_000).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(all.len(), usize::try_from(total_events).unwrap());
+    drop(store);
+
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    assert_catalog_matches_manifest(&reopened, &queries);
+    let all_reopened = reopened
+        .read_after(
+            None,
+            NonZeroUsize::new(1_000).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(all_reopened.len(), usize::try_from(total_events).unwrap());
+}
+
+fn codecs_with_chat_all() -> Arc<Codecs> {
+    let mut codecs = Codecs::default();
+    codec::register(&mut codecs).unwrap();
+    Arc::new(codecs)
+}
+
+fn seed_q5_store_events(store: &Store, target_parent: kernel::Origin) {
+    let mut batch = Vec::new();
+    for i in 0..80i64 {
+        let kind = if i % 15 == 14 { "post.deleted" } else { "post" };
+        let key = format!("k-{}", i % 25);
+        let sender = if i < 6 { 101 } else { 202 };
+        let tag = if i < 6 { "rarealpha" } else { "commonbeta" };
+        let parent = (i == 2 || i == 40).then_some(target_parent);
+        let mut ev = mk_store_event(
+            "src-a",
+            "room-1",
+            kind,
+            Some(&key),
+            10_000 + i * 50,
+            parent,
+            &format!("s={sender}|t={tag} message body number {i:03} padding text"),
+        );
+        ev.ingested_at = Timestamp::from_millis(20_000 + i * 100);
+        batch.push(ev);
+    }
+    for chunk in batch.chunks(20) {
+        store.append(chunk).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+    store.compact_all().unwrap();
+    let tail = mk_store_event(
+        "src-a",
+        "room-1",
+        "post",
+        Some("k-0"),
+        19_000,
+        None,
+        "s=101|t=rarealpha hot overlay update",
+    );
+    store.append(&[tail]).unwrap();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cold_lazy_vs_hot_soa_equivalence_across_codecs_overlays_and_selective_bypass() {
+    let target_parent = kernel::Origin {
+        node: NodeId::from_public_key(b"q5-store-parent"),
+        sequence: Sequence::new(NonZeroU64::new(7).unwrap()),
+    };
+    let stream = StreamId {
+        source: InstanceName::try_from("src-a").unwrap(),
+        stream: Stream::try_from("room-1").unwrap(),
+    };
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
+    let codecs = codecs_with_chat_all();
+
+    for text_codec in ["chat-1", "chat-2"] {
+        let dir_hot = tempfile::tempdir().unwrap();
+        let dir_cold = tempfile::tempdir().unwrap();
+        let mut cfg_hot = StoreConfig::new(dir_hot.path());
+        cfg_hot.block_events = 32;
+        cfg_hot.l0_compaction_trigger = 2;
+        cfg_hot.l1_compaction_trigger = 2;
+        cfg_hot.l2_bucket_compaction_trigger = 2;
+        cfg_hot.text_codec = text_codec.to_owned();
+        cfg_hot.block_cache_entries = 1_024;
+
+        let mut cfg_cold = cfg_hot.clone();
+        cfg_cold.data_dir = dir_cold.path().to_path_buf();
+        cfg_cold.block_cache_entries = 0;
+
+        let hot = Store::open(cfg_hot, Arc::clone(&codecs), shapes.clone()).unwrap();
+        let cold = Store::open(cfg_cold, Arc::clone(&codecs), shapes.clone()).unwrap();
+        seed_q5_store_events(&hot, target_parent);
+        seed_q5_store_events(&cold, target_parent);
+
+        let queries = vec![
+            Query {
+                text: Some("rarealpha".to_owned()),
+                ..Query::default()
+            },
+            Query {
+                text: Some("commonbeta".to_owned()),
+                ..Query::default()
+            },
+            Query {
+                sender: Some(101),
+                text: Some("rarealpha".to_owned()),
+                ..Query::default()
+            },
+            Query {
+                parent: Some(target_parent),
+                ..Query::default()
+            },
+            Query {
+                kind: Some(Kind::try_from("post.deleted").unwrap()),
+                ..Query::default()
+            },
+            Query {
+                since: Some(Timestamp::from_millis(10_500)),
+                until: Some(Timestamp::from_millis(12_000)),
+                ingested_since: Some(Timestamp::from_millis(21_000)),
+                ingested_until: Some(Timestamp::from_millis(24_000)),
+                ..Query::default()
+            },
+        ];
+
+        for q in &queries {
+            assert_eq!(hot.query(q).unwrap(), cold.query(q).unwrap());
+        }
+
+        let k0 = Key::try_from("k-0").unwrap();
+        assert_eq!(
+            hot.find(&stream, &k0).unwrap(),
+            cold.find(&stream, &k0).unwrap()
+        );
+
+        let key_set: HashSet<Key> = ["k-0", "k-14", "k-24", "k-absent"]
+            .into_iter()
+            .map(|k| Key::try_from(k).unwrap())
+            .collect();
+        assert_eq!(
+            hot.newest_of(&stream, &key_set).unwrap(),
+            cold.newest_of(&stream, &key_set).unwrap()
+        );
+
+        assert_eq!(
+            hot.latest(&stream, None, NonZeroUsize::new(25).unwrap())
+                .unwrap(),
+            cold.latest(&stream, None, NonZeroUsize::new(25).unwrap())
+                .unwrap()
+        );
+
+        let _ = hot.seal_wal().unwrap();
+        hot.inner.read.blocks.remove_where(|_| true);
+        let selective_res = hot
+            .query(&Query {
+                parent: Some(target_parent),
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(selective_res.len(), 2);
+        let segs = hot.inner.manifest.live_segments().unwrap();
+        for seg in &segs {
+            for bid in 0..8u32 {
+                assert!(
+                    hot.inner
+                        .read
+                        .blocks
+                        .get((seg.seg_id, bid), hash_seg_u32(seg.seg_id, bid))
+                        .is_none()
+                );
+            }
+        }
+
+        let broad_res = hot
+            .query(&Query {
+                text: Some("commonbeta".to_owned()),
+                ..Query::default()
+            })
+            .unwrap();
+        assert!(broad_res.len() > SELECTIVE_BYPASS_MAX);
+        let mut cached_any = false;
+        for seg in &segs {
+            for bid in 0..8u32 {
+                if hot
+                    .inner
+                    .read
+                    .blocks
+                    .get((seg.seg_id, bid), hash_seg_u32(seg.seg_id, bid))
+                    .is_some()
+                {
+                    cached_any = true;
+                }
+            }
+        }
+        assert!(cached_any);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn backfill_latest_and_newest_of_early_stop_without_opening_older_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+    let stream = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("room").unwrap(),
+    };
+
+    for round in 0..8i64 {
+        let mut batch = Vec::new();
+        for j in 0..4i64 {
+            let idx = round * 4 + j;
+            let key = if idx == 0 {
+                "k1".to_owned()
+            } else if idx == 1 {
+                "k2".to_owned()
+            } else {
+                format!("old-{idx}")
+            };
+            batch.push(mk_store_event(
+                "src",
+                "room",
+                "post",
+                Some(&key),
+                2_000 + idx,
+                None,
+                &format!("l3-val-{idx}"),
+            ));
+        }
+        store.append(&batch).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+    store.compact_all().unwrap();
+    let l3_segs: Vec<SegmentId> = store
+        .inner
+        .manifest
+        .live_segments()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.seg_id)
+        .collect();
+    assert_eq!(l3_segs.len(), 1);
+    let l3_seg_id = l3_segs[0];
+
+    let mut backfill = Vec::new();
+    for i in 0..10i64 {
+        let key = if i == 5 {
+            "k1".to_owned()
+        } else {
+            format!("bf-{i}")
+        };
+        backfill.push(mk_store_event(
+            "src",
+            "room",
+            "post",
+            Some(&key),
+            500 + i,
+            None,
+            &format!("backfill-val-{i}"),
+        ));
+    }
+    store.append(&backfill).unwrap();
+    let l0_seg_id = store.seal_wal().unwrap()[0];
+
+    store.inner.read.readers.remove_where(|_| true);
+    let k1 = Key::try_from("k1").unwrap();
+    let k2 = Key::try_from("k2").unwrap();
+    let only_k1: HashSet<Key> = [k1.clone()].into_iter().collect();
+    let res_k1 = store.newest_of(&stream, &only_k1).unwrap();
+    assert_eq!(
+        res_k1.get(&k1).unwrap().event.payload.as_ref(),
+        b"backfill-val-5"
+    );
+    assert!(
+        store
+            .inner
+            .read
+            .readers
+            .get(l3_seg_id, hash_seg_id(l3_seg_id))
+            .is_none()
+    );
+
+    let both_keys: HashSet<Key> = [k1.clone(), k2.clone()].into_iter().collect();
+    let res_both = store.newest_of(&stream, &both_keys).unwrap();
+    assert_eq!(
+        res_both.get(&k1).unwrap().event.payload.as_ref(),
+        b"backfill-val-5"
+    );
+    assert_eq!(
+        res_both.get(&k2).unwrap().event.payload.as_ref(),
+        b"l3-val-1"
+    );
+
+    store.inner.read.readers.remove_where(|_| true);
+    let top5 = store
+        .latest(&stream, None, NonZeroUsize::new(5).unwrap())
+        .unwrap();
+    let ats: Vec<i64> = top5.iter().map(|s| s.event.at.as_millis()).collect();
+    assert_eq!(ats, vec![2_031, 2_030, 2_029, 2_028, 2_027]);
+    assert!(
+        store
+            .inner
+            .read
+            .readers
+            .get(l0_seg_id, hash_seg_id(l0_seg_id))
+            .is_none()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn query_locality_coordinated_early_stop_and_ingested_fine_bloom_tightening() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.reader_cache_entries = 128;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    let mut remote_seg_ids = Vec::new();
+    for s in 0..45i64 {
+        let mut batch = Vec::new();
+        for j in 0..3i64 {
+            let mut ev = mk_store_event(
+                "src",
+                "room",
+                "post",
+                None,
+                1_000 + s * 100 + j,
+                None,
+                &format!("matchtoken seg {s:02} row {j}"),
+            );
+            ev.ingested_at = Timestamp::from_millis(10_000 + s * 10_000 + j);
+            batch.push(ev);
+        }
+        store.append(&batch).unwrap();
+        let seg_id = store.seal_wal().unwrap()[0];
+        if s < 5 {
+            remote_seg_ids.push(seg_id);
+        }
+    }
+
+    let conn = rusqlite::Connection::open(dir.path().join("manifest.db")).unwrap();
+    for seg_id in &remote_seg_ids {
+        let rel: String = conn
+            .query_row(
+                "SELECT path FROM segments WHERE seg_id = ?1",
+                rusqlite::params![seg_id.0.cast_signed()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE segments SET replicas = 0 WHERE seg_id = ?1",
+            rusqlite::params![seg_id.0.cast_signed()],
+        )
+        .unwrap();
+        let _ = fs::remove_file(dir.path().join(rel));
+    }
+    drop(conn);
+    store.inner.rebuild_catalog_from_manifest().unwrap();
+    store.inner.read.readers.remove_where(|_| true);
+
+    let q = Query {
+        text: Some("matchtoken".to_owned()),
+        limit: 5,
+        ..Query::default()
+    };
+    let mut local_hits = Vec::new();
+    let mut remote_hits = Vec::new();
+    store
+        .inner
+        .read
+        .catalog
+        .load()
+        .select_segments(
+            &q,
+            &QueryPlan::build(&q),
+            &store.inner.manifest,
+            &mut local_hits,
+            &mut remote_hits,
+        )
+        .unwrap();
+    assert_eq!(local_hits.len(), 40);
+    assert_eq!(remote_hits.len(), 5);
+    for w in local_hits.windows(2) {
+        assert!(w[0].meta.max_seq >= w[1].meta.max_seq);
+    }
+
+    let got = store.query(&q).unwrap();
+    assert_eq!(got.len(), 5);
+    for w in got.windows(2) {
+        assert!(w[0].sequence < w[1].sequence);
+    }
+    let opened_local = local_hits
+        .iter()
+        .filter(|e| {
+            store
+                .inner
+                .read
+                .readers
+                .get(e.meta.seg_id, hash_seg_id(e.meta.seg_id))
+                .is_some()
+        })
+        .count();
+    assert!(
+        opened_local < 20,
+        "expected early-stop to open far fewer than 40 segments, opened {opened_local}"
+    );
+    for seg_id in &remote_seg_ids {
+        assert!(
+            store
+                .inner
+                .read
+                .readers
+                .get(*seg_id, hash_seg_id(*seg_id))
+                .is_none()
+        );
+    }
+
+    let mut fine_only_hits_local = Vec::new();
+    let mut fine_only_hits_remote = Vec::new();
+    let narrow_miss_q = Query {
+        ingested_since: Some(Timestamp::from_millis(10_500)),
+        ingested_until: Some(Timestamp::from_millis(10_550)),
+        ..Query::default()
+    };
+    store
+        .inner
+        .read
+        .catalog
+        .load()
+        .select_segments(
+            &narrow_miss_q,
+            &QueryPlan::build(&narrow_miss_q),
+            &store.inner.manifest,
+            &mut fine_only_hits_local,
+            &mut fine_only_hits_remote,
+        )
+        .unwrap();
+    assert!(store.query(&narrow_miss_q).unwrap().is_empty());
+}
+
+fn linear_query_oracle(
+    all_events: &[StoredEvent],
+    shapes: &[Arc<dyn Shape>],
+    query: &Query,
+) -> Vec<StoredEvent> {
+    let needle_lower = query
+        .text
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let mut extracted = Extracted::default();
+    let mut matched = Vec::new();
+    for stored in all_events {
+        let ev = &stored.event;
+        if let Some(src) = &query.source
+            && &ev.source != src
+        {
+            continue;
+        }
+        if let Some(stream) = &query.stream
+            && !stream.holds(ev)
+        {
+            continue;
+        }
+        if let Some(kind) = &query.kind
+            && &ev.kind != kind
+        {
+            continue;
+        }
+        if let Some(since) = query.since
+            && ev.at < since
+        {
+            continue;
+        }
+        if let Some(until) = query.until
+            && ev.at > until
+        {
+            continue;
+        }
+        if let Some(since) = query.ingested_since
+            && ev.ingested_at < since
+        {
+            continue;
+        }
+        if let Some(until) = query.ingested_until
+            && ev.ingested_at > until
+        {
+            continue;
+        }
+        if let Some(parent) = query.parent
+            && ev.parent != Some(parent)
+        {
+            continue;
+        }
+        if query.sender.is_some() || needle_lower.is_some() {
+            extracted.clear();
+            let payload = ev.payload.as_ref();
+            let mut matched_shape = false;
+            for shape in shapes {
+                if shape.kind().matches(&ev.kind, ev.version) {
+                    shape.extract(payload, &mut extracted);
+                    matched_shape = true;
+                    break;
+                }
+            }
+            if let Some(sender) = query.sender
+                && extracted.sender != Some(sender)
+            {
+                continue;
+            }
+            if let Some(needle) = &needle_lower {
+                let text_ok = if matched_shape {
+                    extracted.text_spans.iter().any(|span| {
+                        payload
+                            .get(span.clone())
+                            .and_then(|s| std::str::from_utf8(s).ok())
+                            .is_some_and(|t| t.to_lowercase().contains(needle))
+                    })
+                } else {
+                    std::str::from_utf8(payload).is_ok_and(|t| t.to_lowercase().contains(needle))
+                };
+                if !text_ok {
+                    continue;
+                }
+            }
+        }
+        matched.push(stored.clone());
+    }
+    matched
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cost_ordered_intersection_mixed_heavy_row_sender_and_ingested_gates() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 128;
+    let store = Store::open(cfg, codecs, shapes.clone()).unwrap();
+
+    let target_parent = kernel::Origin {
+        node: NodeId::from_public_key(b"q7-parent"),
+        sequence: Sequence::new(NonZeroU64::new(33).unwrap()),
+    };
+
+    let mut events = Vec::new();
+    for i in 0..1_200i64 {
+        let stream = format!("room-{}", i % 6);
+        let sender = if i % 100 == 0 {
+            7_001
+        } else if i % 3 == 0 {
+            7_002
+        } else {
+            7_003
+        };
+        let rare_fts = if i == 100 || i == 101 || i == 200 {
+            "ultrascarcekey"
+        } else {
+            ""
+        };
+        let medium_fts = if i % 20 == 0 { "midtermword" } else { "" };
+        let heavy_fts = if i % 2 == 0 {
+            "heavystopword"
+        } else {
+            "otherword"
+        };
+        let parent = (i == 100 || i == 600).then_some(target_parent);
+        let mut ev = mk_store_event(
+            "src",
+            &stream,
+            "post",
+            None,
+            10_000 + i * 10,
+            parent,
+            &format!("s={sender}|t={heavy_fts} {medium_fts} {rare_fts} row{i:04}"),
+        );
+        ev.ingested_at = Timestamp::from_millis(50_000 + i * 100);
+        events.push(ev);
+    }
+    store.append(&events).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    let all = store
+        .read_after(
+            None,
+            NonZeroUsize::new(2_000).unwrap(),
+            ReplayOrder::StrictSequence,
+        )
+        .unwrap();
+    assert_eq!(all.len(), 1_200);
+
+    let room4 = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("room-4").unwrap(),
+    };
+    let room_absent = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("room-999").unwrap(),
+    };
+
+    let test_queries = vec![
+        Query {
+            sender: Some(7_002),
+            text: Some("ultrascarcekey".to_owned()),
+            ..Query::default()
+        },
+        Query {
+            sender: Some(7_001),
+            text: Some("heavystopword midtermword".to_owned()),
+            ..Query::default()
+        },
+        Query {
+            stream: Some(room4.clone()),
+            text: Some("heavystopword".to_owned()),
+            ..Query::default()
+        },
+        Query {
+            stream: Some(room4),
+            sender: Some(7_001),
+            text: Some("heavystopword".to_owned()),
+            ingested_since: Some(Timestamp::from_millis(55_000)),
+            ingested_until: Some(Timestamp::from_millis(120_000)),
+            ..Query::default()
+        },
+        Query {
+            parent: Some(target_parent),
+            text: Some("heavystopword".to_owned()),
+            ingested_since: Some(Timestamp::from_millis(55_000)),
+            ingested_until: Some(Timestamp::from_millis(65_000)),
+            ..Query::default()
+        },
+        Query {
+            ingested_since: Some(Timestamp::from_millis(52_000)),
+            ingested_until: Some(Timestamp::from_millis(54_000)),
+            ..Query::default()
+        },
+        Query {
+            text: Some("heavystopword".to_owned()),
+            ingested_since: Some(Timestamp::from_millis(60_000)),
+            ingested_until: Some(Timestamp::from_millis(160_000)),
+            ..Query::default()
+        },
+        Query {
+            stream: Some(room_absent),
+            text: Some("heavystopword".to_owned()),
+            ..Query::default()
+        },
+        Query {
+            text: Some("heavystopword nonexistenttokenxyz".to_owned()),
+            ..Query::default()
+        },
+    ];
+
+    for q in &test_queries {
+        let expected = linear_query_oracle(&all, &shapes, q);
+        let actual = store.query(q).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    let wide_bounded_q = Query {
+        ingested_since: Some(Timestamp::from_millis(60_000)),
+        ingested_until: Some(Timestamp::from_millis(160_000)),
+        limit: 10,
+        ..Query::default()
+    };
+    let wide_got = store.query(&wide_bounded_q).unwrap();
+    assert_eq!(wide_got.len(), 10);
+    for row in &wide_got {
+        assert!(row.event.ingested_at.as_millis() >= 60_000);
+        assert!(row.event.ingested_at.as_millis() <= 160_000);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn streaming_visitors_early_exit_and_paginated_segment_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 8;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+    let oracle = kernel::MemoryJournal::default();
+
+    for seg_idx in 0..8i64 {
+        let mut batch = Vec::new();
+        for j in 0..10i64 {
+            let stream = if seg_idx == 7 && j < 5 {
+                "empty-latest-other".to_owned()
+            } else {
+                format!("room-{}", j % 3)
+            };
+            let at = if seg_idx == 5 {
+                1_000 + j * 3
+            } else if seg_idx == 7 {
+                50_000 + j
+            } else {
+                5_000 + seg_idx * 500 + j * 17
+            };
+            batch.push(mk_store_event(
+                "src",
+                &stream,
+                "post",
+                Some(&format!("k-{seg_idx}-{j}")),
+                at,
+                None,
+                &format!("stream payload {seg_idx}-{j}"),
+            ));
+        }
+        store.append(&batch).unwrap();
+        oracle.append(&batch).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+    let hot_batch: Vec<Event> = (0..6i64)
+        .map(|j| {
+            mk_store_event(
+                "src",
+                "room-0",
+                "post",
+                Some(&format!("kh-{j}")),
+                6_200 + j * 40,
+                None,
+                &format!("hot stream payload {j}"),
+            )
+        })
+        .collect();
+    store.append(&hot_batch).unwrap();
+    oracle.append(&hot_batch).unwrap();
+
+    let room0 = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("room-0").unwrap(),
+    };
+    let expected_latest = oracle
+        .latest(&room0, None, NonZeroUsize::new(100).unwrap())
+        .unwrap();
+    let mut got_latest = Vec::new();
+    store
+        .visit_latest(&room0, None, NonZeroUsize::new(100).unwrap(), &mut |s| {
+            got_latest.push(s.to_owned());
+            true
+        })
+        .unwrap();
+    assert_eq!(got_latest, expected_latest);
+
+    let mid_cursor = Cursor::of(&expected_latest[5]);
+    assert_eq!(
+        store
+            .latest(&room0, Some(mid_cursor), NonZeroUsize::new(12).unwrap())
+            .unwrap(),
+        oracle
+            .latest(&room0, Some(mid_cursor), NonZeroUsize::new(12).unwrap())
+            .unwrap()
+    );
+
+    let mut early_latest = Vec::new();
+    store
+        .visit_latest(&room0, None, NonZeroUsize::new(50).unwrap(), &mut |s| {
+            early_latest.push(s.to_owned());
+            early_latest.len() < 3
+        })
+        .unwrap();
+    assert_eq!(early_latest, expected_latest[..3].to_vec());
+
+    let q = Query {
+        text: Some("payload".to_owned()),
+        ..Query::default()
+    };
+    let mut visited_q = Vec::new();
+    store
+        .visit_query(&q, &mut |s| {
+            visited_q.push(s.to_owned());
+            true
+        })
+        .unwrap();
+    visited_q.sort_unstable_by_key(|s| s.sequence);
+    assert_eq!(visited_q, store.query(&q).unwrap());
+
+    let mut early_q = 0usize;
+    store
+        .visit_query(&q, &mut |_| {
+            early_q += 1;
+            early_q < 4
+        })
+        .unwrap();
+    assert_eq!(early_q, 4);
+
+    let mut full_seg_order = Vec::new();
+    store
+        .visit_after(
+            None,
+            NonZeroUsize::MAX,
+            ReplayOrder::SegmentOrder,
+            &mut |s| {
+                full_seg_order.push(s.sequence.get());
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(full_seg_order.len(), 86);
+    full_seg_order.sort_unstable();
+    let expected_seqs: Vec<u64> = (1..=86).collect();
+    assert_eq!(full_seg_order, expected_seqs);
+
+    let mut early_seg_order = 0usize;
+    store
+        .visit_after(
+            None,
+            NonZeroUsize::MAX,
+            ReplayOrder::SegmentOrder,
+            &mut |_| {
+                early_seg_order += 1;
+                early_seg_order < 5
+            },
+        )
+        .unwrap();
+    assert_eq!(early_seg_order, 5);
+
+    let mut early_strict = Vec::new();
+    store
+        .visit_after(
+            None,
+            NonZeroUsize::new(100).unwrap(),
+            ReplayOrder::StrictSequence,
+            &mut |s| {
+                early_strict.push(s.sequence.get());
+                early_strict.len() < 9
+            },
+        )
+        .unwrap();
+    assert_eq!(early_strict, (1..=9).collect::<Vec<u64>>());
+
+    let mut pos = None;
+    let mut paged_seqs = Vec::new();
+    loop {
+        let page = store
+            .read_after(
+                pos,
+                NonZeroUsize::new(7).unwrap(),
+                ReplayOrder::SegmentOrder,
+            )
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for ev in &page {
+            paged_seqs.push(ev.sequence.get());
+        }
+        pos = Some(page.last().unwrap().sequence);
+    }
+    assert_eq!(paged_seqs, expected_seqs);
+}
+
+fn verify_concurrent_visitor_snapshot(store: &Store, stream: &StreamId, key: &Key) {
+    let floor = JournalReader::last(store).unwrap().map_or(0, Sequence::get);
+    let mut strict_seqs = Vec::new();
+    store
+        .visit_after(
+            None,
+            NonZeroUsize::MAX,
+            ReplayOrder::StrictSequence,
+            &mut |s| {
+                strict_seqs.push(s.sequence.get());
+                true
+            },
+        )
+        .unwrap();
+    for w in strict_seqs.windows(2) {
+        assert!(w[0] < w[1]);
+    }
+    if floor > 0 {
+        assert!(strict_seqs.len() >= usize::try_from(floor).unwrap());
+        for expected in 1..=floor {
+            assert_eq!(
+                strict_seqs[usize::try_from(expected - 1).unwrap()],
+                expected
+            );
+        }
+    }
+
+    let mut seg_seqs = Vec::new();
+    store
+        .visit_after(
+            None,
+            NonZeroUsize::MAX,
+            ReplayOrder::SegmentOrder,
+            &mut |s| {
+                seg_seqs.push(s.sequence.get());
+                true
+            },
+        )
+        .unwrap();
+    let raw_len = seg_seqs.len();
+    seg_seqs.sort_unstable();
+    seg_seqs.dedup();
+    assert_eq!(seg_seqs.len(), raw_len);
+    if floor > 0 {
+        assert!(seg_seqs.len() >= usize::try_from(floor).unwrap());
+        for expected in 1..=floor {
+            assert_eq!(seg_seqs[usize::try_from(expected - 1).unwrap()], expected);
+        }
+    }
+
+    let mut latest_seqs = HashSet::new();
+    store
+        .visit_latest(stream, None, NonZeroUsize::new(64).unwrap(), &mut |s| {
+            assert!(latest_seqs.insert(s.sequence));
+            true
+        })
+        .unwrap();
+
+    let mut q_seqs = HashSet::new();
+    store
+        .visit_query(
+            &Query {
+                stream: Some(stream.clone()),
+                ..Query::default()
+            },
+            &mut |s| {
+                assert!(q_seqs.insert(s.sequence));
+                true
+            },
+        )
+        .unwrap();
+
+    let mut find_seqs = HashSet::new();
+    store
+        .visit_find(stream, key, &mut |s| {
+            assert!(find_seqs.insert(s.sequence));
+            true
+        })
+        .unwrap();
+}
+
+#[test]
+fn concurrent_seal_visibility_zero_miss_zero_dup() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 256;
+    cfg.block_events = 8;
+    let store = Arc::new(Store::open(cfg, codecs, Vec::new()).unwrap());
+    let done = Arc::new(AtomicBool::new(false));
+    let stream = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("hot-stream").unwrap(),
+    };
+    let key = Key::try_from("shared-k").unwrap();
+
+    let s_write = Arc::clone(&store);
+    let d_write = Arc::clone(&done);
+    let writer = std::thread::spawn(move || {
+        for i in 0..120i64 {
+            let ev = mk_store_event(
+                "src",
+                "hot-stream",
+                "post",
+                Some("shared-k"),
+                1_000 + i,
+                None,
+                &format!("concurrent seal payload {i:04} 0123456789abcdef"),
+            );
+            s_write.append(&[ev]).unwrap();
+        }
+        d_write.store(true, Ordering::Release);
+    });
+
+    let s_seal = Arc::clone(&store);
+    let d_seal = Arc::clone(&done);
+    let sealer = std::thread::spawn(move || {
+        while !d_seal.load(Ordering::Acquire) {
+            let _ = s_seal.seal_wal();
+            std::thread::yield_now();
+        }
+        let _ = s_seal.seal_wal();
+    });
+
+    let s_read = Arc::clone(&store);
+    let d_read = Arc::clone(&done);
+    let stream_r = stream.clone();
+    let key_r = key.clone();
+    let reader = std::thread::spawn(move || {
+        for _ in 0..24 {
+            verify_concurrent_visitor_snapshot(&s_read, &stream_r, &key_r);
+            if d_read.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    writer.join().unwrap();
+    sealer.join().unwrap();
+    reader.join().unwrap();
+    verify_concurrent_visitor_snapshot(&store, &stream, &key);
+}
+
+#[test]
+fn probe_ingested_fine_bloom_not_loosened_by_coarse_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let store = Store::open(StoreConfig::new(dir.path()), codecs, Vec::new()).unwrap();
+
+    let mut e1 = mk_store_event("src", "room", "post", None, 10_000, None, "a");
+    e1.ingested_at = Timestamp::from_millis(10_000);
+    let mut e2 = mk_store_event("src", "room", "post", None, 12_000, None, "b");
+    e2.ingested_at = Timestamp::from_millis(12_000);
+    store.append(&[e1, e2]).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    let q = Query {
+        ingested_since: Some(Timestamp::from_millis(10_500)),
+        ingested_until: Some(Timestamp::from_millis(10_550)),
+        ..Query::default()
+    };
+    let plan = QueryPlan::build(&q);
+    assert!(matches!(
+        plan.ingested_probes,
+        IngestedWindowProbes::FineOrCoarse { .. }
+    ));
+    let mut local_hits = Vec::new();
+    let mut remote_hits = Vec::new();
+    store
+        .inner
+        .read
+        .catalog
+        .load()
+        .select_segments(
+            &q,
+            &plan,
+            &store.inner.manifest,
+            &mut local_hits,
+            &mut remote_hits,
+        )
+        .unwrap();
+    assert!(local_hits.is_empty());
+    assert!(remote_hits.is_empty());
+}
+
+fn text_query(needle: &str) -> Query {
+    Query {
+        text: Some(needle.to_owned()),
+        ..Query::default()
+    }
+}
+
+#[test]
+fn short_text_unigram_bigram_and_ascii_mask_prune_without_opening_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut codecs = Codecs::default();
+    codec::register(&mut codecs).unwrap();
+    let codecs = Arc::new(codecs);
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 32;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+
+    for seg_idx in 0..8usize {
+        let batch: Vec<_> = (0..40usize)
+            .map(|row| {
+                let body = format!("alpha beta message {seg_idx} row {row} line\\nnext");
+                let at = i64::try_from(seg_idx * 100 + row).unwrap();
+                mk_store_event(
+                    "src",
+                    &format!("ch-{seg_idx}"),
+                    "post",
+                    None,
+                    at,
+                    None,
+                    &body,
+                )
+            })
+            .collect();
+        store.append(&batch).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+
+    let specials = [
+        mk_store_event(
+            "src",
+            "ch-special",
+            "post",
+            None,
+            10_000,
+            None,
+            "hello ㅤ world",
+        ),
+        mk_store_event(
+            "src",
+            "ch-special",
+            "post",
+            None,
+            10_001,
+            None,
+            "pair ㅤㅤ filler",
+        ),
+    ];
+    store.append(&specials).unwrap();
+    let _ = store.seal_wal().unwrap();
+    store.compact_all().unwrap();
+    drop(store);
+
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    let segs = reopened.inner.manifest.live_segments().unwrap();
+    assert!(segs.len() >= 2);
+
+    let nl_q = text_query("\n");
+    let (local_hits, _) = select_store_segments(&reopened, &nl_q);
+    assert!(local_hits.is_empty());
+    assert!(reopened.query(&nl_q).unwrap().is_empty());
+    for seg in &segs {
+        assert!(
+            reopened
+                .inner
+                .read
+                .readers
+                .get(seg.seg_id, hash_seg_id(seg.seg_id))
+                .is_none()
+        );
+    }
+
+    let bi_q = text_query("ㅤㅤ");
+    let (local_hits, _) = select_store_segments(&reopened, &bi_q);
+    assert_eq!(local_hits.len(), 1);
+    assert_eq!(reopened.query(&bi_q).unwrap().len(), 1);
+    assert_eq!(reopened.query(&text_query("ㅤ")).unwrap().len(), 2);
+    assert_eq!(reopened.query(&text_query("\\n")).unwrap().len(), 320);
+    let mixed_h = reopened.query(&text_query("h")).unwrap();
+    assert!(
+        mixed_h
+            .iter()
+            .any(|r| r.event.payload.as_ref() == b"hello \xe3\x85\xa4 world")
+    );
+}
+
+#[test]
+fn short_text_unicode_folding_and_legacy_segment_coexistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut codecs = Codecs::default();
+    codec::register(&mut codecs).unwrap();
+    let codecs = Arc::new(codecs);
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 16;
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+
+    let cases = [
+        "dotted İ only",
+        "greek ς end",
+        "cjk 你好 test",
+        "score_under bar",
+        "unit \u{212a} only",
+    ];
+    for (idx, body) in cases.iter().enumerate() {
+        let at = i64::try_from(idx + 1).unwrap();
+        store
+            .append(&[mk_store_event(
+                "src",
+                &format!("ch-{idx}"),
+                "post",
+                None,
+                at,
+                None,
+                body,
+            )])
+            .unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+    let segs = store.inner.manifest.live_segments().unwrap();
+    assert_eq!(segs.len(), 5);
+    drop(store);
+
+    let manifest_path = dir.path().join("manifest.db");
+    strip_manifest_segment_filters(&manifest_path, segs[0].seg_id, segs[1].seg_id);
+
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    let ascii_i = reopened.query(&text_query("i")).unwrap();
+    assert!(
+        !ascii_i
+            .iter()
+            .any(|r| std::str::from_utf8(r.event.payload.as_ref()).unwrap() == "dotted İ only")
+    );
+    assert_eq!(reopened.query(&text_query("İ")).unwrap().len(), 1);
+    assert_eq!(reopened.query(&text_query("σ")).unwrap().len(), 1);
+    assert_eq!(reopened.query(&text_query("你好")).unwrap().len(), 1);
+    assert_eq!(reopened.query(&text_query("_")).unwrap().len(), 1);
+    assert_eq!(reopened.query(&text_query("k")).unwrap().len(), 2);
+    assert_eq!(reopened.query(&text_query("\u{212a}")).unwrap().len(), 3);
+}
+
+#[test]
+fn cached_block_slab_bmh_handles_row_boundaries_and_json_key_isolation() {
+    struct BodyOnlyShape;
+    impl Shape for BodyOnlyShape {
+        fn kind(&self) -> kernel::KindVersion {
+            kernel::KindVersion::static_new("msg", 1)
+        }
+        fn extract(&self, payload: &[u8], out: &mut kernel::Extracted) {
+            let Ok(s) = std::str::from_utf8(payload) else {
+                return;
+            };
+            if let Some(start) = s.find("\"body\":\"") {
+                let body_start = start + 8;
+                if let Some(rel_end) = s[body_start..].find('"') {
+                    out.text_spans.push(body_start..body_start + rel_end);
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut codecs = Codecs::default();
+    codec::register(&mut codecs).unwrap();
+    let codecs = Arc::new(codecs);
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 64;
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(BodyOnlyShape)];
+    let store = Store::open(cfg, codecs, shapes).unwrap();
+
+    let mut batch = Vec::new();
+    for i in 0..30usize {
+        let body = match i {
+            5 => "ends with so".to_owned(),
+            6 => "ld prefix and real SOLD hit".to_owned(),
+            12 => "only key test without target".to_owned(),
+            18 => "cjk 你好 match".to_owned(),
+            _ => format!("plain row {i}"),
+        };
+        let payload = format!("{{\"sender_id\":{i},\"body\":\"{body}\"}}");
+        batch.push(mk_store_event(
+            "src",
+            "ch-1",
+            "msg",
+            None,
+            i64::try_from(i + 1).unwrap(),
+            None,
+            &payload,
+        ));
+    }
+    store.append(&batch).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    for _ in 0..3 {
+        let sold = store.query(&text_query("SOLD")).unwrap();
+        assert_eq!(sold.len(), 1);
+        assert!(
+            std::str::from_utf8(sold[0].event.payload.as_ref())
+                .unwrap()
+                .contains("real SOLD hit")
+        );
+        assert!(store.query(&text_query("sender_id")).unwrap().is_empty());
+        assert_eq!(store.query(&text_query("你好")).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn cached_block_multi_span_shape_does_not_match_across_spans() {
+    struct TwoSpanShape;
+    impl Shape for TwoSpanShape {
+        fn kind(&self) -> kernel::KindVersion {
+            kernel::KindVersion::static_new("msg", 1)
+        }
+        fn extract(&self, payload: &[u8], out: &mut kernel::Extracted) {
+            let Ok(s) = std::str::from_utf8(payload) else {
+                return;
+            };
+            for key in ["\"a\":\"", "\"b\":\""] {
+                if let Some(start) = s.find(key) {
+                    let v_start = start + key.len();
+                    if let Some(rel_end) = s[v_start..].find('"') {
+                        out.text_spans.push(v_start..v_start + rel_end);
+                    }
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut codecs = Codecs::default();
+    codec::register(&mut codecs).unwrap();
+    let codecs = Arc::new(codecs);
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 64;
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(TwoSpanShape)];
+    let store = Store::open(cfg, codecs, shapes).unwrap();
+
+    let mut batch = Vec::new();
+    for i in 0..30usize {
+        let (a, b) = match i {
+            4 => ("bridge_so", "ld_split"),
+            11 => ("real", "SOLD inside b"),
+            _ => ("alpha", "beta"),
+        };
+        let payload = format!("{{\"a\":\"{a}\",\"b\":\"{b}\"}}");
+        batch.push(mk_store_event(
+            "src",
+            "ch-1",
+            "msg",
+            None,
+            i64::try_from(i + 1).unwrap(),
+            None,
+            &payload,
+        ));
+    }
+    store.append(&batch).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    for _ in 0..3 {
+        let sold = store.query(&text_query("sold")).unwrap();
+        assert_eq!(sold.len(), 1);
+        assert!(
+            std::str::from_utf8(sold[0].event.payload.as_ref())
+                .unwrap()
+                .contains("SOLD inside b")
+        );
+        assert!(store.query(&text_query("so_ld")).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn false_positive_text_block_uses_ghost_admission_before_caching() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut codecs = Codecs::default();
+    codec::register(&mut codecs).unwrap();
+    let codecs = Arc::new(codecs);
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 64;
+    cfg.block_cache_entries = 64;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    let mut batch = Vec::new();
+    for i in 0..32usize {
+        let body = if i == 0 {
+            "solution with cold wind"
+        } else if i == 1 {
+            "cold wind blowing"
+        } else {
+            "filler payload text"
+        };
+        batch.push(mk_store_event(
+            "src",
+            "ch-1",
+            "msg",
+            None,
+            i64::try_from(i + 1).unwrap(),
+            None,
+            body,
+        ));
+    }
+    store.append(&batch).unwrap();
+    let _ = store.seal_wal().unwrap();
+    let seg_id = store.inner.manifest.live_segments().unwrap()[0].seg_id;
+    let bhash = hash_seg_u32(seg_id, 0);
+
+    assert!(store.query(&text_query("sold")).unwrap().is_empty());
+    assert!(
+        store
+            .inner
+            .read
+            .blocks
+            .get_borrowed((seg_id, 0), bhash)
+            .is_none()
+    );
+
+    assert!(store.query(&text_query("sold")).unwrap().is_empty());
+    let text_only_bytes = {
+        let hit = store
+            .inner
+            .read
+            .blocks
+            .get_borrowed((seg_id, 0), bhash)
+            .expect("second false-positive query should admit TextOnly entry");
+        let entry = hit.get().expect("entry present");
+        assert!(matches!(entry, CachedBlockEntry::TextOnly { .. }));
+        entry.approx_bytes()
+    };
+    assert_eq!(store.inner.read.blocks.approx_bytes(), text_only_bytes);
+
+    assert!(store.query(&text_query("sold")).unwrap().is_empty());
+    {
+        let hit = store
+            .inner
+            .read
+            .blocks
+            .get_borrowed((seg_id, 0), bhash)
+            .expect("TextOnly entry stays cached on repeat FP");
+        assert!(matches!(hit.get(), Some(CachedBlockEntry::TextOnly { .. })));
+    }
+
+    let matched = store.query(&text_query("solution")).unwrap();
+    assert_eq!(matched.len(), 1);
+    let promoted_bytes = {
+        let hit = store
+            .inner
+            .read
+            .blocks
+            .get_borrowed((seg_id, 0), bhash)
+            .expect("matching query promotes TextOnly entry to full Block");
+        let entry = hit.get().expect("promoted entry present");
+        assert!(matches!(entry, CachedBlockEntry::Block(_)));
+        entry.approx_bytes()
+    };
+    assert!(promoted_bytes > text_only_bytes);
+    assert_eq!(store.inner.read.blocks.approx_bytes(), promoted_bytes);
+}
+
+#[test]
+fn store_caches_track_approx_bytes_and_respect_byte_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 8;
+    cfg.block_cache_entries = 64;
+    cfg.block_cache_max_bytes = 64 * 1024;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    let payload = "alpha beta gamma ".repeat(8);
+    let mut batch = Vec::new();
+    for i in 0..80usize {
+        let key = format!("k-{i}");
+        batch.push(mk_store_event(
+            "src",
+            "room",
+            "msg",
+            Some(key.as_str()),
+            i64::try_from(i + 1).unwrap(),
+            None,
+            &payload,
+        ));
+    }
+    store.append(&batch).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    let stream = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("room").unwrap(),
+    };
+    let latest = store
+        .latest(&stream, None, NonZeroUsize::new(80).unwrap())
+        .unwrap();
+    assert_eq!(latest.len(), 80);
+    assert!(store.inner.read.readers.approx_bytes() > 0);
+    assert!(store.inner.read.blocks.approx_bytes() > 0);
+    assert!(store.inner.read.blocks.approx_bytes() <= 64 * 1024);
+
+    let text_hits = store.query(&text_query("alpha")).unwrap();
+    assert_eq!(text_hits.len(), 80);
+    assert!(store.inner.read.posting_pages.approx_bytes() > 0);
+
+    let key = Key::try_from("k-5").unwrap();
+    let found = store.find(&stream, &key).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(store.inner.read.key_filters.approx_bytes() > 0);
+
+    let seg_id = store.inner.manifest.live_segments().unwrap()[0].seg_id;
+    store.inner.evict_segment_id_caches(seg_id);
+    assert_eq!(store.inner.read.readers.approx_bytes(), 0);
+    assert_eq!(store.inner.read.blocks.approx_bytes(), 0);
+    assert_eq!(store.inner.read.key_filters.approx_bytes(), 0);
+    assert_eq!(store.inner.read.posting_pages.approx_bytes(), 0);
+    assert_eq!(store.inner.read.ingested_pages.approx_bytes(), 0);
+}
+
+fn pseudo_random_binary(mut seed: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    if len > 0 {
+        out.push(0xFF);
+    }
+    while out.len() < len {
+        seed = splitmix64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        let bytes = seed.to_le_bytes();
+        let take = (len - out.len()).min(bytes.len());
+        out.extend_from_slice(&bytes[..take]);
+    }
+    out
+}
+
+fn seed_two_l2_wave(
+    store: &Store,
+    wave_idx: usize,
+    events_per_seal: usize,
+    payload_len: usize,
+    ts: &mut i64,
+    seed: &mut u64,
+) -> usize {
+    let mut added = 0usize;
+    for l2_idx in 0..2usize {
+        for l1_idx in 0..2usize {
+            for l0_idx in 0..2usize {
+                let mut batch = Vec::with_capacity(events_per_seal);
+                for ev_idx in 0..events_per_seal {
+                    *seed = seed.wrapping_add(1);
+                    *ts += 1;
+                    let key = format!("w{wave_idx}-{l2_idx}-{l1_idx}-{l0_idx}-{ev_idx}");
+                    batch.push(Event {
+                        source: InstanceName::try_from("src").unwrap(),
+                        kind: Kind::try_from("post").unwrap(),
+                        version: 1,
+                        stream: Stream::try_from("room").unwrap(),
+                        key: Some(Key::try_from(key.as_str()).unwrap()),
+                        at: Timestamp::from_millis(*ts),
+                        ingested_at: Timestamp::from_millis(*ts),
+                        origin: None,
+                        parent: None,
+                        dedup_key: None,
+                        payload: kernel::Payload::from(pseudo_random_binary(*seed, payload_len)),
+                    });
+                }
+                added += batch.len();
+                store.append(&batch).unwrap();
+                let _ = store.seal_wal().unwrap();
+            }
+            assert!(store.compact_step().unwrap());
+        }
+        assert!(store.compact_step().unwrap());
+    }
+    added
+}
+
+#[test]
+fn geometric_l3_compaction_skips_large_l3_on_small_l2_and_merges_four_same_tier_l3s() {
+    use super::compact::l3_size_tier;
+
+    assert_eq!(l3_size_tier(0), 0);
+    assert_eq!(l3_size_tier((4 << 20) - 1), 0);
+    assert_eq!(l3_size_tier(4 << 20), 1);
+    assert_eq!(l3_size_tier((16 << 20) - 1), 1);
+    assert_eq!(l3_size_tier(16 << 20), 2);
+    assert_eq!(l3_size_tier((64 << 20) - 1), 2);
+    assert_eq!(l3_size_tier(64 << 20), 3);
+    assert_eq!(l3_size_tier(u64::MAX), 3);
+
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.block_events = 16;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+    cfg.l3_target_bytes = 256 << 20;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    let wave_specs: [(usize, usize); 4] = [(8, 4_000), (4, 2_000), (2, 1_000), (1, 128)];
+    let mut preserved_l3_ids: Vec<SegmentId> = Vec::new();
+    let mut total_events = 0usize;
+    let mut ts = 1_000i64;
+    let mut seed = 1u64;
+
+    for (wave_idx, (events_per_seal, payload_len)) in wave_specs.into_iter().enumerate() {
+        total_events += seed_two_l2_wave(
+            &store,
+            wave_idx,
+            events_per_seal,
+            payload_len,
+            &mut ts,
+            &mut seed,
+        );
+
+        let before_l2_to_l3 = store.inner.manifest.live_segments().unwrap();
+        let l2_batch_bytes: u64 = before_l2_to_l3
+            .iter()
+            .filter(|s| s.level == SegmentLevel::L2)
+            .map(|s| s.size_bytes)
+            .sum();
+        assert_eq!(
+            before_l2_to_l3
+                .iter()
+                .filter(|s| s.level == SegmentLevel::L2)
+                .count(),
+            2
+        );
+        for seg in before_l2_to_l3
+            .iter()
+            .filter(|s| s.level == SegmentLevel::L3)
+        {
+            assert!(
+                seg.size_bytes > l2_batch_bytes.saturating_mul(2),
+                "wave {wave_idx}: expected existing L3 ({} B) > 2 * l2_batch ({} B)",
+                seg.size_bytes,
+                l2_batch_bytes.saturating_mul(2)
+            );
+        }
+
+        assert!(store.compact_step().unwrap());
+        let after_l2_to_l3 = store.inner.manifest.live_segments().unwrap();
+        let live_l3s: Vec<&SegmentMeta> = after_l2_to_l3
+            .iter()
+            .filter(|s| s.level == SegmentLevel::L3)
+            .collect();
+        assert_eq!(live_l3s.len(), wave_idx + 1);
+        for old_id in &preserved_l3_ids {
+            assert!(
+                live_l3s.iter().any(|s| s.seg_id == *old_id),
+                "wave {wave_idx}: existing large L3 {old_id:?} was unexpectedly rewritten"
+            );
+        }
+        for seg in &live_l3s {
+            assert_eq!(l3_size_tier(seg.size_bytes), 0);
+            if !preserved_l3_ids.contains(&seg.seg_id) {
+                preserved_l3_ids.push(seg.seg_id);
+            }
+        }
+    }
+
+    assert_eq!(preserved_l3_ids.len(), 4);
+    assert!(store.compact_step().unwrap());
+    let after_tier_merge = store.inner.manifest.live_segments().unwrap();
+    assert_eq!(after_tier_merge.len(), 1);
+    assert_eq!(after_tier_merge[0].level, SegmentLevel::L3);
+    assert!(!preserved_l3_ids.contains(&after_tier_merge[0].seg_id));
+
+    assert!(!store.compact_step().unwrap());
+    store.compact_all().unwrap();
+    assert_eq!(store.query(&Query::default()).unwrap().len(), total_events);
+}
+
+fn seed_four_distinct_cold_buckets(
+    cfg: &StoreConfig,
+    codecs: &Arc<Codecs>,
+) -> (Vec<(StreamId, u8)>, usize) {
+    let mut chosen: Vec<(String, StreamId, u8)> = Vec::new();
+    let mut used_buckets: HashSet<u8> = HashSet::new();
+    for idx in 0..1024usize {
+        let name = format!("lazy-room-{idx}");
+        let bucket = stream_bucket_parts("edge-lazy", &name);
+        if used_buckets.insert(bucket) {
+            let sid = StreamId {
+                source: InstanceName::try_from("edge-lazy").unwrap(),
+                stream: Stream::try_from(name.as_str()).unwrap(),
+            };
+            chosen.push((name, sid, bucket));
+            if chosen.len() == 4 {
+                break;
+            }
+        }
+    }
+    assert_eq!(chosen.len(), 4);
+
+    let store = Store::open(cfg.clone(), Arc::clone(codecs), Vec::new()).unwrap();
+    let mut ts = 1_000i64;
+    let mut total_events = 0usize;
+    for l2_round in 0..2usize {
+        for l1_round in 0..2usize {
+            for l0_round in 0..2usize {
+                let mut batch = Vec::with_capacity(chosen.len());
+                for (s_idx, (stream_name, _, _)) in chosen.iter().enumerate() {
+                    let key = format!("k-{s_idx}-{l2_round}-{l1_round}-{l0_round}");
+                    batch.push(mk_store_event(
+                        "edge-lazy",
+                        stream_name,
+                        "post",
+                        Some(&key),
+                        ts,
+                        None,
+                        &format!("lazy payload {s_idx} {l2_round} {l1_round} {l0_round}"),
+                    ));
+                    ts += 1;
+                }
+                total_events += batch.len();
+                store.append(&batch).unwrap();
+                let _ = store.seal_wal().unwrap();
+            }
+            assert!(store.compact_step().unwrap());
+        }
+        assert!(store.compact_step().unwrap());
+    }
+    drop(store);
+    (
+        chosen.into_iter().map(|(_, sid, b)| (sid, b)).collect(),
+        total_events,
+    )
+}
+
+#[test]
+fn lazy_cold_buckets_stay_unhydrated_on_boot_and_hydrate_only_queried_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 20;
+    cfg.l0_compaction_trigger = 2;
+    cfg.l1_compaction_trigger = 2;
+    cfg.l2_bucket_compaction_trigger = 2;
+
+    let (chosen_streams, total_events) = seed_four_distinct_cold_buckets(&cfg, &codecs);
+    let reopened = Store::open(cfg, codecs, Vec::new()).unwrap();
+    let hydrated = || {
+        reopened
+            .inner
+            .read
+            .catalog
+            .load()
+            .hydrated_cold_bucket_count()
+    };
+    let boot_cat = reopened.inner.read.catalog.load();
+    assert!(boot_cat.cold.total_segments >= 8);
+    assert_eq!(hydrated(), 0);
+
+    let health = reopened.health();
+    assert_eq!(health.sealed_segments, boot_cat.total_segments());
+    assert_eq!(hydrated(), 0);
+
+    assert_eq!(reopened.streams().unwrap().len(), 4);
+    assert_eq!(hydrated(), 0);
+
+    for order in [ReplayOrder::StrictSequence, ReplayOrder::SegmentOrder] {
+        let rows = reopened
+            .read_after(None, NonZeroUsize::new(128).unwrap(), order)
+            .unwrap();
+        assert_eq!(rows.len(), total_events);
+    }
+    assert_eq!(hydrated(), 0);
+
+    assert!(reopened.compact_step().unwrap());
+    assert_eq!(hydrated(), 0);
+
+    let (ref s0, b0) = chosen_streams[0];
+    let (ref s1, b1) = chosen_streams[1];
+    let k0 = Key::try_from("k-0-0-0-0").unwrap();
+    assert_eq!(reopened.find(s0, &k0).unwrap().len(), 1);
+    assert_eq!(hydrated(), 1);
+    assert!(reopened.inner.read.catalog.load().cold.buckets[usize::from(b0)].is_hydrated());
+    assert!(!reopened.inner.read.catalog.load().cold.buckets[usize::from(b1)].is_hydrated());
+
+    assert_eq!(
+        reopened
+            .latest(s0, None, NonZeroUsize::new(4).unwrap())
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(hydrated(), 1);
+
+    let mut key_set = HashSet::new();
+    key_set.insert(k0);
+    assert_eq!(reopened.newest_of(s0, &key_set).unwrap().len(), 1);
+    assert_eq!(hydrated(), 1);
+
+    let single_stream_q = Query {
+        stream: Some(s0.clone()),
+        ..Query::default()
+    };
+    assert_eq!(reopened.query(&single_stream_q).unwrap().len(), 8);
+    assert_eq!(hydrated(), 1);
+
+    assert_eq!(
+        reopened
+            .latest(s1, None, NonZeroUsize::new(4).unwrap())
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(hydrated(), 2);
+
+    assert_eq!(
+        reopened.query(&Query::default()).unwrap().len(),
+        total_events
+    );
+    let final_cat = reopened.inner.read.catalog.load();
+    let non_empty_buckets = final_cat
+        .cold
+        .buckets
+        .iter()
+        .filter(|b| !b.entries.is_empty())
+        .count();
+    assert_eq!(non_empty_buckets, 4);
+    assert_eq!(final_cat.hydrated_cold_bucket_count(), non_empty_buckets);
+}
+
+fn read_manifest_meta(path: &Path, key: &str) -> String {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        rusqlite::params![key],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn clean_shutdown_skips_segment_sweep_and_crash_boot_sweeps_old_orphans_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 20;
+    let manifest_path = dir.path().join("manifest.db");
+
+    let store1 = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+    assert_eq!(store1.inner.boot_gen, 1);
+    store1
+        .append(&[
+            mk_store_event("src", "room", "post", None, 1_000, None, "live-one"),
+            mk_store_event("src", "room", "post", None, 1_001, None, "live-two"),
+        ])
+        .unwrap();
+    let sealed_ids = store1.seal_wal().unwrap();
+    assert_eq!(sealed_ids.len(), 1);
+    let live_meta = store1
+        .inner
+        .manifest
+        .live_segments()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let live_abs = dir.path().join(&live_meta.rel_path);
+    assert!(live_abs.exists());
+    assert_eq!(read_manifest_meta(&manifest_path, "clean_shutdown"), "0");
+    drop(store1);
+
+    assert_eq!(read_manifest_meta(&manifest_path, "clean_shutdown"), "1");
+    assert_eq!(read_manifest_meta(&manifest_path, "boot_gen"), "1");
+
+    let l0_dir = dir.path().join("blocks/L0");
+    let clean_boot_canary = l0_dir.join("00000999.eblk");
+    let legacy_tmp = l0_dir.join("00000998.eblk.tmp");
+    fs::write(&clean_boot_canary, b"orphan-eblk").unwrap();
+    fs::write(&legacy_tmp, b"legacy-tmp").unwrap();
+
+    let store2 = Store::open(cfg.clone(), Arc::clone(&codecs), Vec::new()).unwrap();
+    assert_eq!(store2.inner.boot_gen, 2);
+    assert!(store2.inner.orphan_sweep.lock().is_none());
+    assert!(clean_boot_canary.exists());
+    assert!(legacy_tmp.exists());
+    assert_eq!(read_manifest_meta(&manifest_path, "clean_shutdown"), "0");
+    drop(store2);
+    assert_eq!(read_manifest_meta(&manifest_path, "clean_shutdown"), "1");
+
+    {
+        let conn = rusqlite::Connection::open(&manifest_path).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '0' WHERE key = 'clean_shutdown'",
+            [],
+        )
+        .unwrap();
+    }
+    let expected_floor: u64 = read_manifest_meta(&manifest_path, "next_segment_id")
+        .parse()
+        .unwrap();
+    assert!(expected_floor > 1_000);
+
+    let orphan_below_floor = l0_dir.join(format!("{:08}.eblk", expected_floor - 1));
+    let old_gen_tmp = l0_dir.join("00000997.eblk.g2.tmp");
+    let future_eblk = l0_dir.join(format!("{expected_floor:08}.eblk"));
+    let current_gen_tmp = l0_dir.join(format!("{expected_floor:08}.eblk.g3.tmp"));
+    fs::write(&orphan_below_floor, b"crash-orphan").unwrap();
+    fs::write(&old_gen_tmp, b"old-gen-tmp").unwrap();
+    fs::write(&future_eblk, b"in-flight-current-boot-seg").unwrap();
+    fs::write(&current_gen_tmp, b"in-flight-current-boot-tmp").unwrap();
+
+    let store3 = Store::open(cfg, codecs, Vec::new()).unwrap();
+    assert_eq!(store3.inner.boot_gen, 3);
+    let sweep_clean = store3
+        .inner
+        .orphan_sweep
+        .lock()
+        .as_ref()
+        .is_some_and(PoolHandle::join);
+    assert!(sweep_clean);
+
+    assert!(!clean_boot_canary.exists());
+    assert!(!orphan_below_floor.exists());
+    assert!(!legacy_tmp.exists());
+    assert!(!old_gen_tmp.exists());
+    assert!(live_abs.exists());
+    assert!(future_eblk.exists());
+    assert!(current_gen_tmp.exists());
+    assert_eq!(store3.query(&Query::default()).unwrap().len(), 2);
+
+    drop(store3);
+    assert_eq!(read_manifest_meta(&manifest_path, "clean_shutdown"), "1");
+}
+
+#[test]
+fn zero_compaction_triggers_terminate_cleanly_in_compact_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.l0_compaction_trigger = 0;
+    cfg.l1_compaction_trigger = 0;
+    cfg.l2_bucket_compaction_trigger = 0;
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    // Empty store must not loop infinitely when triggers are zero.
+    store.compact_all().unwrap();
+
+    for idx in 0..6i64 {
+        let ev = mk_store_event(
+            "src",
+            &format!("room-{}", idx % 2),
+            "post",
+            Some(&format!("k-{idx}")),
+            1_000 + idx,
+            None,
+            &format!("zero-trigger-{idx}"),
+        );
+        store.append(&[ev]).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+    store.compact_all().unwrap();
+    let rows = store.query(&Query::default()).unwrap();
+    assert_eq!(rows.len(), 6);
+}
+
+#[test]
+fn cache_usage_reports_live_bytes_and_saturating_total() {
+    let saturated = CacheUsage {
+        readers_bytes: usize::MAX,
+        blocks_bytes: 128,
+        posting_pages_bytes: 64,
+        ingested_pages_bytes: 32,
+        key_filters_bytes: 16,
+    };
+    assert_eq!(saturated.total_bytes(), usize::MAX);
+
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 8;
+    let store = Store::open(cfg, codecs, shapes).unwrap();
+    assert_eq!(store.cache_usage(), CacheUsage::default());
+    assert_eq!(store.cache_usage().total_bytes(), 0);
+
+    let events: Vec<Event> = (0..32i64)
+        .map(|i| {
+            mk_store_event(
+                "src",
+                "room-0",
+                "post",
+                Some(&format!("k-{i}")),
+                10_000 + i * 10,
+                None,
+                &format!("s=7|t=telemetry quorum event {i}"),
+            )
+        })
+        .collect();
+    store.append(&events).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    let stream = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("room-0").unwrap(),
+    };
+    let found = store.find(&stream, &Key::try_from("k-5").unwrap()).unwrap();
+    assert_eq!(found.len(), 1);
+    let text_hits = store
+        .query(&Query {
+            text: Some("quorum".to_owned()),
+            limit: 64,
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(text_hits.len(), 32);
+
+    let usage = store.cache_usage();
+    assert!(usage.readers_bytes > 0);
+    assert!(usage.blocks_bytes > 0);
+    assert!(usage.total_bytes() >= usage.readers_bytes + usage.blocks_bytes);
+}
+
+#[test]
+fn wave4a_unicode_dual_slab_straddle_reentrant_scratch_and_many_trigrams() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 16;
+    let store = Store::open(cfg, codecs, shapes).unwrap();
+
+    let rows = vec![
+        mk_store_event(
+            "src",
+            "room-ru",
+            "post",
+            Some("r0"),
+            10_000,
+            None,
+            "s=1|t=конец строки при",
+        ),
+        mk_store_event(
+            "src",
+            "room-ru",
+            "post",
+            Some("r1"),
+            10_010,
+            None,
+            "s=1|t=вет старт тут",
+        ),
+        mk_store_event(
+            "src",
+            "room-ru",
+            "post",
+            Some("r2"),
+            10_020,
+            None,
+            "s=1|t=мир ПрИвЕт и Я",
+        ),
+        mk_store_event(
+            "src",
+            "room-ru",
+            "post",
+            Some("r3"),
+            10_030,
+            None,
+            "s=1|t=ловушка \u{046f} без буквы",
+        ),
+        mk_store_event(
+            "src",
+            "room-ru",
+            "post",
+            Some("r4"),
+            10_040,
+            None,
+            "s=1|t=abcdefghijklmnopqrstuvwxyz0123456789 unique long trigram needle",
+        ),
+    ];
+    store.append(&rows).unwrap();
+    let _ = store.seal_wal().unwrap();
+
+    // Warm the block cache and verify UnicodeDual skips straddled row boundary and rejects `\u{046f}`.
+    let ru_q = Query {
+        text: Some("привет".to_owned()),
+        limit: 16,
+        ..Query::default()
+    };
+    for _ in 0..2 {
+        let mut keys = Vec::new();
+        store
+            .visit_query(&ru_q, &mut |ev| {
+                keys.push(ev.key.map(str::to_owned));
+                true
+            })
+            .unwrap();
+        assert_eq!(keys, vec![Some("r2".to_owned())]);
+    }
+
+    let ya_q = Query {
+        text: Some("я".to_owned()),
+        limit: 16,
+        ..Query::default()
+    };
+    let ya_hits = store.query(&ya_q).unwrap();
+    assert_eq!(ya_hits.len(), 1);
+    assert_eq!(ya_hits[0].event.key.as_ref().map(AsRef::as_ref), Some("r2"));
+
+    // Long needle with >16 unique trigrams exercises QueryTerms overflow AND >6 borrowed posting cap.
+    let long_q = Query {
+        text: Some("abcdefghijklmnopqrstuvwxyz0123456789".to_owned()),
+        limit: 16,
+        ..Query::default()
+    };
+    let mut nested_counts = Vec::new();
+    store
+        .visit_query(&long_q, &mut |outer| {
+            // Re-entrant query inside visitor must not panic on TLS scratch and must not leak matcher.
+            let mut inner_keys = Vec::new();
+            store
+                .visit_query(&ru_q, &mut |inner| {
+                    inner_keys.push(inner.key.map(str::to_owned));
+                    true
+                })
+                .unwrap();
+            assert_eq!(inner_keys, vec![Some("r2".to_owned())]);
+            nested_counts.push(outer.key.map(str::to_owned));
+            true
+        })
+        .unwrap();
+    assert_eq!(nested_counts, vec![Some("r4".to_owned())]);
+}
+
+#[test]
+fn wave4b_multi_segment_cold_waves_preserve_order_and_limit_stop() {
+    use std::cell::Cell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 8;
+    cfg.l0_compaction_trigger = 100;
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), shapes.clone()).unwrap();
+
+    for seg_i in 0..12i64 {
+        let mut batch = Vec::new();
+        for row in 0..16i64 {
+            let stream = format!("s-{}", (seg_i * 3 + row) % 12);
+            batch.push(mk_store_event(
+                "src",
+                &stream,
+                "post",
+                Some(&format!("k-{seg_i}-{row}")),
+                100_000 + seg_i * 1_000 + row * 10,
+                None,
+                &format!("s=42|t=wave4bmarker seg {seg_i} row {row}"),
+            ));
+        }
+        store.append(&batch).unwrap();
+        let _ = store.seal_wal().unwrap();
+    }
+    drop(store);
+
+    let cold_visit = Store::open(cfg.clone(), Arc::clone(&codecs), shapes.clone()).unwrap();
+    let q_limited = Query {
+        text: Some("wave4bmarker".to_owned()),
+        sender: Some(42),
+        limit: 25,
+        ..Query::default()
+    };
+    let non_send_count = Cell::new(0usize);
+    let mut visited_seqs = Vec::new();
+    cold_visit
+        .visit_query(&q_limited, &mut |ev| {
+            non_send_count.set(non_send_count.get() + 1);
+            visited_seqs.push(ev.sequence);
+            true
+        })
+        .unwrap();
+    assert_eq!(non_send_count.get(), 25);
+
+    let mut warm_seqs = Vec::new();
+    cold_visit
+        .visit_query(&q_limited, &mut |ev| {
+            warm_seqs.push(ev.sequence);
+            true
+        })
+        .unwrap();
+    assert_eq!(visited_seqs, warm_seqs);
+
+    let cold_stop = Store::open(cfg, codecs, shapes).unwrap();
+    let mut stopped_at = Vec::new();
+    cold_stop
+        .visit_query(
+            &Query {
+                text: Some("wave4bmarker".to_owned()),
+                limit: 100,
+                ..Query::default()
+            },
+            &mut |ev| {
+                stopped_at.push(ev.sequence);
+                stopped_at.len() < 7
+            },
+        )
+        .unwrap();
+    assert_eq!(stopped_at.len(), 7);
+    assert_eq!(&stopped_at[..], &warm_seqs[..7]);
+}
+
+#[test]
+fn wave4b_single_segment_cold_block_waves_match_warm() {
+    let single_dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
+    let mut single_cfg = StoreConfig::new(single_dir.path());
+    single_cfg.block_events = 8;
+    let single_store =
+        Store::open(single_cfg.clone(), Arc::clone(&codecs), shapes.clone()).unwrap();
+    let mut single_batch = Vec::new();
+    for i in 0..320i64 {
+        single_batch.push(mk_store_event(
+            "src",
+            &format!("room-{:02}", i % 40),
+            "post",
+            None,
+            50_000 + i * 10,
+            None,
+            &format!(
+                "s={}|t=singlewave token {i}",
+                if i % 4 == 0 { 99 } else { 1 }
+            ),
+        ));
+    }
+    single_store.append(&single_batch).unwrap();
+    let _ = single_store.seal_wal().unwrap();
+    drop(single_store);
+
+    let cold_single = Store::open(single_cfg, codecs, shapes).unwrap();
+    let single_q = Query {
+        text: Some("singlewave".to_owned()),
+        sender: Some(99),
+        limit: 50,
+        ..Query::default()
+    };
+    let cold_rows = cold_single.query(&single_q).unwrap();
+    let warm_rows = cold_single.query(&single_q).unwrap();
+    assert_eq!(cold_rows.len(), 50);
+    assert_eq!(cold_rows, warm_rows);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wave4c_warm_fast_path_cold_miss_warm_hit_and_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 8;
+
+    let store = Store::open(cfg.clone(), Arc::clone(&codecs), shapes.clone()).unwrap();
+    let mut batch = Vec::new();
+    for i in 0..24i64 {
+        let key = format!("k-{}", i % 6);
+        batch.push(mk_store_event(
+            "src",
+            if i < 12 { "room-a" } else { "room-b" },
+            "post",
+            Some(&key),
+            10_000 + i * 100,
+            None,
+            &format!("s={}|t=warmalpha item-{i}", if i % 2 == 0 { 7 } else { 9 }),
+        ));
+    }
+    store.append(&batch).unwrap();
+    let _ = store.seal_wal().unwrap();
+    drop(store);
+
+    // Cold reopen: readers and blocks are not resident -> all warm probes must bail cleanly.
+    let reopened = Store::open(cfg, codecs, shapes).unwrap();
+    let sid_a = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("room-a").unwrap(),
+    };
+    let key_1 = Key::try_from("k-1").unwrap();
+    let q = Query {
+        stream: Some(sid_a.clone()),
+        text: Some("warmalpha".to_owned()),
+        sender: Some(7),
+        limit: 16,
+        ..Query::default()
+    };
+
+    assert_eq!(reopened.try_streams_warm().unwrap(), None);
+    let mut dummy = Vec::new();
+    assert_eq!(
+        reopened
+            .try_visit_query_warm(&q, &mut |ev| {
+                dummy.push(ev.sequence);
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::NeedsBlocking
+    );
+    assert_eq!(
+        reopened
+            .try_visit_latest_warm(&sid_a, None, NonZeroUsize::new(5).unwrap(), &mut |ev| {
+                dummy.push(ev.sequence);
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::NeedsBlocking
+    );
+    assert_eq!(
+        reopened
+            .try_visit_find_warm(&sid_a, &key_1, &mut |ev| {
+                dummy.push(ev.sequence);
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::NeedsBlocking
+    );
+
+    // Warm via blocking reads, then verify inline warm calls complete identically.
+    let blocking_streams = reopened.streams().unwrap();
+    assert_eq!(reopened.try_streams_warm().unwrap(), Some(blocking_streams));
+
+    // Run blocking query, latest, and find twice so ghost-admitted blocks promote into Full cache.
+    let blocking_q = reopened.query(&q).unwrap();
+    let _ = reopened.query(&q).unwrap();
+    let blocking_latest = reopened
+        .latest(&sid_a, None, NonZeroUsize::new(5).unwrap())
+        .unwrap();
+    let _ = reopened
+        .latest(&sid_a, None, NonZeroUsize::new(5).unwrap())
+        .unwrap();
+    let blocking_find = reopened.find(&sid_a, &key_1).unwrap();
+    let _ = reopened.find(&sid_a, &key_1).unwrap();
+
+    let mut warm_q = Vec::new();
+    assert_eq!(
+        reopened
+            .try_visit_query_warm(&q, &mut |ev| {
+                warm_q.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(warm_q, blocking_q);
+
+    let mut warm_latest = Vec::new();
+    assert_eq!(
+        reopened
+            .try_visit_latest_warm(&sid_a, None, NonZeroUsize::new(5).unwrap(), &mut |ev| {
+                warm_latest.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(warm_latest, blocking_latest);
+
+    let mut warm_find = Vec::new();
+    assert_eq!(
+        reopened
+            .try_visit_find_warm(&sid_a, &key_1, &mut |ev| {
+                warm_find.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(warm_find, blocking_find);
+
+    // Append an unsealed hot event and verify mixed sealed + hot WAL warm parity.
+    reopened
+        .append(&[mk_store_event(
+            "src",
+            "room-a",
+            "post",
+            Some("k-1"),
+            99_999,
+            None,
+            "s=7|t=warmalpha hot-tail",
+        )])
+        .unwrap();
+    let mut hot_warm_q = Vec::new();
+    assert_eq!(
+        reopened
+            .try_visit_query_warm(&q, &mut |ev| {
+                hot_warm_q.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(hot_warm_q, reopened.query(&q).unwrap());
+
+    let mut hot_warm_latest = Vec::new();
+    assert_eq!(
+        reopened
+            .try_visit_latest_warm(&sid_a, None, NonZeroUsize::new(5).unwrap(), &mut |ev| {
+                hot_warm_latest.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(
+        hot_warm_latest,
+        reopened
+            .latest(&sid_a, None, NonZeroUsize::new(5).unwrap())
+            .unwrap()
+    );
+
+    // Limit caps (> 256 or 0) must bail to blocking.
+    let over_q = Query {
+        limit: 257,
+        ..q.clone()
+    };
+    assert_eq!(
+        reopened
+            .try_visit_query_warm(&over_q, &mut |_| true)
+            .unwrap(),
+        kernel::WarmVisit::NeedsBlocking
+    );
+    let zero_q = Query { limit: 0, ..q };
+    assert_eq!(
+        reopened
+            .try_visit_query_warm(&zero_q, &mut |_| true)
+            .unwrap(),
+        kernel::WarmVisit::NeedsBlocking
+    );
+    assert_eq!(
+        reopened
+            .try_visit_latest_warm(&sid_a, None, NonZeroUsize::new(257).unwrap(), &mut |_| true)
+            .unwrap(),
+        kernel::WarmVisit::NeedsBlocking
+    );
+}
+
+#[test]
+fn wave4c_warm_fast_path_text_only_rejects_mismatch_and_bails_on_match() {
+    let sid_a = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("room-a").unwrap(),
+    };
+    let no_fts_dir = tempfile::tempdir().unwrap();
+    let mut no_fts_cfg = StoreConfig::new(no_fts_dir.path());
+    no_fts_cfg.index.fts_enabled = false;
+    no_fts_cfg.block_events = 8;
+    let no_fts_store = Store::open(no_fts_cfg, Arc::new(Codecs::default()), Vec::new()).unwrap();
+    no_fts_store
+        .append(&[mk_store_event(
+            "src",
+            "room-a",
+            "post",
+            None,
+            10_000,
+            None,
+            "only-needle-here",
+        )])
+        .unwrap();
+    let _ = no_fts_store.seal_wal().unwrap();
+    // Warm reader and block page metadata via a blocking query.
+    let _ = no_fts_store
+        .query(&Query {
+            stream: Some(sid_a.clone()),
+            limit: 10,
+            ..Query::default()
+        })
+        .unwrap();
+    let seg_id = no_fts_store
+        .inner
+        .read
+        .catalog
+        .load()
+        .hot
+        .slabs
+        .first()
+        .unwrap()
+        .entries
+        .first()
+        .unwrap()
+        .meta
+        .seg_id;
+    let bhash0 = super::hash_seg_u32(seg_id, 0);
+    let text_only = Arc::new(super::CachedBlockEntry::TextOnly {
+        text: b"only-needle-here".to_vec().into_boxed_slice(),
+    });
+    let bytes = text_only.approx_bytes();
+    no_fts_store
+        .inner
+        .read
+        .blocks
+        .insert_sized((seg_id, 0), bhash0, text_only, bytes);
+
+    // Non-matching raw_text rejects TextOnly inline without disk I/O.
+    let q_miss = Query {
+        stream: Some(sid_a.clone()),
+        text: Some("absent-token".to_owned()),
+        limit: 10,
+        ..Query::default()
+    };
+    let mut miss_rows = Vec::new();
+    assert_eq!(
+        no_fts_store
+            .try_visit_query_warm(&q_miss, &mut |ev| {
+                miss_rows.push(ev.sequence);
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert!(miss_rows.is_empty());
+
+    // Matching raw_text on TextOnly must bail cleanly to NeedsBlocking (zero inline disk I/O).
+    let q_match = Query {
+        stream: Some(sid_a.clone()),
+        text: Some("needle".to_owned()),
+        limit: 10,
+        ..Query::default()
+    };
+    assert_eq!(
+        no_fts_store
+            .try_visit_query_warm(&q_match, &mut |_| true)
+            .unwrap(),
+        kernel::WarmVisit::NeedsBlocking
+    );
+
+    // Text-free query hitting TextOnly must also bail to NeedsBlocking.
+    let q_no_text = Query {
+        stream: Some(sid_a),
+        limit: 10,
+        ..Query::default()
+    };
+    assert_eq!(
+        no_fts_store
+            .try_visit_query_warm(&q_no_text, &mut |_| true)
+            .unwrap(),
+        kernel::WarmVisit::NeedsBlocking
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wave4d_wait_free_paged_hot_buffer_rolls_prunes_and_rejects_text_straddles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 10;
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(EngineTestShape)];
+    let store = Store::open(cfg, codecs, shapes).unwrap();
+
+    // 1. 16 small appends trigger ActiveHotTail -> immutable HotPage roll.
+    for i in 0..16i64 {
+        store
+            .append(&[mk_store_event(
+                "alpha",
+                "tail-room",
+                "note",
+                Some(&format!("tk-{i}")),
+                1_000 + i * 10,
+                None,
+                &format!("s=1|t=small-append-{i}"),
+            )])
+            .unwrap();
+    }
+    {
+        let state = store.inner.write.hot.load();
+        assert_eq!(state.pages.len(), 1);
+        assert_eq!(state.tail.chunks.len(), 0);
+        assert_eq!(state.total_events, 16);
+    }
+
+    // 2. Large >=512 batch creates zero-copy Slice HotPages, including cross-row straddle trap.
+    let parent_origin = kernel::Origin {
+        node: NodeId::from_public_key(b"hot-parent-node"),
+        sequence: Sequence::new(NonZeroU64::new(99).unwrap()),
+    };
+    let mut big_batch = Vec::with_capacity(600);
+    for i in 0..600i64 {
+        let body = match i {
+            10 => "s=5|t=prefix-ends-with-foo".to_owned(),
+            11 => "s=5|t=bar-starts-next-row".to_owned(),
+            12 => "s=5|t=bar-and-real-foobar-match".to_owned(),
+            13 => "s=7|t=Привет мир unicode match".to_owned(),
+            _ => format!("s=2|t=bulk-row-{i}"),
+        };
+        let mut ev = mk_store_event(
+            "beta",
+            "big-room",
+            if i == 12 { "alert" } else { "post" },
+            (i == 12).then_some("needle-key"),
+            10_000 + i * 10,
+            None,
+            &body,
+        );
+        if i == 12 {
+            ev.parent = Some(parent_origin);
+        }
+        big_batch.push(ev);
+    }
+    store.append(&big_batch).unwrap();
+
+    // 3. One trailing event remains in ActiveHotTail.
+    store
+        .append(&[mk_store_event(
+            "gamma",
+            "live-tail",
+            "ping",
+            Some("tail-live-key"),
+            50_000,
+            None,
+            "s=9|t=foobar-in-live-tail",
+        )])
+        .unwrap();
+
+    let state = store.inner.write.hot.load();
+    assert_eq!(state.pages.len(), 3);
+    assert_eq!(state.tail.event_count, 1);
+    assert_eq!(state.total_events, 617);
+
+    let health = store.health();
+    assert_eq!(health.unsealed_events, 617);
+
+    // Cross-row slab boundary straddle: "foobar" must match ONLY row 12 (in HotPage) and the live tail row,
+    // NEVER row 10 ("...foo") + row 11 ("bar...")!
+    let q_straddle = Query {
+        text: Some("foobar".to_owned()),
+        limit: 32,
+        ..Query::default()
+    };
+    let hits = store.query(&q_straddle).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        hits[0].event.key.as_ref().map(AsRef::as_ref),
+        Some("needle-key")
+    );
+    assert_eq!(
+        hits[1].event.key.as_ref().map(AsRef::as_ref),
+        Some("tail-live-key")
+    );
+
+    // Wait-free warm query matches blocking query identically (including straddle & unicode).
+    let mut warm_hits = Vec::new();
+    assert_eq!(
+        store
+            .try_visit_query_warm(&q_straddle, &mut |ev| {
+                warm_hits.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(warm_hits, hits);
+
+    let q_uni = Query {
+        text: Some("привет".to_owned()),
+        sender: Some(7),
+        limit: 16,
+        ..Query::default()
+    };
+    let uni_hits = store.query(&q_uni).unwrap();
+    assert_eq!(uni_hits.len(), 1);
+    let mut warm_uni = Vec::new();
+    assert_eq!(
+        store
+            .try_visit_query_warm(&q_uni, &mut |ev| {
+                warm_uni.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(warm_uni, uni_hits);
+
+    // Parent, kind, source, stream, time, and key pruning across HotPages.
+    let q_parent = Query {
+        parent: Some(parent_origin),
+        kind: Some(Kind::try_from("alert").unwrap()),
+        source: Some(InstanceName::try_from("beta").unwrap()),
+        limit: 16,
+        ..Query::default()
+    };
+    assert_eq!(store.query(&q_parent).unwrap().len(), 1);
+
+    let big_sid = StreamId {
+        source: InstanceName::try_from("beta").unwrap(),
+        stream: Stream::try_from("big-room").unwrap(),
+    };
+    let needle_key = Key::try_from("needle-key").unwrap();
+    let found = store.find(&big_sid, &needle_key).unwrap();
+    assert_eq!(found.len(), 1);
+    let mut warm_found = Vec::new();
+    assert_eq!(
+        store
+            .try_visit_find_warm(&big_sid, &needle_key, &mut |ev| {
+                warm_found.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(warm_found, found);
+
+    let latest_hot = store
+        .latest(&big_sid, None, NonZeroUsize::new(5).unwrap())
+        .unwrap();
+    assert_eq!(latest_hot.len(), 5);
+    let mut warm_latest = Vec::new();
+    assert_eq!(
+        store
+            .try_visit_latest_warm(&big_sid, None, NonZeroUsize::new(5).unwrap(), &mut |ev| {
+                warm_latest.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(warm_latest, latest_hot);
+
+    // Seal all hot pages and confirm sealed results match hot results 100%.
+    let sealed_ids = store.seal_wal().unwrap();
+    assert!(!sealed_ids.is_empty());
+    assert_eq!(store.health().unsealed_events, 0);
+    assert_eq!(store.query(&q_straddle).unwrap(), hits);
+    assert_eq!(store.query(&q_uni).unwrap(), uni_hits);
+    assert_eq!(store.find(&big_sid, &needle_key).unwrap(), found);
+    assert_eq!(
+        store
+            .latest(&big_sid, None, NonZeroUsize::new(5).unwrap())
+            .unwrap(),
+        latest_hot
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wave4e_segment_key_pruning_and_overlay_gated_find_early_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 4;
+    cfg.l0_compaction_trigger = 100;
+    cfg.l1_compaction_trigger = 100;
+
+    let store = Store::open(cfg, Arc::clone(&codecs), Vec::new()).unwrap();
+    let sid = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("chat").unwrap(),
+    };
+    let make_ev = |key: Option<&str>, at_ms: i64, body: &str| Event {
+        source: InstanceName::try_from("src").unwrap(),
+        kind: Kind::try_from("msg").unwrap(),
+        version: 1,
+        stream: Stream::try_from("chat").unwrap(),
+        key: key.map(|k| Key::try_from(k).unwrap()),
+        at: Timestamp::from_millis(at_ms),
+        ingested_at: Timestamp::from_millis(at_ms),
+        origin: None,
+        parent: None,
+        dedup_key: None,
+        payload: kernel::Payload::from(body.as_bytes()),
+    };
+
+    // Segment 1: keyless (SegmentKeyRange::Empty) -> must be pruned without opening!
+    let mut seg1_events = Vec::new();
+    for i in 0..8i64 {
+        seg1_events.push(make_ev(None, 1_000 + i * 1_000, &format!("keyless {i}")));
+    }
+    store.append(&seg1_events).unwrap();
+    let seg1_id = store.seal_wal().unwrap()[0];
+
+    // Segment 2: 16 unique sorted keys "m-00".."m-15" across 4 blocks, NO overlays!
+    let mut seg2_events = Vec::new();
+    for i in 0..16i64 {
+        seg2_events.push(make_ev(
+            Some(&format!("m-{i:02}")),
+            20_000 + i * 1_000,
+            &format!("seg2 item {i}"),
+        ));
+    }
+    store.append(&seg2_events).unwrap();
+    let seg2_id = store.seal_wal().unwrap()[0];
+
+    // Segment 3: 16 keys across 4 blocks WITH overlays (duplicate "m-01" in block 0 and block 3!).
+    let mut seg3_events = Vec::new();
+    for i in 0..16i64 {
+        let k = if i == 0 || i == 15 {
+            "m-01".to_owned()
+        } else {
+            format!("n-{i:02}")
+        };
+        seg3_events.push(make_ev(
+            Some(&k),
+            40_000 + i * 1_000,
+            &format!("seg3 item {i}"),
+        ));
+    }
+    store.append(&seg3_events).unwrap();
+    let seg3_id = store.seal_wal().unwrap()[0];
+
+    // Hot buffer: another match for "m-01"!
+    store
+        .append(&[make_ev(Some("m-01"), 90_000, "hot m-01")])
+        .unwrap();
+
+    // Clear reader cache to observe exact segment opens during find & newest_of.
+    store.inner.read.readers.remove_where(|_| true);
+    store.inner.read.blocks.remove_where(|_| true);
+    store.inner.read.key_filters.remove_where(|_| true);
+
+    // 1. Disjoint key "a-00" is outside seg2 ("m-00".."m-15") & seg3 ("m-01".."n-14") and seg1 is Empty!
+    // ZERO segments should be opened!
+    let missing = Key::try_from("a-00").unwrap();
+    assert!(store.find(&sid, &missing).unwrap().is_empty());
+    assert_eq!(store.cache_usage().readers_bytes, 0);
+    let mut missing_set = HashSet::new();
+    missing_set.insert(missing.clone());
+    assert!(store.newest_of(&sid, &missing_set).unwrap().is_empty());
+    assert_eq!(store.cache_usage().readers_bytes, 0);
+
+    // Warm fast path also prunes all 3 segments and completes inline without opening any reader!
+    let mut warm_miss = Vec::new();
+    assert_eq!(
+        store
+            .try_visit_find_warm(&sid, &missing, &mut |ev| {
+                warm_miss.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert!(warm_miss.is_empty());
+    assert_eq!(store.cache_usage().readers_bytes, 0);
+
+    // 2. Find "m-01": must return 4 events total (1 in seg2, 2 in seg3 with overlays, 1 in HotState),
+    // and must NOT open keyless seg1!
+    let target = Key::try_from("m-01").unwrap();
+    let found = store.find(&sid, &target).unwrap();
+    assert_eq!(found.len(), 4);
+    assert!(
+        store
+            .inner
+            .read
+            .readers
+            .get(seg1_id, super::hash_seg_id(seg1_id))
+            .is_none(),
+        "keyless segment should be pruned by SegmentKeyRange::Empty"
+    );
+    let r2 = store
+        .inner
+        .read
+        .readers
+        .get(seg2_id, super::hash_seg_id(seg2_id))
+        .unwrap();
+    assert!(!r2.has_overlays());
+    let r3 = store
+        .inner
+        .read
+        .readers
+        .get(seg3_id, super::hash_seg_id(seg3_id))
+        .unwrap();
+    assert!(r3.has_overlays());
+
+    // 3. Warm find for "m-01" after warming blocks matches cold find 100% AND respects early stop!
+    for seg_id in [seg2_id, seg3_id] {
+        let reader = store
+            .inner
+            .read
+            .readers
+            .get(seg_id, super::hash_seg_id(seg_id))
+            .unwrap();
+        let _ = store
+            .inner
+            .load_key_filter_page(seg_id, &reader, 0)
+            .unwrap();
+        for b in reader.all_blocks().unwrap() {
+            let _ = store.inner.read_block_cached(seg_id, &reader, &b).unwrap();
+        }
+    }
+    let mut warm_hits = Vec::new();
+    assert_eq!(
+        store
+            .try_visit_find_warm(&sid, &target, &mut |ev| {
+                warm_hits.push(ev.to_owned());
+                true
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    warm_hits.sort_by_key(|e| e.sequence);
+    assert_eq!(warm_hits, found);
+
+    // Caller early stop (returning false on first match) stops immediately across segments & hot!
+    let mut first_only = Vec::new();
+    assert_eq!(
+        store
+            .try_visit_find_warm(&sid, &target, &mut |ev| {
+                first_only.push(ev.to_owned());
+                false
+            })
+            .unwrap(),
+        kernel::WarmVisit::Complete
+    );
+    assert_eq!(first_only.len(), 1);
+
+    // 4. newest_of("m-01") returns the HotState entry without needing older blocks,
+    // and newest_of("m-02") returns seg2's entry while skipping keyless seg1!
+    store.inner.read.readers.remove_where(|_| true);
+    let k_m02 = Key::try_from("m-02").unwrap();
+    let mut set_m02 = HashSet::new();
+    set_m02.insert(k_m02.clone());
+    let newest = store.newest_of(&sid, &set_m02).unwrap();
+    assert_eq!(newest.len(), 1);
+    assert_eq!(newest[&k_m02].event.payload.as_ref(), b"seg2 item 2");
+    assert!(
+        store
+            .inner
+            .read
+            .readers
+            .get(seg1_id, super::hash_seg_id(seg1_id))
+            .is_none()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ascii_query_matches_unshaped_binary_rows_before_and_after_seal_cold_and_warm() {
+    let sid = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("bin-room").unwrap(),
+    };
+    let mk_bin = |at_ms: i64, bytes: &[u8]| Event {
+        source: sid.source.clone(),
+        kind: Kind::try_from("blob").unwrap(),
+        version: 1,
+        stream: sid.stream.clone(),
+        key: None,
+        at: Timestamp::from_millis(at_ms),
+        ingested_at: Timestamp::from_millis(at_ms),
+        origin: None,
+        parent: None,
+        dedup_key: None,
+        payload: kernel::Payload::from(bytes),
+    };
+    let q_needle = Query {
+        stream: Some(sid.clone()),
+        text: Some("needle".to_owned()),
+        limit: 128,
+        ..Query::default()
+    };
+
+    // (a) IndexConfig { fts_enabled: false, .. } with b"\xffneedle\xfe" before seal_wal,
+    // after seal_wal cold, and after seal_wal warm/cached (plus try_visit_query_warm).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || {
+            let mut cfg = StoreConfig::new(dir.path());
+            cfg.index.fts_enabled = false;
+            cfg.block_events = 8;
+            cfg
+        };
+        let store = Store::open(make_cfg(), Arc::new(Codecs::default()), Vec::new()).unwrap();
+        let target_seq = store.append(&[mk_bin(10_000, b"\xffneedle\xfe")]).unwrap();
+        let _ = store
+            .append(&[mk_bin(10_001, b"\xffunrelated\xfe")])
+            .unwrap();
+
+        // Before seal_wal (hot WAL).
+        let hot_hits = store.query(&q_needle).unwrap();
+        assert_eq!(hot_hits.len(), 1);
+        assert_eq!(hot_hits[0].sequence, target_seq);
+        assert_eq!(hot_hits[0].event.payload.as_ref(), b"\xffneedle\xfe");
+
+        let _ = store.seal_wal().unwrap();
+        drop(store);
+
+        // Reopen for guaranteed cold read.
+        let cold_store = Store::open(make_cfg(), Arc::new(Codecs::default()), Vec::new()).unwrap();
+
+        // Repeated non-ASCII misses must NOT admit CachedBlockEntry::TextOnly for unshaped binary blocks.
+        let q_unicode_miss = Query {
+            stream: Some(sid.clone()),
+            text: Some("caf\u{00e9}".to_owned()),
+            limit: 16,
+            ..Query::default()
+        };
+        for _ in 0..3 {
+            assert!(cold_store.query(&q_unicode_miss).unwrap().is_empty());
+        }
+        let seg_id = cold_store
+            .inner
+            .read
+            .catalog
+            .load()
+            .hot
+            .slabs
+            .first()
+            .unwrap()
+            .entries
+            .first()
+            .unwrap()
+            .meta
+            .seg_id;
+        let bhash0 = super::hash_seg_u32(seg_id, 0);
+        assert!(
+            cold_store
+                .inner
+                .read
+                .blocks
+                .get((seg_id, 0), bhash0)
+                .is_none(),
+            "unshaped binary block must never be admitted as TextOnly"
+        );
+
+        // Cold query after seal_wal.
+        let cold_hits = cold_store.query(&q_needle).unwrap();
+        assert_eq!(cold_hits.len(), 1);
+        assert_eq!(cold_hits[0].sequence, target_seq);
+        assert_eq!(cold_hits[0].event.payload.as_ref(), b"\xffneedle\xfe");
+
+        // Promote block to cache (second hit after ghost touch) and verify cached warm queries.
+        let warm_hits_1 = cold_store.query(&q_needle).unwrap();
+        assert_eq!(warm_hits_1.len(), 1);
+        assert_eq!(warm_hits_1[0].sequence, target_seq);
+        let cached_entry = cold_store
+            .inner
+            .read
+            .blocks
+            .get((seg_id, 0), bhash0)
+            .expect("block should be cached as full CachedBlock");
+        let cached_block = cached_entry
+            .as_block()
+            .expect("entry must be CachedBlockEntry::Block");
+        assert!(cached_block.has_unshaped_rest_rows());
+        assert!(!cached_block.has_single_span_rows());
+
+        let warm_hits_2 = cold_store.query(&q_needle).unwrap();
+        assert_eq!(warm_hits_2.len(), 1);
+        assert_eq!(warm_hits_2[0].sequence, target_seq);
+
+        let mut warm_inline = Vec::new();
+        assert_eq!(
+            cold_store
+                .try_visit_query_warm(&q_needle, &mut |ev| {
+                    warm_inline.push(ev.to_owned());
+                    true
+                })
+                .unwrap(),
+            kernel::WarmVisit::Complete
+        );
+        assert_eq!(warm_inline.len(), 1);
+        assert_eq!(warm_inline[0].sequence, target_seq);
+        assert_eq!(warm_inline[0].event.payload.as_ref(), b"\xffneedle\xfe");
+    }
+
+    // (b) Default fts_enabled: true with >64 UTF-8 rows matching "needle" plus an unshaped
+    // binary row b"\xffneedle\xfe" in the same block -> returned in BOTH cold and warm queries.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || {
+            let mut cfg = StoreConfig::new(dir.path());
+            cfg.block_events = 128;
+            cfg
+        };
+        let store = Store::open(make_cfg(), Arc::new(Codecs::default()), Vec::new()).unwrap();
+        let mut batch = Vec::with_capacity(65);
+        for i in 0..65usize {
+            let text = format!("utf8 row {i} needle payload");
+            batch.push(mk_bin(20_000 + i64::try_from(i).unwrap(), text.as_bytes()));
+        }
+        let _ = store.append(&batch).unwrap();
+        let binary_seq = store.append(&[mk_bin(20_100, b"\xffneedle\xfe")]).unwrap();
+
+        let hot_hits = store.query(&q_needle).unwrap();
+        assert_eq!(hot_hits.len(), 66);
+        assert!(hot_hits.iter().any(|e| e.sequence == binary_seq));
+
+        let _ = store.seal_wal().unwrap();
+        drop(store);
+
+        let cold_store = Store::open(make_cfg(), Arc::new(Codecs::default()), Vec::new()).unwrap();
+
+        // Cold query (first read after reopen).
+        let cold_hits = cold_store.query(&q_needle).unwrap();
+        assert_eq!(cold_hits.len(), 66);
+        let cold_bin = cold_hits
+            .iter()
+            .find(|e| e.sequence == binary_seq)
+            .expect("cold query must include unshaped binary row");
+        assert_eq!(cold_bin.event.payload.as_ref(), b"\xffneedle\xfe");
+
+        // Warm blocking query (hits CachedBlock).
+        let warm_hits = cold_store.query(&q_needle).unwrap();
+        assert_eq!(warm_hits.len(), 66);
+        let warm_bin = warm_hits
+            .iter()
+            .find(|e| e.sequence == binary_seq)
+            .expect("warm query must include unshaped binary row");
+        assert_eq!(warm_bin.event.payload.as_ref(), b"\xffneedle\xfe");
+
+        // Warm inline query.
+        let mut warm_inline = Vec::new();
+        assert_eq!(
+            cold_store
+                .try_visit_query_warm(&q_needle, &mut |ev| {
+                    warm_inline.push(ev.to_owned());
+                    true
+                })
+                .unwrap(),
+            kernel::WarmVisit::Complete
+        );
+        assert_eq!(warm_inline.len(), 66);
+        assert!(warm_inline.iter().any(|e| e.sequence == binary_seq));
+    }
+}
+
+#[test]
+fn try_streams_warm_snapshot_order_includes_streams_across_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.block_events = 8;
+    let store = Arc::new(Store::open(cfg, Arc::new(Codecs::default()), Vec::new()).unwrap());
+
+    let mk_sid = |name: &str| StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from(name).unwrap(),
+    };
+    let sid_a = mk_sid("stream-a");
+    let sid_b = mk_sid("stream-b");
+
+    // Sealed stream A + hot WAL stream B.
+    store
+        .append(&[mk_store_event(
+            "src", "stream-a", "post", None, 1_000, None, "a",
+        )])
+        .unwrap();
+    let _ = store.seal_wal().unwrap();
+    assert_eq!(store.streams().unwrap(), vec![sid_a.clone()]);
+    assert_eq!(store.try_streams_warm().unwrap(), Some(vec![sid_a.clone()]));
+
+    store
+        .append(&[mk_store_event(
+            "src", "stream-b", "post", None, 2_000, None, "b",
+        )])
+        .unwrap();
+    let expected_ab = store.streams().unwrap();
+    assert_eq!(expected_ab, vec![sid_a.clone(), sid_b.clone()]);
+    assert_eq!(store.try_streams_warm().unwrap(), Some(expected_ab));
+
+    // Concurrent seal_wal loop: once a stream is appended, try_streams_warm must never return
+    // Some(list) with that stream missing across the hot -> sealed transition.
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let committed_max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader_store = Arc::clone(&store);
+    let reader_done = Arc::clone(&done);
+    let reader_committed = Arc::clone(&committed_max);
+    let reader = std::thread::spawn(move || {
+        while !reader_done.load(std::sync::atomic::Ordering::Acquire) {
+            let floor = reader_committed.load(std::sync::atomic::Ordering::Acquire);
+            if let Some(list) = reader_store.try_streams_warm().unwrap() {
+                assert!(list.contains(&mk_sid("stream-a")));
+                assert!(list.contains(&mk_sid("stream-b")));
+                for idx in 0..floor {
+                    let expected = mk_sid(&format!("stream-c-{idx:02}"));
+                    assert!(
+                        list.contains(&expected),
+                        "try_streams_warm dropped committed stream {expected:?} during seal_wal"
+                    );
+                }
+            }
+        }
+    });
+
+    for idx in 0..12usize {
+        let name = format!("stream-c-{idx:02}");
+        store
+            .append(&[mk_store_event(
+                "src",
+                &name,
+                "post",
+                None,
+                3_000 + i64::try_from(idx).unwrap(),
+                None,
+                "c",
+            )])
+            .unwrap();
+        committed_max.store(idx + 1, std::sync::atomic::Ordering::Release);
+        let _ = store.seal_wal().unwrap();
+        // Warm the newly sealed segment reader and confirm exact parity with streams().
+        let blocking = store.streams().unwrap();
+        assert_eq!(store.try_streams_warm().unwrap(), Some(blocking));
+    }
+
+    done.store(true, std::sync::atomic::Ordering::Release);
+    reader.join().unwrap();
+}

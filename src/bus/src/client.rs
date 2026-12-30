@@ -22,7 +22,7 @@ use crate::transport::{
 };
 use crate::wire::{FILE_CHUNK_BYTES, FrameKind, Message};
 
-const INITIAL_CREDITS: u32 = 128;
+const INITIAL_CREDITS: u32 = 64;
 const MAX_FILE_GET_BYTES: usize = 256 << 20;
 const MAX_CLIENT_QUERY_BYTES: usize = 64 << 20;
 

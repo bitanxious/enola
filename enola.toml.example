@@ -1,38 +1,21 @@
+# Single-node Enola H. configuration (default build).
+# Full cluster/mesh/files/chat-codecs reference: examples/enola-cluster.toml.
+
 [node]
 dataDir = "./data"
-socket = "./data/enola.sock"
-metricsListen = "127.0.0.1:9100"
-logFormat = "pretty" # pretty | json
-initialEpoch = 1
-stillQuality = 55 # 1..=100
-# keyPath = "./data/node.key"
-# listen = "0.0.0.0:7443" # mTLS ENOBUS listener
-# maxThreads = 8 # 1..=256 (omit for auto)
-# activeChat2Dict = "<16-char-hex>"
-
-[node.partition]
-partitionId = 0
-bucketStart = 0
-bucketEnd = 255
+# metricsListen = "127.0.0.1:9100"
+# maxThreads = 8
 
 [api]
 listen = "127.0.0.1:8080"
-allowInsecureNonLoopback = false # require TLS on non-loopback unless behind a proxy
-maxConnections = 128
-maxConcurrentUploads = 16
-maxEventsBodyMib = 64
-maxFileUploadMib = 2048
+# Required when binding off loopback:
 # tlsCert = "/etc/enola/fullchain.pem"
 # tlsKey = "/etc/enola/privkey.pem"
+# [[api.tokens]]
+# name = "ingest"
+# tokenEnv = "ENOLA_API_TOKEN"
+# capabilities = ["emit", "readJournal"]
 
-[[api.tokens]]
-name = "ingest"
-tokenEnv = "ENOLA_API_TOKEN"
-# tokenFile = "/run/secrets/enola_ingest.token" # chmod 0600
-capabilities = ["emit", "readJournal", "writeFiles", "readFiles"]
-allowedSources = ["ingest"]
-
-# Optional JSON field extraction for FTS, sender, media hash, and dedup indexes.
 [[shapes]]
 kind = "message"
 version = 1
@@ -41,93 +24,5 @@ senderField = "sender_id"
 fileHashFields = ["attachments", "media_sha256"]
 dedupField = "external_id"
 
-[kernel]
-queue = 4096
-batch = 512
-flushMs = 25
-restartMinMs = 250
-restartMaxMs = 30000
-shutdownMs = 5000
-ringCapacity = 65536
-replayIoLimit = 4
-circuitBreakerFailures = 5
-
 [storage]
-walRotateBytes = 16777216 # 16 MiB
-blockEvents = 512
-l0CompactionTrigger = 4
-l1CompactionTrigger = 4
-l2BucketCompactionTrigger = 4
-compactionWorkers = 0 # 0 = auto (capped by node.maxThreads)
-readerCacheEntries = 512
-blockCacheEntries = 1024
-postingPageCacheEntries = 512
-ingestedPageCacheEntries = 256
-keyFilterCacheEntries = 256
-textCodec = "chat-1" # raw | zstd | chat-1 | chat-2
-packTargetBytes = 1073741824 # 1 GiB
-largeBlobThreshold = 16777216 # 16 MiB
-chunkSize = 4194304 # 4 MiB
-syncPerBlob = true
-hydratedCacheMaxBytes = 536870912 # 512 MiB
-readCacheMaxBytes = 536870912 # 512 MiB
-
-[maintenance]
-enabled = true
-sealIntervalSecs = 30
-compactIntervalSecs = 60
-packSealIntervalSecs = 300
-scrubIntervalSecs = 3600
-tierIntervalSecs = 3600
-
-[cluster]
-vpsReplicas = 2
-useR2 = true
-durability = "localThenAsync" # localThenAsync | syncRemote
-minSyncReplicas = 1
-hedgeDelayMs = 50
-
-# [[cluster.trustedPeers]]
-# publicKey = "<64-char-hex>"
-# role = "relayEdge" # relayEdge | storagePeer | module | admin
-# capabilities = ["relayEmit", "writeFiles", "readFiles"]
-
-# [[cluster.storagePeers]]
-# name = "storage-1"
-# addr = "10.0.0.20:7443"
-# publicKey = "<64-char-hex>"
-# weight = 100
-# zone = "eu-central"
-# timeoutSecs = 30
-
-[relay]
-dedupWindowCapacity = 100000
-enforceMediaPresent = true
-
-# [[relay.targets]]
-# name = "hub_primary"
-# maxBandwidthBps = 104857600 # 100 MiB/s
-# endpoints = [{ addr = "10.0.0.10:7443", serverKey = "<64-char-hex>" }]
-
-# [r2]
-# endpoint = "https://<account-id>.r2.cloudflarestorage.com"
-# bucket = "enola-archive"
-# region = "auto"
-# accessKeyEnv = "R2_ACCESS_KEY_ID"
-# secretKeyEnv = "R2_SECRET_ACCESS_KEY"
-# timeoutSecs = 30
-
-[tiering]
-enabled = false
-
-# [tiering.mediaReencode]
-# afterDays = 90
-# targetCodec = "still-1"
-# confirmIrreversible = false # must be true for lossy re-encoding
-# minSavingsBytes = 128
-
-# [tiering.coldOffload]
-# afterDays = 30
-# localBudgetBytes = 53687091200 # 50 GiB
-# minSegmentLevel = "l2" # l0 | l1 | l2 | l3
-# requireRemoteVerified = true
+textCodec = "zstd"

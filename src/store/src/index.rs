@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::hash::{BuildHasher, Hasher};
 
 use kernel::{Origin, StreamId, Timestamp};
@@ -6,7 +7,7 @@ use kernel::{Origin, StreamId, Timestamp};
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
-const QUERY_TERMS_STACK: usize = 64;
+const QUERY_TERMS_STACK: usize = 16;
 const FUSE8_MIN_LOG2: u8 = 4;
 const FUSE8_MAX_LOG2: u8 = 18;
 const FUSE8_MAX_RETRIES: u64 = 64;
@@ -67,22 +68,27 @@ pub(crate) struct QueryTerms {
     overflow: Option<Vec<u64>>,
 }
 
+struct UnicodeDualPattern {
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    cp_lens: Box<[u8]>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum TextMatcher {
     Ascii {
         lo: Vec<u8>,
-        hi: Vec<u8>,
-        shift: [u8; 256],
+        finder: store_simd::ByteFinder,
     },
     ExactBytes {
         needle: Vec<u8>,
-        shift: [u8; 256],
+        finder: store_simd::ByteFinder,
     },
     UnicodeDual {
-        lower: String,
         lo: Vec<u8>,
         hi: Vec<u8>,
-        shift: [u8; 256],
+        cp_lens: Box<[u8]>,
+        finder: store_simd::ByteFinder,
     },
     Unicode {
         lower: String,
@@ -292,6 +298,11 @@ impl Bloom4096 {
     pub const BYTE_LEN: usize = 512;
 
     #[inline]
+    pub(crate) const fn from_words(words: &[u64; 64]) -> Self {
+        Self(*words)
+    }
+
+    #[inline]
     pub fn insert_hash(&mut self, hash: u64) {
         let probe = BlockBloomProbe::from_hash(hash);
         self.0[probe.word_idx] |= probe.mask;
@@ -383,7 +394,26 @@ impl Fuse8 {
         out.extend_from_slice(&self.fingerprints);
     }
 
+    pub(crate) fn validate_slice(bytes: &[u8]) -> Option<usize> {
+        let (_, _, _, end) = Self::parse_header(bytes)?;
+        Some(end)
+    }
+
     pub fn decode_slice(bytes: &[u8]) -> Option<(Self, usize)> {
+        let (seed, segment_length_log2, segment_count_length, end) = Self::parse_header(bytes)?;
+        let fp_slice = bytes.get(FUSE8_HEADER_BYTES..end)?;
+        Some((
+            Self {
+                seed,
+                segment_length_log2,
+                segment_count_length,
+                fingerprints: fp_slice.to_vec().into_boxed_slice(),
+            },
+            end,
+        ))
+    }
+
+    fn parse_header(bytes: &[u8]) -> Option<(u64, u8, u32, usize)> {
         if bytes.len() < FUSE8_HEADER_BYTES {
             return None;
         }
@@ -403,16 +433,10 @@ impl Fuse8 {
             return None;
         }
         let end = FUSE8_HEADER_BYTES.checked_add(array_len)?;
-        let fp_slice = bytes.get(FUSE8_HEADER_BYTES..end)?;
-        Some((
-            Self {
-                seed,
-                segment_length_log2,
-                segment_count_length,
-                fingerprints: fp_slice.to_vec().into_boxed_slice(),
-            },
-            end,
-        ))
+        if end > bytes.len() {
+            return None;
+        }
+        Some((seed, segment_length_log2, segment_count_length, end))
     }
 
     fn build_unique(keys: &[u64], start_attempt: u64) -> Option<Self> {
@@ -553,14 +577,13 @@ impl TextMatcher {
         if needle.is_empty() {
             return Self::ExactBytes {
                 needle: Vec::new(),
-                shift: [1u8; 256],
+                finder: store_simd::ByteFinder::exact(&[]),
             };
         }
         if needle.is_ascii() {
             let lo: Vec<u8> = needle.bytes().map(|b| b.to_ascii_lowercase()).collect();
-            let hi: Vec<u8> = lo.iter().map(u8::to_ascii_uppercase).collect();
-            let shift = build_dual_shift(&lo, &hi);
-            return Self::Ascii { lo, hi, shift };
+            let finder = store_simd::ByteFinder::ascii_ci(&lo);
+            return Self::Ascii { lo, finder };
         }
         let mut lower = String::with_capacity(needle.len());
         fold_str_into(needle, &mut lower);
@@ -574,19 +597,19 @@ impl TextMatcher {
         });
         if all_uncased {
             let bytes = lower.into_bytes();
-            let shift = build_exact_shift(&bytes);
+            let finder = store_simd::ByteFinder::exact(&bytes);
             return Self::ExactBytes {
                 needle: bytes,
-                shift,
+                finder,
             };
         }
-        if let Some((lo, hi)) = build_unicode_dual(&lower) {
-            let shift = build_dual_shift(&lo, &hi);
+        if let Some(dual) = build_unicode_dual(&lower) {
+            let finder = store_simd::ByteFinder::dual(&dual.lo, &dual.hi);
             return Self::UnicodeDual {
-                lower,
-                lo,
-                hi,
-                shift,
+                lo: dual.lo,
+                hi: dual.hi,
+                cp_lens: dual.cp_lens,
+                finder,
             };
         }
         Self::Unicode { lower }
@@ -594,29 +617,48 @@ impl TextMatcher {
 
     pub fn matches_bytes(&self, haystack: &[u8], scratch: &mut String) -> bool {
         match self {
-            Self::Ascii { lo, hi, shift } => find_bmh_ascii_ci(haystack, lo, hi, shift).is_some(),
-            Self::ExactBytes { needle, shift } => find_bmh_exact(haystack, needle, shift).is_some(),
+            Self::Ascii { lo, finder } => finder.find_ascii_ci(haystack, lo).is_some(),
+            Self::ExactBytes { needle, finder } => finder.find_exact(haystack, needle).is_some(),
             Self::UnicodeDual {
-                lower,
                 lo,
                 hi,
-                shift,
-            } => bmh_unicode_dual(haystack, lower, lo, hi, shift, scratch),
+                cp_lens,
+                finder,
+            } => finder.find_dual(haystack, lo, hi, cp_lens).is_some(),
             Self::Unicode { lower } => contains_unicode_ci(haystack, lower, scratch),
         }
     }
 
     #[inline]
-    pub const fn supports_byte_offset(&self) -> bool {
-        matches!(self, Self::Ascii { .. } | Self::ExactBytes { .. })
+    pub fn is_ascii(&self) -> bool {
+        match self {
+            Self::Ascii { .. } => true,
+            Self::ExactBytes { needle, .. } => needle.is_empty(),
+            Self::UnicodeDual { .. } | Self::Unicode { .. } => false,
+        }
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> Option<usize> {
+        match self {
+            Self::Ascii { lo, .. } | Self::UnicodeDual { lo, .. } => Some(lo.len()),
+            Self::ExactBytes { needle, .. } => Some(needle.len()),
+            Self::Unicode { .. } => None,
+        }
     }
 
     #[inline]
     pub fn find_byte_offset(&self, haystack: &[u8]) -> Option<usize> {
         match self {
-            Self::Ascii { lo, hi, shift } => find_bmh_ascii_ci(haystack, lo, hi, shift),
-            Self::ExactBytes { needle, shift } => find_bmh_exact(haystack, needle, shift),
-            Self::UnicodeDual { .. } | Self::Unicode { .. } => None,
+            Self::Ascii { lo, finder } => finder.find_ascii_ci(haystack, lo),
+            Self::ExactBytes { needle, finder } => finder.find_exact(haystack, needle),
+            Self::UnicodeDual {
+                lo,
+                hi,
+                cp_lens,
+                finder,
+            } => finder.find_dual(haystack, lo, hi, cp_lens),
+            Self::Unicode { .. } => None,
         }
     }
 }
@@ -627,23 +669,7 @@ pub fn quick_text_contains_ci(haystack: &[u8], needle: &str, scratch: &mut Strin
         return true;
     }
     if needle.is_ascii() {
-        let nb = needle.as_bytes();
-        if haystack.len() < nb.len() {
-            return false;
-        }
-        let first_lo = nb[0].to_ascii_lowercase();
-        let first_hi = first_lo.to_ascii_uppercase();
-        let rest = &nb[1..];
-        let limit = haystack.len() - nb.len();
-        for i in 0..=limit {
-            let b = haystack[i];
-            if (b == first_lo || b == first_hi)
-                && haystack[i + 1..i + nb.len()].eq_ignore_ascii_case(rest)
-            {
-                return true;
-            }
-        }
-        return false;
+        return store_simd::find_ascii_ci(haystack, needle.as_bytes()).is_some();
     }
     let Ok(text) = std::str::from_utf8(haystack) else {
         return false;
@@ -669,6 +695,16 @@ pub fn stream_bucket_parts(source: &str, stream: &str) -> u8 {
 #[inline]
 pub fn stream_bucket(stream: &StreamId) -> u8 {
     stream_bucket_parts(stream.source.as_ref(), stream.stream.as_ref())
+}
+
+#[inline]
+pub(crate) fn shortlex_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+#[inline]
+pub(crate) fn shortlex_contains(key: &[u8], min: &[u8], max: &[u8]) -> bool {
+    shortlex_cmp(key, min) != Ordering::Less && shortlex_cmp(key, max) != Ordering::Greater
 }
 
 #[inline]
@@ -747,6 +783,67 @@ pub(crate) fn pack_bigram(a: char, b: char) -> u64 {
 pub(crate) fn pack_trigram(a: char, b: char, c: char) -> u64 {
     let packed = u64::from(a as u32) | (u64::from(b as u32) << 21) | (u64::from(c as u32) << 42);
     splitmix64(packed)
+}
+
+#[inline]
+const fn char_trigram_rarity(ch: char) -> u32 {
+    if ch.is_ascii() {
+        match ch as u8 {
+            b' ' | b'"' | b':' | b',' | b'{' | b'}' | b'.' | b'-' | b'_' | b'/' | b'\n' | b'\t' => {
+                40
+            }
+            b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' | b'h' | b'l' | b'd' | b'0'
+            | b'1' => 25,
+            b'c' | b'u' | b'm' | b'w' | b'f' | b'g' | b'y' | b'p' | b'b' | b'2'..=b'9' => 14,
+            _ => 4,
+        }
+    } else if (ch as u32) >= 0x3000 {
+        2
+    } else {
+        6
+    }
+}
+
+/// Computes `(trigram_hash, rarity_rank)` pairs for cold rarest-first posting page loading.
+/// Lower `rarity_rank` values correspond to statistically sparser trigrams.
+pub(crate) fn fts_trigram_rarities(needle: &str) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    if needle.is_ascii() {
+        let bytes = needle.as_bytes();
+        if bytes.len() >= 3 {
+            out.reserve(bytes.len() - 2);
+            let mut a = char::from(bytes[0].to_ascii_lowercase());
+            let mut b = char::from(bytes[1].to_ascii_lowercase());
+            for &raw in &bytes[2..] {
+                let c = char::from(raw.to_ascii_lowercase());
+                let rank = char_trigram_rarity(a) + char_trigram_rarity(b) + char_trigram_rarity(c);
+                out.push((pack_trigram(a, b, c), rank));
+                a = b;
+                b = c;
+            }
+        }
+    } else {
+        let (mut c0, mut c1) = ('\0', '\0');
+        for (count, ch) in needle
+            .chars()
+            .flat_map(char::to_lowercase)
+            .map(fold_lower_char)
+            .enumerate()
+        {
+            match count {
+                0 => c0 = ch,
+                1 => c1 = ch,
+                _ => {
+                    let rank =
+                        char_trigram_rarity(c0) + char_trigram_rarity(c1) + char_trigram_rarity(ch);
+                    out.push((pack_trigram(c0, c1, ch), rank));
+                    c0 = c1;
+                    c1 = ch;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn short_query_term(needle: &str) -> Option<u64> {
@@ -916,39 +1013,6 @@ fn fnv64(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-fn build_exact_shift(needle: &[u8]) -> [u8; 256] {
-    let nlen = needle.len();
-    let default = u8::try_from(nlen.clamp(1, 255)).unwrap_or(255);
-    let mut shift = [default; 256];
-    if nlen <= 1 {
-        return shift;
-    }
-    let last = nlen - 1;
-    for (p, &b) in needle[..last].iter().enumerate() {
-        let dist = u8::try_from((last - p).min(255)).unwrap_or(255);
-        shift[usize::from(b)] = dist;
-    }
-    shift
-}
-
-fn build_dual_shift(lo: &[u8], hi: &[u8]) -> [u8; 256] {
-    let nlen = lo.len();
-    let default = u8::try_from(nlen.clamp(1, 255)).unwrap_or(255);
-    let mut shift = [default; 256];
-    if nlen <= 1 {
-        return shift;
-    }
-    let last = nlen - 1;
-    for p in 0..last {
-        let dist = u8::try_from((last - p).min(255)).unwrap_or(255);
-        let lo_idx = usize::from(lo[p]);
-        let hi_idx = usize::from(hi[p]);
-        shift[lo_idx] = shift[lo_idx].min(dist);
-        shift[hi_idx] = shift[hi_idx].min(dist);
-    }
-    shift
-}
-
 #[inline]
 const fn fold_lower_char(ch: char) -> char {
     match ch {
@@ -966,13 +1030,30 @@ fn fold_str_into(text: &str, out: &mut String) {
     }
 }
 
-fn build_unicode_dual(lower: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+fn build_unicode_dual(lower: &str) -> Option<UnicodeDualPattern> {
     let mut lo = Vec::with_capacity(lower.len());
     let mut hi = Vec::with_capacity(lower.len());
+    let mut cp_lens = Vec::with_capacity(lower.len());
     let mut lo_buf = [0u8; 4];
     let mut hi_buf = [0u8; 4];
     for ch in lower.chars() {
-        if matches!(ch, 'i' | 'ı' | '\u{0307}' | 'σ' | 'ς' | 'ß' | 'k' | 's') {
+        if matches!(
+            ch,
+            'i' | 'ı'
+                | '\u{0307}'
+                | 'σ'
+                | 'ς'
+                | 'ß'
+                | 'k'
+                | 's'
+                | 'ω'
+                | 'θ'
+                | 'å'
+                | 'ǆ'
+                | 'ǉ'
+                | 'ǌ'
+                | 'ǳ'
+        ) {
             return None;
         }
         let mut upper_iter = ch.to_uppercase();
@@ -991,95 +1072,13 @@ fn build_unicode_dual(lower: &str) -> Option<(Vec<u8>, Vec<u8>)> {
         }
         lo.extend_from_slice(lo_s);
         hi.extend_from_slice(hi_s);
+        cp_lens.push(u8::try_from(lo_s.len()).ok()?);
     }
-    Some((lo, hi))
-}
-
-fn find_bmh_exact(haystack: &[u8], needle: &[u8], shift: &[u8; 256]) -> Option<usize> {
-    let nlen = needle.len();
-    if nlen == 0 {
-        return Some(0);
-    }
-    if haystack.len() < nlen {
-        return None;
-    }
-    let last = nlen - 1;
-    let last_byte = needle[last];
-    let limit = haystack.len() - nlen;
-    let mut i = 0usize;
-    while i <= limit {
-        let tail = haystack[i + last];
-        if tail == last_byte && haystack[i..i + last] == needle[..last] {
-            return Some(i);
-        }
-        i += usize::from(shift[usize::from(tail)]);
-    }
-    None
-}
-
-fn find_bmh_ascii_ci(haystack: &[u8], lo: &[u8], hi: &[u8], shift: &[u8; 256]) -> Option<usize> {
-    let nlen = lo.len();
-    if nlen == 0 {
-        return Some(0);
-    }
-    if haystack.len() < nlen {
-        return None;
-    }
-    let last = nlen - 1;
-    let last_lo = lo[last];
-    let last_hi = hi[last];
-    let limit = haystack.len() - nlen;
-    let mut i = 0usize;
-    while i <= limit {
-        let tail = haystack[i + last];
-        if (tail == last_lo || tail == last_hi)
-            && haystack[i..i + last].eq_ignore_ascii_case(&lo[..last])
-        {
-            return Some(i);
-        }
-        i += usize::from(shift[usize::from(tail)]);
-    }
-    None
-}
-
-fn bmh_unicode_dual(
-    haystack: &[u8],
-    lower: &str,
-    lo: &[u8],
-    hi: &[u8],
-    shift: &[u8; 256],
-    scratch: &mut String,
-) -> bool {
-    let nlen = lo.len();
-    if nlen == 0 {
-        return true;
-    }
-    if haystack.len() < nlen {
-        return false;
-    }
-    let last = nlen - 1;
-    let last_lo = lo[last];
-    let last_hi = hi[last];
-    let limit = haystack.len() - nlen;
-    let mut i = 0usize;
-    while i <= limit {
-        let tail = haystack[i + last];
-        if (tail == last_lo || tail == last_hi)
-            && haystack[i..i + last]
-                .iter()
-                .enumerate()
-                .all(|(j, &b)| b == lo[j] || b == hi[j])
-            && let Ok(candidate) = std::str::from_utf8(&haystack[i..i + nlen])
-        {
-            scratch.clear();
-            fold_str_into(candidate, scratch);
-            if scratch == lower {
-                return true;
-            }
-        }
-        i += usize::from(shift[usize::from(tail)]);
-    }
-    false
+    Some(UnicodeDualPattern {
+        lo,
+        hi,
+        cp_lens: cp_lens.into_boxed_slice(),
+    })
 }
 
 fn contains_unicode_ci(haystack: &[u8], lower: &str, scratch: &mut String) -> bool {
@@ -1429,5 +1428,126 @@ mod tests {
         );
         assert!(ascii_query_mask("ㅤ").is_none());
         assert!(ascii_query_mask("").is_none());
+    }
+
+    #[test]
+    fn unicode_dual_has_exact_parity_across_all_unicode_scalars() {
+        let mut preimages: std::collections::HashMap<String, Vec<char>> =
+            std::collections::HashMap::new();
+        let mut folded = String::new();
+        let mut buf = [0u8; 4];
+        for cp in 0u32..=0x10_ffff {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            folded.clear();
+            fold_str_into(ch.encode_utf8(&mut buf), &mut folded);
+            preimages.entry(folded.clone()).or_default().push(ch);
+        }
+
+        let mut single_buf = [0u8; 4];
+        let mut missed = Vec::new();
+        let mut scratch = String::new();
+        for (lower_str, chars) in &preimages {
+            if let Some(dual) = build_unicode_dual(lower_str) {
+                assert_eq!(
+                    dual.cp_lens.iter().map(|&b| usize::from(b)).sum::<usize>(),
+                    dual.lo.len()
+                );
+                assert_eq!(dual.lo.len(), dual.hi.len());
+                for &src_ch in chars {
+                    let s = src_ch.encode_utf8(&mut single_buf).as_bytes();
+                    if s != dual.lo.as_slice() && s != dual.hi.as_slice() {
+                        missed.push((lower_str.clone(), src_ch, src_ch as u32));
+                    }
+                }
+            }
+            if chars.len() > 1 && !lower_str.is_ascii() {
+                let matcher = TextMatcher::new(lower_str);
+                for &src_ch in chars {
+                    let s = src_ch.encode_utf8(&mut single_buf).as_bytes();
+                    assert!(
+                        matcher.matches_bytes(s, &mut scratch),
+                        "TextMatcher missed preimage {src_ch:?} (U+{:04X}) for {lower_str:?}",
+                        src_ch as u32
+                    );
+                }
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "build_unicode_dual missed preimages: {missed:?}"
+        );
+    }
+
+    #[test]
+    fn text_matcher_unicode_dual_parity_and_straddles() {
+        let needles = [
+            "привет",
+            "ПРИВЕТ",
+            "Ёжик",
+            "я",
+            "αλφα",
+            "βήτα",
+            "café",
+            "über",
+            "žlutý",
+            "ω",
+            "å",
+            "ǆ",
+            "ǉ",
+            "ǌ",
+            "ǳ",
+            "你好",
+        ];
+        let haystacks = [
+            "обычный текст ПрИвЕт мир!",
+            "встреча ЁжИк в тумане",
+            "ловушка \u{046f} не я, а вот Я!",
+            "только \u{046f} без буквы",
+            "Greek ΑλΦα and ΒΉΤΑ and \u{2126} ohm",
+            "Latin CaFÉ and ÜbEr and \u{212b} angstrom",
+            "Czech ŽlUtÝ kůň",
+            "Croatian ǅ ǈ ǋ ǲ digraphs",
+            "CJK 你好世界 end",
+            "прив|ет straddle",
+        ];
+        let mut scratch = String::new();
+        for needle in needles {
+            let matcher = TextMatcher::new(needle);
+            let mut lower = String::new();
+            fold_str_into(needle, &mut lower);
+            for hay in haystacks {
+                let bytes = hay.as_bytes();
+                let want = contains_unicode_ci(bytes, &lower, &mut scratch);
+                let got = matcher.matches_bytes(bytes, &mut scratch);
+                assert_eq!(
+                    got, want,
+                    "matches_bytes mismatch needle={needle:?} hay={hay:?}"
+                );
+                if let Some(byte_len) = matcher.byte_len() {
+                    let off = matcher.find_byte_offset(bytes);
+                    assert_eq!(
+                        off.is_some(),
+                        want,
+                        "find_byte_offset presence mismatch needle={needle:?} hay={hay:?}"
+                    );
+                    if let Some(pos) = off {
+                        let found_str = std::str::from_utf8(&bytes[pos..pos + byte_len]).unwrap();
+                        scratch.clear();
+                        fold_str_into(found_str, &mut scratch);
+                        assert_eq!(scratch, lower);
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            TextMatcher::new("привет"),
+            TextMatcher::UnicodeDual { .. }
+        ));
+        assert_eq!(TextMatcher::new("привет").byte_len(), Some("привет".len()));
+        assert!(matches!(TextMatcher::new("ω"), TextMatcher::Unicode { .. }));
+        assert!(matches!(TextMatcher::new("å"), TextMatcher::Unicode { .. }));
+        assert!(matches!(TextMatcher::new("ǆ"), TextMatcher::Unicode { .. }));
     }
 }

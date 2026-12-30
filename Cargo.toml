@@ -3,15 +3,18 @@ resolver = "3"
 members = [
     "src/bus",
     "src/codec",
-    "src/codec/simd",
     "src/enola",
     "src/kernel",
-    "src/media",
-    "src/media/mixing",
-    "src/media/still",
     "src/store",
+    "src/store/simd",
 ]
-exclude = ["src/media/rav1d"]
+default-members = [
+    "src/kernel",
+    "src/codec",
+    "src/store/simd",
+    "src/store",
+    "src/enola",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,16 +36,7 @@ must_use_candidate = "allow"
 [profile.dev.package.codec]
 opt-level = 3
 
-[profile.dev.package.codec-simd]
-opt-level = 3
-
-[profile.dev.package.media]
-opt-level = 3
-
-[profile.dev.package.mixing]
-opt-level = 3
-
-[profile.dev.package.rav1d]
+[profile.dev.package.store-simd]
 opt-level = 3
 
 [profile.release]

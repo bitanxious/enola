@@ -380,12 +380,12 @@ pub(crate) fn pre_encode_events(events: &[Event]) -> Result<PreEncodedChunk, Wal
         .fold(0usize, usize::saturating_add);
     let mut bytes = Vec::with_capacity(approx.min(max_chunk_bytes));
     for event in events {
-        write_str16(&mut bytes, event.source.as_ref())?;
-        write_str16(&mut bytes, event.kind.as_ref())?;
+        write_bytes16(&mut bytes, event.source.as_bytes())?;
+        write_bytes16(&mut bytes, event.kind.as_bytes())?;
         bytes.extend_from_slice(&event.version.to_be_bytes());
-        write_str16(&mut bytes, event.stream.as_ref())?;
+        write_bytes16(&mut bytes, event.stream.as_bytes())?;
         if let Some(key) = &event.key {
-            write_str16(&mut bytes, key.as_ref())?;
+            write_bytes16(&mut bytes, key.as_bytes())?;
         } else {
             bytes.extend_from_slice(&0u16.to_be_bytes());
         }
@@ -614,10 +614,10 @@ fn truncate_tail(file: &mut File, offset: u64) -> Result<(), WalError> {
     Ok(())
 }
 
-fn write_str16(out: &mut Vec<u8>, text: &str) -> Result<(), WalError> {
-    let len = u16::try_from(text.len()).map_err(|_| WalError::FrameTooLarge(text.len()))?;
+fn write_bytes16(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WalError> {
+    let len = u16::try_from(bytes.len()).map_err(|_| WalError::FrameTooLarge(bytes.len()))?;
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(bytes);
     Ok(())
 }
 

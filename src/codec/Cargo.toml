@@ -7,17 +7,30 @@ edition.workspace = true
 workspace = true
 
 [features]
-default = ["builtin-chat-1"]
-builtin-chat-1 = []
+default = []
+chat-codecs = ["dep:crc32c", "dep:parking_lot", "dep:sha2"]
+builtin-chat-1 = ["chat-codecs"]
 
 [dependencies]
-codec-simd = { path = "simd" }
-crc32c = "0.6"
 kernel = { path = "../kernel" }
-parking_lot = "0.12"
-sha2 = "0.10"
 thiserror = "2"
 zstd = "0.13"
 
+crc32c = { version = "0.6", optional = true }
+parking_lot = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+
 [dev-dependencies]
 tempfile = "3"
+
+[[test]]
+name = "codec"
+required-features = ["chat-codecs"]
+
+[[test]]
+name = "codecs_v2"
+required-features = ["chat-codecs"]
+
+[[test]]
+name = "codec_fuzz"
+required-features = ["chat-codecs"]

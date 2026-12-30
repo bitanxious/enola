@@ -15,21 +15,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install native build dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y nasm
       - uses: dtolnay/rust-toolchain@1.94.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy default core
+        run: cargo clippy -p kernel -p store-simd -p codec -p store -p enola --all-targets -- -D warnings
+      - name: Clippy files feature
+        run: cargo clippy -p store -p enola --features files --all-targets -- -D warnings
+      - name: Clippy chat-codecs feature
+        run: cargo clippy -p codec -p enola --features chat-codecs --all-targets -- -D warnings
+      - name: Clippy codec builtin-chat-1 feature
+        run: cargo clippy -p codec --features builtin-chat-1 --all-targets -- -D warnings
+      - name: Clippy mesh feature
+        run: cargo clippy -p store -p enola --features mesh --all-targets -- -D warnings
+      - name: Clippy files + chat-codecs features
+        run: cargo clippy -p enola --features "files,chat-codecs" --all-targets -- -D warnings
+      - name: Clippy workspace all features
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - name: Verify safe crates contain no unsafe code
         run: |
-          if grep -rnE '\bunsafe\b' src/store src/bus src/kernel src/enola src/codec/src src/media/src; then
-            echo "Unexpected unsafe block found outside audited SIMD/decoder crates"
+          if grep -rnE '\bunsafe\b' src/store/src src/store/examples src/bus/src src/kernel/src src/enola/src src/codec/src; then
+            echo "Unexpected unsafe block found outside audited SIMD crates"
             exit 1
           fi
 
@@ -42,12 +51,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install native build dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y nasm
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
-      - name: Run workspace tests
-        run: cargo test --workspace
-      - name: Run codec tests without default features
-        run: cargo test -p codec --no-default-features
+      - name: Test default core
+        run: cargo test -p kernel -p store-simd -p codec -p store -p enola
+      - name: Test files feature
+        run: cargo test -p store -p enola --features files
+      - name: Test chat-codecs feature
+        run: cargo test -p codec -p enola --features chat-codecs
+      - name: Test codec builtin-chat-1 feature
+        run: cargo test -p codec --features builtin-chat-1
+      - name: Test mesh feature
+        run: cargo test -p store -p enola --features mesh
+      - name: Test files + chat-codecs features
+        run: cargo test -p enola --features "files,chat-codecs"
+      - name: Test workspace all features
+        run: cargo test --workspace --all-features
+      - name: Bounded-resource soak smoke check
+        run: cargo run -p store --example bench -- --events 1000 --streams 50 --skip-sqlite --soak-secs 2 --cache-mib 4

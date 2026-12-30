@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::io::Read as _;
 use std::sync::Arc;
 
 use kernel::Timestamp;
@@ -14,9 +15,15 @@ const OFFSET_MASK: u32 = 0x7fff_ffff;
 const COMPRESSED_FLAG: u32 = 0x8000_0000;
 const PAGE_MIN_COMPRESS_BYTES: usize = 512;
 const SCRATCH_TRIM_BYTES: usize = 4 << 20;
+pub(crate) const MAX_DECODED_PAGE_BYTES: usize = 64 << 20;
+const MAX_ZSTD_DECOMPRESS_BYTES: usize = 256 << 20;
+const ZSTD_BULK_FAST_LIMIT: usize = 256 << 10;
+const ZSTD_STREAM_INIT_CAP: usize = 64 << 10;
+const MAX_LEAPFROG_INLINE: usize = 16;
 
 thread_local! {
-    static ZSTD_COMP: RefCell<Option<(i32, Compressor<'static>)>> = const { RefCell::new(None) };
+    static ZSTD_COMP: RefCell<[Option<(i32, Compressor<'static>)>; 2]> =
+        const { RefCell::new([None, None]) };
     static ZSTD_DECOMP: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
     static PAGE_SCRATCH: RefCell<PageEncodeScratch> = const { RefCell::new(PageEncodeScratch::new()) };
 }
@@ -37,9 +44,17 @@ pub(crate) struct PostingPageRef {
     pub crc32c: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct InterpParams {
+    min_key: u64,
+    max_key: u64,
+    inv_mul: u128,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PostingDir {
     pub pages: Box<[PostingPageRef]>,
+    interp: InterpParams,
 }
 
 #[derive(Debug)]
@@ -47,7 +62,7 @@ pub(crate) struct DecodedPostingPage {
     keys: Box<[u64]>,
     offsets: Box<[u32]>,
     payloads: Box<[u8]>,
-    radix: Option<[u16; 65]>,
+    interp: InterpParams,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +83,36 @@ pub(crate) struct DeltaIds<'a> {
     bytes: &'a [u8],
     at: usize,
     prev: u32,
+}
+
+/// Tight cursor over delta-uvarint encoded ascending `u32` posting lists with inline `seek`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeltaCursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    prev: u32,
+    cur: Option<u32>,
+}
+
+struct LeapfrogStore<'a> {
+    inline: [DeltaCursor<'a>; MAX_LEAPFROG_INLINE],
+    len: usize,
+    overflow: Option<Vec<DeltaCursor<'a>>>,
+}
+
+/// Zero-allocation streaming leapfrog intersection over `k` delta-encoded posting lists bounded by `[lo, hi]`.
+pub(crate) struct LeapfrogDeltaIter<'a> {
+    store: LeapfrogStore<'a>,
+    hi: u32,
+    done: bool,
+}
+
+/// Streaming row-level posting intersection pruned on the fly by block-level postings via leapfrog seeks.
+pub(crate) struct RowWithBlockFilterIter<'a> {
+    row_iter: LeapfrogDeltaIter<'a>,
+    block_iter: Option<LeapfrogDeltaIter<'a>>,
+    cur_block: Option<u32>,
+    shift: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,13 +267,88 @@ impl RawPostingPageBuilder {
     }
 }
 
+impl InterpParams {
+    #[inline]
+    fn new(len: usize, min_key: u64, max_key: u64) -> Self {
+        if len <= 1 || max_key <= min_key {
+            return Self {
+                min_key,
+                max_key,
+                inv_mul: 0,
+            };
+        }
+        let Ok(last_idx) = u32::try_from(len - 1) else {
+            return Self {
+                min_key,
+                max_key,
+                inv_mul: 0,
+            };
+        };
+        let span = u128::from(max_key - min_key);
+        let inv_mul = (u128::from(last_idx) << 64) / span;
+        Self {
+            min_key,
+            max_key,
+            inv_mul,
+        }
+    }
+
+    #[inline]
+    fn estimate(self, target: u64, len: usize) -> usize {
+        // For `target in min_key..=max_key`, `delta <= max_key - min_key = span`, so
+        // `delta * inv_mul <= (len - 1) << 64 < 2^96 < u128::MAX` for all `len <= u32::MAX`.
+        let delta = u128::from(target.saturating_sub(self.min_key));
+        let shifted = delta.wrapping_mul(self.inv_mul) >> 64;
+        usize::try_from(shifted).unwrap_or(len - 1).min(len - 1)
+    }
+}
+
 impl PostingDir {
     pub fn find_page(&self, key: u64) -> Option<usize> {
-        if self.pages.is_empty() || key < self.pages[0].first_key {
+        let len = self.pages.len();
+        if len == 0 || key < self.pages[0].first_key {
             return None;
         }
-        let idx = self.pages.partition_point(|page| page.first_key <= key);
-        idx.checked_sub(1)
+        if len == 1 || key >= self.pages[len - 1].first_key {
+            return Some(len - 1);
+        }
+        if self.interp.inv_mul == 0 {
+            return self
+                .pages
+                .partition_point(|page| page.first_key <= key)
+                .checked_sub(1);
+        }
+        let est = self.interp.estimate(key, len);
+        if self.pages[est].first_key <= key {
+            if est + 1 < len && self.pages[est + 1].first_key > key {
+                return Some(est);
+            }
+            let mut lo = est;
+            let mut hi = est + 1;
+            let mut step = 1usize;
+            while hi < len && self.pages[hi].first_key <= key {
+                lo = hi;
+                hi = hi.saturating_add(step);
+                step = step.saturating_mul(2);
+            }
+            let hi = hi.min(len);
+            let rel = self.pages[lo..hi].partition_point(|page| page.first_key <= key);
+            (lo + rel).checked_sub(1)
+        } else {
+            if self.pages[est - 1].first_key <= key {
+                return Some(est - 1);
+            }
+            let mut hi = est - 1;
+            let mut lo = hi.saturating_sub(1);
+            let mut step = 2usize;
+            while lo > 0 && self.pages[lo].first_key > key {
+                hi = lo;
+                lo = lo.saturating_sub(step);
+                step = step.saturating_mul(2);
+            }
+            let rel = self.pages[lo..hi].partition_point(|page| page.first_key <= key);
+            (lo + rel).checked_sub(1)
+        }
     }
 
     pub fn first_page_ge(&self, min_key: u64) -> usize {
@@ -250,6 +370,14 @@ impl DecodedPostingPage {
         self.keys.len()
     }
 
+    /// Returns the approximate in-memory footprint of this decoded posting page in bytes.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.keys.len() * std::mem::size_of::<u64>()
+            + self.offsets.len() * std::mem::size_of::<u32>()
+            + self.payloads.len()
+    }
+
     #[inline]
     pub fn entry(&self, idx: usize) -> Option<PostingPageEntry<'_>> {
         let &key = self.keys.get(idx)?;
@@ -265,30 +393,77 @@ impl DecodedPostingPage {
         })
     }
 
+    #[inline]
+    fn entry_ref_at(&self, idx: usize) -> Option<PostingEntryRef> {
+        let raw_start = *self.offsets.get(idx)?;
+        let raw_end = *self.offsets.get(idx + 1)?;
+        let is_row_level = raw_start & ROW_LEVEL_FLAG != 0;
+        let start = raw_start & OFFSET_MASK;
+        let end = raw_end & OFFSET_MASK;
+        if start > end || (end as usize) > self.payloads.len() {
+            return None;
+        }
+        Some(PostingEntryRef {
+            is_row_level,
+            start,
+            end,
+        })
+    }
+
     pub fn lookup_entry(&self, target: u64) -> Option<PostingEntryRef> {
-        let (mut lo, mut hi) = if let Some(radix) = &self.radix {
-            let bucket = (target >> 58) as usize;
-            (usize::from(radix[bucket]), usize::from(radix[bucket + 1]))
-        } else {
-            (0, self.keys.len())
+        let len = self.keys.len();
+        if len == 0 {
+            return None;
+        }
+        if self.interp.inv_mul == 0 {
+            let idx = self.keys.binary_search(&target).ok()?;
+            return self.entry_ref_at(idx);
+        }
+        if target < self.interp.min_key || target > self.interp.max_key {
+            return None;
+        }
+        let est = self.interp.estimate(target, len);
+        let (mut lo, mut hi) = match self.keys[est].cmp(&target) {
+            std::cmp::Ordering::Equal => return self.entry_ref_at(est),
+            std::cmp::Ordering::Less => {
+                let mut prev = est;
+                let mut probe = est + 1;
+                let mut step = 1usize;
+                while probe < len && self.keys[probe] < target {
+                    prev = probe;
+                    probe = probe.saturating_add(step);
+                    step = step.saturating_mul(2);
+                }
+                if probe < len && self.keys[probe] == target {
+                    return self.entry_ref_at(probe);
+                }
+                (prev + 1, probe.min(len))
+            }
+            std::cmp::Ordering::Greater => {
+                if est == 0 {
+                    return None;
+                }
+                let mut next_hi = est;
+                let mut probe = est - 1;
+                let mut step = 1usize;
+                while self.keys[probe] > target {
+                    next_hi = probe;
+                    if probe == 0 {
+                        return None;
+                    }
+                    probe = probe.saturating_sub(step);
+                    step = step.saturating_mul(2);
+                }
+                if self.keys[probe] == target {
+                    return self.entry_ref_at(probe);
+                }
+                (probe + 1, next_hi)
+            }
         };
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             match self.keys[mid].cmp(&target) {
-                std::cmp::Ordering::Equal => {
-                    let raw_start = self.offsets[mid];
-                    let is_row_level = raw_start & ROW_LEVEL_FLAG != 0;
-                    let start = raw_start & OFFSET_MASK;
-                    let end = self.offsets[mid + 1] & OFFSET_MASK;
-                    if start > end || (end as usize) > self.payloads.len() {
-                        return None;
-                    }
-                    return Some(PostingEntryRef {
-                        is_row_level,
-                        start,
-                        end,
-                    });
-                }
+                std::cmp::Ordering::Equal => return self.entry_ref_at(mid),
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
             }
@@ -355,10 +530,341 @@ impl Iterator for DeltaIds<'_> {
     }
 }
 
+impl<'a> DeltaCursor<'a> {
+    const EMPTY: Self = Self {
+        bytes: &[],
+        at: 0,
+        prev: 0,
+        cur: None,
+    };
+
+    #[inline]
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        let mut cursor = Self {
+            bytes,
+            at: 0,
+            prev: 0,
+            cur: None,
+        };
+        let _ = cursor.step();
+        cursor
+    }
+
+    #[inline]
+    pub(crate) const fn current(&self) -> Option<u32> {
+        self.cur
+    }
+
+    #[inline]
+    pub(crate) const fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline]
+    pub(crate) fn step(&mut self) -> Option<u32> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let at = self.at;
+        if at >= len {
+            self.cur = None;
+            return None;
+        }
+        let b0 = bytes[at];
+        let delta = if b0 < 0x80 {
+            self.at = at + 1;
+            u32::from(b0)
+        } else if at + 1 < len && bytes[at + 1] < 0x80 {
+            let b1 = bytes[at + 1];
+            self.at = at + 2;
+            u32::from(b0 & 0x7f) | (u32::from(b1) << 7)
+        } else {
+            let Some(raw) = decode_uvarint(bytes, &mut self.at) else {
+                self.at = len;
+                self.cur = None;
+                return None;
+            };
+            let Ok(d) = u32::try_from(raw) else {
+                self.at = len;
+                self.cur = None;
+                return None;
+            };
+            d
+        };
+        let Some(next) = self.prev.checked_add(delta) else {
+            self.at = len;
+            self.cur = None;
+            return None;
+        };
+        self.prev = next;
+        self.cur = Some(next);
+        Some(next)
+    }
+
+    #[inline]
+    pub(crate) fn seek(&mut self, target: u32) -> Option<u32> {
+        if let Some(c) = self.cur {
+            if c >= target {
+                return Some(c);
+            }
+        } else {
+            return None;
+        }
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut at = self.at;
+        let mut prev = self.prev;
+        while at < len {
+            let b0 = bytes[at];
+            let delta = if b0 < 0x80 {
+                at += 1;
+                u32::from(b0)
+            } else if at + 1 < len && bytes[at + 1] < 0x80 {
+                let b1 = bytes[at + 1];
+                at += 2;
+                u32::from(b0 & 0x7f) | (u32::from(b1) << 7)
+            } else {
+                let Some(raw) = decode_uvarint(bytes, &mut at) else {
+                    self.at = len;
+                    self.cur = None;
+                    return None;
+                };
+                let Ok(d) = u32::try_from(raw) else {
+                    self.at = len;
+                    self.cur = None;
+                    return None;
+                };
+                d
+            };
+            let Some(next) = prev.checked_add(delta) else {
+                self.at = len;
+                self.cur = None;
+                return None;
+            };
+            prev = next;
+            if prev >= target {
+                self.at = at;
+                self.prev = prev;
+                self.cur = Some(prev);
+                return Some(prev);
+            }
+        }
+        self.at = len;
+        self.prev = prev;
+        self.cur = None;
+        None
+    }
+}
+
+impl<'a> LeapfrogStore<'a> {
+    const fn empty() -> Self {
+        Self {
+            inline: [DeltaCursor::EMPTY; MAX_LEAPFROG_INLINE],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [DeltaCursor<'a>] {
+        match &mut self.overflow {
+            Some(vec) => vec.as_mut_slice(),
+            None => &mut self.inline[..self.len],
+        }
+    }
+}
+
+impl<'a> LeapfrogDeltaIter<'a> {
+    pub(crate) fn new(slices: &[&'a [u8]], lo: u32, hi: u32) -> Self {
+        if slices.is_empty() || lo > hi {
+            return Self {
+                store: LeapfrogStore::empty(),
+                hi,
+                done: true,
+            };
+        }
+        let mut store = if slices.len() <= MAX_LEAPFROG_INLINE {
+            let mut inline = [DeltaCursor::EMPTY; MAX_LEAPFROG_INLINE];
+            for (slot, &slice) in inline.iter_mut().zip(slices.iter()) {
+                *slot = DeltaCursor::new(slice);
+            }
+            LeapfrogStore {
+                inline,
+                len: slices.len(),
+                overflow: None,
+            }
+        } else {
+            let vec: Vec<DeltaCursor<'a>> = slices.iter().map(|&s| DeltaCursor::new(s)).collect();
+            LeapfrogStore {
+                inline: [DeltaCursor::EMPTY; MAX_LEAPFROG_INLINE],
+                len: vec.len(),
+                overflow: Some(vec),
+            }
+        };
+        let cursors = store.as_mut_slice();
+        if cursors.len() > 1 {
+            cursors.sort_unstable_by_key(DeltaCursor::byte_len);
+        }
+        let done = cursors[0].seek(lo).is_none_or(|v| v > hi);
+        Self { store, hi, done }
+    }
+
+    #[inline]
+    pub(crate) fn seek(&mut self, target: u32) -> Option<u32> {
+        if self.done || target > self.hi {
+            self.done = true;
+            return None;
+        }
+        let cursors = self.store.as_mut_slice();
+        if cursors[0].seek(target).is_none_or(|v| v > self.hi) {
+            self.done = true;
+            return None;
+        }
+        self.next()
+    }
+}
+
+impl Iterator for LeapfrogDeltaIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.done {
+            return None;
+        }
+        let cursors = self.store.as_mut_slice();
+        let Some(mut max_val) = cursors[0].current() else {
+            self.done = true;
+            return None;
+        };
+        if max_val > self.hi {
+            self.done = true;
+            return None;
+        }
+        let k = cursors.len();
+        if k > 1 {
+            let mut matched = 1usize;
+            let mut idx = 1usize;
+            while matched < k {
+                let Some(v) = cursors[idx].seek(max_val) else {
+                    self.done = true;
+                    return None;
+                };
+                if v > self.hi {
+                    self.done = true;
+                    return None;
+                }
+                if v == max_val {
+                    matched += 1;
+                } else {
+                    max_val = v;
+                    matched = 1;
+                }
+                idx += 1;
+                if idx == k {
+                    idx = 0;
+                }
+            }
+        }
+        if max_val >= self.hi || cursors[0].seek(max_val + 1).is_none_or(|v| v > self.hi) {
+            self.done = true;
+        }
+        Some(max_val)
+    }
+}
+
+impl<'a> RowWithBlockFilterIter<'a> {
+    pub(crate) fn new(
+        row_slices: &[&'a [u8]],
+        block_slices: &[&'a [u8]],
+        bid_range: Option<(u32, u32)>,
+        shift: u8,
+    ) -> Self {
+        let row_mask = (1u32 << shift) - 1;
+        let (row_lo, row_hi) = match bid_range {
+            Some((lo_bid, hi_bid)) => {
+                let max_bid = u32::MAX >> shift;
+                if lo_bid > max_bid {
+                    (1, 0)
+                } else {
+                    let lo = lo_bid << shift;
+                    let hi = if hi_bid >= max_bid {
+                        u32::MAX
+                    } else {
+                        (hi_bid << shift) | row_mask
+                    };
+                    (lo, hi)
+                }
+            }
+            None => (0, u32::MAX),
+        };
+        let row_iter = LeapfrogDeltaIter::new(row_slices, row_lo, row_hi);
+        let (block_iter, cur_block) = if block_slices.is_empty() {
+            (None, None)
+        } else {
+            let (b_lo, b_hi) = bid_range.unwrap_or((0, u32::MAX));
+            let mut iter = LeapfrogDeltaIter::new(block_slices, b_lo, b_hi);
+            let first = iter.next();
+            (Some(iter), first)
+        };
+        Self {
+            row_iter,
+            block_iter,
+            cur_block,
+            shift,
+        }
+    }
+}
+
+impl Iterator for RowWithBlockFilterIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        let Some(block_iter) = self.block_iter.as_mut() else {
+            return self.row_iter.next();
+        };
+        let mut allowed_bid = self.cur_block?;
+        let mut doc_id = self.row_iter.next()?;
+        let max_shiftable_bid = u32::MAX >> self.shift;
+        loop {
+            let block_id = doc_id >> self.shift;
+            if block_id == allowed_bid {
+                self.cur_block = Some(allowed_bid);
+                return Some(doc_id);
+            }
+            if block_id < allowed_bid {
+                if allowed_bid > max_shiftable_bid {
+                    self.cur_block = None;
+                    return None;
+                }
+                let target = allowed_bid << self.shift;
+                let Some(next_doc) = self.row_iter.seek(target) else {
+                    self.cur_block = None;
+                    return None;
+                };
+                doc_id = next_doc;
+            } else {
+                let Some(next_bid) = block_iter.seek(block_id) else {
+                    self.cur_block = None;
+                    return None;
+                };
+                allowed_bid = next_bid;
+            }
+        }
+    }
+}
+
 impl DecodedIngestedPage {
     #[inline]
     pub fn len(&self) -> usize {
         self.times.len()
+    }
+
+    /// Returns the approximate in-memory footprint of this decoded ingested-time page in bytes.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.times.len() * std::mem::size_of::<i64>()
+            + self.doc_ids.len() * std::mem::size_of::<u32>()
     }
 
     #[inline]
@@ -382,48 +888,88 @@ impl DecodedIngestedPage {
     }
 }
 
-pub(crate) fn zstd_compress_tl(raw: &[u8], level: i32) -> Option<Vec<u8>> {
+fn with_zstd_compressor<T>(
+    level: i32,
+    f: impl FnOnce(&mut Compressor<'static>) -> Option<T>,
+) -> Option<T> {
     ZSTD_COMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_new = slot.as_ref().is_none_or(|(lvl, _)| *lvl != level);
-        if needs_new {
-            let comp = Compressor::new(level).ok()?;
-            *slot = Some((level, comp));
+        let mut slots = cell.borrow_mut();
+        if slots[0].as_ref().is_some_and(|(lvl, _)| *lvl == level) {
+            let (_, comp) = slots[0].as_mut()?;
+            return f(comp);
         }
-        let (_, comp) = slot.as_mut()?;
-        comp.compress(raw).ok()
+        if slots[1].as_ref().is_some_and(|(lvl, _)| *lvl == level) {
+            slots.swap(0, 1);
+            let (_, comp) = slots[0].as_mut()?;
+            return f(comp);
+        }
+        let comp = Compressor::new(level).ok()?;
+        slots[1] = slots[0].take();
+        slots[0] = Some((level, comp));
+        let (_, comp) = slots[0].as_mut()?;
+        f(comp)
     })
 }
 
-pub(crate) fn zstd_compress_tl_into(raw: &[u8], level: i32, out: &mut Vec<u8>) -> bool {
+pub(crate) fn zstd_compress_tl(raw: &[u8], level: i32) -> Option<Vec<u8>> {
+    with_zstd_compressor(level, |comp| comp.compress(raw).ok())
+}
+
+/// Compresses `raw` into the high-water `scratch` buffer without truncating or zero-filling on reuse.
+/// Returns `Some(written)` when compression succeeds and strictly shrinks `raw`.
+pub(crate) fn zstd_compress_tl_scratch(
+    raw: &[u8],
+    level: i32,
+    scratch: &mut Vec<u8>,
+) -> Option<usize> {
     if raw.len() <= 1 {
-        out.clear();
-        return false;
+        return None;
     }
-    out.resize(raw.len(), 0);
-    let written = ZSTD_COMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_new = slot.as_ref().is_none_or(|(lvl, _)| *lvl != level);
-        if needs_new {
-            let comp = Compressor::new(level).ok()?;
-            *slot = Some((level, comp));
-        }
-        let (_, comp) = slot.as_mut()?;
-        comp.compress_to_buffer(raw, out.as_mut_slice()).ok()
-    });
-    match written {
-        Some(len) if len < raw.len() => {
-            out.truncate(len);
-            true
-        }
-        _ => {
-            out.clear();
-            false
-        }
+    if scratch.len() < raw.len() {
+        scratch.resize(raw.len(), 0);
+    }
+    let written = with_zstd_compressor(level, |comp| {
+        comp.compress_to_buffer(raw, &mut scratch[..raw.len()]).ok()
+    })?;
+    (written < raw.len()).then_some(written)
+}
+
+#[cfg(test)]
+pub(crate) fn zstd_compress_tl_into(raw: &[u8], level: i32, out: &mut Vec<u8>) -> bool {
+    if let Some(len) = zstd_compress_tl_scratch(raw, level, out) {
+        out.truncate(len);
+        true
+    } else {
+        out.clear();
+        false
     }
 }
 
+fn zstd_decompress_stream_exact(packed: &[u8], raw_len: usize, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let Ok(decoder) = zstd::stream::read::Decoder::new(packed) else {
+        return false;
+    };
+    let Some(limit) = u64::try_from(raw_len).ok().and_then(|n| n.checked_add(1)) else {
+        return false;
+    };
+    out.reserve(raw_len.min(ZSTD_STREAM_INIT_CAP));
+    let mut limited = decoder.take(limit);
+    if limited.read_to_end(out).is_err() || out.len() != raw_len {
+        out.clear();
+        return false;
+    }
+    true
+}
+
 pub(crate) fn zstd_decompress_tl(packed: &[u8], raw_len: usize) -> Option<Vec<u8>> {
+    if raw_len > MAX_ZSTD_DECOMPRESS_BYTES {
+        return None;
+    }
+    if raw_len > ZSTD_BULK_FAST_LIMIT {
+        let mut out = Vec::new();
+        return zstd_decompress_stream_exact(packed, raw_len, &mut out).then_some(out);
+    }
     ZSTD_DECOMP.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
@@ -437,6 +983,13 @@ pub(crate) fn zstd_decompress_tl(packed: &[u8], raw_len: usize) -> Option<Vec<u8
 }
 
 pub(crate) fn zstd_decompress_tl_into(packed: &[u8], raw_len: usize, out: &mut Vec<u8>) -> bool {
+    if raw_len > MAX_ZSTD_DECOMPRESS_BYTES {
+        out.clear();
+        return false;
+    }
+    if raw_len > ZSTD_BULK_FAST_LIMIT {
+        return zstd_decompress_stream_exact(packed, raw_len, out);
+    }
     out.resize(raw_len, 0);
     let written = ZSTD_DECOMP.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -602,6 +1155,7 @@ pub(crate) fn decode_posting_dir(bytes: &[u8]) -> Option<PostingDir> {
     if bytes.is_empty() {
         return Some(PostingDir {
             pages: Box::default(),
+            interp: InterpParams::default(),
         });
     }
     if bytes.len() < 4 {
@@ -629,16 +1183,25 @@ pub(crate) fn decode_posting_dir(bytes: &[u8]) -> Option<PostingDir> {
             crc32c,
         });
     }
+    let interp = match (pages.first(), pages.last()) {
+        (Some(first), Some(last)) => {
+            InterpParams::new(pages.len(), first.first_key, last.first_key)
+        }
+        _ => InterpParams::default(),
+    };
     Some(PostingDir {
         pages: pages.into_boxed_slice(),
+        interp,
     })
 }
 
 pub(crate) fn decode_posting_page(
     packed: &[u8],
     page_ref: PostingPageRef,
-    build_radix: bool,
 ) -> Option<DecodedPostingPage> {
+    if (page_ref.raw_len as usize) > MAX_DECODED_PAGE_BYTES {
+        return None;
+    }
     if crc32c::crc32c(packed) != page_ref.crc32c {
         return None;
     }
@@ -669,26 +1232,16 @@ pub(crate) fn decode_posting_page(
     for chunk in raw[keys_end..offsets_end].chunks_exact(4) {
         offsets.push(u32::from_le_bytes(chunk.try_into().ok()?));
     }
-    let radix = if build_radix {
-        let mut table = [0u16; 65];
-        let mut cursor = 0usize;
-        for (bucket, slot) in table.iter_mut().enumerate().take(64) {
-            *slot = u16::try_from(cursor).unwrap_or(u16::MAX);
-            while cursor < keys.len() && (keys[cursor] >> 58) as usize <= bucket {
-                cursor += 1;
-            }
-        }
-        table[64] = u16::try_from(keys.len()).unwrap_or(u16::MAX);
-        Some(table)
-    } else {
-        None
+    let interp = match (keys.first(), keys.last()) {
+        (Some(&first), Some(&last)) => InterpParams::new(keys.len(), first, last),
+        _ => InterpParams::default(),
     };
     let payloads = raw[offsets_end..].to_vec().into_boxed_slice();
     Some(DecodedPostingPage {
         keys: keys.into_boxed_slice(),
         offsets: offsets.into_boxed_slice(),
         payloads,
-        radix,
+        interp,
     })
 }
 
@@ -734,6 +1287,9 @@ pub(crate) fn decode_ingested_page(
     packed: &[u8],
     page_ref: IngestedPageRef,
 ) -> Option<DecodedIngestedPage> {
+    if (page_ref.raw_len as usize) > MAX_DECODED_PAGE_BYTES {
+        return None;
+    }
     if crc32c::crc32c(packed) != page_ref.crc32c {
         return None;
     }
@@ -774,7 +1330,7 @@ pub(crate) fn decode_ingested_page(
 }
 
 #[inline]
-fn gallop_advance(slice: &[u32], mut idx: usize, target: u32) -> usize {
+pub(crate) fn gallop_advance(slice: &[u32], mut idx: usize, target: u32) -> usize {
     let len = slice.len();
     if idx >= len || slice[idx] >= target {
         return idx;
@@ -788,6 +1344,7 @@ fn gallop_advance(slice: &[u32], mut idx: usize, target: u32) -> usize {
     idx + slice[idx..hi].partition_point(|&v| v < target)
 }
 
+#[cfg(test)]
 fn intersect_gallop_small_in_large(small: &[u32], large: &[u32], out: &mut Vec<u32>) {
     let Some(&max_large) = large.last() else {
         return;
@@ -808,6 +1365,7 @@ fn intersect_gallop_small_in_large(small: &[u32], large: &[u32], out: &mut Vec<u
     }
 }
 
+#[cfg(test)]
 pub(crate) fn intersect_sorted_into(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
     out.clear();
     if a.is_empty() || b.is_empty() {
@@ -835,6 +1393,7 @@ pub(crate) fn intersect_sorted_into(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn intersect_sorted_with_delta_into(
     sorted: &[u32],
     delta_bytes: &[u8],
@@ -994,12 +1553,15 @@ fn compress_posting_raw_page_with_buf(
     zstd_level: i32,
 ) -> (PostingPageRef, Vec<u8>) {
     let raw_len = u32::try_from(raw_page.len()).unwrap_or(u32::MAX);
-    let compressed = raw_page.len() >= PAGE_MIN_COMPRESS_BYTES
-        && zstd_compress_tl_into(raw_page, zstd_level, zstd_buf);
-    let packed_slice: &[u8] = if compressed {
-        zstd_buf.as_slice()
+    let compressed_len = if raw_page.len() >= PAGE_MIN_COMPRESS_BYTES {
+        zstd_compress_tl_scratch(raw_page, zstd_level, zstd_buf)
     } else {
-        raw_page
+        None
+    };
+    let compressed = compressed_len.is_some();
+    let packed_slice: &[u8] = match compressed_len {
+        Some(len) => &zstd_buf[..len],
+        None => raw_page,
     };
     let crc32c = crc32c::crc32c(packed_slice);
     let packed_len = u32::try_from(packed_slice.len()).unwrap_or(OFFSET_MASK) & OFFSET_MASK;
@@ -1174,12 +1736,15 @@ fn compress_ingested_raw_page_with_buf(
     zstd_level: i32,
 ) -> (IngestedPageRef, Vec<u8>) {
     let raw_len = u32::try_from(raw_page.len()).unwrap_or(u32::MAX);
-    let compressed = raw_page.len() >= PAGE_MIN_COMPRESS_BYTES
-        && zstd_compress_tl_into(raw_page, zstd_level, zstd_buf);
-    let packed_slice: &[u8] = if compressed {
-        zstd_buf.as_slice()
+    let compressed_len = if raw_page.len() >= PAGE_MIN_COMPRESS_BYTES {
+        zstd_compress_tl_scratch(raw_page, zstd_level, zstd_buf)
     } else {
-        raw_page
+        None
+    };
+    let compressed = compressed_len.is_some();
+    let packed_slice: &[u8] = match compressed_len {
+        Some(len) => &zstd_buf[..len],
+        None => raw_page,
     };
     let crc32c = crc32c::crc32c(packed_slice);
     let packed_len = u32::try_from(packed_slice.len()).unwrap_or(OFFSET_MASK) & OFFSET_MASK;
@@ -1248,6 +1813,36 @@ mod tests {
         let mut tiny = Vec::new();
         assert!(!zstd_compress_tl_into(b"x", 1, &mut tiny));
         assert!(tiny.is_empty());
+
+        let mut scratch = Vec::new();
+        let big = vec![b'b'; 8_192];
+        let small = vec![b'c'; 2_048];
+        let n1 = zstd_compress_tl_scratch(&big, 1, &mut scratch).unwrap();
+        assert_eq!(scratch.len(), big.len());
+        assert!(zstd_decompress_tl_into(
+            &scratch[..n1],
+            big.len(),
+            &mut decomp
+        ));
+        assert_eq!(decomp, big);
+
+        let n2 = zstd_compress_tl_scratch(&small, 3, &mut scratch).unwrap();
+        assert_eq!(scratch.len(), big.len());
+        assert!(zstd_decompress_tl_into(
+            &scratch[..n2],
+            small.len(),
+            &mut decomp
+        ));
+        assert_eq!(decomp, small);
+
+        // Alternate back to level 1 (hits 2-slot LRU) and verify round-trip.
+        let n3 = zstd_compress_tl_scratch(&small, 1, &mut scratch).unwrap();
+        assert!(zstd_decompress_tl_into(
+            &scratch[..n3],
+            small.len(),
+            &mut decomp
+        ));
+        assert_eq!(decomp, small);
     }
 
     fn encode_delta_list(ids: &[u32]) -> Vec<u8> {
@@ -1343,7 +1938,7 @@ mod tests {
         let p = dir.pages[0];
         let start = p.rel_offset as usize;
         let end = start + p.packed_len as usize;
-        let page = decode_posting_page(&section[start..end], p, true).unwrap();
+        let page = decode_posting_page(&section[start..end], p).unwrap();
 
         let e1 = page.lookup_entry(10).unwrap();
         assert!(e1.is_row_level);
@@ -1360,5 +1955,565 @@ mod tests {
             vec![2, 4, 8, 16, 32]
         );
         assert!(page.lookup_entry(15).is_none());
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            if upper <= 1 {
+                return 0;
+            }
+            usize::try_from(self.next_u64() % (upper as u64)).unwrap_or(0)
+        }
+
+        fn fill_bytes(&mut self, out: &mut [u8]) {
+            for chunk in out.chunks_mut(8) {
+                let word = self.next_u64().to_le_bytes();
+                chunk.copy_from_slice(&word[..chunk.len()]);
+            }
+        }
+    }
+
+    fn fuzz_seed() -> u64 {
+        std::env::var("ENOLA_FUZZ_SEED")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0x7057_1965_c0de_f00d)
+    }
+
+    fn fuzz_cases(default: usize) -> usize {
+        std::env::var("ENOLA_FUZZ_CASES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(default)
+    }
+
+    fn mutate_bytes(rng: &mut SplitMix64, buf: &mut Vec<u8>) {
+        match rng.gen_range(5) {
+            0 if !buf.is_empty() => {
+                let flips = 1 + rng.gen_range(4);
+                for _ in 0..flips {
+                    let idx = rng.gen_range(buf.len());
+                    let bit = 1u8 << rng.gen_range(8);
+                    buf[idx] ^= bit;
+                }
+            }
+            1 if !buf.is_empty() => {
+                let new_len = rng.gen_range(buf.len());
+                buf.truncate(new_len);
+            }
+            2 => {
+                let extra = 1 + rng.gen_range(32);
+                let old = buf.len();
+                buf.resize(old + extra, 0);
+                rng.fill_bytes(&mut buf[old..]);
+            }
+            3 if buf.len() >= 4 => {
+                let idx = rng.gen_range(buf.len() - 3);
+                let interest: [u32; 6] = [0, 1, 2, 0xffff, 0x7fff_ffff, u32::MAX];
+                let val = interest[rng.gen_range(interest.len())].to_le_bytes();
+                buf[idx..idx + 4].copy_from_slice(&val);
+            }
+            _ => {
+                let len = rng.gen_range(256);
+                buf.resize(len, 0);
+                rng.fill_bytes(buf);
+            }
+        }
+    }
+
+    struct FuzzSeeds {
+        raw_posting_section: Vec<u8>,
+        raw_posting_ref: PostingPageRef,
+        raw_posting_bytes: Vec<u8>,
+        zstd_posting_section: Vec<u8>,
+        zstd_posting_ref: PostingPageRef,
+        zstd_posting_bytes: Vec<u8>,
+        raw_ingested_section: Vec<u8>,
+        raw_ingested_ref: IngestedPageRef,
+        raw_ingested_bytes: Vec<u8>,
+        zstd_ingested_ref: IngestedPageRef,
+        zstd_ingested_bytes: Vec<u8>,
+    }
+
+    fn build_fuzz_seeds() -> FuzzSeeds {
+        let mut small_bucket = BucketEncoded::default();
+        for i in 0..16u64 {
+            small_bucket.push_delta_ids((i << 58) | (i * 97 + 3), i % 2 == 0, &[1, 5, 130, 16_500]);
+        }
+        let raw_posting_section = encode_single_posting_bucket(&small_bucket, 1);
+        let raw_posting_ref = decode_posting_dir(&raw_posting_section).unwrap().pages[0];
+        let raw_posting_bytes = raw_posting_section[raw_posting_ref.rel_offset as usize
+            ..(raw_posting_ref.rel_offset + raw_posting_ref.packed_len) as usize]
+            .to_vec();
+
+        let mut big_bucket = BucketEncoded::default();
+        for i in 0..128u64 {
+            big_bucket.push_delta_ids(
+                (i << 56) | (i * 13 + 7),
+                i % 3 == 0,
+                &[1, 2, 3, 4, 10, 20, 30, 40, 50, 100],
+            );
+        }
+        let zstd_posting_section = encode_single_posting_bucket(&big_bucket, 1);
+        let zstd_posting_ref = decode_posting_dir(&zstd_posting_section).unwrap().pages[0];
+        assert!(zstd_posting_ref.compressed);
+        let zstd_posting_bytes = zstd_posting_section[zstd_posting_ref.rel_offset as usize
+            ..(zstd_posting_ref.rel_offset + zstd_posting_ref.packed_len) as usize]
+            .to_vec();
+
+        let mut small_ing = IngestedBucket::default();
+        for i in 0..16i64 {
+            small_ing
+                .times_u
+                .push(ordered_i64_to_u64(1_700_000_000 + i * 100));
+            small_ing.docs.push(u32::try_from(i).unwrap());
+        }
+        let raw_ingested_section = encode_single_ingested_bucket(&small_ing, 1);
+        let raw_ingested_ref = decode_ingested_dir(&raw_ingested_section).unwrap().pages[0];
+        let raw_ingested_bytes = raw_ingested_section[raw_ingested_ref.rel_offset as usize
+            ..(raw_ingested_ref.rel_offset + raw_ingested_ref.packed_len) as usize]
+            .to_vec();
+
+        let mut big_ing = IngestedBucket::default();
+        for i in 0..256i64 {
+            big_ing
+                .times_u
+                .push(ordered_i64_to_u64(1_700_000_000 + i * 50));
+            big_ing.docs.push(u32::try_from(i * 2).unwrap());
+        }
+        let zstd_ingested_section = encode_single_ingested_bucket(&big_ing, 1);
+        let zstd_ingested_ref = decode_ingested_dir(&zstd_ingested_section).unwrap().pages[0];
+        assert!(zstd_ingested_ref.compressed);
+        let zstd_ingested_bytes = zstd_ingested_section[zstd_ingested_ref.rel_offset as usize
+            ..(zstd_ingested_ref.rel_offset + zstd_ingested_ref.packed_len) as usize]
+            .to_vec();
+
+        FuzzSeeds {
+            raw_posting_section,
+            raw_posting_ref,
+            raw_posting_bytes,
+            zstd_posting_section,
+            zstd_posting_ref,
+            zstd_posting_bytes,
+            raw_ingested_section,
+            raw_ingested_ref,
+            raw_ingested_bytes,
+            zstd_ingested_ref,
+            zstd_ingested_bytes,
+        }
+    }
+
+    fn fuzz_posting_page_case(
+        rng: &mut SplitMix64,
+        seeds: &FuzzSeeds,
+        case: usize,
+        scratch_out: &mut Vec<u32>,
+    ) {
+        let (mut bytes, mut page_ref) = if case.is_multiple_of(2) {
+            (seeds.raw_posting_bytes.clone(), seeds.raw_posting_ref)
+        } else {
+            (seeds.zstd_posting_bytes.clone(), seeds.zstd_posting_ref)
+        };
+        if page_ref.compressed && case % 4 == 1 {
+            if let Some(mut inner) = zstd_decompress_tl(&bytes, page_ref.raw_len as usize) {
+                mutate_bytes(rng, &mut inner);
+                if let Some(repacked) = zstd_compress_tl(&inner, 1) {
+                    bytes = repacked;
+                    page_ref.raw_len = u32::try_from(inner.len()).unwrap_or(u32::MAX);
+                    page_ref.packed_len = u32::try_from(bytes.len()).unwrap_or(OFFSET_MASK);
+                    page_ref.crc32c = crc32c::crc32c(&bytes);
+                }
+            }
+        } else {
+            mutate_bytes(rng, &mut bytes);
+            if rng.gen_range(3) != 0 {
+                page_ref.crc32c = crc32c::crc32c(&bytes);
+                page_ref.packed_len = u32::try_from(bytes.len()).unwrap_or(OFFSET_MASK);
+                if !page_ref.compressed {
+                    page_ref.raw_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                } else if rng.gen_range(5) == 0 {
+                    page_ref.raw_len = match rng.gen_range(3) {
+                        0 => 0,
+                        1 => u32::try_from(MAX_DECODED_PAGE_BYTES).unwrap_or(u32::MAX),
+                        _ => u32::MAX,
+                    };
+                }
+            }
+        }
+        if let Some(page) = decode_posting_page(&bytes, page_ref) {
+            let _ = page.len();
+            let _ = page.approx_bytes();
+            let _ = page.entry(0);
+            let _ = page.entry(page.len().saturating_sub(1));
+            let target = rng.next_u64();
+            if let Some(entry_ref) = page.lookup_entry(target) {
+                let slice = page.slice(entry_ref);
+                let _ = DeltaIds::new(slice).take(64).count();
+            }
+            let lo = rng.next_u64();
+            let hi = lo.saturating_add(rng.next_u64() & 0xffff);
+            scratch_out.clear();
+            page.collect_range(lo, hi, scratch_out);
+        }
+    }
+
+    fn fuzz_ingested_page_case(
+        rng: &mut SplitMix64,
+        seeds: &FuzzSeeds,
+        case: usize,
+        scratch_out: &mut Vec<u32>,
+    ) {
+        let (mut bytes, mut page_ref) = if case.is_multiple_of(2) {
+            (seeds.raw_ingested_bytes.clone(), seeds.raw_ingested_ref)
+        } else {
+            (seeds.zstd_ingested_bytes.clone(), seeds.zstd_ingested_ref)
+        };
+        if page_ref.compressed && case % 4 == 1 {
+            if let Some(mut inner) = zstd_decompress_tl(&bytes, page_ref.raw_len as usize) {
+                mutate_bytes(rng, &mut inner);
+                if let Some(repacked) = zstd_compress_tl(&inner, 1) {
+                    bytes = repacked;
+                    page_ref.raw_len = u32::try_from(inner.len()).unwrap_or(u32::MAX);
+                    page_ref.packed_len = u32::try_from(bytes.len()).unwrap_or(OFFSET_MASK);
+                    page_ref.crc32c = crc32c::crc32c(&bytes);
+                }
+            }
+        } else {
+            mutate_bytes(rng, &mut bytes);
+            if rng.gen_range(3) != 0 {
+                page_ref.crc32c = crc32c::crc32c(&bytes);
+                page_ref.packed_len = u32::try_from(bytes.len()).unwrap_or(OFFSET_MASK);
+                if !page_ref.compressed {
+                    page_ref.raw_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                } else if rng.gen_range(5) == 0 {
+                    page_ref.raw_len = u32::MAX;
+                }
+            }
+        }
+        if let Some(page) = decode_ingested_page(&bytes, page_ref) {
+            let _ = page.len();
+            let _ = page.approx_bytes();
+            let _ = page.entry(0);
+            scratch_out.clear();
+            let since = (!case.is_multiple_of(3))
+                .then(|| Timestamp::from_millis(rng.next_u64().cast_signed()));
+            let until = case
+                .is_multiple_of(2)
+                .then(|| Timestamp::from_millis(rng.next_u64().cast_signed()));
+            page.collect_range(since, until, scratch_out);
+        }
+    }
+
+    #[test]
+    fn fuzz_posting_and_ingested_decoders_never_panic_or_oom() {
+        let seed = fuzz_seed();
+        let cases = fuzz_cases(400);
+        let mut rng = SplitMix64::new(seed);
+        let seeds = build_fuzz_seeds();
+
+        let oom_post_ref = PostingPageRef {
+            raw_len: u32::MAX,
+            compressed: true,
+            crc32c: crc32c::crc32c(&seeds.zstd_posting_bytes),
+            ..seeds.zstd_posting_ref
+        };
+        assert!(decode_posting_page(&seeds.zstd_posting_bytes, oom_post_ref).is_none());
+        let oom_ing_ref = IngestedPageRef {
+            raw_len: u32::MAX,
+            compressed: true,
+            crc32c: crc32c::crc32c(&seeds.zstd_ingested_bytes),
+            ..seeds.zstd_ingested_ref
+        };
+        assert!(decode_ingested_page(&seeds.zstd_ingested_bytes, oom_ing_ref).is_none());
+
+        let mut scratch_out = Vec::new();
+        for case in 0..cases {
+            let mut dir_buf = match case % 4 {
+                0 => seeds.raw_posting_section.clone(),
+                1 => seeds.zstd_posting_section.clone(),
+                2 => seeds.raw_ingested_section.clone(),
+                _ => {
+                    let mut v = vec![0u8; rng.gen_range(256)];
+                    rng.fill_bytes(&mut v);
+                    v
+                }
+            };
+            mutate_bytes(&mut rng, &mut dir_buf);
+            if let Some(dir) = decode_posting_dir(&dir_buf) {
+                let probe = rng.next_u64();
+                let _ = dir.find_page(probe);
+                let _ = dir.first_page_ge(probe);
+            }
+            let _ = decode_ingested_dir(&dir_buf);
+
+            fuzz_posting_page_case(&mut rng, &seeds, case, &mut scratch_out);
+            fuzz_ingested_page_case(&mut rng, &seeds, case, &mut scratch_out);
+
+            let delta_len = rng.gen_range(96);
+            let mut delta_buf = vec![0u8; delta_len];
+            if case % 5 == 0 {
+                delta_buf.fill(0xff);
+            } else {
+                rng.fill_bytes(&mut delta_buf);
+            }
+            let _ = DeltaIds::new(&delta_buf).count();
+        }
+    }
+
+    #[test]
+    fn interpolation_search_uniform_and_boundaries() {
+        let mut rng = SplitMix64::new(0x1234_5678_9abc_def0);
+
+        for total_keys in [1usize, 2, 17, 512, 513, 2_500] {
+            let mut keys: Vec<u64> = (0..total_keys).map(|_| rng.next_u64()).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            let mut bucket = BucketEncoded::default();
+            for (idx, &k) in keys.iter().enumerate() {
+                bucket.push_delta_ids(k, idx % 2 == 0, &[u32::try_from(idx + 1).unwrap()]);
+            }
+            let section = encode_single_posting_bucket(&bucket, 1);
+            let dir = decode_posting_dir(&section).unwrap();
+
+            let mut probes = vec![0u64, u64::MAX];
+            for &k in &keys {
+                probes.push(k);
+                probes.push(k.saturating_sub(1));
+                probes.push(k.saturating_add(1));
+            }
+            for &probe in &probes {
+                let want = dir
+                    .pages
+                    .partition_point(|p| p.first_key <= probe)
+                    .checked_sub(1);
+                assert_eq!(
+                    dir.find_page(probe),
+                    want,
+                    "find_page mismatch for total_keys={total_keys}, probe={probe}"
+                );
+            }
+
+            for (page_idx, &p) in dir.pages.iter().enumerate() {
+                let start = p.rel_offset as usize;
+                let end = start + p.packed_len as usize;
+                let page = decode_posting_page(&section[start..end], p).unwrap();
+                let key_slice_start = page_idx * POSTING_PAGE_KEYS;
+                let key_slice_end = (key_slice_start + POSTING_PAGE_KEYS).min(keys.len());
+                for (local, &k) in keys[key_slice_start..key_slice_end].iter().enumerate() {
+                    let entry = page.lookup_entry(k).expect("expected key hit");
+                    let ids: Vec<u32> = DeltaIds::new(page.slice(entry)).collect();
+                    assert_eq!(
+                        ids,
+                        vec![u32::try_from(key_slice_start + local + 1).unwrap()]
+                    );
+                    if k > 0 && keys.binary_search(&(k - 1)).is_err() {
+                        assert!(page.lookup_entry(k - 1).is_none());
+                    }
+                    if k < u64::MAX && keys.binary_search(&(k + 1)).is_err() {
+                        assert!(page.lookup_entry(k + 1).is_none());
+                    }
+                }
+                assert!(page.lookup_entry(0).is_none() || keys[key_slice_start] == 0);
+                assert!(
+                    page.lookup_entry(u64::MAX).is_none() || keys[key_slice_end - 1] == u64::MAX
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interpolation_search_skewed_equal_and_unsorted() {
+        let skewed_sets: [Vec<u64>; 3] = [
+            (0..64u32).map(|shift| 1u64 << shift).collect(),
+            (0..511u64).chain(std::iter::once(u64::MAX - 1)).collect(),
+            std::iter::once(1u64)
+                .chain((0..511u64).map(|i| u64::MAX - 600 + i))
+                .collect(),
+        ];
+        for keys in skewed_sets {
+            let mut bucket = BucketEncoded::default();
+            for (idx, &k) in keys.iter().enumerate() {
+                bucket.push_delta_ids(k, true, &[u32::try_from(idx + 1).unwrap()]);
+            }
+            let section = encode_single_posting_bucket(&bucket, 1);
+            let dir = decode_posting_dir(&section).unwrap();
+            let p = dir.pages[0];
+            let start = p.rel_offset as usize;
+            let end = start + p.packed_len as usize;
+            let page = decode_posting_page(&section[start..end], p).unwrap();
+            for &k in &keys {
+                assert!(page.lookup_entry(k).is_some(), "skewed hit failed for {k}");
+                if k > 0 && keys.binary_search(&(k - 1)).is_err() {
+                    assert!(page.lookup_entry(k - 1).is_none());
+                }
+                if k < u64::MAX && keys.binary_search(&(k + 1)).is_err() {
+                    assert!(page.lookup_entry(k + 1).is_none());
+                }
+            }
+        }
+
+        let equal_dir = PostingDir {
+            pages: vec![
+                PostingPageRef {
+                    first_key: 42,
+                    rel_offset: 0,
+                    packed_len: 0,
+                    compressed: false,
+                    raw_len: 0,
+                    crc32c: 0,
+                };
+                4
+            ]
+            .into_boxed_slice(),
+            interp: InterpParams::new(4, 42, 42),
+        };
+        assert_eq!(equal_dir.find_page(41), None);
+        assert_eq!(equal_dir.find_page(42), Some(3));
+        assert_eq!(equal_dir.find_page(43), Some(3));
+
+        let unsorted_page = DecodedPostingPage {
+            keys: vec![10, 500, 5, 200, 150, 999].into_boxed_slice(),
+            offsets: vec![0, 0, 0, 0, 0, 0, 0].into_boxed_slice(),
+            payloads: Box::default(),
+            interp: InterpParams::new(6, 10, 999),
+        };
+        for probe in [0u64, 5, 10, 100, 150, 200, 500, 999, u64::MAX] {
+            let _ = unsorted_page.lookup_entry(probe);
+        }
+    }
+
+    fn encode_delta_u32s(ids: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut prev = 0u32;
+        for &id in ids {
+            encode_uvarint(u64::from(id.saturating_sub(prev)), &mut out);
+            prev = id;
+        }
+        out
+    }
+
+    fn materialize_intersect(lists: &[Vec<u32>], lo: u32, hi: u32) -> Vec<u32> {
+        if lists.is_empty() || lo > hi {
+            return Vec::new();
+        }
+        let mut cur: Vec<u32> = lists[0]
+            .iter()
+            .copied()
+            .filter(|&v| v >= lo && v <= hi)
+            .collect();
+        cur.dedup();
+        let mut next = Vec::new();
+        for list in &lists[1..] {
+            intersect_sorted_into(&cur, list, &mut next);
+            std::mem::swap(&mut cur, &mut next);
+        }
+        cur
+    }
+
+    #[test]
+    fn leapfrog_delta_iter_matches_materialized_intersection_inline_and_overflow() {
+        let base_lists: Vec<Vec<u32>> = vec![
+            (0..5_000u32).filter(|v| v % 2 == 0).collect(),
+            (0..5_000u32).filter(|v| v % 3 == 0).collect(),
+            (0..5_000u32).filter(|v| v % 5 == 0).collect(),
+            vec![0, 30, 60, 90, 300, 1_500, 4_980, u32::MAX],
+        ];
+        let encoded: Vec<Vec<u8>> = base_lists.iter().map(|l| encode_delta_u32s(l)).collect();
+        let slices: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+
+        for (lo, hi) in [
+            (0u32, u32::MAX),
+            (0, 100),
+            (31, 1_500),
+            (4_980, 4_980),
+            (5_000, 6_000),
+            (100, 50),
+        ] {
+            for count in 0..=slices.len() {
+                let got: Vec<u32> = LeapfrogDeltaIter::new(&slices[..count], lo, hi).collect();
+                let exp = materialize_intersect(&base_lists[..count], lo, hi);
+                assert_eq!(got, exp, "mismatch for count={count}, range=[{lo}, {hi}]");
+            }
+        }
+
+        // Test > MAX_LEAPFROG_INLINE (20 lists) overflow path.
+        let mut overflow_lists: Vec<Vec<u32>> = Vec::new();
+        for idx in 0..20u32 {
+            let mut list: Vec<u32> = (0..600u32)
+                .filter(|&v| v % (idx % 5 + 1) == 0 || v == 123 || v == 599)
+                .collect();
+            list.sort_unstable();
+            list.dedup();
+            overflow_lists.push(list);
+        }
+        let overflow_enc: Vec<Vec<u8>> = overflow_lists
+            .iter()
+            .map(|l| encode_delta_u32s(l))
+            .collect();
+        let overflow_slices: Vec<&[u8]> = overflow_enc.iter().map(Vec::as_slice).collect();
+        let got: Vec<u32> = LeapfrogDeltaIter::new(&overflow_slices, 0, u32::MAX).collect();
+        let exp = materialize_intersect(&overflow_lists, 0, u32::MAX);
+        assert_eq!(got, exp);
+        assert!(got.contains(&123));
+        assert!(got.contains(&599));
+
+        // Corrupt/duplicate zero-delta list stays strictly monotonic and never hangs.
+        let dup_bytes = encode_delta_u32s(&[10, 10, 20, 20, 20, u32::MAX, u32::MAX]);
+        let got_dup: Vec<u32> = LeapfrogDeltaIter::new(&[&dup_bytes], 0, u32::MAX).collect();
+        assert_eq!(got_dup, vec![10, 20, u32::MAX]);
+    }
+
+    #[test]
+    fn row_with_block_filter_iter_leaps_and_matches_reference() {
+        for shift in [4u8, 9, 12] {
+            let row_list_a: Vec<u32> = (0..40u32)
+                .flat_map(|bid| [0u32, 2, 5, 7].into_iter().map(move |r| (bid << shift) | r))
+                .collect();
+            let row_list_b: Vec<u32> = (0..40u32)
+                .filter(|bid| bid % 2 == 0)
+                .flat_map(|bid| [2u32, 7, 9].into_iter().map(move |r| (bid << shift) | r))
+                .collect();
+            let block_list_a: Vec<u32> = vec![0, 4, 6, 10, 18, 22, 34, 38];
+            let block_list_b: Vec<u32> = vec![4, 10, 18, 24, 34, 38];
+
+            let ra = encode_delta_u32s(&row_list_a);
+            let rb = encode_delta_u32s(&row_list_b);
+            let ba = encode_delta_u32s(&block_list_a);
+            let bb = encode_delta_u32s(&block_list_b);
+
+            for bid_range in [None, Some((4, 34)), Some((11, 17)), Some((18, 18))] {
+                let got: Vec<u32> =
+                    RowWithBlockFilterIter::new(&[&ra, &rb], &[&ba, &bb], bid_range, shift)
+                        .collect();
+                let mut exp =
+                    materialize_intersect(&[row_list_a.clone(), row_list_b.clone()], 0, u32::MAX);
+                let allowed_blocks = materialize_intersect(
+                    &[block_list_a.clone(), block_list_b.clone()],
+                    0,
+                    u32::MAX,
+                );
+                exp.retain(|&doc| {
+                    let bid = doc >> shift;
+                    allowed_blocks.binary_search(&bid).is_ok()
+                        && bid_range.is_none_or(|(lo, hi)| bid >= lo && bid <= hi)
+                });
+                assert_eq!(got, exp, "mismatch for shift={shift}, range={bid_range:?}");
+            }
+        }
     }
 }

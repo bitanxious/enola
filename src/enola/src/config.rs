@@ -1,23 +1,38 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "mesh")]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+#[cfg(feature = "mesh")]
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+#[cfg(feature = "mesh")]
 use bus::{NodePublicKey, NodeSecret, PeerPolicy, PeerRole, RelayEndpoint, TrustedPeers};
 use clap::ValueEnum;
+#[cfg(feature = "chat-codecs")]
 use codec::DictId;
 use kernel::{Capabilities, Config, InstanceName, KernelConfig, Kind, ModuleConfig, Shape};
+#[cfg(feature = "mesh")]
 use parking_lot::RwLock;
 use serde::Deserialize;
 use store::{
-    DEFAULT_CHUNK_SIZE, DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, DurabilityMode,
-    FileStoreConfig, PartitionSpec, PeerNodeBackend, PeerNodeConfig, PeerTarget, PlacementPolicy,
-    R2Config, StoreConfig, TieringPolicy,
+    DEFAULT_BLOCK_CACHE_MAX_BYTES, DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES,
+    DEFAULT_KEY_FILTER_CACHE_MAX_BYTES, DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES,
+    DEFAULT_READER_CACHE_MAX_BYTES, PartitionSpec, StoreConfig,
+};
+#[cfg(feature = "files")]
+use store::{
+    DEFAULT_CHUNK_SIZE, DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, FileStoreConfig,
+};
+#[cfg(feature = "mesh")]
+use store::{
+    DurabilityMode, PeerNodeBackend, PeerNodeConfig, PeerTarget, PlacementPolicy, R2Config,
+    TieringPolicy,
 };
 
 use crate::http::{HttpTlsConfig, sha256_bytes};
@@ -25,10 +40,13 @@ use crate::shapes::{JsonShape, validate_field_path};
 
 pub const MAX_NODE_THREADS: usize = 256;
 
-const DEFAULT_STILL_QUALITY: u8 = 55;
+#[cfg(feature = "mesh")]
 const DEFAULT_RPC_TIMEOUT_SECS: u64 = 30;
+#[cfg(feature = "mesh")]
 const DEFAULT_HEDGE_DELAY_MS: u64 = 50;
+#[cfg(feature = "mesh")]
 const DEFAULT_READ_CACHE_BYTES: u64 = 512 << 20;
+#[cfg(feature = "mesh")]
 const DEFAULT_DEDUP_WINDOW: usize = 100_000;
 const MIN_API_TOKEN_BYTES: usize = 16;
 const DEFAULT_API_MAX_CONNS: usize = 128;
@@ -53,10 +71,14 @@ pub struct NodeConfig {
     pub kernel: KernelConfig,
     pub modules: BTreeMap<InstanceName, ModuleConfig>,
     pub storage: StorageSection,
+    #[cfg(feature = "mesh")]
     pub cluster: ClusterSection,
+    #[cfg(feature = "mesh")]
     pub r2: Option<R2Section>,
+    #[cfg(feature = "mesh")]
     pub relay: RelaySection,
     pub maintenance: MaintenanceSection,
+    #[cfg(feature = "mesh")]
     pub tiering: TieringPolicy,
 }
 
@@ -124,15 +146,18 @@ pub struct ShapeConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct NodeSection {
     pub data_dir: Option<PathBuf>,
+    #[cfg(feature = "mesh")]
     pub key_path: Option<PathBuf>,
+    #[cfg(feature = "mesh")]
     pub socket: Option<PathBuf>,
+    #[cfg(feature = "mesh")]
     pub listen: Option<SocketAddr>,
     pub metrics_listen: Option<SocketAddr>,
     pub log_format: LogFormat,
     pub max_threads: Option<usize>,
     pub partition: PartitionSpec,
     pub initial_epoch: u64,
-    pub still_quality: u8,
+    #[cfg(feature = "chat-codecs")]
     pub active_chat2_dict: Option<String>,
 }
 
@@ -150,15 +175,27 @@ pub struct StorageSection {
     pub posting_page_cache_entries: usize,
     pub ingested_page_cache_entries: usize,
     pub key_filter_cache_entries: usize,
+    pub reader_cache_max_bytes: usize,
+    pub block_cache_max_bytes: usize,
+    pub posting_page_cache_max_bytes: usize,
+    pub ingested_page_cache_max_bytes: usize,
+    pub key_filter_cache_max_bytes: usize,
     pub text_codec: String,
+    #[cfg(feature = "files")]
     pub pack_target_bytes: u64,
+    #[cfg(feature = "files")]
     pub large_blob_threshold: usize,
+    #[cfg(feature = "files")]
     pub chunk_size: usize,
+    #[cfg(feature = "files")]
     pub sync_per_blob: bool,
+    #[cfg(feature = "mesh")]
     pub hydrated_cache_max_bytes: u64,
+    #[cfg(feature = "mesh")]
     pub read_cache_max_bytes: u64,
 }
 
+#[cfg(feature = "mesh")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrustedPeerConfig {
@@ -168,6 +205,7 @@ pub struct TrustedPeerConfig {
     pub capabilities: Option<Vec<String>>,
 }
 
+#[cfg(feature = "mesh")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoragePeerConfig {
@@ -182,6 +220,7 @@ pub struct StoragePeerConfig {
     pub timeout_secs: u64,
 }
 
+#[cfg(feature = "mesh")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DurabilityKind {
@@ -190,6 +229,7 @@ pub enum DurabilityKind {
     SyncRemote,
 }
 
+#[cfg(feature = "mesh")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct ClusterSection {
@@ -202,6 +242,7 @@ pub struct ClusterSection {
     pub hedge_delay_ms: u64,
 }
 
+#[cfg(feature = "mesh")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct R2Section {
@@ -215,6 +256,7 @@ pub struct R2Section {
     pub timeout_secs: u64,
 }
 
+#[cfg(feature = "mesh")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelayEndpointConfig {
@@ -223,6 +265,7 @@ pub struct RelayEndpointConfig {
     pub server_key: Option<NodePublicKey>,
 }
 
+#[cfg(feature = "mesh")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelayTargetConfig {
@@ -231,6 +274,7 @@ pub struct RelayTargetConfig {
     pub max_bandwidth_bps: Option<u64>,
 }
 
+#[cfg(feature = "mesh")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct RelaySection {
@@ -245,24 +289,47 @@ pub struct MaintenanceSection {
     pub enabled: bool,
     pub seal_interval_secs: u64,
     pub compact_interval_secs: u64,
+    #[cfg(feature = "files")]
     pub pack_seal_interval_secs: u64,
+    #[cfg(feature = "mesh")]
     pub scrub_interval_secs: u64,
+    #[cfg(feature = "mesh")]
     pub tier_interval_secs: u64,
+}
+
+impl ApiSection {
+    /// Builds a default HTTP API section targeting `listen` with no configured tokens.
+    pub const fn with_listen(listen: SocketAddr) -> Self {
+        Self {
+            listen,
+            tls_cert: None,
+            tls_key: None,
+            allow_insecure_non_loopback: false,
+            max_connections: DEFAULT_API_MAX_CONNS,
+            max_concurrent_uploads: DEFAULT_API_MAX_UPLOADS,
+            max_events_body_mib: DEFAULT_API_MAX_EVENTS_MIB,
+            max_file_upload_mib: DEFAULT_API_MAX_FILE_MIB,
+            tokens: Vec::new(),
+        }
+    }
 }
 
 impl Default for NodeSection {
     fn default() -> Self {
         Self {
             data_dir: None,
+            #[cfg(feature = "mesh")]
             key_path: None,
+            #[cfg(feature = "mesh")]
             socket: None,
+            #[cfg(feature = "mesh")]
             listen: None,
             metrics_listen: None,
             log_format: LogFormat::Pretty,
             max_threads: None,
             partition: PartitionSpec::default(),
             initial_epoch: 1,
-            still_quality: DEFAULT_STILL_QUALITY,
+            #[cfg(feature = "chat-codecs")]
             active_chat2_dict: None,
         }
     }
@@ -278,28 +345,40 @@ impl Default for StorageSection {
             l2_bucket_compaction_trigger: 4,
             compaction_workers: 0,
             reader_cache_entries: 512,
-            block_cache_entries: 1_024,
+            block_cache_entries: 4_096,
             posting_page_cache_entries: 512,
             ingested_page_cache_entries: 256,
             key_filter_cache_entries: 256,
-            text_codec: "chat-1".to_owned(),
+            reader_cache_max_bytes: DEFAULT_READER_CACHE_MAX_BYTES,
+            block_cache_max_bytes: DEFAULT_BLOCK_CACHE_MAX_BYTES,
+            posting_page_cache_max_bytes: DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES,
+            ingested_page_cache_max_bytes: DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES,
+            key_filter_cache_max_bytes: DEFAULT_KEY_FILTER_CACHE_MAX_BYTES,
+            text_codec: "zstd".to_owned(),
+            #[cfg(feature = "files")]
             pack_target_bytes: DEFAULT_PACK_TARGET_BYTES,
+            #[cfg(feature = "files")]
             large_blob_threshold: DEFAULT_LARGE_BLOB_THRESHOLD,
+            #[cfg(feature = "files")]
             chunk_size: DEFAULT_CHUNK_SIZE,
+            #[cfg(feature = "files")]
             sync_per_blob: true,
+            #[cfg(feature = "mesh")]
             hydrated_cache_max_bytes: DEFAULT_READ_CACHE_BYTES,
+            #[cfg(feature = "mesh")]
             read_cache_max_bytes: DEFAULT_READ_CACHE_BYTES,
         }
     }
 }
 
+#[cfg(feature = "mesh")]
 impl Default for ClusterSection {
     fn default() -> Self {
         Self {
             trusted_peers: Vec::new(),
             storage_peers: Vec::new(),
             vps_replicas: 2,
-            use_r2: true,
+            use_r2: false,
             durability: DurabilityKind::LocalThenAsync,
             min_sync_replicas: 1,
             hedge_delay_ms: DEFAULT_HEDGE_DELAY_MS,
@@ -307,6 +386,7 @@ impl Default for ClusterSection {
     }
 }
 
+#[cfg(feature = "mesh")]
 impl Default for RelaySection {
     fn default() -> Self {
         Self {
@@ -323,8 +403,11 @@ impl Default for MaintenanceSection {
             enabled: true,
             seal_interval_secs: 30,
             compact_interval_secs: 60,
+            #[cfg(feature = "files")]
             pack_seal_interval_secs: 300,
+            #[cfg(feature = "mesh")]
             scrub_interval_secs: 3_600,
+            #[cfg(feature = "mesh")]
             tier_interval_secs: 3_600,
         }
     }
@@ -334,17 +417,29 @@ impl FromStr for NodeConfig {
     type Err = anyhow::Error;
 
     fn from_str(text: &str) -> Result<Self> {
-        let cfg: Self = toml::from_str(text).context("failed to parse node configuration")?;
+        let cfg = Self::parse_unvalidated(text)?;
         cfg.validate()?;
         Ok(cfg)
     }
 }
 
 impl NodeConfig {
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Parses TOML node configuration without running cross-field validation.
+    pub fn parse_unvalidated(text: &str) -> Result<Self> {
+        toml::from_str(text).context("failed to parse node configuration")
+    }
+
+    /// Reads and parses a TOML node configuration file without running cross-field validation.
+    pub fn load_unvalidated(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        text.parse()
+        Self::parse_unvalidated(&text)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let cfg = Self::load_unvalidated(path)?;
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -358,9 +453,6 @@ impl NodeConfig {
                 self.node.partition.bucket_end
             ));
         }
-        if self.node.still_quality == 0 || self.node.still_quality > 100 {
-            return Err(anyhow!("stillQuality must be between 1 and 100"));
-        }
         if let Some(threads) = self.node.max_threads
             && !(1..=MAX_NODE_THREADS).contains(&threads)
         {
@@ -368,6 +460,7 @@ impl NodeConfig {
                 "node.maxThreads must be between 1 and {MAX_NODE_THREADS}"
             ));
         }
+        #[cfg(feature = "chat-codecs")]
         if let Some(hex) = &self.node.active_chat2_dict {
             DictId::from_str(hex).map_err(|_| anyhow!("invalid activeChat2Dict hex: {hex}"))?;
         }
@@ -377,36 +470,48 @@ impl NodeConfig {
         if self.storage.wal_rotate_bytes < 1_024 {
             return Err(anyhow!("storage.walRotateBytes must be at least 1024"));
         }
-        if !matches!(
-            self.storage.text_codec.as_str(),
-            "chat-1" | "chat-2" | "zstd" | "raw"
-        ) {
-            return Err(anyhow!(
-                "unsupported storage.textCodec {:?}",
-                self.storage.text_codec
-            ));
-        }
-        if self.cluster.durability == DurabilityKind::SyncRemote
-            && self.cluster.min_sync_replicas == 0
-        {
-            return Err(anyhow!(
-                "cluster.minSyncReplicas must be >= 1 when durability = syncRemote"
-            ));
-        }
-        for peer in &self.cluster.trusted_peers {
-            if let Some(caps) = &peer.capabilities {
-                let _ = parse_capabilities(caps)?;
-            }
-        }
-        for target in &self.relay.targets {
-            if target.name.is_empty() || target.endpoints.is_empty() {
+        match self.storage.text_codec.as_str() {
+            "zstd" | "raw" => {}
+            #[cfg(feature = "chat-codecs")]
+            "chat-1" | "chat-2" => {}
+            #[cfg(not(feature = "chat-codecs"))]
+            "chat-1" | "chat-2" => {
                 return Err(anyhow!(
-                    "relay target {:?} must have a name and at least one endpoint",
-                    target.name
+                    "storage.textCodec {:?} requires rebuilding with --features chat-codecs",
+                    self.storage.text_codec
                 ));
             }
-            for ep in &target.endpoints {
-                let _ = ep.to_relay_endpoint()?;
+            _ => {
+                return Err(anyhow!(
+                    "unsupported storage.textCodec {:?}",
+                    self.storage.text_codec
+                ));
+            }
+        }
+        #[cfg(feature = "mesh")]
+        {
+            if self.cluster.durability == DurabilityKind::SyncRemote
+                && self.cluster.min_sync_replicas == 0
+            {
+                return Err(anyhow!(
+                    "cluster.minSyncReplicas must be >= 1 when durability = syncRemote"
+                ));
+            }
+            for peer in &self.cluster.trusted_peers {
+                if let Some(caps) = &peer.capabilities {
+                    let _ = parse_capabilities(caps)?;
+                }
+            }
+            for target in &self.relay.targets {
+                if target.name.is_empty() || target.endpoints.is_empty() {
+                    return Err(anyhow!(
+                        "relay target {:?} must have a name and at least one endpoint",
+                        target.name
+                    ));
+                }
+                for ep in &target.endpoints {
+                    let _ = ep.to_relay_endpoint()?;
+                }
             }
         }
         if let Some(api) = &self.api {
@@ -475,6 +580,7 @@ impl NodeConfig {
         }
     }
 
+    #[cfg(feature = "chat-codecs")]
     pub fn active_chat2_dict_id(&self) -> Result<Option<DictId>> {
         self.node
             .active_chat2_dict
@@ -504,12 +610,21 @@ impl NodeConfig {
         cfg.posting_page_cache_entries = self.storage.posting_page_cache_entries;
         cfg.ingested_page_cache_entries = self.storage.ingested_page_cache_entries;
         cfg.key_filter_cache_entries = self.storage.key_filter_cache_entries;
+        cfg.reader_cache_max_bytes = self.storage.reader_cache_max_bytes;
+        cfg.block_cache_max_bytes = self.storage.block_cache_max_bytes;
+        cfg.posting_page_cache_max_bytes = self.storage.posting_page_cache_max_bytes;
+        cfg.ingested_page_cache_max_bytes = self.storage.ingested_page_cache_max_bytes;
+        cfg.key_filter_cache_max_bytes = self.storage.key_filter_cache_max_bytes;
         cfg.text_codec.clone_from(&self.storage.text_codec);
-        cfg.hydrated_cache_max_bytes = self.storage.hydrated_cache_max_bytes;
+        #[cfg(feature = "mesh")]
+        {
+            cfg.hydrated_cache_max_bytes = self.storage.hydrated_cache_max_bytes;
+        }
         cfg.initial_epoch = self.node.initial_epoch.max(1);
         cfg
     }
 
+    #[cfg(feature = "files")]
     pub fn to_file_store_config(&self, data_dir: &Path) -> FileStoreConfig {
         let mut cfg = FileStoreConfig::new(data_dir);
         cfg.pack_target_bytes = self.storage.pack_target_bytes;
@@ -519,6 +634,7 @@ impl NodeConfig {
         cfg
     }
 
+    #[cfg(feature = "mesh")]
     pub fn build_trusted_peers(&self) -> Result<TrustedPeers> {
         let mut map = HashMap::with_capacity(self.cluster.trusted_peers.len());
         for peer in &self.cluster.trusted_peers {
@@ -538,6 +654,7 @@ impl NodeConfig {
         Ok(Arc::new(RwLock::new(map)))
     }
 
+    #[cfg(feature = "mesh")]
     pub fn build_placement_policy(&self) -> PlacementPolicy {
         let durability = match self.cluster.durability {
             DurabilityKind::LocalThenAsync => DurabilityMode::LocalThenAsync,
@@ -554,6 +671,7 @@ impl NodeConfig {
         }
     }
 
+    #[cfg(feature = "mesh")]
     pub fn build_peer_targets(&self, secret: &Arc<NodeSecret>) -> Vec<PeerTarget> {
         self.cluster
             .storage_peers
@@ -577,6 +695,7 @@ impl NodeConfig {
             .collect()
     }
 
+    #[cfg(feature = "mesh")]
     pub fn build_r2_config(&self) -> Result<Option<R2Config>> {
         let Some(r2) = &self.r2 else {
             return Ok(None);
@@ -600,6 +719,7 @@ impl NodeConfig {
     }
 }
 
+#[cfg(feature = "mesh")]
 impl RelayEndpointConfig {
     pub fn to_relay_endpoint(&self) -> Result<RelayEndpoint> {
         match (&self.unix, self.addr, self.server_key) {
@@ -631,14 +751,17 @@ pub fn parse_capabilities(names: &[String]) -> Result<Capabilities> {
     Ok(caps)
 }
 
+#[cfg(feature = "mesh")]
 const fn default_peer_weight() -> u32 {
     100
 }
 
+#[cfg(feature = "mesh")]
 const fn default_timeout_secs() -> u64 {
     DEFAULT_RPC_TIMEOUT_SECS
 }
 
+#[cfg(feature = "mesh")]
 fn default_r2_region() -> String {
     "auto".to_owned()
 }
@@ -667,12 +790,19 @@ fn validate_api_section(api: &ApiSection) -> Result<()> {
     if api.tls_cert.is_some() != api.tls_key.is_some() {
         return Err(anyhow!("api.tlsCert and api.tlsKey must both be set"));
     }
-    if !api.listen.ip().is_loopback() && api.tls_cert.is_none() && !api.allow_insecure_non_loopback
-    {
-        return Err(anyhow!(
-            "refusing to bind cleartext api on non-loopback address {}; configure tlsCert/tlsKey or set allowInsecureNonLoopback = true",
-            api.listen
-        ));
+    if !api.listen.ip().is_loopback() {
+        if api.tokens.is_empty() {
+            return Err(anyhow!(
+                "refusing to serve unauthenticated api on non-loopback address {}; configure [[api.tokens]]",
+                api.listen
+            ));
+        }
+        if api.tls_cert.is_none() && !api.allow_insecure_non_loopback {
+            return Err(anyhow!(
+                "refusing to bind cleartext api on non-loopback address {}; configure tlsCert/tlsKey or set allowInsecureNonLoopback = true",
+                api.listen
+            ));
+        }
     }
     if !(1..=4_096).contains(&api.max_connections) {
         return Err(anyhow!("api.maxConnections must be between 1 and 4096"));
@@ -687,9 +817,6 @@ fn validate_api_section(api: &ApiSection) -> Result<()> {
     }
     if !(1..=16_384).contains(&api.max_file_upload_mib) {
         return Err(anyhow!("api.maxFileUploadMib must be between 1 and 16384"));
-    }
-    if api.tokens.is_empty() {
-        return Err(anyhow!("api.tokens must configure at least one token"));
     }
     let mut names = HashSet::with_capacity(api.tokens.len());
     for token in &api.tokens {
@@ -800,19 +927,67 @@ mod tests {
         let default_store = default_cfg.to_store_config(Path::new("/tmp/enola-default"));
         assert_eq!(default_store.compaction_workers, 0);
         assert_eq!(default_store.reader_cache_entries, 512);
-        assert_eq!(default_store.block_cache_entries, 1_024);
+        assert_eq!(default_store.block_cache_entries, 4_096);
         assert_eq!(default_store.posting_page_cache_entries, 512);
         assert_eq!(default_store.ingested_page_cache_entries, 256);
         assert_eq!(default_store.key_filter_cache_entries, 256);
+        assert_eq!(
+            default_store.reader_cache_max_bytes,
+            DEFAULT_READER_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            default_store.block_cache_max_bytes,
+            DEFAULT_BLOCK_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            default_store.posting_page_cache_max_bytes,
+            DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            default_store.ingested_page_cache_max_bytes,
+            DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            default_store.key_filter_cache_max_bytes,
+            DEFAULT_KEY_FILTER_CACHE_MAX_BYTES
+        );
+
+        let partial_cfg: NodeConfig = "[storage]\ncompactionWorkers = 3\n".parse().unwrap();
+        let partial_store = partial_cfg.to_store_config(Path::new("/tmp/enola-partial"));
+        assert_eq!(
+            partial_store.reader_cache_max_bytes,
+            DEFAULT_READER_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            partial_store.block_cache_max_bytes,
+            DEFAULT_BLOCK_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            partial_store.posting_page_cache_max_bytes,
+            DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            partial_store.ingested_page_cache_max_bytes,
+            DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            partial_store.key_filter_cache_max_bytes,
+            DEFAULT_KEY_FILTER_CACHE_MAX_BYTES
+        );
 
         let custom_cfg: NodeConfig = "\
 [storage]
 compactionWorkers = 6
 readerCacheEntries = 2048
-blockCacheEntries = 4096
+blockCacheEntries = 8192
 postingPageCacheEntries = 1024
 ingestedPageCacheEntries = 512
 keyFilterCacheEntries = 512
+readerCacheMaxBytes = 67108864
+blockCacheMaxBytes = 134217728
+postingPageCacheMaxBytes = 16777216
+ingestedPageCacheMaxBytes = 8388608
+keyFilterCacheMaxBytes = 4194304
 "
         .parse()
         .unwrap();
@@ -820,10 +995,15 @@ keyFilterCacheEntries = 512
         let custom_store = custom_cfg.to_store_config(Path::new("/tmp/enola-custom"));
         assert_eq!(custom_store.compaction_workers, 6);
         assert_eq!(custom_store.reader_cache_entries, 2_048);
-        assert_eq!(custom_store.block_cache_entries, 4_096);
+        assert_eq!(custom_store.block_cache_entries, 8_192);
         assert_eq!(custom_store.posting_page_cache_entries, 1_024);
         assert_eq!(custom_store.ingested_page_cache_entries, 512);
         assert_eq!(custom_store.key_filter_cache_entries, 512);
+        assert_eq!(custom_store.reader_cache_max_bytes, 64 << 20);
+        assert_eq!(custom_store.block_cache_max_bytes, 128 << 20);
+        assert_eq!(custom_store.posting_page_cache_max_bytes, 16 << 20);
+        assert_eq!(custom_store.ingested_page_cache_max_bytes, 8 << 20);
+        assert_eq!(custom_store.key_filter_cache_max_bytes, 4 << 20);
     }
 
     #[test]
@@ -848,5 +1028,79 @@ keyFilterCacheEntries = 512
                 .parse::<NodeConfig>()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn text_codec_defaults_to_zstd_and_gates_chat_codecs() {
+        let default_cfg: NodeConfig = "".parse().unwrap();
+        assert_eq!(default_cfg.storage.text_codec, "zstd");
+        assert!(
+            "[storage]\ntextCodec = \"raw\"\n"
+                .parse::<NodeConfig>()
+                .is_ok()
+        );
+        assert!(
+            "[storage]\ntextCodec = \"zstd\"\n"
+                .parse::<NodeConfig>()
+                .is_ok()
+        );
+        assert!(
+            "[storage]\ntextCodec = \"unknown\"\n"
+                .parse::<NodeConfig>()
+                .is_err()
+        );
+
+        #[cfg(feature = "chat-codecs")]
+        {
+            assert!(
+                "[storage]\ntextCodec = \"chat-1\"\n"
+                    .parse::<NodeConfig>()
+                    .is_ok()
+            );
+            assert!(
+                "[storage]\ntextCodec = \"chat-2\"\n"
+                    .parse::<NodeConfig>()
+                    .is_ok()
+            );
+        }
+        #[cfg(not(feature = "chat-codecs"))]
+        {
+            let err = "[storage]\ntextCodec = \"chat-1\"\n"
+                .parse::<NodeConfig>()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--features chat-codecs"), "{err}");
+            let err2 = "[storage]\ntextCodec = \"chat-2\"\n"
+                .parse::<NodeConfig>()
+                .unwrap_err()
+                .to_string();
+            assert!(err2.contains("--features chat-codecs"), "{err2}");
+        }
+    }
+
+    #[test]
+    fn load_unvalidated_defers_validation_for_cli_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("non_loopback.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+[api]
+listen = "0.0.0.0:8080"
+
+[[api.tokens]]
+name = "ingest"
+tokenEnv = "ENOLA_API_TOKEN"
+capabilities = ["emit"]
+"#,
+        )
+        .unwrap();
+
+        assert!(NodeConfig::load(&cfg_path).is_err());
+
+        let mut cfg = NodeConfig::load_unvalidated(&cfg_path).unwrap();
+        assert!(cfg.validate().is_err());
+        cfg.api.as_mut().unwrap().allow_insecure_non_loopback = true;
+        assert!(cfg.validate().is_ok());
     }
 }

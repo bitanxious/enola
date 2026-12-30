@@ -2,7 +2,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use store::{DistributedStorage, FileStore, ObjectKey, Store, TierEngine, TieringPolicy};
+#[cfg(feature = "files")]
+use store::FileStore;
+use store::Store;
+#[cfg(feature = "mesh")]
+use store::{DistributedStorage, ObjectKey, TierEngine, TieringPolicy};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -20,24 +24,40 @@ pub struct MaintenanceStats {
     pub tier_runs: AtomicU64,
 }
 
+#[derive(Default)]
+pub struct MaintenanceDeps {
+    pub store: Option<Arc<Store>>,
+    #[cfg(feature = "files")]
+    pub files: Option<FileStore>,
+    #[cfg(feature = "mesh")]
+    pub distributed: Option<Arc<DistributedStorage>>,
+    #[cfg(feature = "mesh")]
+    pub tier_policy: TieringPolicy,
+}
+
 pub struct MaintenanceRunner {
     cancel: CancellationToken,
     tasks: JoinSet<()>,
     store: Option<Arc<Store>>,
+    #[cfg(feature = "files")]
     files: Option<FileStore>,
+    #[cfg(feature = "mesh")]
     distributed: Option<Arc<DistributedStorage>>,
     stats: Arc<MaintenanceStats>,
 }
 
 impl MaintenanceRunner {
     #[allow(clippy::too_many_lines)]
-    pub fn start(
-        cfg: &MaintenanceSection,
-        tier_policy: TieringPolicy,
-        store: Option<Arc<Store>>,
-        files: Option<FileStore>,
-        distributed: Option<Arc<DistributedStorage>>,
-    ) -> Self {
+    pub fn start(cfg: &MaintenanceSection, deps: MaintenanceDeps) -> Self {
+        let MaintenanceDeps {
+            store,
+            #[cfg(feature = "files")]
+            files,
+            #[cfg(feature = "mesh")]
+            distributed,
+            #[cfg(feature = "mesh")]
+            tier_policy,
+        } = deps;
         let cancel = CancellationToken::new();
         let mut tasks = JoinSet::new();
         let stats = Arc::new(MaintenanceStats::default());
@@ -47,7 +67,9 @@ impl MaintenanceRunner {
                 cancel,
                 tasks,
                 store,
+                #[cfg(feature = "files")]
                 files,
+                #[cfg(feature = "mesh")]
                 distributed,
                 stats,
             };
@@ -117,6 +139,7 @@ impl MaintenanceRunner {
             });
         }
 
+        #[cfg(feature = "files")]
         if let Some(fs_store) = files.as_ref()
             && cfg.pack_seal_interval_secs > 0
         {
@@ -144,6 +167,7 @@ impl MaintenanceRunner {
             });
         }
 
+        #[cfg(feature = "mesh")]
         if let (Some(st), Some(dist)) = (store.as_ref(), distributed.as_ref())
             && cfg.scrub_interval_secs > 0
         {
@@ -195,6 +219,7 @@ impl MaintenanceRunner {
             });
         }
 
+        #[cfg(feature = "mesh")]
         if tier_policy.enabled
             && cfg.tier_interval_secs > 0
             && let Some(st) = store.as_ref()
@@ -240,7 +265,9 @@ impl MaintenanceRunner {
             cancel,
             tasks,
             store,
+            #[cfg(feature = "files")]
             files,
+            #[cfg(feature = "mesh")]
             distributed,
             stats,
         }
@@ -256,9 +283,11 @@ impl MaintenanceRunner {
         if let Some(st) = self.store {
             let _ = tokio::task::spawn_blocking(move || st.seal_wal()).await;
         }
+        #[cfg(feature = "files")]
         if let Some(files) = self.files {
             let _ = tokio::task::spawn_blocking(move || files.seal_active_pack()).await;
         }
+        #[cfg(feature = "mesh")]
         if let Some(dist) = self.distributed {
             dist.drain_replication().await;
         }

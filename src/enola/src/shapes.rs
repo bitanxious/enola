@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use kernel::{DedupKey, Extracted, FileHash, Kind, KindVersion, Shape};
 
 const MAX_JSON_DEPTH: usize = 32;
+const MAX_COMPACT_JSON_DEPTH: usize = 128;
 const MAX_FIELD_PATH_LEN: usize = 128;
 const ROLE_TEXT: u8 = 1 << 0;
 const ROLE_SENDER: u8 = 1 << 1;
@@ -12,8 +13,8 @@ const DEAD_STATE: u16 = u16::MAX;
 const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 const SWAR_LO_BITS: u64 = 0x0101_0101_0101_0101;
 const SWAR_SPACE: u64 = 0x2020_2020_2020_2020;
-const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
-const SWAR_BACKSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+pub(crate) const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
+pub(crate) const SWAR_BACKSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonShape {
@@ -57,15 +58,21 @@ struct StackFrame {
 }
 
 #[derive(Clone, Copy)]
-struct ScannedString {
-    next: usize,
-    start: usize,
-    end: usize,
-    is_ascii: bool,
-    has_escape: bool,
+pub(crate) struct ScannedString {
+    pub(crate) next: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) is_ascii: bool,
+    pub(crate) has_escape: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactContainer {
+    Object,
+    Array,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Expect {
     Value,
     ValueOrArrayEnd,
@@ -602,7 +609,7 @@ fn parse_i64_ascii(bytes: &[u8]) -> Option<i64> {
 }
 
 #[inline]
-fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+pub(crate) fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
     while let Some(&b) = bytes.get(pos) {
         if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
             pos += 1;
@@ -614,13 +621,13 @@ fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
 }
 
 #[inline]
-const fn swar_has_byte(word: u64, splat: u64) -> u64 {
+pub(crate) const fn swar_has_byte(word: u64, splat: u64) -> u64 {
     let x = word ^ splat;
     x.wrapping_sub(SWAR_LO_BITS) & !x & SWAR_HI_BITS
 }
 
 #[inline]
-const fn swar_has_ctrl(word: u64) -> u64 {
+pub(crate) const fn swar_has_ctrl(word: u64) -> u64 {
     word.wrapping_sub(SWAR_SPACE) & !word & SWAR_HI_BITS
 }
 
@@ -658,7 +665,7 @@ fn scan_json_escape(bytes: &[u8], backslash_pos: usize) -> Option<usize> {
     }
 }
 
-fn scan_json_string(bytes: &[u8], start_quote: usize) -> Option<ScannedString> {
+pub(crate) fn scan_json_string(bytes: &[u8], start_quote: usize) -> Option<ScannedString> {
     if bytes.get(start_quote) != Some(&b'"') {
         return None;
     }
@@ -729,7 +736,7 @@ fn scan_json_string(bytes: &[u8], start_quote: usize) -> Option<ScannedString> {
     None
 }
 
-fn scan_json_number(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn scan_json_number(bytes: &[u8], start: usize) -> Option<usize> {
     let mut pos = start;
     if bytes.get(pos) == Some(&b'-') {
         pos += 1;
@@ -766,6 +773,182 @@ fn scan_json_number(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     Some(pos)
+}
+
+/// Validates RFC 8259 JSON in a single zero-allocation pass and appends compact single-line JSON to `out`.
+///
+/// On failure (`false`), `out` is rolled back to its length at call entry.
+pub(crate) fn compact_json_into(raw: &[u8], out: &mut Vec<u8>) -> bool {
+    let checkpoint = out.len();
+    if compact_json_inner(raw, out) {
+        true
+    } else {
+        out.truncate(checkpoint);
+        false
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn compact_json_inner(raw: &[u8], out: &mut Vec<u8>) -> bool {
+    let mut pos = skip_ws(raw, 0);
+    if pos >= raw.len() {
+        return false;
+    }
+    let mut stack = [CompactContainer::Array; MAX_COMPACT_JSON_DEPTH];
+    let mut depth = 0usize;
+    let mut state = Expect::Value;
+
+    loop {
+        pos = skip_ws(raw, pos);
+        match state {
+            Expect::Value | Expect::ValueOrArrayEnd => {
+                let Some(&b) = raw.get(pos) else {
+                    return false;
+                };
+                if b == b']' && state == Expect::ValueOrArrayEnd {
+                    out.push(b']');
+                    pos += 1;
+                    depth -= 1;
+                    state = Expect::AfterValue;
+                    continue;
+                }
+                match b {
+                    b'{' => {
+                        if depth >= MAX_COMPACT_JSON_DEPTH {
+                            return false;
+                        }
+                        stack[depth] = CompactContainer::Object;
+                        depth += 1;
+                        out.push(b'{');
+                        pos += 1;
+                        state = Expect::ObjectKeyOrEnd;
+                    }
+                    b'[' => {
+                        if depth >= MAX_COMPACT_JSON_DEPTH {
+                            return false;
+                        }
+                        stack[depth] = CompactContainer::Array;
+                        depth += 1;
+                        out.push(b'[');
+                        pos += 1;
+                        state = Expect::ValueOrArrayEnd;
+                    }
+                    b'"' => {
+                        let Some(scanned) = scan_json_string(raw, pos) else {
+                            return false;
+                        };
+                        if !scanned.is_ascii
+                            && std::str::from_utf8(&raw[scanned.start..scanned.end]).is_err()
+                        {
+                            return false;
+                        }
+                        out.extend_from_slice(&raw[pos..scanned.next]);
+                        pos = scanned.next;
+                        state = Expect::AfterValue;
+                    }
+                    b't' => {
+                        if raw.get(pos..pos + 4) != Some(b"true") {
+                            return false;
+                        }
+                        out.extend_from_slice(b"true");
+                        pos += 4;
+                        state = Expect::AfterValue;
+                    }
+                    b'f' => {
+                        if raw.get(pos..pos + 5) != Some(b"false") {
+                            return false;
+                        }
+                        out.extend_from_slice(b"false");
+                        pos += 5;
+                        state = Expect::AfterValue;
+                    }
+                    b'n' => {
+                        if raw.get(pos..pos + 4) != Some(b"null") {
+                            return false;
+                        }
+                        out.extend_from_slice(b"null");
+                        pos += 4;
+                        state = Expect::AfterValue;
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        let Some(end) = scan_json_number(raw, pos) else {
+                            return false;
+                        };
+                        out.extend_from_slice(&raw[pos..end]);
+                        pos = end;
+                        state = Expect::AfterValue;
+                    }
+                    _ => return false,
+                }
+            }
+            Expect::ObjectKey | Expect::ObjectKeyOrEnd => {
+                let Some(&b) = raw.get(pos) else {
+                    return false;
+                };
+                if b == b'}' && state == Expect::ObjectKeyOrEnd {
+                    out.push(b'}');
+                    pos += 1;
+                    depth -= 1;
+                    state = Expect::AfterValue;
+                } else if b == b'"' {
+                    let Some(scanned) = scan_json_string(raw, pos) else {
+                        return false;
+                    };
+                    if !scanned.is_ascii
+                        && std::str::from_utf8(&raw[scanned.start..scanned.end]).is_err()
+                    {
+                        return false;
+                    }
+                    out.extend_from_slice(&raw[pos..scanned.next]);
+                    pos = scanned.next;
+                    state = Expect::ObjectColon;
+                } else {
+                    return false;
+                }
+            }
+            Expect::ObjectColon => {
+                if raw.get(pos) != Some(&b':') {
+                    return false;
+                }
+                out.push(b':');
+                pos += 1;
+                state = Expect::Value;
+            }
+            Expect::AfterValue => {
+                if depth == 0 {
+                    return pos == raw.len();
+                }
+                let Some(&b) = raw.get(pos) else {
+                    return false;
+                };
+                match (stack[depth - 1], b) {
+                    (CompactContainer::Array, b',') => {
+                        out.push(b',');
+                        pos += 1;
+                        state = Expect::Value;
+                    }
+                    (CompactContainer::Array, b']') => {
+                        out.push(b']');
+                        pos += 1;
+                        depth -= 1;
+                        state = Expect::AfterValue;
+                    }
+                    (CompactContainer::Object, b',') => {
+                        out.push(b',');
+                        pos += 1;
+                        state = Expect::ObjectKey;
+                    }
+                    (CompactContainer::Object, b'}') => {
+                        out.push(b'}');
+                        pos += 1;
+                        depth -= 1;
+                        state = Expect::AfterValue;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1105,6 +1288,429 @@ mod tests {
         for cut in 0..=complex.len() {
             out.clear();
             body_shape.extract(&complex.as_bytes()[..cut], &mut out);
+        }
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            if upper <= 1 {
+                return 0;
+            }
+            usize::try_from(self.next_u64() % (upper as u64)).unwrap_or(0)
+        }
+
+        fn fill_bytes(&mut self, out: &mut [u8]) {
+            for chunk in out.chunks_mut(8) {
+                let w = self.next_u64().to_le_bytes();
+                chunk.copy_from_slice(&w[..chunk.len()]);
+            }
+        }
+    }
+
+    fn fuzz_seed() -> u64 {
+        std::env::var("ENOLA_FUZZ_SEED")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0x54a9_e500_2026_0008)
+    }
+
+    fn fuzz_cases(default: usize) -> usize {
+        std::env::var("ENOLA_FUZZ_CASES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(default)
+    }
+
+    fn gen_json_text_literal(rng: &mut SplitMix64) -> String {
+        const PIECES: [&str; 12] = [
+            "a",
+            "bcdefgh",
+            "01234567",
+            "\\\"",
+            "\\\\",
+            "\\n\\t",
+            "\\u0041",
+            "\\uD83D\\uDE00",
+            "привет",
+            "你好世界",
+            "🚀🤝",
+            " ",
+        ];
+        let count = rng.gen_range(8);
+        let mut s = String::new();
+        // Vary prefix padding 0..=15 to hit every SWAR 8-byte lane alignment.
+        let pad = rng.gen_range(16);
+        for _ in 0..pad {
+            s.push('x');
+        }
+        for _ in 0..count {
+            s.push_str(PIECES[rng.gen_range(PIECES.len())]);
+        }
+        s
+    }
+
+    fn gen_valid_json_doc(rng: &mut SplitMix64, hash_a: &str, hash_b: &str) -> String {
+        let mut fields: Vec<String> = Vec::new();
+        let ws = ["", " ", "\t\r\n "][rng.gen_range(3)];
+
+        if rng.gen_range(3) != 0 {
+            let name = gen_json_text_literal(rng);
+            let id_field = match rng.gen_range(4) {
+                0 => format!("{}", rng.next_u64().cast_signed()),
+                1 => format!("\"{}\"", rng.next_u64().cast_signed()),
+                2 => "\"not-a-number\"".to_owned(),
+                _ => "null".to_owned(),
+            };
+            fields.push(format!(
+                r#""author":{ws}{{"name":"{name}","id":{id_field},"extra":[true,false,null,-0.5e+2]}}"#
+            ));
+        }
+        if rng.gen_range(4) != 0 {
+            let body = gen_json_text_literal(rng);
+            fields.push(format!(r#""body":{ws}"{body}""#));
+        }
+        if rng.gen_range(3) != 0 {
+            let n_items = rng.gen_range(4);
+            let mut items = Vec::with_capacity(n_items);
+            for _ in 0..n_items {
+                match rng.gen_range(3) {
+                    0 => items.push(format!(r#"{{"note":"{}"}}"#, gen_json_text_literal(rng))),
+                    1 => items.push(r#"{"note":""}"#.to_owned()),
+                    _ => items.push(r#"{"other":123}"#.to_owned()),
+                }
+            }
+            fields.push(format!(r#""items":[{}]"#, items.join(",")));
+        }
+        if rng.gen_range(3) != 0 {
+            let att = match rng.gen_range(4) {
+                0 => format!(r#"["{hash_a}","{hash_b}"]"#),
+                1 => format!(r#"[[ "{hash_a}" ], "not-a-hash"]"#),
+                2 => format!(r#""{hash_b}""#),
+                _ => "[]".to_owned(),
+            };
+            fields.push(format!(r#""attachments":{att}"#));
+        }
+        if rng.gen_range(3) != 0 {
+            let dedup = match rng.gen_range(3) {
+                0 => format!("\"{}\"", DedupKey::of(&rng.next_u64().to_le_bytes())),
+                1 => format!("\"plain_dedup_{}\"", rng.next_u64() % 1000),
+                _ => format!("{}", rng.next_u64() % 100_000),
+            };
+            fields.push(format!(r#""ext_id":{dedup}"#));
+        }
+        if rng.gen_range(2) == 0 {
+            let noise = gen_json_text_literal(rng);
+            fields.push(format!(r#""noise":{{"nested":[1,2,"{noise}",{{}}]}}"#));
+        }
+
+        // Fisher-Yates shuffle fields to exercise arbitrary key orderings.
+        for i in (1..fields.len()).rev() {
+            let j = rng.gen_range(i + 1);
+            fields.swap(i, j);
+        }
+        format!("{ws}{{{}}}{ws}", fields.join(","))
+    }
+
+    fn build_adversarial_json(rng: &mut SplitMix64, case: usize, base: Vec<u8>) -> Vec<u8> {
+        let mut raw = base;
+        match case % 6 {
+            0 => {
+                let d = MAX_JSON_DEPTH + 1 + rng.gen_range(24);
+                let mut deep = Vec::with_capacity(d * 6 + 16);
+                for _ in 0..d {
+                    deep.extend_from_slice(b"{\"a\":");
+                }
+                deep.extend_from_slice(b"\"x\"");
+                deep.extend(std::iter::repeat_n(b'}', d));
+                deep
+            }
+            1 => {
+                let pad = "p".repeat(rng.gen_range(16));
+                let broken = [
+                    format!(r#"{{"body":"{pad}\uD83D"}}"#),
+                    format!(r#"{{"body":"{pad}\uDE00"}}"#),
+                    format!(r#"{{"body":"{pad}\uD83D\u0041"}}"#),
+                    format!(r#"{{"body":"{pad}\uD83"}}"#),
+                    format!(r#"{{"body":"{pad}\\"#),
+                    format!(r#"{{"body":"{pad}\q"}}"#),
+                ];
+                broken[rng.gen_range(broken.len())].clone().into_bytes()
+            }
+            2 => {
+                if !raw.is_empty() {
+                    let pos = rng.gen_range(raw.len());
+                    raw.splice(pos..pos, [0xff, 0xfe, 0xc3, 0x28]);
+                }
+                raw
+            }
+            3 => {
+                for _ in 0..=rng.gen_range(4) {
+                    if !raw.is_empty() {
+                        let idx = rng.gen_range(raw.len());
+                        raw[idx] ^= 1u8 << rng.gen_range(8);
+                    }
+                }
+                let cut = rng.gen_range(raw.len() + 1);
+                raw.truncate(cut);
+                raw
+            }
+            4 => {
+                let len = rng.gen_range(256);
+                raw.resize(len, 0);
+                rng.fill_bytes(&mut raw);
+                raw
+            }
+            _ => {
+                let pad = "a".repeat(rng.gen_range(16));
+                let ctrl = u8::try_from(rng.gen_range(0x20)).unwrap();
+                let mut v = format!(r#"{{"body":"{pad}"#).into_bytes();
+                v.push(ctrl);
+                v.extend_from_slice(br#"tail"}"#);
+                v
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_json_shape_extract_adversarial_and_differential_against_serde_json() {
+        let seed = fuzz_seed();
+        let cases = fuzz_cases(400);
+        let mut rng = SplitMix64::new(seed);
+
+        let text_fields = ["body", "author.name", "items.note"];
+        let shape = JsonShape::new(
+            &Kind::try_from("message").unwrap(),
+            1,
+            text_fields.iter().map(|s| (*s).to_owned()).collect(),
+            Some("author.id".to_owned()),
+            vec!["attachments".to_owned()],
+            Some("ext_id".to_owned()),
+        );
+        let spec = OracleSpec {
+            text_fields: &text_fields,
+            sender_field: Some("author.id"),
+            file_hash_fields: &["attachments"],
+            dedup_field: Some("ext_id"),
+        };
+
+        let hash_a = FileHash::of(b"fuzz-hash-a").to_string();
+        let hash_b = FileHash::of(b"fuzz-hash-b").to_string();
+        let mut extracted = Extracted::default();
+
+        // 1. Differential parity check against serde_json::Value on random valid JSON documents.
+        for case in 0..cases {
+            let doc = gen_valid_json_doc(&mut rng, &hash_a, &hash_b);
+            extracted.clear();
+            shape.extract(doc.as_bytes(), &mut extracted);
+            let oracle = extract_via_serde_oracle(doc.as_bytes(), &spec);
+
+            let mut got_texts: Vec<String> = extracted
+                .text_spans
+                .iter()
+                .map(|r| {
+                    let quoted = format!("\"{}\"", &doc[r.start..r.end]);
+                    serde_json::from_str::<String>(&quoted).unwrap()
+                })
+                .collect();
+            got_texts.sort();
+            let mut want_texts = oracle.texts;
+            want_texts.sort();
+
+            assert_eq!(
+                got_texts, want_texts,
+                "text mismatch (seed={seed}, case={case}, doc={doc})"
+            );
+            assert_eq!(
+                extracted.sender, oracle.sender,
+                "sender mismatch (seed={seed}, case={case}, doc={doc})"
+            );
+            assert_eq!(
+                extracted.file_hashes, oracle.hashes,
+                "file_hashes mismatch (seed={seed}, case={case}, doc={doc})"
+            );
+            assert_eq!(
+                extracted.dedup_key, oracle.dedup,
+                "dedup mismatch (seed={seed}, case={case}, doc={doc})"
+            );
+
+            // 2. Mutate the valid document adversarially (broken surrogates, depth > 32, invalid UTF-8, SWAR edges).
+            let raw = build_adversarial_json(&mut rng, case, doc.into_bytes());
+            extracted.clear();
+            shape.extract(&raw, &mut extracted);
+            for span in &extracted.text_spans {
+                assert!(
+                    span.start < span.end && span.end <= raw.len(),
+                    "invalid extracted span {span:?} for len {}",
+                    raw.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_json_into_handles_valid_multiline_escaped_unicode_and_rejects_invalid() {
+        let valid_cases = [
+            "null",
+            "true",
+            "false",
+            "0",
+            "-0",
+            "42",
+            "-9223372036854775808",
+            "3.14159e-10",
+            "1E+20",
+            r#""hello\n\t\"\\\/\b\f\r\u0041\uD83D\uDE00 world 🚀 привет""#,
+            "[]",
+            "{}",
+            "{\n  \"a\" : [ 1, 2, true, false, null ],\r\n\t\"b\" : { \"nested\": \"line1\\nline2\" }\n}",
+            "  [ { \"k\": \"value with spaces   and tabs\\t\" } , [] , {} ]  \r\n",
+        ];
+        for raw in valid_cases {
+            let mut out = b"PREFIX:".to_vec();
+            assert!(
+                compact_json_into(raw.as_bytes(), &mut out),
+                "expected valid json: {raw}"
+            );
+            let compacted = &out[b"PREFIX:".len()..];
+            assert!(
+                !compacted.contains(&b'\n') && !compacted.contains(&b'\r'),
+                "compacted output contained raw newline: {:?}",
+                String::from_utf8_lossy(compacted)
+            );
+            let got: serde_json::Value = serde_json::from_slice(compacted).unwrap();
+            let want: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(got, want, "semantic mismatch for {raw}");
+        }
+
+        // Exact depth boundary: 128 succeeds, 129 fails and preserves prefix.
+        let depth_128 = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        let mut out = Vec::new();
+        assert!(compact_json_into(depth_128.as_bytes(), &mut out));
+        assert_eq!(out, depth_128.as_bytes());
+
+        let depth_129 = format!("{}{}", "[".repeat(129), "]".repeat(129));
+        let mut out = b"KEEP".to_vec();
+        assert!(!compact_json_into(depth_129.as_bytes(), &mut out));
+        assert_eq!(out, b"KEEP");
+
+        let invalid_cases: &[&[u8]] = &[
+            b"",
+            b"   \r\n\t  ",
+            b"tru",
+            b"truefalse",
+            b"null 1",
+            b"01",
+            b"-01",
+            b"+1",
+            b".5",
+            b"1.",
+            b"1e",
+            b"1e+",
+            b"[1,]",
+            b"{\"a\":1,}",
+            b"{1:2}",
+            b"{\"a\"}",
+            b"{\"a\":}",
+            b"[1 2]",
+            b"[}",
+            b"{]",
+            b"\"unterminated",
+            b"\"bad\\xescape\"",
+            b"\"raw\nnewline\"",
+            b"\"raw\x00nul\"",
+            b"\"raw\x1fctrl\"",
+            b"\"lone\\uD83D\"",
+            b"\"lone\\uDE00\"",
+            b"\"badpair\\uD83D\\u0041\"",
+            b"{\"k\":\"\xff\xfe\"}",
+            b"{\"k\":1} trailing",
+        ];
+        for bad in invalid_cases {
+            let mut out = b"PREFIX".to_vec();
+            assert!(
+                !compact_json_into(bad, &mut out),
+                "expected invalid json to fail: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert_eq!(
+                out, b"PREFIX",
+                "output buffer was not rolled back on invalid json"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_compact_json_into_differential_against_serde_json() {
+        let seed = fuzz_seed() ^ 0x517c_c1b7_2722_0a95;
+        let cases = fuzz_cases(400);
+        let mut rng = SplitMix64::new(seed);
+        let hash_a = FileHash::of(b"compact-a").to_string();
+        let hash_b = FileHash::of(b"compact-b").to_string();
+
+        for case in 0..cases {
+            let doc = gen_valid_json_doc(&mut rng, &hash_a, &hash_b);
+            // Pretty-print half the valid docs so multiline whitespace is heavily exercised.
+            let input = if case % 2 == 0 {
+                let parsed: serde_json::Value = serde_json::from_str(&doc).unwrap();
+                serde_json::to_string_pretty(&parsed).unwrap()
+            } else {
+                doc
+            };
+            let mut out = Vec::new();
+            assert!(
+                compact_json_into(input.as_bytes(), &mut out),
+                "compact_json_into rejected valid doc (seed={seed}, case={case}): {input}"
+            );
+            assert!(!out.contains(&b'\n') && !out.contains(&b'\r'));
+            let got: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            let want: serde_json::Value = serde_json::from_str(&input).unwrap();
+            assert_eq!(got, want, "semantic mismatch (seed={seed}, case={case})");
+
+            // Adversarial mutations: must never panic, and whenever compact_json_into accepts,
+            // output must be valid single-line JSON matching serde_json::Value (or RawValue for
+            // huge exponents outside f64 range).
+            let mutated = build_adversarial_json(&mut rng, case, input.into_bytes());
+            let mut adv_out = b"GUARD:".to_vec();
+            let accepted = compact_json_into(&mutated, &mut adv_out);
+            let serde_val = serde_json::from_slice::<serde_json::Value>(&mutated);
+            if accepted {
+                let body = &adv_out[b"GUARD:".len()..];
+                assert!(!body.contains(&b'\n') && !body.contains(&b'\r'));
+                let parsed_raw = serde_json::from_slice::<&serde_json::value::RawValue>(body);
+                assert!(
+                    parsed_raw.is_ok(),
+                    "compact_json_into accepted non-JSON (seed={seed}, case={case}): {:?}",
+                    String::from_utf8_lossy(&mutated)
+                );
+                if let Ok(expected_val) = serde_val {
+                    let got_val: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(got_val, expected_val);
+                }
+            } else {
+                assert_eq!(adv_out, b"GUARD:");
+                // If serde_json accepted it, the only valid reason compact_json_into can reject
+                // is nesting depth > 128 (which serde_json itself rejects at 128 too).
+                assert!(
+                    serde_val.is_err(),
+                    "compact_json_into rejected valid serde_json input (seed={seed}, case={case}): {:?}",
+                    String::from_utf8_lossy(&mutated)
+                );
+            }
         }
     }
 }

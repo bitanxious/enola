@@ -3,11 +3,11 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kernel::{CodecId, FileHash, FileMeta};
-use serde::{Deserialize, Serialize};
+use kernel::{CodecError, CodecId, FileHash, FileMeta};
 use sha2::{Digest, Sha256};
 
 use crate::index::splitmix64;
+use crate::manifest::PackId;
 use crate::wal::sync_dir;
 
 pub const PACK_MAGIC: &[u8; 8] = b"ENOFIL\0\x02";
@@ -31,7 +31,6 @@ const PACK_TRAILER_BYTES: usize = 32;
 const IDX_HEADER_BYTES: usize = 20;
 const IDX_ENTRY_BYTES: usize = 68;
 const INTERP_WINDOW_ENTRIES: usize = 64;
-const HASH_BUF_BYTES: usize = 256 << 10;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -44,10 +43,9 @@ pub enum PackError {
     AlreadySealed { path: PathBuf },
     #[error("blob size {0} exceeds pack record limit")]
     TooLarge(usize),
+    #[error("pack codec error: {0}")]
+    Codec(#[from] CodecError),
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct PackId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlobLocation {
@@ -797,13 +795,6 @@ impl ShardTableReader {
     }
 }
 
-pub fn hash_file_path_streaming(path: &Path) -> Result<(u64, [u8; 32]), PackError> {
-    let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
-    let sha = hash_file_streaming(&mut file)?;
-    Ok((size, sha))
-}
-
 pub fn write_shard_table(path: &Path, entries: &mut Vec<BlobLocation>) -> Result<(), PackError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -988,20 +979,6 @@ fn is_sealed_footer_at(file: &File, file_len: u64, pos: u64) -> Result<bool, io:
     Ok(footer_offset == pos)
 }
 
-fn hash_file_streaming(file: &mut File) -> Result<[u8; 32], io::Error> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; HASH_BUF_BYTES];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().into())
-}
-
 #[cfg(unix)]
 pub(crate) fn read_exact_at(file: &File, offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
@@ -1030,6 +1007,7 @@ pub(crate) fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::hash_file_path_streaming;
 
     #[test]
     fn pack_seal_footer_and_recovery_work_and_detect_bit_rot() {

@@ -1,0 +1,4701 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::fs;
+use std::num::NonZeroU64;
+use std::path::Path;
+use std::sync::Arc;
+
+use kernel::{
+    CodecError, CodecId, Codecs, Cursor, DedupKey, Event, Extracted, InstanceName, Key, Kind,
+    NodeId, Origin, Payload, Sequence, Shape, StoredEvent, Stream, StreamId, Timestamp,
+};
+
+use crate::engine::{WalChunk, WalFrozen};
+use crate::index::{
+    BlockBloomProbe, Bloom2048, Bloom4096, Fuse8, TextMatcher, encode_uvarint, hash_bytes_u64,
+    hash_i64_u64, hash_origin,
+};
+use crate::postings::{DeltaIds, zstd_compress_tl, zstd_decompress_tl};
+
+use super::compact::{CompactInput, PassthroughMode, compact_segments_inner};
+use super::format::{
+    BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COALESCE_GAP_BYTES, COALESCE_MAX_SPAN_BYTES,
+    COLUMN_COUNT, ColumnDesc, ColumnKind, FLAG_CONSTANT_KIND, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED,
+    FLAG_DELTA_ORIGINS, FLAG_FUSE8_EXT, FLAG_KIND_SOURCE_FILTER, FLAG_SPARSE_EMPTY,
+    FLAG_TIMES_GCD1000, FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ, FUSE8_SUB_KEY_RANGE,
+    IndexConfig, KEY_FILTER_TAG_BLOOM, KEY_FILTER_TAG_RANGE, KEY_RANGE_MODE_EMPTY,
+    KEY_RANGE_MODE_SHORTLEX, LAZY_SINGLE_READ_MAX_BYTES, LabelFilter, OverlayEntry, PAGE_BLOCKS,
+    PostingSectionKind, RAW_CODEC, RAW_FLAG_KIND_CONSTANT, RAW_FLAG_ORIGINS_DELTA, SEGMENT_MAGIC,
+    SLAB_PAYLOAD_MAX, SectionRef, SegmentError, SegmentFilter, SegmentKeyRange, TAIL_READ_BYTES,
+    TRAILER_BYTES, TRAILER_FLAG_ADAPTIVE_KEY_FILTERS, TRAILER_FLAG_COMPRESSED_META, ZSTD_CODEC,
+    ZSTD_MIN_BYTES, compress_section, encode_block_page, encode_directory, temp_path_for,
+    write_str,
+};
+use super::reader::{
+    BlockReadHint, CoalescedSpan, KeyFilterPage, LazyBlock, LazyScratch, SegmentReader,
+    plan_coalesced_spans,
+};
+use super::writer::{
+    BlockEncoderScratch, OwnedWriteOptions, RawBlockColumns, SegmentWriteOptions,
+    extract_span_terms_epoch, frame_block_columns_into, write_segment,
+    write_segment_from_arc_slice, write_segment_from_wal_chunks,
+};
+
+#[derive(Clone, Copy)]
+struct EventSpec<'a> {
+    source: &'a str,
+    stream: &'a str,
+    kind: &'a str,
+    key: Option<&'a str>,
+    at_ms: i64,
+    node_tag: &'a [u8],
+    origin_seq: u64,
+    parent: Option<Origin>,
+    body: &'a str,
+}
+
+fn mk_event(spec: EventSpec<'_>) -> Event {
+    Event {
+        source: InstanceName::try_from(spec.source).unwrap(),
+        kind: Kind::try_from(spec.kind).unwrap(),
+        version: 1,
+        stream: Stream::try_from(spec.stream).unwrap(),
+        key: spec.key.map(|k| Key::try_from(k).unwrap()),
+        at: Timestamp::from_millis(spec.at_ms),
+        ingested_at: Timestamp::from_millis(spec.at_ms + 50),
+        origin: Some(Origin {
+            node: NodeId::from_public_key(spec.node_tag),
+            sequence: Sequence::new(NonZeroU64::new(spec.origin_seq.max(1)).unwrap()),
+        }),
+        parent: spec.parent,
+        dedup_key: None,
+        payload: Payload::from(spec.body.as_bytes()),
+    }
+}
+
+fn sort_stored_events(events: &mut [StoredEvent]) {
+    events.sort_by(|a, b| {
+        a.event
+            .source
+            .cmp(&b.event.source)
+            .then_with(|| a.event.stream.cmp(&b.event.stream))
+            .then_with(|| a.event.at.cmp(&b.event.at))
+            .then_with(|| a.sequence.cmp(&b.sequence))
+    });
+}
+
+fn assert_readers_match(r_chunks: &SegmentReader, r_ref: &SegmentReader) {
+    assert_eq!(r_chunks.streams(), r_ref.streams());
+    let b_chunks = r_chunks.all_blocks().unwrap();
+    let b_ref = r_ref.all_blocks().unwrap();
+    assert_eq!(b_chunks.len(), b_ref.len());
+    for (mc, mr) in b_chunks.iter().zip(b_ref.iter()) {
+        assert_eq!(mc.stream_idx, mr.stream_idx);
+        assert_eq!(mc.event_count, mr.event_count);
+        assert_eq!(mc.min_seq, mr.min_seq);
+        assert_eq!(mc.max_seq, mr.max_seq);
+        assert_eq!(mc.earliest_at, mr.earliest_at);
+        assert_eq!(mc.latest_at, mr.latest_at);
+        assert_eq!(mc.seq_sorted, mr.seq_sorted);
+        assert_eq!(mc.has_parents, mr.has_parents);
+        assert_eq!(
+            r_chunks.read_block(mc).unwrap(),
+            r_ref.read_block(mr).unwrap()
+        );
+    }
+}
+
+fn build_reference_overlays_section(
+    reader: &SegmentReader,
+    events: &[StoredEvent],
+    zstd_level: i32,
+) -> Vec<u8> {
+    let mut ref_counts: BTreeMap<(u32, String), (u32, OverlayEntry)> = BTreeMap::new();
+    for stored in events {
+        let sid = StreamId::of(&stored.event);
+        let sidx = reader.stream_index(&sid).unwrap();
+        let Some(key) = &stored.event.key else {
+            continue;
+        };
+        let deleted = stored.event.kind.as_ref().ends_with("deleted");
+        ref_counts
+            .entry((sidx, key.as_ref().to_owned()))
+            .and_modify(|(c, e)| {
+                *c = c.saturating_add(1);
+                if stored.sequence >= e.latest_seq {
+                    e.latest_seq = stored.sequence;
+                    e.latest_at = stored.event.at;
+                    e.deleted = deleted;
+                }
+            })
+            .or_insert((
+                1,
+                OverlayEntry {
+                    latest_seq: stored.sequence,
+                    latest_at: stored.event.at,
+                    deleted,
+                },
+            ));
+    }
+    let ref_filtered: BTreeMap<(u32, String), OverlayEntry> = ref_counts
+        .into_iter()
+        .filter(|(_, (c, e))| *c > 1 || e.deleted)
+        .map(|(k, (_, e))| (k, e))
+        .collect();
+    compress_section(&legacy_encode_overlays_btreemap(&ref_filtered), zstd_level)
+}
+
+fn legacy_encode_overlays_btreemap(map: &BTreeMap<(u32, String), OverlayEntry>) -> Vec<u8> {
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    encode_uvarint(map.len() as u64, &mut out);
+    for ((stream_idx, key), entry) in map {
+        out.extend_from_slice(&stream_idx.to_be_bytes());
+        write_str(&mut out, key);
+        out.extend_from_slice(&entry.latest_seq.get().to_be_bytes());
+        out.extend_from_slice(&entry.latest_at.as_millis().to_be_bytes());
+        out.push(u8::from(entry.deleted));
+    }
+    out
+}
+
+#[test]
+fn write_segment_from_wal_chunks_matches_write_segment_bit_for_bit_on_canonical_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+
+    let streams = ["zebra", "alpha", "middle", "beta", "gamma"];
+    let mut chunks = Vec::with_capacity(15);
+    let mut flat_stored = Vec::new();
+    let mut next_seq = 1u64;
+
+    for c in 0..15usize {
+        let first_seq = Sequence::new(NonZeroU64::new(next_seq).unwrap());
+        let mut batch = Vec::new();
+        for j in 0..12usize {
+            let s = streams[(c * 3 + j) % streams.len()];
+            let at_ms = if j % 4 == 0 {
+                1_700_000_005_000
+            } else {
+                1_700_000_000_000 + i64::try_from((14 - c) * 1000 + (11 - j) * 7).unwrap()
+            };
+            let key = match j % 5 {
+                0 => Some("dup-key".to_owned()),
+                1 => Some(format!("u-{c}-{j}")),
+                2 => Some("long_heap_key_over_22_bytes_for_test".to_owned()),
+                _ => None,
+            };
+            let body = format!("payload chunk={c} row={j} stream={s}");
+            let ev = mk_event(EventSpec {
+                source: "src",
+                stream: s,
+                kind: "post",
+                key: key.as_deref(),
+                at_ms,
+                node_tag: b"node-a",
+                origin_seq: next_seq,
+                parent: None,
+                body: &body,
+            });
+            flat_stored.push(StoredEvent {
+                sequence: Sequence::new(NonZeroU64::new(next_seq).unwrap()),
+                event: ev.clone(),
+            });
+            batch.push(ev);
+            next_seq += 1;
+        }
+        chunks.push(WalChunk::from_arc(first_seq, Arc::new(batch)));
+    }
+
+    let frozen = Arc::new(WalFrozen {
+        total_events: flat_stored.len(),
+        chunks,
+    });
+    let mut sorted_stored = flat_stored;
+    sort_stored_events(&mut sorted_stored);
+
+    let path_chunks = dir.path().join("chunks.eblk");
+    let path_ref = dir.path().join("ref.eblk");
+    let owned_opts = Arc::new(OwnedWriteOptions::from_borrowed(&opts));
+    let sum_chunks = write_segment_from_wal_chunks(&path_chunks, frozen, &owned_opts, 4).unwrap();
+    let sum_ref = write_segment(&path_ref, sorted_stored, &opts).unwrap();
+
+    assert_eq!(sum_chunks.sha256, sum_ref.sha256);
+    assert_eq!(sum_chunks.size_bytes, sum_ref.size_bytes);
+    assert_eq!(
+        fs::read(&path_chunks).unwrap(),
+        fs::read(&path_ref).unwrap()
+    );
+}
+
+#[test]
+fn write_segment_from_wal_chunks_matches_write_segment_on_multi_kind_multi_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 8,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+
+    let streams = ["s3", "s1", "s4", "s2"];
+    let kinds = ["post", "edit", "post.deleted"];
+    let nodes: [&[u8]; 3] = [b"n0", b"n1", b"n2"];
+    let mut chunks = Vec::with_capacity(15);
+    let mut flat_stored = Vec::new();
+
+    for c in 0..15usize {
+        let chunk_seq_base = u64::try_from((14 - c) * 20 + 1).unwrap();
+        let first_seq = Sequence::new(NonZeroU64::new(chunk_seq_base).unwrap());
+        let mut batch = Vec::new();
+        for j in 0..9usize {
+            let s = streams[(c + j * 2) % streams.len()];
+            let k = kinds[(c * 5 + j) % kinds.len()];
+            let node = nodes[(c + j) % nodes.len()];
+            let seq_num = chunk_seq_base + u64::try_from(j).unwrap();
+            let at_ms = 1_700_000_000_000 + i64::try_from((j % 3) * 100).unwrap();
+            let parent = if j % 4 == 0 {
+                Some(Origin {
+                    node: NodeId::from_public_key(nodes[(j + 1) % nodes.len()]),
+                    sequence: Sequence::FIRST,
+                })
+            } else {
+                None
+            };
+            let key = match j % 4 {
+                0 => Some("shared-k".to_owned()),
+                1 => Some(format!("del-{c}")),
+                2 => Some(format!("uniq-{c}-{j}")),
+                _ => None,
+            };
+            let body = format!("multi kind={k} c={c} j={j}");
+            let ev = mk_event(EventSpec {
+                source: if c % 2 == 0 { "src_a" } else { "src_b" },
+                stream: s,
+                kind: k,
+                key: key.as_deref(),
+                at_ms,
+                node_tag: node,
+                origin_seq: seq_num,
+                parent,
+                body: &body,
+            });
+            flat_stored.push(StoredEvent {
+                sequence: Sequence::new(NonZeroU64::new(seq_num).unwrap()),
+                event: ev.clone(),
+            });
+            batch.push(ev);
+        }
+        chunks.push(WalChunk::from_arc(first_seq, Arc::new(batch)));
+    }
+
+    let frozen = Arc::new(WalFrozen {
+        total_events: flat_stored.len(),
+        chunks,
+    });
+    let mut sorted_stored = flat_stored;
+    sort_stored_events(&mut sorted_stored);
+
+    let path_chunks = dir.path().join("multi_chunks.eblk");
+    let path_ref = dir.path().join("multi_ref.eblk");
+    let owned_opts = Arc::new(OwnedWriteOptions::from_borrowed(&opts));
+    let sum_chunks = write_segment_from_wal_chunks(&path_chunks, frozen, &owned_opts, 4).unwrap();
+    let sum_ref = write_segment(&path_ref, sorted_stored, &opts).unwrap();
+    assert_eq!(sum_chunks.event_count, sum_ref.event_count);
+    assert_eq!(sum_chunks.block_count, sum_ref.block_count);
+    assert_eq!(sum_chunks.min_seq, sum_ref.min_seq);
+    assert_eq!(sum_chunks.max_seq, sum_ref.max_seq);
+
+    let r_chunks = SegmentReader::open(&path_chunks, Arc::clone(&codecs)).unwrap();
+    let r_ref = SegmentReader::open(&path_ref, Arc::clone(&codecs)).unwrap();
+    assert_readers_match(&r_chunks, &r_ref);
+
+    for sid in r_ref.streams() {
+        for k in ["shared-k", "del-0", "del-1", "uniq-0-2"] {
+            let key = Key::try_from(k).unwrap();
+            assert_eq!(
+                r_chunks.overlay_for(sid, &key).unwrap(),
+                r_ref.overlay_for(sid, &key).unwrap()
+            );
+        }
+    }
+}
+
+fn assert_overlay_eq(
+    reader: &SegmentReader,
+    sid: &StreamId,
+    key: &str,
+    expected_at_ms: i64,
+    expected_deleted: bool,
+) {
+    let entry = reader
+        .overlay_for(sid, &Key::try_from(key).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.latest_at, Timestamp::from_millis(expected_at_ms));
+    assert_eq!(entry.deleted, expected_deleted);
+}
+
+#[test]
+fn stream_scoped_overlay_accumulator_matches_btreemap_reference_bit_for_bit() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 256,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+
+    let mut events = Vec::new();
+    let mut seq = 1u64;
+    let mut push_ev = |stream: &str, kind: &str, key: Option<&str>, at_ms: i64| {
+        let s = Sequence::new(NonZeroU64::new(seq).unwrap());
+        events.push(StoredEvent {
+            sequence: s,
+            event: mk_event(EventSpec {
+                source: "src",
+                stream,
+                kind,
+                key,
+                at_ms,
+                node_tag: b"n",
+                origin_seq: seq,
+                parent: None,
+                body: "body",
+            }),
+        });
+        seq += 1;
+    };
+
+    push_ev("a_single", "post", Some("k_unique"), 1_000);
+    push_ev("a_single", "post", Some("k_dup"), 1_100);
+    push_ev("a_single", "post", Some("k_dup"), 1_200);
+    push_ev("a_single", "post.deleted", Some("k_del_once"), 1_300);
+
+    let long_key = "long_heap_allocated_overlay_key_0123456789";
+    for i in 0..700i64 {
+        let (kind, key): (&str, Option<String>) = match i {
+            5 | 550 => ("post", Some("k_cross_block".to_owned())),
+            12 => ("post.deleted", Some("k_block0_deleted".to_owned())),
+            20 | 650 => ("post", Some(long_key.to_owned())),
+            300 => ("post", Some("k_unique_mid".to_owned())),
+            _ => ("post", Some(format!("row-{i}"))),
+        };
+        push_ev("b_multi", kind, key.as_deref(), 2_000 + i);
+    }
+
+    let path = dir.path().join("overlays.eblk");
+    write_segment(&path, events.clone(), &opts).unwrap();
+    let reader = SegmentReader::open(&path, Arc::clone(&codecs)).unwrap();
+
+    let single_sid = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("a_single").unwrap(),
+    };
+    let multi_sid = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("b_multi").unwrap(),
+    };
+
+    assert!(
+        reader
+            .overlay_for(&single_sid, &Key::try_from("k_unique").unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert_overlay_eq(&reader, &single_sid, "k_dup", 1_200, false);
+    assert_overlay_eq(&reader, &single_sid, "k_del_once", 1_300, true);
+    assert_overlay_eq(&reader, &multi_sid, "k_cross_block", 2_550, false);
+    assert_overlay_eq(&reader, &multi_sid, "k_block0_deleted", 2_012, true);
+    assert!(
+        reader
+            .overlay_for(&multi_sid, &Key::try_from("k_unique_mid").unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert_overlay_eq(&reader, &multi_sid, long_key, 2_650, false);
+
+    let ref_section = build_reference_overlays_section(&reader, &events, opts.zstd_level);
+    let actual_section = reader.read_raw_overlays_section().unwrap();
+    assert_eq!(actual_section, ref_section);
+}
+
+struct SenderTextShape;
+
+impl Shape for SenderTextShape {
+    fn kind(&self) -> kernel::KindVersion {
+        kernel::KindVersion::static_new("post", 1)
+    }
+
+    fn extract(&self, payload: &[u8], out: &mut Extracted) {
+        let Ok(text) = std::str::from_utf8(payload) else {
+            return;
+        };
+        let Some(rest) = text.strip_prefix("s=") else {
+            return;
+        };
+        let Some(sep) = rest.find("|t=") else {
+            return;
+        };
+        if let Ok(sender) = rest[..sep].parse::<i64>() {
+            out.sender = Some(sender);
+        }
+        let start = "s=".len() + sep + "|t=".len();
+        if start < payload.len() {
+            out.text_spans.push(start..payload.len());
+        }
+    }
+}
+
+struct TagCodec {
+    id: CodecId,
+    name: &'static str,
+    tag: u8,
+}
+
+impl kernel::Codec for TagCodec {
+    fn id(&self) -> CodecId {
+        self.id
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn encode(&self, block: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let Some(z) = zstd_compress_tl(block, 1) else {
+            return Err(CodecError::Unsuitable("zstd"));
+        };
+        let mut out = Vec::with_capacity(1 + z.len());
+        out.push(self.tag);
+        out.extend_from_slice(&z);
+        Ok(out)
+    }
+
+    fn decode(&self, packed: &[u8], raw_size: usize) -> Result<Vec<u8>, CodecError> {
+        let (&first, rest) = packed
+            .split_first()
+            .ok_or(CodecError::Damaged("empty tag"))?;
+        if first != self.tag {
+            return Err(CodecError::Damaged("wrong tag"));
+        }
+        zstd_decompress_tl(rest, raw_size).ok_or(CodecError::Damaged("tag zstd"))
+    }
+}
+
+fn legacy_frame_block_columns(cols: &RawBlockColumns, opts: &OwnedWriteOptions) -> Vec<u8> {
+    let raw_columns: [&[u8]; COLUMN_COUNT] = [
+        &cols.seq,
+        &cols.kinds,
+        &cols.times,
+        &cols.ingested,
+        &cols.keys,
+        &cols.origins,
+        &cols.parents,
+        &cols.dedups,
+        &cols.cuts,
+        &cols.text,
+        &cols.rest,
+    ];
+    let mut body = Vec::new();
+    let mut descriptors = [ColumnDesc {
+        rel_offset: 0,
+        packed_len: 0,
+        raw_len: 0,
+        codec: RAW_CODEC,
+        flags: 0,
+        crc32c: 0,
+    }; COLUMN_COUNT];
+    let kind_constant = cols.col_flags & RAW_FLAG_KIND_CONSTANT != 0;
+    let origins_delta = cols.col_flags & RAW_FLAG_ORIGINS_DELTA != 0;
+    for (idx, &raw) in raw_columns.iter().enumerate() {
+        let is_text = idx == ColumnKind::Text as usize;
+        let skip = (idx == ColumnKind::Kinds as usize && kind_constant) || raw.is_empty();
+        let mut best_id = RAW_CODEC;
+        let mut best: Option<Vec<u8>> = None;
+        let mut best_len = raw.len();
+        if !skip {
+            if is_text
+                && let Some(name) = opts.text_codec.as_deref()
+                && let Some(codec) = opts.codecs.named(name)
+                && let Ok(packed) = codec.encode(raw)
+                && packed.len() < best_len
+            {
+                best_id = codec.id();
+                best_len = packed.len();
+                best = Some(packed);
+            }
+            let skip_zstd = is_text && opts.text_codec.is_some() && best_id != RAW_CODEC;
+            if !skip_zstd
+                && raw.len() >= ZSTD_MIN_BYTES
+                && let Some(packed) = zstd_compress_tl(raw, opts.zstd_level)
+                && packed.len() < best_len
+            {
+                best_id = ZSTD_CODEC;
+                best = Some(packed);
+            }
+        }
+        let packed = best.as_deref().unwrap_or(raw);
+        let mut flags = if raw.is_empty() { FLAG_SPARSE_EMPTY } else { 0 };
+        if idx == ColumnKind::Kinds as usize && kind_constant {
+            flags |= FLAG_CONSTANT_KIND;
+        }
+        if idx == ColumnKind::Origins as usize && origins_delta {
+            flags |= FLAG_DELTA_ORIGINS;
+        }
+        descriptors[idx] = ColumnDesc {
+            rel_offset: u32::try_from(body.len()).unwrap(),
+            packed_len: u32::try_from(packed.len()).unwrap(),
+            raw_len: u32::try_from(raw.len()).unwrap(),
+            codec: best_id,
+            flags,
+            crc32c: crc32c::crc32c(packed),
+        };
+        body.extend_from_slice(packed);
+    }
+    let mut bytes = Vec::with_capacity(BLOCK_HEADER_BYTES + body.len());
+    for d in descriptors {
+        bytes.extend_from_slice(&d.rel_offset.to_be_bytes());
+        bytes.extend_from_slice(&d.packed_len.to_be_bytes());
+        bytes.extend_from_slice(&d.raw_len.to_be_bytes());
+        bytes.extend_from_slice(&d.codec.0.to_be_bytes());
+        bytes.extend_from_slice(&d.flags.to_be_bytes());
+        bytes.extend_from_slice(&d.crc32c.to_be_bytes());
+    }
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+#[test]
+fn epoch_table_trigram_extractor_matches_reference_across_ascii_unicode_and_overflow() {
+    let mut long_overflow = String::with_capacity(10_500);
+    long_overflow.push_str("alpha beta gamma alpha ");
+    for i in 0..1_200usize {
+        let _ = write!(long_overflow, "tok{i:04} ");
+    }
+    long_overflow.push_str("alpha beta gamma tok0001 tok0002");
+
+    let cases: [&str; 9] = [
+        "",
+        "a",
+        "ab",
+        "Hello WORLD 123 hello world",
+        "ΟΔΥΣΣΕΥΣ οδυσσευς σίγμα",
+        "Привет Мир привет Тысяча 你好世界你好",
+        "aaa aaa aaaa bbb",
+        "mixed ASCII + Кириллица + 日本語 + ςσ",
+        long_overflow.as_str(),
+    ];
+
+    let mut scratch = BlockEncoderScratch::new();
+    let mut expected = Vec::new();
+
+    for text in cases {
+        scratch.clear_for_block();
+        expected.clear();
+        scratch.trigram_epoch = scratch.trigram_epoch.wrapping_add(1);
+        if scratch.trigram_epoch == 0 {
+            scratch.trigram_epochs.fill(0);
+            scratch.trigram_epoch = 1;
+        }
+        let epoch = scratch.trigram_epoch;
+        let mut overflowed = false;
+        extract_span_terms_epoch(
+            text.as_bytes(),
+            text.is_ascii(),
+            &mut scratch,
+            epoch,
+            &mut overflowed,
+        );
+        if overflowed {
+            scratch.row_trigrams.sort_unstable();
+            scratch.row_trigrams.dedup();
+        }
+        crate::index::index_trigrams_into(text, &mut expected);
+        expected.sort_unstable();
+        expected.dedup();
+
+        let mut got_sorted = scratch.row_trigrams.clone();
+        got_sorted.sort_unstable();
+        assert_eq!(scratch.row_trigrams.len(), got_sorted.len());
+        assert_eq!(got_sorted, expected, "mismatch on len={}", text.len());
+    }
+}
+
+#[test]
+fn inplace_block_framing_matches_two_buffer_reference_bit_for_bit() {
+    let mut codecs = Codecs::default();
+    codecs
+        .add(TagCodec {
+            id: CodecId(51),
+            name: "tag-a",
+            tag: 0xAA,
+        })
+        .unwrap();
+    let opts = OwnedWriteOptions {
+        codecs: Arc::new(codecs),
+        text_codec: Some(Arc::from("tag-a")),
+        fast_text_codec: false,
+        zstd_level: 3,
+        shapes: Arc::from([]),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    };
+    let cols = RawBlockColumns {
+        col_flags: RAW_FLAG_KIND_CONSTANT | RAW_FLAG_ORIGINS_DELTA,
+        seq: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        kinds: vec![0, 0, 0, 1],
+        times: b"times-repeated-column-bytes-".repeat(8),
+        ingested: b"ingested-repeated-column-bytes-".repeat(8),
+        keys: b"k1k2k3k4".repeat(16),
+        origins: vec![0, 0, 2, 2, 2, 2],
+        cuts: b"cuts-repeated-".repeat(10),
+        text: b"repetitive chat text payload for tag codec compression ".repeat(12),
+        rest: b"json-rest-".repeat(20),
+        ..RawBlockColumns::default()
+    };
+
+    let expected = legacy_frame_block_columns(&cols, &opts);
+    let mut zstd_scratch = Vec::new();
+    let mut frame_buf = Vec::new();
+    frame_block_columns_into(&cols, &opts, &mut zstd_scratch, &mut frame_buf);
+    assert_eq!(frame_buf, expected);
+}
+
+fn all_posting_entries(
+    reader: &SegmentReader,
+    kind: PostingSectionKind,
+) -> Vec<(u64, bool, Vec<u32>)> {
+    let Some(dir) = reader.posting_dir(kind).unwrap() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &page_ref in &dir.pages {
+        let page = reader.read_posting_page(kind, page_ref).unwrap();
+        for idx in 0..page.len() {
+            let entry = page.entry(idx).unwrap();
+            let ids: Vec<u32> = DeltaIds::new(entry.bytes).collect();
+            out.push((entry.key, entry.is_row_level, ids));
+        }
+    }
+    out
+}
+
+fn all_ingested_entries(reader: &SegmentReader) -> Vec<(i64, u32)> {
+    let Some(dir) = reader.ingested_dir().unwrap() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &page_ref in &dir.pages {
+        let page = reader.read_ingested_page(page_ref).unwrap();
+        for idx in 0..page.len() {
+            out.push(page.entry(idx).unwrap());
+        }
+    }
+    out
+}
+
+#[test]
+fn parallel_radix_postings_match_single_worker_bit_for_bit_across_heavy_terms_unicode_and_extremes()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes,
+        block_events: 128,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    let mut events = Vec::new();
+    let mut seq = 1u64;
+    let extreme_ingested = [
+        i64::MIN / 2,
+        -10_000_000,
+        -1,
+        0,
+        1,
+        1_700_000_000_000,
+        i64::MAX / 2,
+    ];
+    let parent_a = Origin {
+        node: NodeId::from_public_key(b"parent-node"),
+        sequence: Sequence::FIRST,
+    };
+    for i in 0..4_500usize {
+        let stream = if i < 200 { "heavy_s" } else { "mixed_s" };
+        let heavy_word = if i < 90 || (210..220).contains(&i) {
+            "the_common_stopword"
+        } else {
+            "rare_term"
+        };
+        let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+        let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+        let c = char::from(b'a' + u8::try_from((i * 7 + 3) % 26).unwrap());
+        let payload = format!(
+            "s={}|t={heavy_word} uniq{i:04} {a}{b}{c}{i:03} q{c}{a}{b}x Привет{i:03} 你好{i:03}",
+            i64::try_from(i % 25).unwrap() - 12,
+        );
+        let mut ev = mk_event(EventSpec {
+            source: "src",
+            stream,
+            kind: "post",
+            key: Some(&format!("k-{i:04}")),
+            at_ms: 1_700_000_000_000 + i64::try_from(i * 10).unwrap(),
+            node_tag: b"edge-1",
+            origin_seq: seq,
+            parent: (i % 7 == 0).then_some(parent_a),
+            body: &payload,
+        });
+        ev.ingested_at = Timestamp::from_millis(
+            extreme_ingested[i % extreme_ingested.len()] + i64::try_from(i).unwrap(),
+        );
+        events.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+            event: ev,
+        });
+        seq += 1;
+    }
+    let shared: Arc<[StoredEvent]> = Arc::from(events);
+    let path_1 = dir.path().join("w1.eblk");
+    let path_8 = dir.path().join("w8.eblk");
+    let sum_1 = write_segment_from_arc_slice(&path_1, Arc::clone(&shared), &opts, 1).unwrap();
+    let sum_8 = write_segment_from_arc_slice(&path_8, shared, &opts, 8).unwrap();
+
+    assert_eq!(sum_1.sha256, sum_8.sha256);
+    assert_eq!(sum_1.size_bytes, sum_8.size_bytes);
+    assert_eq!(sum_1.filter_blob, sum_8.filter_blob);
+    assert_eq!(fs::read(&path_1).unwrap(), fs::read(&path_8).unwrap());
+
+    let reader = SegmentReader::open(&path_8, codecs).unwrap();
+    let fts_dir = reader
+        .posting_dir(PostingSectionKind::Fts)
+        .unwrap()
+        .unwrap();
+    assert!(fts_dir.pages.len() >= 5);
+    let ing_dir = reader.ingested_dir().unwrap().unwrap();
+    assert!(ing_dir.pages.len() >= 9);
+    let stop_terms = crate::index::query_trigrams("the_common_stopword");
+    let stop_term = stop_terms[0];
+    let p_idx = fts_dir.find_page(stop_term).unwrap();
+    let page = reader
+        .read_posting_page(PostingSectionKind::Fts, fts_dir.pages[p_idx])
+        .unwrap();
+    let lookup = page.lookup_entry(stop_term).unwrap();
+    assert!(!lookup.is_row_level);
+    let bids: Vec<u32> = DeltaIds::new(page.slice(lookup)).collect();
+    assert_eq!(bids, vec![0, 2]);
+
+    let rare_terms = crate::index::query_trigrams("uniq0350");
+    let rare_term = rare_terms[0];
+    let rp_idx = fts_dir.find_page(rare_term).unwrap();
+    let rpage = reader
+        .read_posting_page(PostingSectionKind::Fts, fts_dir.pages[rp_idx])
+        .unwrap();
+    let rlookup = rpage.lookup_entry(rare_term).unwrap();
+    assert!(rlookup.is_row_level);
+}
+
+fn fold_dedup_test(events: Vec<StoredEvent>) -> Vec<StoredEvent> {
+    let mut kept = Vec::new();
+    let mut seen: HashMap<DedupKey, StoredEvent> = HashMap::new();
+    for stored in events {
+        let Some(dk) = stored.event.dedup_key else {
+            kept.push(stored);
+            continue;
+        };
+        seen.entry(dk)
+            .and_modify(|cur| {
+                if stored.event.at < cur.event.at {
+                    *cur = stored.clone();
+                }
+            })
+            .or_insert(stored);
+    }
+    kept.extend(seen.into_values());
+    kept
+}
+
+#[test]
+fn wave_fused_compaction_matches_single_worker_across_overlaps_and_dedups() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes,
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    let mut seg_readers = Vec::new();
+    let mut seq = 1u64;
+    for seg_idx in 0..4usize {
+        let mut batch = Vec::new();
+        for j in 0..40usize {
+            let stream = match j % 4 {
+                0 => "s_disjoint",
+                1 => "s_overlap",
+                2 => "s_dedup",
+                _ => "s_multi",
+            };
+            let at_ms = if stream == "s_overlap" {
+                1_700_000_000_000 + i64::try_from((3 - seg_idx) * 100 + j * 10).unwrap()
+            } else {
+                1_700_000_000_000 + i64::try_from(seg_idx * 10_000 + j * 10).unwrap()
+            };
+            let body = format!("s={}|t=wave item seg={seg_idx} j={j}", seg_idx * 10 + j % 5);
+            let mut ev = mk_event(EventSpec {
+                source: "src",
+                stream,
+                kind: "post",
+                key: Some(&format!("k-{}", j % 15)),
+                at_ms,
+                node_tag: if seg_idx % 2 == 0 { b"n0" } else { b"n1" },
+                origin_seq: seq,
+                parent: None,
+                body: &body,
+            });
+            if stream == "s_dedup" {
+                ev.dedup_key = Some(DedupKey::of(format!("dk-{}", j % 5).as_bytes()));
+            }
+            batch.push(StoredEvent {
+                sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+                event: ev,
+            });
+            seq += 1;
+        }
+        let seg_path = dir.path().join(format!("in_{seg_idx}.eblk"));
+        write_segment_from_arc_slice(&seg_path, Arc::from(batch), &opts, 2).unwrap();
+        seg_readers.push(Arc::new(
+            SegmentReader::open(&seg_path, Arc::clone(&codecs)).unwrap(),
+        ));
+    }
+
+    let inputs: Arc<[CompactInput]> = Arc::from(
+        seg_readers
+            .into_iter()
+            .map(|reader| CompactInput {
+                reader,
+                stream_indices: None,
+                passthrough: PassthroughMode::Disabled,
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    let out_1 = dir.path().join("out_1.eblk");
+    let out_8 = dir.path().join("out_8.eblk");
+    let (sum_1, _) = compact_segments_inner(&out_1, &inputs, &opts, 1, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    let (sum_8, _) = compact_segments_inner(&out_8, &inputs, &opts, 8, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(sum_1.event_count, sum_8.event_count);
+    assert_eq!(sum_1.block_count, sum_8.block_count);
+    let r1 = SegmentReader::open(&out_1, Arc::clone(&codecs)).unwrap();
+    let r8 = SegmentReader::open(&out_8, codecs).unwrap();
+    assert_readers_match(&r1, &r8);
+    assert_eq!(
+        all_posting_entries(&r1, PostingSectionKind::Fts),
+        all_posting_entries(&r8, PostingSectionKind::Fts)
+    );
+    assert_eq!(
+        all_posting_entries(&r1, PostingSectionKind::Senders),
+        all_posting_entries(&r8, PostingSectionKind::Senders)
+    );
+    assert_eq!(all_ingested_entries(&r1), all_ingested_entries(&r8));
+}
+
+fn build_passthrough_fixture_events(parent_a: Origin) -> (Vec<StoredEvent>, Vec<StoredEvent>) {
+    let mut seg0_events = Vec::new();
+    let mut seq = 10u64;
+    for i in 0..40usize {
+        let body = format!(
+            "s=701|t=untouched_stream common_bridge привет{i} 你好{i} pad_repeat_pad_repeat"
+        );
+        let key_str = if i == 10 || i == 25 {
+            "dup-untouched".to_owned()
+        } else {
+            format!("u-{i}")
+        };
+        let ev = mk_event(EventSpec {
+            source: "src",
+            stream: "a_untouched",
+            kind: if i == 35 { "post.deleted" } else { "post" },
+            key: Some(&key_str),
+            at_ms: 1_700_000_000_000 + i64::try_from(i * 100).unwrap(),
+            node_tag: b"edge-a",
+            origin_seq: seq,
+            parent: (i == 3).then_some(parent_a),
+            body: &body,
+        });
+        seg0_events.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+            event: ev,
+        });
+        seq += 1;
+    }
+    for i in 0..32usize {
+        let body =
+            format!("s=702|t=mixed_prefix common_bridge row={i} pad_repeat_pad_repeat_pad_repeat");
+        let key_str = match i {
+            2 => "k_cross_edit".to_owned(),
+            5 => "k_backfill_check".to_owned(),
+            10 | 20 => "k_already_overlay".to_owned(),
+            _ => format!("mp-{i}"),
+        };
+        let ev_seq = if i == 5 { 5_000 } else { seq };
+        let ev = mk_event(EventSpec {
+            source: "src",
+            stream: "b_mixed",
+            kind: "post",
+            key: Some(&key_str),
+            at_ms: 1_700_001_000_000 + i64::try_from(i * 100).unwrap(),
+            node_tag: b"edge-a",
+            origin_seq: ev_seq,
+            parent: (i == 1).then_some(parent_a),
+            body: &body,
+        });
+        seg0_events.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(ev_seq).unwrap()),
+            event: ev,
+        });
+        seq += 1;
+    }
+
+    let mut seg1_events = Vec::new();
+    let mut seq2 = 6_000u64;
+    for i in 0..35usize {
+        let body =
+            format!("s=703|t=mixed_suffix common_bridge row={i} pad_repeat_pad_repeat_pad_repeat");
+        let (key_str, ev_seq, kind) = match i {
+            0 => ("k_cross_edit".to_owned(), seq2, "post"),
+            1 => ("k_backfill_check".to_owned(), 4_500, "post"),
+            2 => ("k_already_overlay".to_owned(), seq2, "post.deleted"),
+            _ => (format!("ms-{i}"), seq2, "post"),
+        };
+        let ev = mk_event(EventSpec {
+            source: "src",
+            stream: "b_mixed",
+            kind,
+            key: Some(&key_str),
+            at_ms: 1_700_002_000_000 + i64::try_from(i * 100).unwrap(),
+            node_tag: b"edge-a",
+            origin_seq: ev_seq,
+            parent: (i == 4).then_some(parent_a),
+            body: &body,
+        });
+        seg1_events.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(ev_seq).unwrap()),
+            event: ev,
+        });
+        seq2 += 1;
+    }
+    (seg0_events, seg1_events)
+}
+
+fn assert_passthrough_postings_and_overlays_match(rpt: &SegmentReader, rdec: &SegmentReader) {
+    assert_readers_match(rpt, rdec);
+    for kind in [
+        PostingSectionKind::Fts,
+        PostingSectionKind::Senders,
+        PostingSectionKind::Parents,
+        PostingSectionKind::SeqMap,
+    ] {
+        assert_eq!(
+            all_posting_entries(rpt, kind),
+            all_posting_entries(rdec, kind),
+            "posting mismatch for {kind:?}"
+        );
+    }
+    assert_eq!(all_ingested_entries(rpt), all_ingested_entries(rdec));
+
+    let sid_a = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("a_untouched").unwrap(),
+    };
+    let sid_b = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("b_mixed").unwrap(),
+    };
+    for (sid, k) in [
+        (&sid_a, "dup-untouched"),
+        (&sid_a, "u-35"),
+        (&sid_a, "u-0"),
+        (&sid_b, "k_cross_edit"),
+        (&sid_b, "k_backfill_check"),
+        (&sid_b, "k_already_overlay"),
+        (&sid_b, "mp-0"),
+        (&sid_b, "ms-5"),
+    ] {
+        let key = Key::try_from(k).unwrap();
+        assert_eq!(
+            rpt.overlay_for(sid, &key).unwrap(),
+            rdec.overlay_for(sid, &key).unwrap(),
+            "overlay mismatch for {k}"
+        );
+    }
+    let bf_ov = rpt
+        .overlay_for(&sid_b, &Key::try_from("k_backfill_check").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(bf_ov.latest_seq.get(), 5_000);
+
+    let bridge_term = crate::index::query_trigrams("common_bridge")[0];
+    let fts_dir = rpt.posting_dir(PostingSectionKind::Fts).unwrap().unwrap();
+    let bp_idx = fts_dir.find_page(bridge_term).unwrap();
+    let bpage = rpt
+        .read_posting_page(PostingSectionKind::Fts, fts_dir.pages[bp_idx])
+        .unwrap();
+    assert!(!bpage.lookup_entry(bridge_term).unwrap().is_row_level);
+}
+
+fn assert_passthrough_bitrot_rejected(
+    dir: &Path,
+    p0: &Path,
+    r0: &SegmentReader,
+    codecs: Arc<Codecs>,
+    opts_v1: &Arc<OwnedWriteOptions>,
+) {
+    let mut corrupt_bytes = fs::read(p0).unwrap();
+    let first_block = r0.all_blocks().unwrap()[0];
+    let text_desc = r0.read_block_header(&first_block).unwrap()[ColumnKind::Text as usize];
+    let flip_pos = usize::try_from(
+        first_block.file_offset + BLOCK_HEADER_BYTES as u64 + u64::from(text_desc.rel_offset),
+    )
+    .unwrap();
+    corrupt_bytes[flip_pos] ^= 0xff;
+    let corrupt_path = dir.join("corrupt.eblk");
+    fs::write(&corrupt_path, corrupt_bytes).unwrap();
+    let corrupt_inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: Arc::new(SegmentReader::open(&corrupt_path, codecs).unwrap()),
+        stream_indices: None,
+        passthrough: PassthroughMode::Full,
+    }]);
+    let out_corrupt = dir.join("out_corrupt.eblk");
+    let err = compact_segments_inner(&out_corrupt, &corrupt_inputs, opts_v1, 4, fold_dedup_test)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SegmentError::Corrupt {
+            reason: "column checksum mismatch",
+            ..
+        }
+    ));
+    assert!(corrupt_inputs[0].reader.cached_block_header(0).is_none());
+    assert!(!out_corrupt.exists());
+    assert!(!temp_path_for(&out_corrupt).exists());
+}
+
+fn tag_codec_options(
+    codecs: &Arc<Codecs>,
+    shapes: &Arc<[Arc<dyn Shape>]>,
+    name: &str,
+) -> Arc<OwnedWriteOptions> {
+    Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(codecs),
+        text_codec: Some(Arc::from(name)),
+        fast_text_codec: false,
+        zstd_level: 3,
+        shapes: Arc::clone(shapes),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    })
+}
+
+#[test]
+fn passthrough_compaction_matches_full_decode_across_untouched_mixed_heavy_overlays_and_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut codecs_mut = Codecs::default();
+    codecs_mut
+        .add(TagCodec {
+            id: CodecId(61),
+            name: "tag-v1",
+            tag: 0x11,
+        })
+        .unwrap();
+    codecs_mut
+        .add(TagCodec {
+            id: CodecId(62),
+            name: "tag-v2",
+            tag: 0x22,
+        })
+        .unwrap();
+    let codecs = Arc::new(codecs_mut);
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts_v1 = tag_codec_options(&codecs, &shapes, "tag-v1");
+
+    let parent_a = Origin {
+        node: NodeId::from_public_key(b"pnode"),
+        sequence: Sequence::FIRST,
+    };
+    let (seg0_events, seg1_events) = build_passthrough_fixture_events(parent_a);
+    let p0 = dir.path().join("s0.eblk");
+    let p1 = dir.path().join("s1.eblk");
+    write_segment_from_arc_slice(&p0, Arc::from(seg0_events), &opts_v1, 2).unwrap();
+    write_segment_from_arc_slice(&p1, Arc::from(seg1_events), &opts_v1, 2).unwrap();
+    let r0 = Arc::new(SegmentReader::open(&p0, Arc::clone(&codecs)).unwrap());
+    let r1 = Arc::new(SegmentReader::open(&p1, Arc::clone(&codecs)).unwrap());
+
+    let mk_inputs = |m0: PassthroughMode, m1: PassthroughMode| -> Arc<[CompactInput]> {
+        Arc::from([
+            CompactInput {
+                reader: Arc::clone(&r0),
+                stream_indices: None,
+                passthrough: m0,
+            },
+            CompactInput {
+                reader: Arc::clone(&r1),
+                stream_indices: None,
+                passthrough: m1,
+            },
+        ])
+    };
+    let inputs_pt = mk_inputs(PassthroughMode::Full, PassthroughMode::Full);
+    let inputs_mixed = mk_inputs(PassthroughMode::Full, PassthroughMode::Disabled);
+    let inputs_dec = mk_inputs(PassthroughMode::Disabled, PassthroughMode::Disabled);
+
+    let out_pt = dir.path().join("out_pt.eblk");
+    let out_mixed = dir.path().join("out_mixed.eblk");
+    let out_dec = dir.path().join("out_dec.eblk");
+    let (sum_pt, stats_pt) =
+        compact_segments_inner(&out_pt, &inputs_pt, &opts_v1, 4, fold_dedup_test)
+            .unwrap()
+            .unwrap();
+    let (sum_mixed, stats_mixed) =
+        compact_segments_inner(&out_mixed, &inputs_mixed, &opts_v1, 4, fold_dedup_test)
+            .unwrap()
+            .unwrap();
+    let (sum_dec, stats_dec) =
+        compact_segments_inner(&out_dec, &inputs_dec, &opts_v1, 4, fold_dedup_test)
+            .unwrap()
+            .unwrap();
+
+    assert_eq!(stats_pt.passthrough_blocks, sum_pt.block_count);
+    assert_eq!(stats_pt.decoded_blocks, 0);
+    assert!(stats_mixed.passthrough_blocks >= 5);
+    assert!(stats_mixed.decoded_blocks >= 2);
+    assert_eq!(stats_dec.passthrough_blocks, 0);
+    assert_eq!(sum_pt.event_count, sum_dec.event_count);
+    assert_eq!(sum_pt.block_count, sum_dec.block_count);
+    assert_eq!(sum_pt.filter_blob, sum_dec.filter_blob);
+    assert_eq!(sum_mixed.filter_blob, sum_dec.filter_blob);
+
+    let rpt = SegmentReader::open(&out_pt, Arc::clone(&codecs)).unwrap();
+    let rmixed = SegmentReader::open(&out_mixed, Arc::clone(&codecs)).unwrap();
+    let rdec = SegmentReader::open(&out_dec, Arc::clone(&codecs)).unwrap();
+    assert_passthrough_postings_and_overlays_match(&rpt, &rdec);
+    assert_passthrough_postings_and_overlays_match(&rmixed, &rdec);
+
+    let opts_v2 = tag_codec_options(&codecs, &shapes, "tag-v2");
+    let out_v2 = dir.path().join("out_v2.eblk");
+    let (_, stats_v2) = compact_segments_inner(&out_v2, &inputs_pt, &opts_v2, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats_v2.passthrough_blocks, 0);
+    assert_eq!(stats_v2.decoded_blocks, sum_pt.block_count);
+    assert_readers_match(
+        &SegmentReader::open(&out_v2, Arc::clone(&codecs)).unwrap(),
+        &rdec,
+    );
+
+    assert_passthrough_bitrot_rejected(dir.path(), &p0, &r0, codecs, &opts_v1);
+}
+
+fn build_overlap_fallback_events() -> (Vec<StoredEvent>, Vec<StoredEvent>) {
+    let mut evs_a = Vec::new();
+    let mut evs_b = Vec::new();
+    for i in 0..8usize {
+        let seq_a = u64::try_from(i + 1).unwrap();
+        evs_a.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(seq_a).unwrap()),
+            event: mk_event(EventSpec {
+                source: "src",
+                stream: "s1",
+                kind: "post",
+                key: Some(&format!("a-{i}")),
+                at_ms: 1_000 + i64::try_from(i * 100).unwrap(),
+                node_tag: b"n",
+                origin_seq: seq_a,
+                parent: None,
+                body: "hello searchable phrase",
+            }),
+        });
+        let seq_b = u64::try_from(i + 100).unwrap();
+        evs_b.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(seq_b).unwrap()),
+            event: mk_event(EventSpec {
+                source: "src",
+                stream: "s1",
+                kind: "post",
+                key: Some(&format!("b-{i}")),
+                at_ms: 1_050 + i64::try_from(i * 100).unwrap(),
+                node_tag: b"n",
+                origin_seq: seq_b,
+                parent: None,
+                body: "overlapping phrase",
+            }),
+        });
+    }
+    (evs_a, evs_b)
+}
+
+#[test]
+fn passthrough_falls_back_on_overlap_trailer_flags_row_bits_and_dedups() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let mk_opts = |block_events: usize, fts_enabled: bool| {
+        Arc::new(OwnedWriteOptions {
+            codecs: Arc::clone(&codecs),
+            text_codec: None,
+            fast_text_codec: false,
+            zstd_level: 1,
+            shapes: Arc::from([]),
+            block_events,
+            index: IndexConfig {
+                fts_enabled,
+                sender_enabled: true,
+            },
+            sync_file: false,
+            sync_parent_dir: false,
+            boot_gen: 0,
+        })
+    };
+    let (evs_a, evs_b) = build_overlap_fallback_events();
+    let pa = dir.path().join("a.eblk");
+    let pb = dir.path().join("b.eblk");
+    write_segment_from_arc_slice(&pa, Arc::from(evs_a), &mk_opts(8, false), 2).unwrap();
+    write_segment_from_arc_slice(&pb, Arc::from(evs_b), &mk_opts(8, true), 2).unwrap();
+    let ra = Arc::new(SegmentReader::open(&pa, Arc::clone(&codecs)).unwrap());
+    let rb = Arc::new(SegmentReader::open(&pb, Arc::clone(&codecs)).unwrap());
+    let opts_fts = mk_opts(8, true);
+
+    let inputs_flags: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: ra,
+        stream_indices: None,
+        passthrough: PassthroughMode::Full,
+    }]);
+    let out_flags = dir.path().join("out_flags.eblk");
+    let (sum_flags, stats_flags) =
+        compact_segments_inner(&out_flags, &inputs_flags, &opts_fts, 2, fold_dedup_test)
+            .unwrap()
+            .unwrap();
+    assert_eq!(stats_flags.passthrough_blocks, 0);
+    assert!(sum_flags.filter.has_fts);
+
+    let inputs_overlap: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: Arc::clone(&rb),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+        },
+        CompactInput {
+            reader: Arc::new(SegmentReader::open(&out_flags, Arc::clone(&codecs)).unwrap()),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+        },
+    ]);
+    let out_overlap = dir.path().join("out_overlap.eblk");
+    let (_, stats_overlap) =
+        compact_segments_inner(&out_overlap, &inputs_overlap, &opts_fts, 2, fold_dedup_test)
+            .unwrap()
+            .unwrap();
+    assert_eq!(stats_overlap.passthrough_blocks, 0);
+
+    let inputs_rowbits: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: rb,
+        stream_indices: None,
+        passthrough: PassthroughMode::Full,
+    }]);
+    let out_rb = dir.path().join("out_rb.eblk");
+    let (_, stats_rb) = compact_segments_inner(
+        &out_rb,
+        &inputs_rowbits,
+        &mk_opts(64, true),
+        2,
+        fold_dedup_test,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(stats_rb.passthrough_blocks, 0);
+}
+
+#[test]
+fn bucket_filtered_compaction_isolates_nodes_when_unique_nodes_exceed_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::from([]),
+        block_events: 64,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    let mut events = Vec::with_capacity(4_200);
+    for i in 0..4_200u64 {
+        let stream = if i < 20 {
+            "keep_stream"
+        } else {
+            "other_stream"
+        };
+        let mut raw_node = [0u8; 16];
+        raw_node[..8].copy_from_slice(&(i + 1).to_le_bytes());
+        let mut ev = mk_event(EventSpec {
+            source: "src",
+            stream,
+            kind: "post",
+            key: Some(&format!("k-{i}")),
+            at_ms: 1_700_000_000_000 + i64::try_from(i).unwrap(),
+            node_tag: b"unused",
+            origin_seq: i + 1,
+            parent: None,
+            body: "node isolation payload",
+        });
+        ev.origin = Some(Origin {
+            node: NodeId::from(raw_node),
+            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+        });
+        events.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+            event: ev,
+        });
+    }
+    let in_path = dir.path().join("many_nodes.eblk");
+    write_segment_from_arc_slice(&in_path, Arc::from(events), &opts, 4).unwrap();
+    let reader = Arc::new(SegmentReader::open(&in_path, Arc::clone(&codecs)).unwrap());
+    assert_eq!(reader.nodes().len(), 4_200);
+
+    let keep_idx = reader
+        .stream_index(&StreamId {
+            source: InstanceName::try_from("src").unwrap(),
+            stream: Stream::try_from("keep_stream").unwrap(),
+        })
+        .unwrap();
+    let inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader,
+        stream_indices: Some(Arc::from([keep_idx])),
+        passthrough: PassthroughMode::Disabled,
+    }]);
+    let out_path = dir.path().join("filtered_nodes.eblk");
+    let (summary, stats) = compact_segments_inner(&out_path, &inputs, &opts, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.event_count, 20);
+    assert_eq!(stats.passthrough_blocks, 0);
+    let out_reader = SegmentReader::open(&out_path, codecs).unwrap();
+    assert_eq!(out_reader.nodes().len(), 20);
+    assert_eq!(out_reader.streams().len(), 1);
+}
+
+#[test]
+fn lazy_block_headers_cold_open_and_concurrent_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::from([]),
+        block_events: 1,
+        index: IndexConfig {
+            fts_enabled: false,
+            sender_enabled: false,
+        },
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let events: Vec<StoredEvent> = (0..5_000u64)
+        .map(|i| StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+            event: mk_event(EventSpec {
+                source: "src",
+                stream: "many-blocks",
+                kind: "post",
+                key: None,
+                at_ms: 1_700_000_000_000 + i64::try_from(i).unwrap(),
+                node_tag: b"n0",
+                origin_seq: i + 1,
+                parent: None,
+                body: "x",
+            }),
+        })
+        .collect();
+    let path = dir.path().join("blocks5000.eblk");
+    write_segment_from_arc_slice(&path, Arc::from(events), &opts, 4).unwrap();
+
+    let reader = Arc::new(SegmentReader::open(&path, codecs).unwrap());
+    assert_eq!(reader.block_count(), 5_000);
+    assert_eq!(
+        reader.block_header_page_count(),
+        5_000usize.div_ceil(PAGE_BLOCKS)
+    );
+    assert!((0..reader.block_header_page_count()).all(|p| !reader.is_block_header_page_loaded(p)));
+    assert!(reader.cached_block_header(0).is_none());
+    assert!(reader.block_header_slot(5_000).is_none());
+    assert!(reader.block_header_slot(u32::MAX).is_none());
+
+    let targets = [0u32, 255, 4_999];
+    let metas: Vec<BlockMeta> = targets
+        .iter()
+        .map(|&bid| reader.block_meta_by_id(bid).unwrap().unwrap())
+        .collect();
+    let expected: Vec<[ColumnDesc; COLUMN_COUNT]> = metas
+        .iter()
+        .map(|m| reader.read_block_header(m).unwrap())
+        .collect();
+
+    let reader2 = Arc::new(SegmentReader::open(&path, Arc::new(Codecs::default())).unwrap());
+    assert!(
+        (0..reader2.block_header_page_count()).all(|p| !reader2.is_block_header_page_loaded(p))
+    );
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let r = Arc::clone(&reader2);
+            let ms = metas.clone();
+            let exp = expected.clone();
+            handles.push(scope.spawn(move || {
+                for (m, e) in ms.iter().zip(exp.iter()) {
+                    let got = r.read_block_header(m).unwrap();
+                    assert_eq!(&got, e);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    assert!(reader2.is_block_header_page_loaded(0));
+    assert!(reader2.is_block_header_page_loaded(1));
+    assert!(reader2.is_block_header_page_loaded(39));
+    for untouched in 2..39 {
+        assert!(!reader2.is_block_header_page_loaded(untouched));
+    }
+}
+
+#[test]
+fn segment_filter_backward_forward_round_trip_and_corruption() {
+    let mut legacy = SegmentFilter {
+        has_parents: true,
+        has_fts: true,
+        has_senders: true,
+        has_ingested_fine: false,
+        has_ingested_coarse: false,
+        fts_bloom: Bloom4096::default(),
+        sender_bloom: Bloom2048::default(),
+        parent_bloom: Bloom2048::default(),
+        ingested_bloom: None,
+        kinds: LabelFilter::Unknown,
+        sources: LabelFilter::Unknown,
+        fts_fuse: None,
+        sender_fuse: None,
+        parent_fuse: None,
+        has_short_text: false,
+        ascii_chars: [0, 0],
+        key_range: SegmentKeyRange::Unknown,
+    };
+    legacy.fts_bloom.insert_bit_u64(12345);
+    let legacy_bytes = legacy.encode();
+    assert_eq!(legacy_bytes.len(), 1 + Bloom4096::BYTE_LEN + 512);
+    assert_eq!(
+        legacy_bytes[0] & (FLAG_KIND_SOURCE_FILTER | FLAG_FUSE8_EXT),
+        0
+    );
+    let dec_legacy = SegmentFilter::decode(&legacy_bytes).unwrap();
+    assert_eq!(dec_legacy.kinds, LabelFilter::Unknown);
+    assert_eq!(dec_legacy.sources, LabelFilter::Unknown);
+    assert!(dec_legacy.fts_fuse.is_none());
+    assert_eq!(dec_legacy.encode(), legacy_bytes);
+
+    let mut bit6_only = legacy.clone();
+    bit6_only.kinds = LabelFilter::Exact(Box::from([
+        Kind::try_from("post").unwrap(),
+        Kind::try_from("reply").unwrap(),
+    ]));
+    bit6_only.sources = LabelFilter::Exact(Box::from([InstanceName::try_from("edge-a").unwrap()]));
+    let bit6_bytes = bit6_only.encode();
+    assert_ne!(bit6_bytes[0] & FLAG_KIND_SOURCE_FILTER, 0);
+    assert_eq!(bit6_bytes[0] & FLAG_FUSE8_EXT, 0);
+    let dec_bit6 = SegmentFilter::decode(&bit6_bytes).unwrap();
+    assert_eq!(dec_bit6.kinds, bit6_only.kinds);
+    assert_eq!(dec_bit6.sources, bit6_only.sources);
+    assert!(dec_bit6.fts_fuse.is_none());
+
+    let fuse = Fuse8::build(&[10u64, 20, 30, 40, 50]).unwrap();
+    let mut bit7_only = legacy.clone();
+    bit7_only.fts_fuse = Some(fuse.clone());
+    bit7_only.parent_fuse = Some(fuse.clone());
+    let bit7_bytes = bit7_only.encode();
+    assert_eq!(bit7_bytes[0] & FLAG_KIND_SOURCE_FILTER, 0);
+    assert_ne!(bit7_bytes[0] & FLAG_FUSE8_EXT, 0);
+    let dec_bit7 = SegmentFilter::decode(&bit7_bytes).unwrap();
+    assert_eq!(dec_bit7.kinds, LabelFilter::Unknown);
+    assert_eq!(dec_bit7.fts_fuse, Some(fuse.clone()));
+    assert!(dec_bit7.sender_fuse.is_none());
+    assert_eq!(dec_bit7.parent_fuse, Some(fuse.clone()));
+
+    let mut both = bit6_only;
+    both.ingested_bloom = Some(Bloom4096::default());
+    both.has_ingested_fine = true;
+    both.fts_fuse = Some(fuse.clone());
+    both.sender_fuse = Some(fuse);
+    both.has_short_text = true;
+    both.ascii_chars = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+    let both_bytes = both.encode();
+    let dec_both = SegmentFilter::decode(&both_bytes).unwrap();
+    assert_eq!(dec_both.kinds, both.kinds);
+    assert_eq!(dec_both.sources, both.sources);
+    assert_eq!(dec_both.fts_fuse, both.fts_fuse);
+    assert_eq!(dec_both.sender_fuse, both.sender_fuse);
+    assert!(dec_both.parent_fuse.is_none());
+    assert!(dec_both.has_short_text);
+    assert_eq!(dec_both.ascii_chars, both.ascii_chars);
+
+    assert!(SegmentFilter::decode(&both_bytes[..both_bytes.len() - 1]).is_none());
+    let mut with_extra = both_bytes.clone();
+    with_extra.push(0);
+    assert!(SegmentFilter::decode(&with_extra).is_none());
+
+    let mut bad_sub = bit7_bytes;
+    let sub_pos = 1 + Bloom4096::BYTE_LEN + 512;
+    bad_sub[sub_pos] = 0x08;
+    assert!(SegmentFilter::decode(&bad_sub).is_none());
+
+    let mut bad_mode = bit6_bytes.clone();
+    bad_mode[sub_pos] = 9;
+    assert!(SegmentFilter::decode(&bad_mode).is_none());
+
+    let mut bad_count = bit6_bytes;
+    bad_count[sub_pos + 1] = 65;
+    assert!(SegmentFilter::decode(&bad_count).is_none());
+}
+
+#[test]
+fn bucket_filtered_compaction_emits_only_used_kinds_and_over64_bloom() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::from([]),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    let events = vec![
+        StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(1).unwrap()),
+            event: mk_event(EventSpec {
+                source: "src-a",
+                stream: "only-alpha",
+                kind: "alpha",
+                key: None,
+                at_ms: 1_000,
+                node_tag: b"n1",
+                origin_seq: 1,
+                parent: None,
+                body: "alpha row",
+            }),
+        },
+        StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(2).unwrap()),
+            event: mk_event(EventSpec {
+                source: "src-b",
+                stream: "only-beta",
+                kind: "beta",
+                key: None,
+                at_ms: 2_000,
+                node_tag: b"n1",
+                origin_seq: 2,
+                parent: None,
+                body: "beta row",
+            }),
+        },
+    ];
+    let in_path = dir.path().join("in_kinds.eblk");
+    write_segment_from_arc_slice(&in_path, Arc::from(events), &opts, 2).unwrap();
+    let reader = Arc::new(SegmentReader::open(&in_path, Arc::clone(&codecs)).unwrap());
+    let alpha_idx = reader
+        .stream_index(&StreamId {
+            source: InstanceName::try_from("src-a").unwrap(),
+            stream: Stream::try_from("only-alpha").unwrap(),
+        })
+        .unwrap();
+    let inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader,
+        stream_indices: Some(Arc::from([alpha_idx])),
+        passthrough: PassthroughMode::Disabled,
+    }]);
+    let out_path = dir.path().join("out_alpha_only.eblk");
+    let (summary, _) = compact_segments_inner(&out_path, &inputs, &opts, 2, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        summary.filter.kinds,
+        LabelFilter::Exact(Box::from([Kind::try_from("alpha").unwrap()]))
+    );
+    assert_eq!(
+        summary.filter.sources,
+        LabelFilter::Exact(Box::from([InstanceName::try_from("src-a").unwrap()]))
+    );
+
+    let mut many_events = Vec::with_capacity(70);
+    for i in 0..70u64 {
+        let src = format!("src-{i:03}");
+        let kind = format!("kind-{i:03}");
+        many_events.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+            event: mk_event(EventSpec {
+                source: &src,
+                stream: "room",
+                kind: &kind,
+                key: None,
+                at_ms: 10_000 + i64::try_from(i).unwrap(),
+                node_tag: b"n1",
+                origin_seq: i + 1,
+                parent: None,
+                body: "many labels",
+            }),
+        });
+    }
+    let many_path = dir.path().join("many_labels.eblk");
+    let many_summary =
+        write_segment_from_arc_slice(&many_path, Arc::from(many_events), &opts, 2).unwrap();
+    assert!(matches!(many_summary.filter.kinds, LabelFilter::Bloom(_)));
+    assert!(matches!(many_summary.filter.sources, LabelFilter::Bloom(_)));
+    for i in 0..70u64 {
+        let kind = Kind::try_from(format!("kind-{i:03}")).unwrap();
+        let src = InstanceName::try_from(format!("src-{i:03}")).unwrap();
+        assert!(many_summary.filter.kinds.might_contain(&kind));
+        assert!(many_summary.filter.sources.might_contain(&src));
+    }
+}
+
+fn build_fuse8_test_events(count: u64) -> (Vec<StoredEvent>, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let mut events = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    let mut senders = Vec::with_capacity(events.capacity());
+    let mut parents = Vec::with_capacity(events.capacity());
+    let mut terms = Vec::new();
+    for i in 0..count {
+        let sender = i64::try_from(10_000 + i).unwrap();
+        let parent = Origin {
+            node: NodeId::from_public_key(b"parent-node"),
+            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+        };
+        let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+        let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+        let c = char::from(b'0' + u8::try_from(i % 10).unwrap());
+        let text_part = format!("tok{a}{b}{c}w{i:04}z");
+        let body = format!("s={sender}|t={text_part}");
+        for &term in crate::index::QueryTerms::from_needle(&text_part).as_slice() {
+            terms.push(term);
+        }
+        senders.push(hash_i64_u64(sender));
+        parents.push(hash_origin(parent));
+        events.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+            event: mk_event(EventSpec {
+                source: "edge",
+                stream: "s-pt",
+                kind: "post",
+                key: None,
+                at_ms: 1_000 + i64::try_from(i).unwrap(),
+                node_tag: b"n1",
+                origin_seq: i + 1,
+                parent: Some(parent),
+                body: &body,
+            }),
+        });
+    }
+    (events, terms, senders, parents)
+}
+
+fn assert_filter_covers_fuse_and_bloom(
+    filter: &SegmentFilter,
+    terms: &[u64],
+    senders: &[u64],
+    parents: &[u64],
+) {
+    let fts_fuse = filter.fts_fuse.as_ref().unwrap();
+    let sender_fuse = filter.sender_fuse.as_ref().unwrap();
+    let parent_fuse = filter.parent_fuse.as_ref().unwrap();
+    for &term in terms {
+        assert!(fts_fuse.might_contain(term));
+        assert!(
+            crate::index::bloom4096_bits_u64(term)
+                .into_iter()
+                .all(|bit| filter.fts_bloom.bit_is_set(bit))
+        );
+    }
+    for &sh in senders {
+        assert!(sender_fuse.might_contain(sh));
+        assert!(filter.sender_bloom.might_contain_u64(sh));
+    }
+    for &ph in parents {
+        assert!(parent_fuse.might_contain(ph));
+        assert!(filter.parent_bloom.might_contain_u64(ph));
+    }
+}
+
+#[test]
+fn fuse8_activates_on_large_segment_and_passthrough_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes,
+        block_events: 64,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    let (events_a, expected_terms, expected_senders, expected_parents) =
+        build_fuse8_test_events(600);
+    let p_a = dir.path().join("fuse_a.eblk");
+    let sum_a = write_segment_from_arc_slice(&p_a, Arc::from(events_a), &opts, 4).unwrap();
+    assert_filter_covers_fuse_and_bloom(
+        &sum_a.filter,
+        &expected_terms,
+        &expected_senders,
+        &expected_parents,
+    );
+
+    let events_b = vec![
+        StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(10_000).unwrap()),
+            event: mk_event(EventSpec {
+                source: "edge",
+                stream: "s-fresh",
+                kind: "post",
+                key: None,
+                at_ms: 50_000,
+                node_tag: b"n2",
+                origin_seq: 1,
+                parent: None,
+                body: "s=999999|t=uniquefreshtokenxyz",
+            }),
+        },
+        StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(10_001).unwrap()),
+            event: mk_event(EventSpec {
+                source: "edge",
+                stream: "s-fresh",
+                kind: "reply",
+                key: None,
+                at_ms: 50_001,
+                node_tag: b"n2",
+                origin_seq: 2,
+                parent: None,
+                body: "reply payload",
+            }),
+        },
+    ];
+    let p_b = dir.path().join("fuse_b.eblk");
+    write_segment_from_arc_slice(&p_b, Arc::from(events_b), &opts, 2).unwrap();
+
+    let inputs: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: Arc::new(SegmentReader::open(&p_a, Arc::clone(&codecs)).unwrap()),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+        },
+        CompactInput {
+            reader: Arc::new(SegmentReader::open(&p_b, Arc::clone(&codecs)).unwrap()),
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+        },
+    ]);
+    let p_merged = dir.path().join("fuse_merged.eblk");
+    let (sum_merged, stats) = compact_segments_inner(&p_merged, &inputs, &opts, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    assert!(stats.passthrough_blocks > 0);
+    assert_eq!(
+        sum_merged.filter.kinds,
+        LabelFilter::Exact(Box::from([
+            Kind::try_from("post").unwrap(),
+            Kind::try_from("reply").unwrap(),
+        ]))
+    );
+    let merged_reader = SegmentReader::open(&p_merged, codecs).unwrap();
+    let mf = merged_reader.filter().unwrap();
+    assert_filter_covers_fuse_and_bloom(mf, &expected_terms, &expected_senders, &expected_parents);
+    let merged_fts = mf.fts_fuse.as_ref().unwrap();
+    for &term in crate::index::QueryTerms::from_needle("uniquefreshtokenxyz").as_slice() {
+        assert!(merged_fts.might_contain(term));
+    }
+    assert!(
+        mf.sender_fuse
+            .as_ref()
+            .unwrap()
+            .might_contain(hash_i64_u64(999_999))
+    );
+}
+
+fn make_stored(seq: u64, spec: EventSpec<'_>) -> StoredEvent {
+    StoredEvent {
+        sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+        event: mk_event(spec),
+    }
+}
+
+struct CountingTestCodec {
+    decode_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl kernel::Codec for CountingTestCodec {
+    fn id(&self) -> CodecId {
+        CodecId(99)
+    }
+
+    fn name(&self) -> &'static str {
+        "count-text"
+    }
+
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0usize;
+        while i < raw.len() {
+            if raw[i] == b'p' {
+                let mut run = 1usize;
+                while i + run < raw.len() && raw[i + run] == b'p' && run < 255 {
+                    run += 1;
+                }
+                if run >= 3 {
+                    out.push(0xfe);
+                    out.push(u8::try_from(run).unwrap());
+                    i += run;
+                    continue;
+                }
+            }
+            if raw[i] == 0xfe {
+                out.push(0xfe);
+                out.push(0);
+            } else {
+                out.push(raw[i]);
+            }
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    fn decode(&self, packed: &[u8], expected_len: usize) -> Result<Vec<u8>, CodecError> {
+        self.decode_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut out = Vec::with_capacity(expected_len);
+        let mut i = 0usize;
+        while i < packed.len() {
+            if packed[i] == 0xfe {
+                if i + 1 >= packed.len() {
+                    return Err(CodecError::Damaged("truncated escape"));
+                }
+                let count = packed[i + 1];
+                if count == 0 {
+                    out.push(0xfe);
+                } else {
+                    out.extend(std::iter::repeat_n(b'p', usize::from(count)));
+                }
+                i += 2;
+            } else {
+                out.push(packed[i]);
+                i += 1;
+            }
+        }
+        if out.len() != expected_len {
+            return Err(CodecError::Damaged("count-text len mismatch"));
+        }
+        Ok(out)
+    }
+}
+
+fn build_q8_diverse_events() -> Vec<StoredEvent> {
+    let mut events = Vec::new();
+    let mut seq = 1u64;
+    let node_a = NodeId::from_public_key(b"q8-node-a");
+    let node_b = NodeId::from_public_key(b"q8-node-b");
+
+    for i in 0..40u64 {
+        let mut ev = make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: "s-const",
+                kind: "post",
+                key: Some(&format!("k-{i:03}")),
+                at_ms: 1_000 + i64::try_from(i * 10).unwrap(),
+                node_tag: b"q8-node-a",
+                origin_seq: i + 1,
+                parent: None,
+                body: &format!("constant-kind row payload number {i:03}"),
+            },
+        );
+        ev.event.origin = Some(Origin {
+            node: node_a,
+            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+        });
+        events.push(ev);
+        seq += 1;
+    }
+
+    let big_payload = "B".repeat(SLAB_PAYLOAD_MAX + 1_024);
+    for i in 0..40u64 {
+        let kind = if i % 3 == 0 { "post" } else { "reply" };
+        let key = if i % 2 == 0 {
+            Some(format!("mk-{}", i % 7))
+        } else {
+            None
+        };
+        let parent = if i % 5 == 0 {
+            Some(Origin {
+                node: node_b,
+                sequence: Sequence::new(NonZeroU64::new(500 + i).unwrap()),
+            })
+        } else {
+            None
+        };
+        let body = if i == 17 {
+            big_payload.as_str()
+        } else {
+            "mixed-kind payload body"
+        };
+        let mut ev = make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: "s-mixed",
+                kind,
+                key: key.as_deref(),
+                at_ms: 2_000 + i64::try_from(i * 10).unwrap(),
+                node_tag: b"q8-node-a",
+                origin_seq: i + 1,
+                parent,
+                body,
+            },
+        );
+        ev.event.version = u16::try_from((i % 3) + 1).unwrap();
+        ev.event.origin = match i % 3 {
+            0 => None,
+            1 => Some(Origin {
+                node: node_a,
+                sequence: Sequence::new(NonZeroU64::new(i + 100).unwrap()),
+            }),
+            _ => Some(Origin {
+                node: node_b,
+                sequence: Sequence::new(NonZeroU64::new(i + 200).unwrap()),
+            }),
+        };
+        if i % 4 == 0 {
+            ev.event.dedup_key = Some(DedupKey::of(format!("dedup-{i}").as_bytes()));
+        }
+        events.push(ev);
+        seq += 1;
+    }
+
+    for i in 0..20u64 {
+        let mut ev = make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: "s-noorig",
+                kind: "post",
+                key: None,
+                at_ms: 3_000 + i64::try_from(i * 10).unwrap(),
+                node_tag: b"q8-node-a",
+                origin_seq: 1,
+                parent: None,
+                body: "origin-none payload",
+            },
+        );
+        ev.event.origin = None;
+        events.push(ev);
+        seq += 1;
+    }
+    events
+}
+
+#[test]
+fn cached_block_soa_matches_read_block_and_shrinks_footprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q8.eblk");
+    let codecs = Arc::new(Codecs::default());
+    let events = build_q8_diverse_events();
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 64,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&path, events, &opts).unwrap();
+
+    let reader = SegmentReader::open(&path, codecs).unwrap();
+    let blocks = reader.all_blocks().unwrap();
+    assert_eq!(blocks.len(), 3);
+
+    for meta in &blocks {
+        let expected = reader.read_block(meta).unwrap();
+        let cached = reader.decode_block_soa(meta).unwrap();
+        assert_eq!(cached.len(), expected.len());
+        let mut payload_buf = Vec::new();
+        for (row, exp) in expected.iter().enumerate() {
+            assert_eq!(cached.materialize_row(row).as_ref(), Some(exp));
+            assert_eq!(cached.cursor_at(row), Some(Cursor::of(exp)));
+            assert_eq!(
+                cached.payload_ref_into(row, &mut payload_buf),
+                Some(exp.event.payload.as_ref())
+            );
+        }
+        assert!(cached.materialize_row(expected.len()).is_none());
+
+        let mid_cursor = Cursor::of(&expected[expected.len() / 2]);
+        let expected_pp = expected.partition_point(|s| Cursor::of(s) < mid_cursor);
+        assert_eq!(cached.partition_point_cursor_lt(mid_cursor), expected_pp);
+
+        if let Some(sample_key) = expected.iter().find_map(|s| s.event.key.clone()) {
+            let kh = hash_bytes_u64(sample_key.as_ref().as_bytes());
+            let mut visited = Vec::new();
+            cached.visit_key(&sample_key, kh, &mut payload_buf, |stored| {
+                visited.push(stored.to_owned());
+                true
+            });
+            let exp_matches: Vec<StoredEvent> = expected
+                .iter()
+                .filter(|s| s.event.key.as_ref() == Some(&sample_key))
+                .cloned()
+                .collect();
+            assert_eq!(visited, exp_matches);
+
+            let mut newest = HashMap::new();
+            cached.newest_for_key(&sample_key, kh, &mut newest);
+            assert_eq!(newest.get(&sample_key), exp_matches.last());
+        }
+
+        let aos_struct_bytes = expected.len() * std::mem::size_of::<StoredEvent>();
+        let payload_bytes: usize = expected.iter().map(|s| s.event.payload.len()).sum();
+        assert!(cached.approx_heap_bytes() < aos_struct_bytes + payload_bytes);
+    }
+}
+
+fn verify_lazy_block_pruning_and_single_decode(
+    reader: &SegmentReader,
+    meta: &BlockMeta,
+    decode_calls: &Arc<std::sync::atomic::AtomicUsize>,
+    wanted_kind_idx: u16,
+    absent_kind_idx: u16,
+    parent: Origin,
+) {
+    let count = meta.event_count as usize;
+    decode_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let mut lazy = LazyBlock::open(reader, meta).unwrap();
+    let mut rows: Vec<usize> = (0..count).collect();
+    lazy.filter_rows_by_kind(absent_kind_idx, &mut rows)
+        .unwrap();
+    assert!(rows.is_empty());
+    assert!(!lazy.is_col_loaded(ColumnKind::Text));
+    assert!(!lazy.is_col_loaded(ColumnKind::Rest));
+    assert!(!lazy.is_col_loaded(ColumnKind::Sequences));
+    assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let mut lazy_time = LazyBlock::open(reader, meta).unwrap();
+    let mut rows_time: Vec<usize> = (0..count).collect();
+    lazy_time
+        .filter_rows_by_time(
+            ColumnKind::Times,
+            Some(Timestamp::from_millis(9_999_999)),
+            None,
+            &mut rows_time,
+        )
+        .unwrap();
+    assert!(rows_time.is_empty());
+    assert!(lazy_time.is_col_loaded(ColumnKind::Times));
+    assert!(!lazy_time.is_col_loaded(ColumnKind::Text));
+    assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let mut lazy_key = LazyBlock::open(reader, meta).unwrap();
+    let mut key_rows = Vec::new();
+    lazy_key
+        .scan_key_rows(&Key::try_from("nonexistent-key").unwrap(), &mut key_rows)
+        .unwrap();
+    assert!(key_rows.is_empty());
+    assert!(lazy_key.is_col_loaded(ColumnKind::Keys));
+    assert!(!lazy_key.is_col_loaded(ColumnKind::Text));
+    assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let mut lazy_match = LazyBlock::open(reader, meta).unwrap();
+    let mut surviving: Vec<usize> = (0..count).collect();
+    lazy_match
+        .filter_rows_by_kind(wanted_kind_idx, &mut surviving)
+        .unwrap();
+    lazy_match
+        .filter_rows_by_parent(parent, &mut surviving)
+        .unwrap();
+    assert_eq!(surviving, vec![3]);
+    let matcher = TextMatcher::new("needle_target_row");
+    let mut lower = String::new();
+    assert!(
+        lazy_match
+            .text_column_matches(&matcher, &mut lower)
+            .unwrap()
+    );
+    assert!(lazy_match.is_col_loaded(ColumnKind::Text));
+    assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let mut decoded = Vec::new();
+    lazy_match
+        .decode_selected_rows(&surviving, &mut decoded)
+        .unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let full = reader.read_block(meta).unwrap();
+    assert_eq!(decoded[0], full[3]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn lazy_block_prunes_unneeded_columns_single_decodes_and_checks_crc() {
+    let dir = tempfile::tempdir().unwrap();
+    let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut codecs = Codecs::default();
+    codecs
+        .add(CountingTestCodec {
+            decode_calls: Arc::clone(&decode_calls),
+        })
+        .unwrap();
+    let codecs = Arc::new(codecs);
+
+    let target_parent = Origin {
+        node: NodeId::from_public_key(b"q5-parent"),
+        sequence: Sequence::new(NonZeroU64::new(42).unwrap()),
+    };
+
+    for (label, noise_len, p_len) in [("small", 0usize, 32usize), ("large", 14_000usize, 400usize)]
+    {
+        let path = dir.path().join(format!("q5-{label}.eblk"));
+        let p_run = "p".repeat(p_len);
+        let mut events = Vec::new();
+        for i in 0..24u64 {
+            let mut noise = String::with_capacity(noise_len);
+            let mut state = crate::index::splitmix64(i + 100);
+            for _ in 0..noise_len {
+                state = crate::index::splitmix64(state);
+                let ch = b'a' + u8::try_from(state % 26).unwrap();
+                noise.push(char::from(if ch == b'p' { b'q' } else { ch }));
+            }
+            let body = if i == 3 {
+                format!("needle_target_row {p_run} {noise}")
+            } else {
+                format!("other_row_{i:02} {p_run} {noise}")
+            };
+            events.push(make_stored(
+                i + 1,
+                EventSpec {
+                    source: "src",
+                    stream: "room",
+                    kind: "post",
+                    key: Some(&format!("k-{i:02}")),
+                    at_ms: 10_000 + i64::try_from(i * 100).unwrap(),
+                    node_tag: b"q5-node",
+                    origin_seq: i + 1,
+                    parent: (i == 3).then_some(target_parent),
+                    body: &body,
+                },
+            ));
+        }
+        events.push(make_stored(
+            25,
+            EventSpec {
+                source: "src",
+                stream: "other-stream",
+                kind: "reply",
+                key: None,
+                at_ms: 99_000,
+                node_tag: b"q5-node",
+                origin_seq: 25,
+                parent: None,
+                body: "other kind",
+            },
+        ));
+        let opts = SegmentWriteOptions {
+            codecs: &codecs,
+            text_codec: Some("count-text"),
+            fast_text_codec: false,
+            zstd_level: 1,
+            shapes: &[],
+            block_events: 64,
+            index: IndexConfig::default(),
+            sync_file: false,
+            sync_parent_dir: false,
+        };
+        write_segment(&path, events, &opts).unwrap();
+
+        let reader = SegmentReader::open(&path, Arc::clone(&codecs)).unwrap();
+        let room_blocks = reader
+            .blocks_for_stream(&StreamId {
+                source: InstanceName::try_from("src").unwrap(),
+                stream: Stream::try_from("room").unwrap(),
+            })
+            .unwrap();
+        assert_eq!(room_blocks.len(), 1);
+        let meta = room_blocks[0];
+        if label == "small" {
+            assert!(meta.block_len <= LAZY_SINGLE_READ_MAX_BYTES);
+        } else {
+            assert!(meta.block_len > LAZY_SINGLE_READ_MAX_BYTES);
+        }
+
+        let post_kid = reader.kind_index(&Kind::try_from("post").unwrap()).unwrap();
+        let reply_kid = reader
+            .kind_index(&Kind::try_from("reply").unwrap())
+            .unwrap();
+        verify_lazy_block_pruning_and_single_decode(
+            &reader,
+            &meta,
+            &decode_calls,
+            post_kid,
+            reply_kid,
+            target_parent,
+        );
+
+        // Verify BlockReadHint::MetadataPrefix and open_with_preloaded_text avoid double text decode.
+        decode_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut prefix_lazy =
+            LazyBlock::open_with_hint(&reader, &meta, BlockReadHint::MetadataPrefix).unwrap();
+        if label == "small" {
+            assert!(prefix_lazy.is_full_prefetch());
+        } else {
+            assert!(prefix_lazy.is_prefix_prefetch());
+        }
+        let mut prefix_keys = Vec::new();
+        prefix_lazy
+            .scan_key_rows(&Key::try_from("k-03").unwrap(), &mut prefix_keys)
+            .unwrap();
+        assert_eq!(prefix_keys, vec![3]);
+        assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let text_raw = prefix_lazy
+            .ensure_col(ColumnKind::Text)
+            .unwrap()
+            .to_vec()
+            .into_boxed_slice();
+        assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let promoted = LazyBlock::open_with_preloaded_text(
+            &reader,
+            &meta,
+            BlockReadHint::MetadataPrefix,
+            text_raw,
+        )
+        .unwrap()
+        .into_cached_block()
+        .unwrap();
+        assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(promoted.len(), meta.event_count as usize);
+
+        let corrupt_path = dir.path().join(format!("q5-{label}-corrupt.eblk"));
+        let mut raw = fs::read(&path).unwrap();
+        let descs = reader.read_block_header(&meta).unwrap();
+        let text_desc = descs[ColumnKind::Text as usize];
+        let flip = usize::try_from(
+            meta.file_offset + BLOCK_HEADER_BYTES as u64 + u64::from(text_desc.rel_offset),
+        )
+        .unwrap();
+        raw[flip] ^= 0xff;
+        fs::write(&corrupt_path, raw).unwrap();
+
+        let corrupt_reader = SegmentReader::open(&corrupt_path, Arc::clone(&codecs)).unwrap();
+        let mut corrupt_lazy = LazyBlock::open(&corrupt_reader, &meta).unwrap();
+        let mut keys_out = Vec::new();
+        corrupt_lazy
+            .scan_key_rows(&Key::try_from("k-03").unwrap(), &mut keys_out)
+            .unwrap();
+        assert_eq!(keys_out, vec![3]);
+        let mut lower = String::new();
+        let err = corrupt_lazy
+            .text_column_matches(&TextMatcher::new("needle"), &mut lower)
+            .unwrap_err();
+        assert!(matches!(err, SegmentError::Corrupt { .. }));
+    }
+}
+
+#[test]
+fn stream_block_id_range_lookup_is_exact_and_logarithmic_across_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q7-streams.eblk");
+    let codecs = Arc::new(Codecs::default());
+    let mut events = Vec::new();
+    let mut seq = 1u64;
+    for s in 0..320u64 {
+        let rows_in_stream = if s % 40 == 0 { 12u64 } else { 2u64 };
+        let sname = format!("stream-{s:04}");
+        for j in 0..rows_in_stream {
+            events.push(make_stored(
+                seq,
+                EventSpec {
+                    source: "src",
+                    stream: &sname,
+                    kind: "post",
+                    key: None,
+                    at_ms: 1_000 + i64::try_from(j).unwrap(),
+                    node_tag: b"q7-node",
+                    origin_seq: seq,
+                    parent: None,
+                    body: "payload",
+                },
+            ));
+            seq += 1;
+        }
+    }
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 4,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&path, events, &opts).unwrap();
+
+    let reader = SegmentReader::open(&path, codecs).unwrap();
+    assert!(reader.page_count() >= 3);
+    for s in 0..320u64 {
+        let sid = StreamId {
+            source: InstanceName::try_from("src").unwrap(),
+            stream: Stream::try_from(format!("stream-{s:04}").as_str()).unwrap(),
+        };
+        let blocks = reader.blocks_for_stream(&sid).unwrap();
+        let expected = (blocks[0].block_id, blocks[blocks.len() - 1].block_id);
+        assert_eq!(reader.stream_block_id_range(&sid).unwrap(), Some(expected));
+    }
+    let missing = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("stream-absent").unwrap(),
+    };
+    assert_eq!(reader.stream_block_id_range(&missing).unwrap(), None);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn coalesced_spans_and_block_reads_respect_gaps_caps_parity_and_crc() {
+    let mk_meta = |id: u32, off: u64, len: u32| BlockMeta {
+        block_id: id,
+        stream_idx: 0,
+        file_offset: off,
+        block_len: len,
+        event_count: 1,
+        min_seq: Sequence::FIRST,
+        max_seq: Sequence::FIRST,
+        earliest_at: Timestamp::from_millis(0),
+        latest_at: Timestamp::from_millis(0),
+        earliest_ingested_at: Timestamp::from_millis(0),
+        latest_ingested_at: Timestamp::from_millis(0),
+        kind_mask: 1,
+        has_parents: false,
+        seq_sorted: true,
+        has_dedups: false,
+    };
+
+    let synthetic = vec![
+        mk_meta(0, 100, 1_000),
+        mk_meta(1, 1_100, 1_000),
+        mk_meta(2, 2_600, 1_000),
+        mk_meta(3, 50_000, 2_000),
+        mk_meta(4, 52_000, 5_000),
+        mk_meta(5, 57_000, 20_000),
+    ];
+    let spans = plan_coalesced_spans(&synthetic, 1_000, 8_000).unwrap();
+    assert_eq!(spans.len(), 3);
+    assert!(plan_coalesced_spans(&[mk_meta(0, u64::MAX - 10, 100)], 1_000, 8_000).is_none());
+    assert_eq!(
+        spans[0],
+        CoalescedSpan {
+            start_idx: 0,
+            end_idx: 3,
+            file_offset: 100,
+            span_len: 3_500
+        }
+    );
+    assert_eq!(
+        spans[1],
+        CoalescedSpan {
+            start_idx: 3,
+            end_idx: 5,
+            file_offset: 50_000,
+            span_len: 7_000
+        }
+    );
+    assert_eq!(
+        spans[2],
+        CoalescedSpan {
+            start_idx: 5,
+            end_idx: 6,
+            file_offset: 57_000,
+            span_len: 20_000
+        }
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q9-coalesce.eblk");
+    let codecs = Arc::new(Codecs::default());
+    let mut events = Vec::new();
+    for i in 0..80u64 {
+        events.push(make_stored(
+            i + 1,
+            EventSpec {
+                source: "src",
+                stream: "s",
+                kind: "post",
+                key: Some(&format!("k-{i:03}")),
+                at_ms: 1_000 + i64::try_from(i).unwrap(),
+                node_tag: b"q9-node",
+                origin_seq: i + 1,
+                parent: None,
+                body: &format!("coalesced block event payload {i:03} padding"),
+            },
+        ));
+    }
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 8,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&path, events, &opts).unwrap();
+
+    let reader = SegmentReader::open(&path, Arc::clone(&codecs)).unwrap();
+    let blocks = reader.all_blocks().unwrap();
+    assert_eq!(blocks.len(), 10);
+
+    let mut expected = Vec::new();
+    for meta in &blocks {
+        expected.extend(reader.read_block(meta).unwrap());
+    }
+    let mut got = Vec::new();
+    let mut raw_buf = Vec::new();
+    let mut cols: [Vec<u8>; COLUMN_COUNT] = std::array::from_fn(|_| Vec::new());
+    let mut tmp = Vec::new();
+    reader
+        .for_each_block_coalesced(
+            &blocks,
+            COALESCE_GAP_BYTES,
+            COALESCE_MAX_SPAN_BYTES,
+            &mut raw_buf,
+            &mut cols,
+            &mut tmp,
+            |_, decoded| -> Result<bool, SegmentError> {
+                got.append(decoded);
+                Ok(true)
+            },
+        )
+        .unwrap();
+    assert_eq!(got, expected);
+
+    let mut early_blocks = 0usize;
+    reader
+        .for_each_block_coalesced(
+            &blocks,
+            COALESCE_GAP_BYTES,
+            COALESCE_MAX_SPAN_BYTES,
+            &mut raw_buf,
+            &mut cols,
+            &mut tmp,
+            |_, _| -> Result<bool, SegmentError> {
+                early_blocks += 1;
+                Ok(early_blocks < 3)
+            },
+        )
+        .unwrap();
+    assert_eq!(early_blocks, 3);
+
+    let corrupt_path = dir.path().join("q9-coalesce-corrupt.eblk");
+    let mut file_bytes = fs::read(&path).unwrap();
+    let mid_meta = blocks[5];
+    let mid_desc = reader.read_block_header(&mid_meta).unwrap()[ColumnKind::Text as usize];
+    let flip = usize::try_from(
+        mid_meta.file_offset + BLOCK_HEADER_BYTES as u64 + u64::from(mid_desc.rel_offset),
+    )
+    .unwrap();
+    file_bytes[flip] ^= 0xff;
+    fs::write(&corrupt_path, file_bytes).unwrap();
+    let corrupt_reader = SegmentReader::open(&corrupt_path, codecs).unwrap();
+    let err = corrupt_reader
+        .for_each_block_coalesced(
+            &blocks,
+            COALESCE_GAP_BYTES,
+            COALESCE_MAX_SPAN_BYTES,
+            &mut raw_buf,
+            &mut cols,
+            &mut tmp,
+            |_, _| -> Result<bool, SegmentError> { Ok(true) },
+        )
+        .unwrap_err();
+    assert!(matches!(err, SegmentError::Corrupt { .. }));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tail_coalescence_corrupt_tail_len_and_speculative_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+
+    let small_path = dir.path().join("q9-small.eblk");
+    let small_events: Vec<StoredEvent> = (0..16u64)
+        .map(|i| {
+            make_stored(
+                i + 1,
+                EventSpec {
+                    source: "src",
+                    stream: "room",
+                    kind: "post",
+                    key: Some(&format!("sk-{i}")),
+                    at_ms: 1_000 + i64::try_from(i).unwrap(),
+                    node_tag: b"q9-s",
+                    origin_seq: i + 1,
+                    parent: None,
+                    body: &format!("smallspeculative{i:03} token"),
+                },
+            )
+        })
+        .collect();
+    let small_opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 8,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&small_path, small_events, &small_opts).unwrap();
+    let small_reader = SegmentReader::open(&small_path, Arc::clone(&codecs)).unwrap();
+    let fts_dir = small_reader
+        .posting_dir(PostingSectionKind::Fts)
+        .unwrap()
+        .unwrap();
+    assert!(small_reader.has_inline_fts_dir());
+    let term = crate::index::query_trigrams("smallspeculative005")[0];
+    let pidx = fts_dir.find_page(term).unwrap();
+    let page = small_reader
+        .read_posting_page(PostingSectionKind::Fts, fts_dir.pages[pidx])
+        .unwrap();
+    assert!(page.lookup_entry(term).is_some());
+    let ing_dir = small_reader.ingested_dir().unwrap().unwrap();
+    assert!(small_reader.has_inline_ingested_dir());
+    let ing_page = small_reader.read_ingested_page(ing_dir.pages[0]).unwrap();
+    assert_eq!(ing_page.len(), 16);
+
+    let big_path = dir.path().join("q9-big-tail.eblk");
+    let mut big_events = Vec::with_capacity(2_600);
+    for i in 0..2_600u64 {
+        let h0 = crate::index::splitmix64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1);
+        let h1 = crate::index::splitmix64(h0 ^ 0xbf58_476d_1ce4_e5b9);
+        let h2 = crate::index::splitmix64(h1 ^ 0x94d0_49bb_1331_11eb);
+        let sname = format!("s-{h0:016x}-{h1:016x}-{h2:016x}-{i:04}");
+        let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+        let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+        let c = char::from(b'a' + u8::try_from((i / 676) % 26).unwrap());
+        big_events.push(make_stored(
+            i + 1,
+            EventSpec {
+                source: "src-big",
+                stream: &sname,
+                kind: "post",
+                key: None,
+                at_ms: 5_000 + i64::try_from(i).unwrap(),
+                node_tag: b"q9-b",
+                origin_seq: i + 1,
+                parent: None,
+                body: &format!("bigtail{a}{b}{c}t{i:04}q"),
+            },
+        ));
+    }
+    let big_opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 4,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&big_path, big_events, &big_opts).unwrap();
+    let mut raw_big = fs::read(&big_path).unwrap();
+    let trailer_start = raw_big.len() - TRAILER_BYTES;
+    let orig_tail_len = u32::from_be_bytes(
+        raw_big[trailer_start + 16..trailer_start + 20]
+            .try_into()
+            .unwrap(),
+    );
+    assert!(u64::from(orig_tail_len) > TAIL_READ_BYTES);
+
+    let big_reader = SegmentReader::open(&big_path, Arc::clone(&codecs)).unwrap();
+    assert_eq!(big_reader.streams().len(), 2_600);
+    assert_eq!(big_reader.event_count(), 2_600);
+    let big_fts = big_reader
+        .posting_dir(PostingSectionKind::Fts)
+        .unwrap()
+        .unwrap();
+    assert!(!big_fts.pages.is_empty());
+    let big_term = crate::index::query_trigrams("bigtailaaat0000q")[0];
+    let bp = big_fts.find_page(big_term).unwrap();
+    let bpage = big_reader
+        .read_posting_page(PostingSectionKind::Fts, big_fts.pages[bp])
+        .unwrap();
+    assert!(bpage.lookup_entry(big_term).is_some());
+
+    let corrupt_tail_path = dir.path().join("q9-corrupt-tail-len.eblk");
+    raw_big[trailer_start + 16..trailer_start + 20].copy_from_slice(&u32::MAX.to_be_bytes());
+    fs::write(&corrupt_tail_path, &raw_big).unwrap();
+    let fallback_reader = SegmentReader::open(&corrupt_tail_path, codecs).unwrap();
+    assert_eq!(fallback_reader.streams().len(), 2_600);
+    assert_eq!(fallback_reader.event_count(), 2_600);
+    assert_eq!(
+        fallback_reader.all_blocks().unwrap().len(),
+        big_reader.all_blocks().unwrap().len()
+    );
+}
+
+#[test]
+fn block_header_slot_guards_corrupt_u32_max_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nit-slot.eblk");
+    let codecs = Arc::new(Codecs::default());
+    let events = vec![make_stored(
+        1,
+        EventSpec {
+            source: "src",
+            stream: "room",
+            kind: "post",
+            key: None,
+            at_ms: 1_000,
+            node_tag: b"nit",
+            origin_seq: 1,
+            parent: None,
+            body: "ok",
+        },
+    )];
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 8,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&path, events, &opts).unwrap();
+    let mut reader = SegmentReader::open(&path, codecs).unwrap();
+    reader.corrupt_first_page_block_range(0, u32::MAX);
+    assert!(reader.block_header_slot(0).is_none());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn section_level_bitflips_in_posting_ingested_and_key_filter_pages_yield_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg_path = dir.path().join("sections.eblk");
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(SenderTextShape)];
+
+    let parent_origin = Origin {
+        node: NodeId::from_public_key(b"parent-node"),
+        sequence: Sequence::FIRST,
+    };
+    let mut events = Vec::new();
+    for i in 0..16u64 {
+        let stream = if i < 8 { "alpha" } else { "beta" };
+        let (kind, key) = match i {
+            0 | 1 => ("post", Some("edited-key")),
+            2 => ("post", Some("deleted-key")),
+            3 => ("post.deleted", Some("deleted-key")),
+            _ => ("post", Some("unique-key")),
+        };
+        let owned_key = key.map(|k| {
+            if k == "unique-key" {
+                format!("uk-{i}")
+            } else {
+                k.to_owned()
+            }
+        });
+        let sender = i64::try_from(100 + (i % 4)).unwrap();
+        let body = format!("s={sender}|t=sectionbitflip{i:03} alpha beta gamma");
+        events.push(make_stored(
+            i + 1,
+            EventSpec {
+                source: "src",
+                stream,
+                kind,
+                key: owned_key.as_deref(),
+                at_ms: 1_700_000_000_000 + i64::try_from(i * 100).unwrap(),
+                node_tag: b"sec-node",
+                origin_seq: i + 1,
+                parent: (i % 2 == 0).then_some(parent_origin),
+                body: &body,
+            },
+        ));
+    }
+
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &shapes,
+        block_events: 4,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&seg_path, events, &opts).unwrap();
+
+    let clean = fs::read(&seg_path).unwrap();
+    let reader = SegmentReader::open(&seg_path, Arc::clone(&codecs)).unwrap();
+    let d = &reader.dir;
+    assert!(d.fts.len > 0);
+    assert!(d.senders.len > 0);
+    assert!(d.parents.len > 0);
+    assert!(d.seq_map.len > 0);
+    assert!(d.ingested_index.len > 0);
+    assert!(d.dicts.len > 0);
+    assert!(d.overlays.len > 0);
+    assert!(d.pages[0].key_filters.len > 0);
+
+    let write_flipped = |name: &str, offset: usize| -> std::path::PathBuf {
+        let mut damaged = clean.clone();
+        damaged[offset] ^= 0x5a;
+        let out = dir.path().join(name);
+        fs::write(&out, damaged).unwrap();
+        out
+    };
+
+    for (label, section) in [
+        ("fts", d.fts),
+        ("senders", d.senders),
+        ("parents", d.parents),
+        ("seq_map", d.seq_map),
+    ] {
+        let kind = match label {
+            "fts" => PostingSectionKind::Fts,
+            "senders" => PostingSectionKind::Senders,
+            "parents" => PostingSectionKind::Parents,
+            _ => PostingSectionKind::SeqMap,
+        };
+        let start = usize::try_from(section.offset).unwrap();
+        let last = start + usize::try_from(section.len).unwrap() - 1;
+        for (pos_tag, flip_at) in [("start", start), ("last", last)] {
+            let p = write_flipped(&format!("flip-{label}-{pos_tag}.eblk"), flip_at);
+            let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
+            let res = r.posting_dir(kind).and_then(|opt| {
+                let pdir = opt.expect("posting dir present");
+                r.read_posting_page(kind, pdir.pages[0]).map(|_| ())
+            });
+            assert!(
+                matches!(res, Err(SegmentError::Corrupt { .. })),
+                "expected Corrupt for {label}/{pos_tag}, got {res:?}"
+            );
+        }
+    }
+
+    {
+        let start = usize::try_from(d.ingested_index.offset).unwrap();
+        let last = start + usize::try_from(d.ingested_index.len).unwrap() - 1;
+        for (pos_tag, flip_at) in [("start", start), ("last", last)] {
+            let p = write_flipped(&format!("flip-ingested-{pos_tag}.eblk"), flip_at);
+            let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
+            let res = r.ingested_dir().and_then(|opt| {
+                let idir = opt.expect("ingested dir present");
+                r.read_ingested_page(idir.pages[0]).map(|_| ())
+            });
+            assert!(
+                matches!(res, Err(SegmentError::Corrupt { .. })),
+                "expected Corrupt for ingested/{pos_tag}, got {res:?}"
+            );
+        }
+    }
+
+    {
+        let start = usize::try_from(d.dicts.offset).unwrap();
+        let last = start + usize::try_from(d.dicts.len).unwrap() - 1;
+        for (pos_tag, flip_at) in [("start", start), ("last", last)] {
+            let p = write_flipped(&format!("flip-dicts-{pos_tag}.eblk"), flip_at);
+            let res = SegmentReader::open(&p, Arc::clone(&codecs));
+            assert!(
+                matches!(res, Err(SegmentError::Corrupt { .. })),
+                "expected Corrupt for dicts/{pos_tag}, got {:?}",
+                res.err()
+            );
+        }
+    }
+
+    {
+        let stream = StreamId {
+            source: InstanceName::try_from("src").unwrap(),
+            stream: Stream::try_from("alpha").unwrap(),
+        };
+        let key = Key::try_from("edited-key").unwrap();
+        let start = usize::try_from(d.overlays.offset).unwrap();
+        let last = start + usize::try_from(d.overlays.len).unwrap() - 1;
+        for (pos_tag, flip_at) in [("start", start), ("last", last)] {
+            let p = write_flipped(&format!("flip-overlays-{pos_tag}.eblk"), flip_at);
+            let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
+            let res = r.overlay_for(&stream, &key);
+            assert!(
+                matches!(res, Err(SegmentError::Corrupt { .. })),
+                "expected Corrupt for overlays/{pos_tag}, got {res:?}"
+            );
+        }
+    }
+
+    {
+        let kf = d.pages[0].key_filters;
+        let start = usize::try_from(kf.offset).unwrap();
+        let last = start + usize::try_from(kf.len).unwrap() - 1;
+        for (pos_tag, flip_at) in [("start", start), ("last", last)] {
+            let p = write_flipped(&format!("flip-kf-{pos_tag}.eblk"), flip_at);
+            let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
+            let res = r.read_key_filter_page(0);
+            assert!(
+                matches!(res, Err(SegmentError::Corrupt { .. })),
+                "expected Corrupt for key_filters/{pos_tag}, got {res:?}"
+            );
+        }
+    }
+
+    // Exercise non-inline (> 16 KiB) posting and ingested page CRC paths directly.
+    let big_path = dir.path().join("big-pages.eblk");
+    let big_events: Vec<StoredEvent> = (0..5_000u64)
+        .map(|i| {
+            let c0 = char::from(b'a' + u8::try_from(i % 26).unwrap());
+            let c1 = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+            let c2 = char::from(b'a' + u8::try_from((i / 676) % 26).unwrap());
+            let mix = crate::index::splitmix64(i.wrapping_add(1));
+            let jitter = i64::try_from(mix % 1_000_000_000_000).unwrap();
+            make_stored(
+                i + 1,
+                EventSpec {
+                    source: "src",
+                    stream: &format!("s-{:02}", i % 32),
+                    kind: "post",
+                    key: None,
+                    at_ms: 1_700_000_000_000 + jitter,
+                    node_tag: b"big-node",
+                    origin_seq: i + 1,
+                    parent: None,
+                    body: &format!("s=1|t=tok{c0}{c1}{c2}x{i:04}z"),
+                },
+            )
+        })
+        .collect();
+    write_segment(&big_path, big_events, &opts).unwrap();
+    let big_raw = fs::read(&big_path).unwrap();
+    let big_reader = SegmentReader::open(&big_path, Arc::clone(&codecs)).unwrap();
+    assert!((big_reader.dir.fts.len as usize) > super::format::SPECULATIVE_DIR_READ_BYTES);
+    assert!(
+        (big_reader.dir.ingested_index.len as usize) > super::format::SPECULATIVE_DIR_READ_BYTES
+    );
+
+    let fts_p0 = big_reader
+        .posting_dir(PostingSectionKind::Fts)
+        .unwrap()
+        .unwrap()
+        .pages[0];
+    let mut big_fts_damaged = big_raw.clone();
+    let fts_flip =
+        usize::try_from(big_reader.dir.fts.offset + u64::from(fts_p0.rel_offset)).unwrap();
+    big_fts_damaged[fts_flip] ^= 0xff;
+    let big_fts_path = dir.path().join("big-fts-page-flip.eblk");
+    fs::write(&big_fts_path, big_fts_damaged).unwrap();
+    let big_fts_reader = SegmentReader::open(&big_fts_path, Arc::clone(&codecs)).unwrap();
+    let fts_dir = big_fts_reader
+        .posting_dir(PostingSectionKind::Fts)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        big_fts_reader.read_posting_page(PostingSectionKind::Fts, fts_dir.pages[0]),
+        Err(SegmentError::Corrupt { .. })
+    ));
+
+    let ing_p0 = big_reader.ingested_dir().unwrap().unwrap().pages[0];
+    let mut big_ing_damaged = big_raw;
+    let ing_flip =
+        usize::try_from(big_reader.dir.ingested_index.offset + u64::from(ing_p0.rel_offset))
+            .unwrap();
+    big_ing_damaged[ing_flip] ^= 0xff;
+    let big_ing_path = dir.path().join("big-ing-page-flip.eblk");
+    fs::write(&big_ing_path, big_ing_damaged).unwrap();
+    let big_ing_reader = SegmentReader::open(&big_ing_path, codecs).unwrap();
+    let ing_dir = big_ing_reader.ingested_dir().unwrap().unwrap();
+    assert!(matches!(
+        big_ing_reader.read_ingested_page(ing_dir.pages[0]),
+        Err(SegmentError::Corrupt { .. })
+    ));
+}
+
+struct MultiSpanTestShape;
+
+impl Shape for MultiSpanTestShape {
+    fn kind(&self) -> kernel::KindVersion {
+        kernel::KindVersion::static_new("post", 1)
+    }
+
+    fn extract(&self, payload: &[u8], out: &mut Extracted) {
+        if let Some(sep) = payload.iter().position(|&b| b == b'|') {
+            if sep > 0 {
+                out.text_spans.push(0..sep);
+            }
+            if sep + 1 < payload.len() {
+                out.text_spans.push(sep + 1..payload.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn wave4b_cuts_prefilter_handles_spans_unicode_and_binary() {
+    let mk_post = |seq: u64, body: &str| {
+        make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: "room",
+                kind: "post",
+                key: None,
+                at_ms: 1_000 + i64::try_from(seq).unwrap(),
+                node_tag: b"c",
+                origin_seq: seq,
+                parent: None,
+                body,
+            },
+        )
+    };
+    let mut bin_event = make_stored(
+        6,
+        EventSpec {
+            source: "src",
+            stream: "room",
+            kind: "rawbin",
+            key: None,
+            at_ms: 1_006,
+            node_tag: b"c",
+            origin_seq: 6,
+            parent: None,
+            body: "",
+        },
+    );
+    bin_event.event.payload = Payload::from(b"\xff\xfehello_bin_ascii".to_vec());
+
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let path = dir.path().join("cuts-prefilter.eblk");
+    let events = vec![
+        mk_post(1, "alpha|beta"),
+        mk_post(2, "end при|вет start"),
+        mk_post(3, "prefix|мир ПрИвЕт ok"),
+        mk_post(4, "abc|xyz"),
+        mk_post(5, "x|große straße"),
+        bin_event,
+    ];
+    let shapes: Vec<Arc<dyn Shape>> = vec![Arc::new(MultiSpanTestShape)];
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &shapes,
+        block_events: 64,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&path, events, &opts).unwrap();
+    let reader = SegmentReader::open(&path, Arc::clone(&codecs)).unwrap();
+    let meta = reader.all_blocks().unwrap()[0];
+
+    let mut lower = String::new();
+    let mut lazy = LazyBlock::open(&reader, &meta).unwrap();
+    let mut rows: Vec<usize> = (0..6).collect();
+    let verified = lazy
+        .filter_rows_by_text_cuts(
+            &TextMatcher::new("habe"),
+            true,
+            false,
+            &mut rows,
+            &mut lower,
+        )
+        .unwrap();
+    assert!(!verified);
+    assert_eq!(rows, vec![5]);
+    assert!(!lazy.is_col_loaded(ColumnKind::Rest));
+
+    let mut lazy_ru = LazyBlock::open(&reader, &meta).unwrap();
+    let mut rows_ru: Vec<usize> = (0..6).collect();
+    let verified_ru = lazy_ru
+        .filter_rows_by_text_cuts(
+            &TextMatcher::new("привет"),
+            false,
+            false,
+            &mut rows_ru,
+            &mut lower,
+        )
+        .unwrap();
+    assert!(verified_ru);
+    assert_eq!(rows_ru, vec![2]);
+
+    let mut lazy_de = LazyBlock::open(&reader, &meta).unwrap();
+    let mut rows_de: Vec<usize> = (0..6).collect();
+    let verified_de = lazy_de
+        .filter_rows_by_text_cuts(
+            &TextMatcher::new("straße"),
+            false,
+            false,
+            &mut rows_de,
+            &mut lower,
+        )
+        .unwrap();
+    assert!(verified_de);
+    assert_eq!(rows_de, vec![4]);
+}
+
+#[test]
+fn wave4b_coalesced_ingested_and_seq_map_pages_match_single_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let multi_path = dir.path().join("coalesced-pages.eblk");
+    let multi_events: Vec<StoredEvent> = (0..4_200u64)
+        .map(|i| {
+            make_stored(
+                i * 10 + 1,
+                EventSpec {
+                    source: "src",
+                    stream: &format!("s-{:02}", i % 16),
+                    kind: "post",
+                    key: None,
+                    at_ms: 2_000_000 + i64::try_from(i * 17).unwrap(),
+                    node_tag: b"m",
+                    origin_seq: i + 1,
+                    parent: None,
+                    body: &format!("row-{i}"),
+                },
+            )
+        })
+        .collect();
+    let multi_opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 32,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&multi_path, multi_events, &multi_opts).unwrap();
+    let multi_reader = SegmentReader::open(&multi_path, codecs).unwrap();
+
+    let ing_dir = multi_reader.ingested_dir().unwrap().unwrap();
+    assert!(ing_dir.pages.len() >= 4);
+    let coal_ing = multi_reader
+        .read_ingested_pages_coalesced(&ing_dir.pages)
+        .unwrap();
+    assert_eq!(coal_ing.len(), ing_dir.pages.len());
+    for (idx, (&pref, got)) in ing_dir.pages.iter().zip(coal_ing.iter()).enumerate() {
+        let single = multi_reader.read_ingested_page(pref).unwrap();
+        assert_eq!(got.len(), single.len(), "ingested page {idx} len mismatch");
+        for row in 0..single.len() {
+            assert_eq!(got.entry(row), single.entry(row));
+        }
+    }
+
+    let seq_dir = multi_reader
+        .posting_dir(PostingSectionKind::SeqMap)
+        .unwrap()
+        .unwrap();
+    let coal_seq = multi_reader
+        .read_seq_map_pages_coalesced(&seq_dir.pages)
+        .unwrap();
+    assert_eq!(coal_seq.len(), seq_dir.pages.len());
+    for (&pref, got) in seq_dir.pages.iter().zip(coal_seq.iter()) {
+        let single = multi_reader
+            .read_posting_page(PostingSectionKind::SeqMap, pref)
+            .unwrap();
+        assert_eq!(got.len(), single.len());
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wave4d_passthrough_remaps_non_identity_kind_and_node_dicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::from([]),
+        block_events: 8,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    let node_a = NodeId::from_public_key(b"node-alpha");
+    let node_b = NodeId::from_public_key(b"node-beta");
+    let node_c = NodeId::from_public_key(b"node-gamma");
+    let parent_c = Origin {
+        node: node_c,
+        sequence: Sequence::new(NonZeroU64::new(77).unwrap()),
+    };
+
+    // Segment 0 (larger -> primary dict): kinds = [post, reply, edit], nodes = [node_a, node_b, node_c].
+    let mut seg0 = Vec::new();
+    for i in 0..24u64 {
+        let kind = match i % 3 {
+            0 => "post",
+            1 => "reply",
+            _ => "edit",
+        };
+        let node_tag: &[u8] = if i % 2 == 0 {
+            b"node-alpha"
+        } else {
+            b"node-beta"
+        };
+        seg0.push(make_stored(
+            i + 1,
+            EventSpec {
+                source: "src",
+                stream: "s_primary",
+                kind,
+                key: Some(&format!("p-{i}")),
+                at_ms: 1_000_000 + i64::try_from(i * 100).unwrap(),
+                node_tag,
+                origin_seq: i + 1,
+                parent: (i == 2).then_some(parent_c),
+                body: &format!("primary row {i} searchable"),
+            },
+        ));
+    }
+
+    // Segment 1 (smaller -> REVERSED kind and node dict order!):
+    // - block 0 (s_const): constant kind "edit", uniform delta origin node_c, parent node_a.
+    // - block 1 (s_mixed): mixed kinds ["reply", "post"], sparse origins (None / node_b / node_a), parent node_b.
+    let parent_a = Origin {
+        node: node_a,
+        sequence: Sequence::new(NonZeroU64::new(11).unwrap()),
+    };
+    let parent_b = Origin {
+        node: node_b,
+        sequence: Sequence::new(NonZeroU64::new(22).unwrap()),
+    };
+    let mut seg1 = Vec::new();
+    for i in 0..8u64 {
+        seg1.push(make_stored(
+            100 + i,
+            EventSpec {
+                source: "src",
+                stream: "s_const",
+                kind: "edit",
+                key: Some(&format!("c-{i}")),
+                at_ms: 2_000_000 + i64::try_from(i * 100).unwrap(),
+                node_tag: b"node-gamma",
+                origin_seq: 100 + i,
+                parent: (i == 4).then_some(parent_a),
+                body: &format!("const remap row {i} searchable"),
+            },
+        ));
+    }
+    for i in 0..8u64 {
+        let mut ev = mk_event(EventSpec {
+            source: "src",
+            stream: "s_mixed",
+            kind: if i % 2 == 0 { "reply" } else { "post" },
+            key: Some(&format!("m-{i}")),
+            at_ms: 3_000_000 + i64::try_from(i * 100).unwrap(),
+            node_tag: if i % 3 == 0 {
+                b"node-beta"
+            } else {
+                b"node-alpha"
+            },
+            origin_seq: 200 + i,
+            parent: (i == 5).then_some(parent_b),
+            body: &format!("mixed remap row {i} searchable"),
+        });
+        if i % 3 == 1 {
+            ev.origin = None;
+        }
+        seg1.push(StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(200 + i).unwrap()),
+            event: ev,
+        });
+    }
+
+    let p0 = dir.path().join("remap0.eblk");
+    let p1 = dir.path().join("remap1.eblk");
+    write_segment_from_arc_slice(&p0, Arc::from(seg0), &opts, 2).unwrap();
+    write_segment_from_arc_slice(&p1, Arc::from(seg1), &opts, 2).unwrap();
+    let r0 = Arc::new(SegmentReader::open(&p0, Arc::clone(&codecs)).unwrap());
+    let r1 = Arc::new(SegmentReader::open(&p1, Arc::clone(&codecs)).unwrap());
+    assert_ne!(r0.kinds(), r1.kinds());
+    assert_ne!(r0.nodes(), r1.nodes());
+
+    let inputs_pt: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: Arc::clone(&r0),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+        },
+        CompactInput {
+            reader: Arc::clone(&r1),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+        },
+    ]);
+    let inputs_dec: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: r0,
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+        },
+        CompactInput {
+            reader: r1,
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+        },
+    ]);
+
+    let out_pt = dir.path().join("remap_pt.eblk");
+    let out_dec = dir.path().join("remap_dec.eblk");
+    let (sum_pt, stats_pt) = compact_segments_inner(&out_pt, &inputs_pt, &opts, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    let (sum_dec, _) = compact_segments_inner(&out_dec, &inputs_dec, &opts, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(stats_pt.passthrough_blocks, 5);
+    assert_eq!(stats_pt.decoded_blocks, 0);
+    assert_eq!(sum_pt.event_count, sum_dec.event_count);
+    assert_eq!(sum_pt.block_count, sum_dec.block_count);
+    assert_eq!(sum_pt.filter_blob, sum_dec.filter_blob);
+
+    let rpt = SegmentReader::open(&out_pt, Arc::clone(&codecs)).unwrap();
+    let rdec = SegmentReader::open(&out_dec, codecs).unwrap();
+    assert_readers_match(&rpt, &rdec);
+    for kind in [
+        PostingSectionKind::Fts,
+        PostingSectionKind::Senders,
+        PostingSectionKind::Parents,
+        PostingSectionKind::SeqMap,
+    ] {
+        assert_eq!(
+            all_posting_entries(&rpt, kind),
+            all_posting_entries(&rdec, kind)
+        );
+    }
+    assert_eq!(all_ingested_entries(&rpt), all_ingested_entries(&rdec));
+}
+
+#[test]
+fn wave4d_l2_to_l3_text_upgrade_transcodes_only_text_and_passes_through_postings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut codecs_mut = Codecs::default();
+    codecs_mut
+        .add(TagCodec {
+            id: CodecId(71),
+            name: "tag-v1",
+            tag: 0x31,
+        })
+        .unwrap();
+    codecs_mut
+        .add(TagCodec {
+            id: CodecId(72),
+            name: "tag-v2",
+            tag: 0x32,
+        })
+        .unwrap();
+    let codecs = Arc::new(codecs_mut);
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts_l2 = tag_codec_options(&codecs, &shapes, "tag-v1");
+    let opts_l3 = tag_codec_options(&codecs, &shapes, "tag-v2");
+
+    let parent_a = Origin {
+        node: NodeId::from_public_key(b"pnode-upgrade"),
+        sequence: Sequence::FIRST,
+    };
+    let (seg0_events, seg1_events) = build_passthrough_fixture_events(parent_a);
+    let p0 = dir.path().join("l2_0.eblk");
+    let p1 = dir.path().join("l2_1.eblk");
+    write_segment_from_arc_slice(&p0, Arc::from(seg0_events), &opts_l2, 2).unwrap();
+    write_segment_from_arc_slice(&p1, Arc::from(seg1_events), &opts_l2, 2).unwrap();
+    let r0 = Arc::new(SegmentReader::open(&p0, Arc::clone(&codecs)).unwrap());
+    let r1 = Arc::new(SegmentReader::open(&p1, Arc::clone(&codecs)).unwrap());
+
+    let inputs_upgrade: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: Arc::clone(&r0),
+            stream_indices: None,
+            passthrough: PassthroughMode::TextUpgrade,
+        },
+        CompactInput {
+            reader: Arc::clone(&r1),
+            stream_indices: None,
+            passthrough: PassthroughMode::TextUpgrade,
+        },
+    ]);
+    let inputs_dec: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: r0,
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+        },
+        CompactInput {
+            reader: r1,
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+        },
+    ]);
+
+    let out_up = dir.path().join("l3_upgrade.eblk");
+    let out_dec = dir.path().join("l3_dec.eblk");
+    let (sum_up, stats_up) =
+        compact_segments_inner(&out_up, &inputs_upgrade, &opts_l3, 4, fold_dedup_test)
+            .unwrap()
+            .unwrap();
+    let (sum_dec, _) = compact_segments_inner(&out_dec, &inputs_dec, &opts_l3, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(stats_up.passthrough_blocks, sum_up.block_count);
+    assert_eq!(stats_up.decoded_blocks, 0);
+    assert_eq!(sum_up.event_count, sum_dec.event_count);
+    assert_eq!(sum_up.filter_blob, sum_dec.filter_blob);
+
+    let rup = SegmentReader::open(&out_up, Arc::clone(&codecs)).unwrap();
+    let rdec = SegmentReader::open(&out_dec, codecs).unwrap();
+    for meta in rup.all_blocks().unwrap() {
+        let descs = rup.read_block_header(&meta).unwrap();
+        assert_eq!(descs[ColumnKind::Text as usize].codec, CodecId(72));
+    }
+    assert_passthrough_postings_and_overlays_match(&rup, &rdec);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wave4d_multi_reader_keyed_passthrough_emits_cross_reader_overlays() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::from([]),
+        block_events: 4,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    // Reader 0: stream "chat" (block 0: 4 events, singletons in r0) + stream "keyless" (4 events, no keys).
+    let mut r0_events = vec![
+        make_stored(
+            1,
+            EventSpec {
+                source: "src",
+                stream: "chat",
+                kind: "post",
+                key: Some("cross-singleton"),
+                at_ms: 1_000,
+                node_tag: b"n1",
+                origin_seq: 1,
+                parent: None,
+                body: "v1 cross singleton",
+            },
+        ),
+        make_stored(
+            50,
+            EventSpec {
+                source: "src",
+                stream: "chat",
+                kind: "post",
+                key: Some("higher-seq-in-older-block"),
+                at_ms: 1_100,
+                node_tag: b"n1",
+                origin_seq: 50,
+                parent: None,
+                body: "backfilled higher seq",
+            },
+        ),
+        make_stored(
+            3,
+            EventSpec {
+                source: "src",
+                stream: "chat",
+                kind: "post.deleted",
+                key: Some("deleted-singleton-r0"),
+                at_ms: 1_200,
+                node_tag: b"n1",
+                origin_seq: 3,
+                parent: None,
+                body: "deleted in r0",
+            },
+        ),
+        make_stored(
+            4,
+            EventSpec {
+                source: "src",
+                stream: "chat",
+                kind: "post",
+                key: Some("unique-r0"),
+                at_ms: 1_300,
+                node_tag: b"n1",
+                origin_seq: 4,
+                parent: None,
+                body: "only r0",
+            },
+        ),
+    ];
+    for i in 0..4u64 {
+        r0_events.push(make_stored(
+            10 + i,
+            EventSpec {
+                source: "src",
+                stream: "keyless",
+                kind: "post",
+                key: None,
+                at_ms: 1_000 + i64::try_from(i * 10).unwrap(),
+                node_tag: b"n1",
+                origin_seq: 10 + i,
+                parent: None,
+                body: "no key r0",
+            },
+        ));
+    }
+
+    // Reader 1: stream "chat" (block 0: 4 events, strictly later timestamps) + stream "keyless" (4 events).
+    let mut r1_events = vec![
+        make_stored(
+            20,
+            EventSpec {
+                source: "src",
+                stream: "chat",
+                kind: "post",
+                key: Some("cross-singleton"),
+                at_ms: 2_000,
+                node_tag: b"n2",
+                origin_seq: 20,
+                parent: None,
+                body: "v2 cross singleton",
+            },
+        ),
+        make_stored(
+            21,
+            EventSpec {
+                source: "src",
+                stream: "chat",
+                kind: "post",
+                key: Some("higher-seq-in-older-block"),
+                at_ms: 2_100,
+                node_tag: b"n2",
+                origin_seq: 21,
+                parent: None,
+                body: "lower seq in newer block",
+            },
+        ),
+        make_stored(
+            22,
+            EventSpec {
+                source: "src",
+                stream: "chat",
+                kind: "post",
+                key: Some("unique-r1"),
+                at_ms: 2_200,
+                node_tag: b"n2",
+                origin_seq: 22,
+                parent: None,
+                body: "only r1",
+            },
+        ),
+        make_stored(
+            23,
+            EventSpec {
+                source: "src",
+                stream: "chat",
+                kind: "post.deleted",
+                key: Some("deleted-singleton-r1"),
+                at_ms: 2_300,
+                node_tag: b"n2",
+                origin_seq: 23,
+                parent: None,
+                body: "deleted in r1",
+            },
+        ),
+    ];
+    for i in 0..4u64 {
+        r1_events.push(make_stored(
+            30 + i,
+            EventSpec {
+                source: "src",
+                stream: "keyless",
+                kind: "post",
+                key: None,
+                at_ms: 2_000 + i64::try_from(i * 10).unwrap(),
+                node_tag: b"n2",
+                origin_seq: 30 + i,
+                parent: None,
+                body: "no key r1",
+            },
+        ));
+    }
+
+    let p0 = dir.path().join("mr0.eblk");
+    let p1 = dir.path().join("mr1.eblk");
+    write_segment_from_arc_slice(&p0, Arc::from(r0_events), &opts, 2).unwrap();
+    write_segment_from_arc_slice(&p1, Arc::from(r1_events), &opts, 2).unwrap();
+    let r0 = Arc::new(SegmentReader::open(&p0, Arc::clone(&codecs)).unwrap());
+    let r1 = Arc::new(SegmentReader::open(&p1, Arc::clone(&codecs)).unwrap());
+
+    let inputs_pt: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: Arc::clone(&r0),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+        },
+        CompactInput {
+            reader: Arc::clone(&r1),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+        },
+    ]);
+    let inputs_dec: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: r0,
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+        },
+        CompactInput {
+            reader: r1,
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+        },
+    ]);
+
+    let out_pt = dir.path().join("mr_pt.eblk");
+    let out_dec = dir.path().join("mr_dec.eblk");
+    let (sum_pt, stats_pt) = compact_segments_inner(&out_pt, &inputs_pt, &opts, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    let (sum_dec, _) = compact_segments_inner(&out_dec, &inputs_dec, &opts, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(stats_pt.passthrough_blocks, 4);
+    assert_eq!(stats_pt.decoded_blocks, 0);
+    assert_eq!(sum_pt.event_count, sum_dec.event_count);
+
+    let rpt = SegmentReader::open(&out_pt, Arc::clone(&codecs)).unwrap();
+    let rdec = SegmentReader::open(&out_dec, codecs).unwrap();
+    assert_readers_match(&rpt, &rdec);
+    assert_eq!(
+        rpt.read_all_overlays().unwrap(),
+        rdec.read_all_overlays().unwrap()
+    );
+
+    let chat_sid = StreamId {
+        source: InstanceName::try_from("src").unwrap(),
+        stream: Stream::try_from("chat").unwrap(),
+    };
+    let ov_cross = rpt
+        .overlay_for(&chat_sid, &Key::try_from("cross-singleton").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov_cross.latest_seq.get(), 20);
+    assert!(!ov_cross.deleted);
+
+    let ov_higher = rpt
+        .overlay_for(
+            &chat_sid,
+            &Key::try_from("higher-seq-in-older-block").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov_higher.latest_seq.get(), 50);
+
+    let ov_del0 = rpt
+        .overlay_for(&chat_sid, &Key::try_from("deleted-singleton-r0").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(ov_del0.deleted);
+
+    let ov_del1 = rpt
+        .overlay_for(&chat_sid, &Key::try_from("deleted-singleton-r1").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(ov_del1.deleted);
+
+    assert!(
+        rpt.overlay_for(&chat_sid, &Key::try_from("unique-r0").unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        rpt.overlay_for(&chat_sid, &Key::try_from("unique-r1").unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+struct MsgSenderShape;
+
+impl Shape for MsgSenderShape {
+    fn kind(&self) -> kernel::KindVersion {
+        kernel::KindVersion::static_new("msg", 1)
+    }
+
+    fn extract(&self, payload: &[u8], out: &mut Extracted) {
+        if let Some(sep) = payload.iter().position(|&b| b == b'|') {
+            if let Ok(head) = std::str::from_utf8(&payload[..sep])
+                && let Some(num) = head.strip_prefix("sender=")
+                && let Ok(sender) = num.parse::<i64>()
+            {
+                out.sender = Some(sender);
+            }
+            if sep + 1 < payload.len() {
+                out.text_spans.push(sep + 1..payload.len());
+            }
+        }
+    }
+}
+
+struct WideGapSingleSpanShape;
+
+impl Shape for WideGapSingleSpanShape {
+    fn kind(&self) -> kernel::KindVersion {
+        kernel::KindVersion::static_new("widegap", 1)
+    }
+
+    fn extract(&self, payload: &[u8], out: &mut Extracted) {
+        if let Some(pos) = payload.windows(5).position(|w| w == b"|TXT:") {
+            let start = pos + 5;
+            if let Some(end_rel) = payload[start..].windows(4).position(|w| w == b"|END") {
+                out.text_spans.push(start..start + end_rel);
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wave4e_column_flags_adaptive_key_filters_compressed_meta_and_passthrough_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: [Arc<dyn Shape>; 2] = [Arc::new(MsgSenderShape), Arc::new(WideGapSingleSpanShape)];
+    let write_opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &shapes,
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+
+    // 1. Tiny 1-event keyless segment: verifies zero-byte sparse elision on all eligible columns.
+    let tiny_path = dir.path().join("w4e-tiny.eblk");
+    let tiny_events = vec![StoredEvent {
+        sequence: Sequence::FIRST,
+        event: Event {
+            source: InstanceName::try_from("s").unwrap(),
+            kind: Kind::try_from("k").unwrap(),
+            version: 1,
+            stream: Stream::try_from("r").unwrap(),
+            key: None,
+            at: Timestamp::from_millis(1_000),
+            ingested_at: Timestamp::from_millis(1_000),
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(b"hi".as_slice()),
+        },
+    }];
+    write_segment(&tiny_path, tiny_events.clone(), &write_opts).unwrap();
+    let tiny_reader = SegmentReader::open(&tiny_path, Arc::clone(&codecs)).unwrap();
+    assert_eq!(
+        tiny_reader.trailer_flags() & TRAILER_FLAG_ADAPTIVE_KEY_FILTERS,
+        TRAILER_FLAG_ADAPTIVE_KEY_FILTERS
+    );
+    assert_eq!(
+        tiny_reader.filter().unwrap().key_range,
+        SegmentKeyRange::Empty
+    );
+    assert!(tiny_reader.page_key_filters_all_empty(0));
+    let tiny_meta = tiny_reader.all_blocks().unwrap()[0];
+    let tiny_descs = tiny_reader.read_block_header(&tiny_meta).unwrap();
+    assert_eq!(
+        tiny_descs[ColumnKind::Sequences as usize].flags,
+        FLAG_SPARSE_EMPTY | FLAG_UNIT_STRIDE_SEQ
+    );
+    assert_eq!(tiny_descs[ColumnKind::Sequences as usize].raw_len, 0);
+    assert_eq!(
+        tiny_descs[ColumnKind::Times as usize].flags,
+        FLAG_SPARSE_EMPTY
+    );
+    assert_eq!(
+        tiny_descs[ColumnKind::IngestedTimes as usize].flags,
+        FLAG_SPARSE_EMPTY
+    );
+    assert_eq!(
+        tiny_descs[ColumnKind::Keys as usize].flags,
+        FLAG_SPARSE_EMPTY
+    );
+    assert_eq!(
+        tiny_descs[ColumnKind::Origins as usize].flags,
+        FLAG_SPARSE_EMPTY
+    );
+    assert_eq!(
+        tiny_descs[ColumnKind::Cuts as usize].flags,
+        FLAG_CUTS_SINGLE_SPAN_TRANSPOSED
+    );
+    assert_eq!(tiny_reader.read_block(&tiny_meta).unwrap(), tiny_events);
+
+    // 2. Rich multi-block segment exercising every new flag + adaptive filter mode + C4 meta.
+    let mut events = Vec::new();
+    let mut seq = 1u64;
+    let mut push_ev = |seq_step: u64,
+                       stream: &str,
+                       kind: &str,
+                       key: Option<&str>,
+                       at_ms: i64,
+                       ing_ms: i64,
+                       origin: Option<Origin>,
+                       payload: Vec<u8>| {
+        seq += seq_step;
+        let s = Sequence::new(NonZeroU64::new(seq).unwrap());
+        events.push(StoredEvent {
+            sequence: s,
+            event: Event {
+                source: InstanceName::try_from("w4e").unwrap(),
+                kind: Kind::try_from(kind).unwrap(),
+                version: 1,
+                stream: Stream::try_from(stream).unwrap(),
+                key: key.map(|k| Key::try_from(k).unwrap()),
+                at: Timestamp::from_millis(at_ms),
+                ingested_at: Timestamp::from_millis(ing_ms),
+                origin,
+                parent: None,
+                dedup_key: None,
+                payload: Payload::from(payload),
+            },
+        });
+    };
+
+    // Block 0 (stream "s00-empty-gcd"): unit-stride seq, gcd1000 times, constant ingested, empty keys/origins, transposed single-span cuts.
+    for i in 0..8i64 {
+        push_ev(
+            1,
+            "s00-empty-gcd",
+            "msg",
+            None,
+            1_700_000_000_000 + i * 2_000,
+            1_700_000_999_000,
+            None,
+            format!("sender=7|hello gcd1000 row {i}").into_bytes(),
+        );
+    }
+    // Block 1 (stream "s01-range-const"): unit-stride seq, constant times, non-gcd monotonic ingested, sorted keys -> ShortlexRange.
+    for i in 0..8i64 {
+        let k = format!("k{i:02}");
+        push_ev(
+            1,
+            "s01-range-const",
+            "msg",
+            Some(&k),
+            1_700_000_500_000,
+            1_700_000_500_000 + i * 250,
+            None,
+            format!("sender=9|range row {i}").into_bytes(),
+        );
+    }
+    // Block 2 (stream "s02-widegap"): transposed Cuts with prefix gap > u16::MAX -> falls back to SplitMultiSpan in CachedBlock!
+    let wide_prefix = vec![b'P'; 70_000];
+    for i in 0..4i64 {
+        let mut payload = wide_prefix.clone();
+        payload.extend_from_slice(format!("|TXT:wide-needle-{i}|ENDtail{i}").as_bytes());
+        push_ev(
+            1,
+            "s02-widegap",
+            "widegap",
+            Some(&format!("wg-{i:02}")),
+            1_700_001_000_000 + i * 1_000,
+            1_700_001_000_500 - i * 10, // non-monotonic ingested -> zigzag fallback
+            None,
+            payload,
+        );
+    }
+    // Block 3 (stream "s03-bloom"): high-inversion keys -> Bloom filter; non-unit-stride seq via step 3!
+    let inv_keys = [
+        "z-99", "a-01", "y-88", "b-02", "x-77", "c-03", "w-66", "d-04", "v-55", "e-05",
+    ];
+    for (idx, &k) in inv_keys.iter().enumerate() {
+        let i = i64::try_from(idx).unwrap();
+        push_ev(
+            3,
+            "s03-bloom",
+            "post",
+            Some(k),
+            1_700_002_000_000 + i * 1_000,
+            1_700_002_000_000 + i * 1_000,
+            None,
+            format!("plain bloom row {idx}").into_bytes(),
+        );
+    }
+    // Additional streams so Dicts + BlockPages + KeyFilters compress strictly smaller than raw (C4).
+    for s_idx in 4..40u64 {
+        let sname = format!("s{s_idx:02}-extra-stream-for-meta-compression");
+        for row in 0..8i64 {
+            let k = format!("ek-{s_idx:02}-{row:02}");
+            push_ev(
+                1,
+                &sname,
+                "msg",
+                Some(&k),
+                1_700_003_000_000 + row * 1_000,
+                1_700_003_000_000 + row * 1_000,
+                None,
+                format!("sender=11|meta compress payload {s_idx} {row}").into_bytes(),
+            );
+        }
+    }
+
+    let rich_path = dir.path().join("w4e-rich.eblk");
+    write_segment(&rich_path, events.clone(), &write_opts).unwrap();
+    let reader = SegmentReader::open(&rich_path, Arc::clone(&codecs)).unwrap();
+    assert_ne!(
+        reader.trailer_flags() & TRAILER_FLAG_COMPRESSED_META,
+        0,
+        "expected C4 compressed metadata on multi-stream segment"
+    );
+    assert_ne!(
+        reader.trailer_flags() & TRAILER_FLAG_ADAPTIVE_KEY_FILTERS,
+        0
+    );
+    // Block 3 has a Bloom filter (high inversions > 8 keys), so segment key_range falls back to Unknown.
+    assert_eq!(reader.filter().unwrap().key_range, SegmentKeyRange::Unknown);
+
+    let blocks = reader.all_blocks().unwrap();
+    let b0 = blocks[0];
+    let d0 = reader.read_block_header(&b0).unwrap();
+    assert_eq!(
+        d0[ColumnKind::Sequences as usize].flags,
+        FLAG_SPARSE_EMPTY | FLAG_UNIT_STRIDE_SEQ
+    );
+    assert_eq!(
+        d0[ColumnKind::Times as usize].flags,
+        FLAG_TIMES_UNSIGNED_DELTA | FLAG_TIMES_GCD1000
+    );
+    assert_eq!(
+        d0[ColumnKind::IngestedTimes as usize].flags,
+        FLAG_SPARSE_EMPTY
+    );
+    assert_eq!(d0[ColumnKind::Keys as usize].flags, FLAG_SPARSE_EMPTY);
+    assert_eq!(d0[ColumnKind::Origins as usize].flags, FLAG_SPARSE_EMPTY);
+    assert_eq!(
+        d0[ColumnKind::Cuts as usize].flags,
+        FLAG_CUTS_SINGLE_SPAN_TRANSPOSED
+    );
+
+    let b1 = blocks[1];
+    let d1 = reader.read_block_header(&b1).unwrap();
+    assert_eq!(d1[ColumnKind::Times as usize].flags, FLAG_SPARSE_EMPTY);
+    assert_eq!(
+        d1[ColumnKind::IngestedTimes as usize].flags,
+        FLAG_TIMES_UNSIGNED_DELTA
+    );
+    assert_eq!(d1[ColumnKind::Keys as usize].flags, 0);
+
+    let b2 = blocks[2];
+    let d2 = reader.read_block_header(&b2).unwrap();
+    assert_eq!(d2[ColumnKind::IngestedTimes as usize].flags, 0);
+    assert_eq!(
+        d2[ColumnKind::Cuts as usize].flags,
+        FLAG_CUTS_SINGLE_SPAN_TRANSPOSED
+    );
+
+    // Check KeyFilterPage adaptive modes on page 0: slot 0 = Empty, slot 1 = ShortlexRange, slot 3 = Bloom.
+    let kf_page = reader.read_key_filter_page(0).unwrap();
+    assert!(kf_page.approx_bytes() > 0);
+    assert!(matches!(
+        kf_page.block_filter(0),
+        Some(BlockKeyFilter::Empty)
+    ));
+    assert!(matches!(
+        kf_page.block_filter(1),
+        Some(BlockKeyFilter::ShortlexRange { .. })
+    ));
+    assert!(matches!(
+        kf_page.block_filter(3),
+        Some(BlockKeyFilter::Bloom(_))
+    ));
+    let range_probe = BlockBloomProbe::for_bytes(b"k03");
+    let range_hits = kf_page.probe_page_mask(b"k03", range_probe, 0, 4);
+    assert_eq!(range_hits & 1, 0, "slot 0 is Empty");
+    assert_ne!(
+        range_hits & (1 << 1),
+        0,
+        "slot 1 ShortlexRange contains k03"
+    );
+    let bloom_probe = BlockBloomProbe::for_bytes(b"z-99");
+    let bloom_hits = kf_page.probe_page_mask(b"z-99", bloom_probe, 0, 5);
+    assert_ne!(bloom_hits & (1 << 3), 0, "slot 3 Bloom contains z-99");
+
+    // Verify full round-trip via read_block, decode_block_soa, AND scratch-pooled LazyBlock.
+    let mut lazy_scratch = LazyScratch::new();
+    let mut decoded_all = Vec::new();
+    for meta in &blocks {
+        let rows_direct = reader.read_block(meta).unwrap();
+        let cached = reader.decode_block_soa(meta).unwrap();
+        assert_eq!(cached.len(), rows_direct.len());
+        for (idx, expected) in rows_direct.iter().enumerate() {
+            assert_eq!(cached.materialize_row(idx).unwrap(), *expected);
+        }
+
+        let mut lazy = LazyBlock::open_with_scratch(
+            &reader,
+            meta,
+            BlockReadHint::FullOrText,
+            &mut lazy_scratch,
+        )
+        .unwrap();
+        let mut surviving: Vec<usize> = (0..meta.event_count as usize).collect();
+        lazy.filter_rows_by_time(
+            ColumnKind::Times,
+            Some(meta.earliest_at),
+            Some(meta.latest_at),
+            &mut surviving,
+        )
+        .unwrap();
+        assert_eq!(surviving.len(), rows_direct.len());
+        lazy.filter_rows_by_time(
+            ColumnKind::IngestedTimes,
+            Some(meta.earliest_ingested_at),
+            Some(meta.latest_ingested_at),
+            &mut surviving,
+        )
+        .unwrap();
+        assert_eq!(surviving.len(), rows_direct.len());
+        if meta.block_id == b2.block_id {
+            let matcher = TextMatcher::new("wide-needle-2");
+            let mut lower = String::new();
+            let mut cut_rows = surviving.clone();
+            assert!(
+                lazy.filter_rows_by_text_cuts(&matcher, true, false, &mut cut_rows, &mut lower)
+                    .unwrap()
+            );
+            assert_eq!(cut_rows, vec![2]);
+        }
+        let mut selected = Vec::new();
+        lazy.decode_selected_rows(&surviving, &mut selected)
+            .unwrap();
+        assert_eq!(selected, rows_direct);
+        let from_lazy = LazyBlock::open_with_scratch(
+            &reader,
+            meta,
+            BlockReadHint::FullOrText,
+            &mut lazy_scratch,
+        )
+        .unwrap()
+        .into_cached_block()
+        .unwrap();
+        assert_eq!(from_lazy.len(), rows_direct.len());
+        for (idx, expected) in rows_direct.iter().enumerate() {
+            assert_eq!(from_lazy.materialize_row(idx).unwrap(), *expected);
+        }
+        decoded_all.extend(rows_direct);
+    }
+    let mut expected_sorted = events;
+    expected_sorted.sort_by(|a, b| {
+        a.event
+            .stream
+            .cmp(&b.event.stream)
+            .then_with(|| a.event.at.cmp(&b.event.at))
+            .then_with(|| a.sequence.cmp(&b.sequence))
+    });
+    assert_eq!(decoded_all, expected_sorted);
+
+    // 3. Sorted-only keyed segment emits FUSE8_SUB_KEY_RANGE ShortlexRange and preserves it through passthrough!
+    let range_path = dir.path().join("w4e-range-seg.eblk");
+    let mut range_events = Vec::new();
+    for i in 0..32u64 {
+        let s = Sequence::new(NonZeroU64::new(i + 1).unwrap());
+        range_events.push(StoredEvent {
+            sequence: s,
+            event: Event {
+                source: InstanceName::try_from("rsrc").unwrap(),
+                kind: Kind::try_from("msg").unwrap(),
+                version: 1,
+                stream: Stream::try_from(if i < 16 { "st-a" } else { "st-b" }).unwrap(),
+                key: Some(Key::try_from(format!("rk-{i:03}").as_str()).unwrap()),
+                at: Timestamp::from_millis(1_700_005_000_000 + i64::try_from(i).unwrap() * 1_000),
+                ingested_at: Timestamp::from_millis(
+                    1_700_005_000_000 + i64::try_from(i).unwrap() * 1_000,
+                ),
+                origin: None,
+                parent: None,
+                dedup_key: None,
+                payload: Payload::from(format!("sender=3|range item {i}").as_bytes()),
+            },
+        });
+    }
+    write_segment(&range_path, range_events, &write_opts).unwrap();
+    let range_reader = Arc::new(SegmentReader::open(&range_path, Arc::clone(&codecs)).unwrap());
+    assert_eq!(
+        range_reader.filter().unwrap().key_range,
+        SegmentKeyRange::ShortlexRange {
+            min: Box::from(b"rk-000".as_slice()),
+            max: Box::from(b"rk-031".as_slice()),
+        }
+    );
+
+    // Verify passthrough compaction (Full AND TextUpgrade) matches full decode bit-for-bit on filter_blob & events!
+    let rich_arc = Arc::new(reader);
+    let compact_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: Some(Arc::from("zstd")),
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::from(shapes),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 1,
+    });
+    for (label, input_reader, mode) in [
+        ("rich-full", Arc::clone(&rich_arc), PassthroughMode::Full),
+        (
+            "rich-text-upgrade",
+            Arc::clone(&rich_arc),
+            PassthroughMode::TextUpgrade,
+        ),
+        (
+            "range-full",
+            Arc::clone(&range_reader),
+            PassthroughMode::Full,
+        ),
+    ] {
+        let pt_path = dir.path().join(format!("w4e-pt-{label}.eblk"));
+        let dec_path = dir.path().join(format!("w4e-dec-{label}.eblk"));
+        let in_pt: Arc<[CompactInput]> = Arc::from([CompactInput {
+            reader: Arc::clone(&input_reader),
+            stream_indices: None,
+            passthrough: mode,
+        }]);
+        let in_dec: Arc<[CompactInput]> = Arc::from([CompactInput {
+            reader: Arc::clone(&input_reader),
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+        }]);
+        let (sum_pt, stats_pt) =
+            compact_segments_inner(&pt_path, &in_pt, &compact_opts, 2, fold_dedup_test)
+                .unwrap()
+                .unwrap();
+        let (sum_dec, _) =
+            compact_segments_inner(&dec_path, &in_dec, &compact_opts, 2, fold_dedup_test)
+                .unwrap()
+                .unwrap();
+        assert!(
+            stats_pt.passthrough_blocks > 0 && stats_pt.decoded_blocks == 0,
+            "{label}: expected pure passthrough, got {stats_pt:?}"
+        );
+        assert_eq!(sum_pt.filter_blob, sum_dec.filter_blob, "{label} filter");
+        let r_pt = SegmentReader::open(&pt_path, Arc::clone(&codecs)).unwrap();
+        let r_dec = SegmentReader::open(&dec_path, Arc::clone(&codecs)).unwrap();
+        assert_readers_match(&r_pt, &r_dec);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wave4e_corrupt_column_flags_transposed_cuts_and_adaptive_key_filters_fail_cleanly() {
+    // 1. KeyFilterPage::decode_adaptive rejects malformed inputs cleanly.
+    assert!(KeyFilterPage::decode_adaptive(&[], 1).is_none());
+    assert!(KeyFilterPage::decode_adaptive(&[0, 0], 0).is_none());
+    assert!(KeyFilterPage::decode_adaptive(&[129, 0], 129).is_none());
+    assert!(KeyFilterPage::decode_adaptive(&[2, 3, 2, 2], 2).is_none()); // bloom_count > page_len
+    assert!(KeyFilterPage::decode_adaptive(&[2, 1, 0, 0], 2).is_none()); // actual_blooms != bloom_count
+    assert!(KeyFilterPage::decode_adaptive(&[1, 0, 3], 1).is_none()); // unknown tag
+    assert!(KeyFilterPage::decode_adaptive(&[1, 0, KEY_FILTER_TAG_RANGE, 0], 1).is_none()); // min_len == 0
+    assert!(KeyFilterPage::decode_adaptive(&[1, 0, KEY_FILTER_TAG_RANGE, 65], 1).is_none()); // min_len > 64
+    // min > max in shortlex ("bb" > "a")
+    assert!(
+        KeyFilterPage::decode_adaptive(&[1, 0, KEY_FILTER_TAG_RANGE, 2, b'b', b'b', 1, b'a'], 1)
+            .is_none()
+    );
+    // truncated bloom words
+    let mut trunc_bloom = vec![1u8, 1, KEY_FILTER_TAG_BLOOM];
+    trunc_bloom.extend_from_slice(&[0u8; 504]);
+    assert!(KeyFilterPage::decode_adaptive(&trunc_bloom, 1).is_none());
+    // valid 1-bloom page + 1 extra trailing byte
+    let mut extra_bloom = vec![1u8, 1, KEY_FILTER_TAG_BLOOM];
+    extra_bloom.extend_from_slice(&[0u8; 513]);
+    assert!(KeyFilterPage::decode_adaptive(&extra_bloom, 1).is_none());
+
+    // 2. SegmentFilter::decode rejects malformed FUSE8_SUB_KEY_RANGE and unknown sub_flags.
+    let base = SegmentFilter {
+        has_parents: false,
+        has_fts: false,
+        has_senders: false,
+        has_ingested_fine: false,
+        has_ingested_coarse: false,
+        fts_bloom: Bloom4096::default(),
+        sender_bloom: Bloom2048::default(),
+        parent_bloom: Bloom2048::default(),
+        ingested_bloom: None,
+        kinds: LabelFilter::Unknown,
+        sources: LabelFilter::Unknown,
+        fts_fuse: None,
+        sender_fuse: None,
+        parent_fuse: None,
+        has_short_text: false,
+        ascii_chars: [0, 0],
+        key_range: SegmentKeyRange::Empty,
+    };
+    let encoded_empty = base.encode();
+    let dec = SegmentFilter::decode(&encoded_empty).unwrap();
+    assert_eq!(dec.key_range, SegmentKeyRange::Empty);
+    assert!(!dec.key_range.may_contain(b"anything"));
+
+    let sub_pos = encoded_empty.len() - 2;
+    assert_eq!(encoded_empty[sub_pos], FUSE8_SUB_KEY_RANGE);
+    assert_eq!(encoded_empty[sub_pos + 1], KEY_RANGE_MODE_EMPTY);
+
+    let mut bad_sub_bit = encoded_empty.clone();
+    bad_sub_bit[sub_pos] |= 0x20;
+    assert!(SegmentFilter::decode(&bad_sub_bit).is_none());
+
+    let mut bad_mode = encoded_empty.clone();
+    bad_mode[sub_pos + 1] = 2;
+    assert!(SegmentFilter::decode(&bad_mode).is_none());
+
+    let mut bad_order = encoded_empty[..=sub_pos].to_vec();
+    bad_order.extend_from_slice(&[KEY_RANGE_MODE_SHORTLEX, 2, b'z', b'z', 1, b'a']);
+    assert!(SegmentFilter::decode(&bad_order).is_none());
+
+    let mut bad_len0 = encoded_empty[..=sub_pos].to_vec();
+    bad_len0.extend_from_slice(&[KEY_RANGE_MODE_SHORTLEX, 0, 1, b'a']);
+    assert!(SegmentFilter::decode(&bad_len0).is_none());
+
+    // 3. Mutate on-disk block descriptors & payloads with valid CRCs to verify corrupt-flag guards.
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let path = dir.path().join("w4e-seed.eblk");
+    let seed_events: Vec<StoredEvent> = (0..4u64)
+        .map(|i| StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+            event: Event {
+                source: InstanceName::try_from("s").unwrap(),
+                kind: Kind::try_from("k").unwrap(),
+                version: 1,
+                stream: Stream::try_from("r").unwrap(),
+                key: Some(Key::try_from(format!("k{i}").as_str()).unwrap()),
+                at: Timestamp::from_millis(10_000 + i64::try_from(i).unwrap() * 1_000),
+                ingested_at: Timestamp::from_millis(10_000 + i64::try_from(i).unwrap() * 1_000),
+                origin: None,
+                parent: None,
+                dedup_key: None,
+                payload: Payload::from(format!("row {i}").as_bytes()),
+            },
+        })
+        .collect();
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 8,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&path, seed_events, &opts).unwrap();
+    let clean = fs::read(&path).unwrap();
+    let clean_reader = SegmentReader::open(&path, Arc::clone(&codecs)).unwrap();
+    let b0 = clean_reader.all_blocks().unwrap()[0];
+    let b0_off = usize::try_from(b0.file_offset).unwrap();
+    let descs = clean_reader.read_block_header(&b0).unwrap();
+
+    // 3a. FLAG_TIMES_GCD1000 without FLAG_TIMES_UNSIGNED_DELTA -> Corrupt.
+    {
+        let mut bad = clean.clone();
+        let hdr = b0_off + (ColumnKind::Times as usize) * 20;
+        bad[hdr + 14..hdr + 16].copy_from_slice(&FLAG_TIMES_GCD1000.to_be_bytes());
+        let p = dir.path().join("bad-gcd-no-unsigned.eblk");
+        fs::write(&p, &bad).unwrap();
+        let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
+        assert!(r.read_block(&b0).is_err());
+        assert!(r.decode_block_soa(&b0).is_err());
+    }
+
+    // 3b. Overflow gcd1000 * 1000 (u64::MAX / 500 uvarint in Times column with valid CRC) -> Corrupt.
+    {
+        // Build a fresh segment with a large gap so Times raw buffer has enough space to overwrite with an overflowing delta.
+        let big_t_path = dir.path().join("w4e-bigt-seed.eblk");
+        let big_t_events: Vec<StoredEvent> = (0..4u64)
+            .map(|i| StoredEvent {
+                sequence: Sequence::new(NonZeroU64::new(i + 1).unwrap()),
+                event: Event {
+                    source: InstanceName::try_from("s").unwrap(),
+                    kind: Kind::try_from("k").unwrap(),
+                    version: 1,
+                    stream: Stream::try_from("r").unwrap(),
+                    key: None,
+                    at: Timestamp::from_millis(
+                        10_000 + i64::try_from(i).unwrap() * 1_000_000_000_000,
+                    ),
+                    ingested_at: Timestamp::from_millis(10_000),
+                    origin: None,
+                    parent: None,
+                    dedup_key: None,
+                    payload: Payload::from(b"x".as_slice()),
+                },
+            })
+            .collect();
+        write_segment(&big_t_path, big_t_events, &opts).unwrap();
+        let mut big_bytes = fs::read(&big_t_path).unwrap();
+        let br = SegmentReader::open(&big_t_path, Arc::clone(&codecs)).unwrap();
+        let bb0 = br.all_blocks().unwrap()[0];
+        let bdescs = br.read_block_header(&bb0).unwrap();
+        let bt = bdescs[ColumnKind::Times as usize];
+        assert_eq!(bt.flags, FLAG_TIMES_UNSIGNED_DELTA | FLAG_TIMES_GCD1000);
+        assert_eq!(bt.codec, RAW_CODEC);
+        let boff = usize::try_from(bb0.file_offset).unwrap();
+        let t_start = boff + BLOCK_HEADER_BYTES + bt.rel_offset as usize;
+        let t_len = bt.packed_len as usize;
+        let mut ov = Vec::new();
+        encode_uvarint(0, &mut ov);
+        encode_uvarint(u64::MAX / 500, &mut ov);
+        while ov.len() < t_len {
+            ov.push(0);
+        }
+        ov.truncate(t_len);
+        big_bytes[t_start..t_start + t_len].copy_from_slice(&ov);
+        let new_crc = crc32c::crc32c(&big_bytes[t_start..t_start + t_len]);
+        let thdr = boff + (ColumnKind::Times as usize) * 20;
+        big_bytes[thdr + 16..thdr + 20].copy_from_slice(&new_crc.to_be_bytes());
+        let ov_path = dir.path().join("bad-gcd-overflow.eblk");
+        fs::write(&ov_path, &big_bytes).unwrap();
+        let ov_reader = SegmentReader::open(&ov_path, Arc::clone(&codecs)).unwrap();
+        assert!(ov_reader.read_block(&bb0).is_err());
+        assert!(ov_reader.decode_block_soa(&bb0).is_err());
+    }
+
+    // 3c. Truncated transposed Cuts (valid CRC, shorter raw_len) -> Corrupt.
+    {
+        let mut bad = clean.clone();
+        let c_desc = descs[ColumnKind::Cuts as usize];
+        assert_eq!(c_desc.flags, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED);
+        assert_eq!(c_desc.codec, RAW_CODEC);
+        let c_start = b0_off + BLOCK_HEADER_BYTES + c_desc.rel_offset as usize;
+        // Corrupt the last byte to have continuation bit set (0x80) so uvarint truncates cleanly!
+        let c_len = c_desc.packed_len as usize;
+        bad[c_start + c_len - 1] = 0x80;
+        let new_crc = crc32c::crc32c(&bad[c_start..c_start + c_len]);
+        let chdr = b0_off + (ColumnKind::Cuts as usize) * 20;
+        bad[chdr + 16..chdr + 20].copy_from_slice(&new_crc.to_be_bytes());
+        let p = dir.path().join("bad-transposed-cuts.eblk");
+        fs::write(&p, &bad).unwrap();
+        let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
+        assert!(r.read_block(&b0).is_err());
+        assert!(r.decode_block_soa(&b0).is_err());
+    }
+
+    // 3d. Unknown column flag bit 7 -> rejected by header validator!
+    {
+        let mut bad = clean;
+        let khdr = b0_off + (ColumnKind::Kinds as usize) * 20;
+        bad[khdr + 14..khdr + 16].copy_from_slice(&(1u16 << 7).to_be_bytes());
+        let p = dir.path().join("bad-unknown-flag.eblk");
+        fs::write(&p, &bad).unwrap();
+        let r = SegmentReader::open(&p, codecs).unwrap();
+        assert!(r.read_block(&b0).is_err());
+        assert!(r.decode_block_soa(&b0).is_err());
+    }
+}
+
+fn rewrite_first_block_page_crc_valid(
+    clean: &[u8],
+    reader: &SegmentReader,
+    blocks: &[BlockMeta],
+) -> Vec<u8> {
+    let mut dir = reader.dir.clone();
+    let (filter_off, filter_len) = dir.filter_span;
+    let f_start = usize::try_from(filter_off).unwrap();
+    let f_end = f_start + filter_len as usize;
+    let filter_bytes = clean[f_start..f_end].to_vec();
+
+    let trailer = &clean[clean.len() - TRAILER_BYTES..];
+    let old_dir_off =
+        usize::try_from(u64::from_be_bytes(trailer[0..8].try_into().unwrap())).unwrap();
+    let mut out = clean[..old_dir_off].to_vec();
+
+    let raw_page = encode_block_page(blocks);
+    let page_blob = if (reader.trailer_flags() & TRAILER_FLAG_COMPRESSED_META) != 0 {
+        compress_section(&raw_page, 1)
+    } else {
+        raw_page
+    };
+    let page_off = u64::try_from(out.len()).unwrap();
+    let page_len = u32::try_from(page_blob.len()).unwrap();
+    let page_crc = crc32c::crc32c(&page_blob);
+    out.extend_from_slice(&page_blob);
+    dir.pages[0].section = SectionRef {
+        offset: page_off,
+        len: page_len,
+        crc32c: page_crc,
+    };
+
+    let dir_blob = encode_directory(&dir, &filter_bytes);
+    let dir_off = u64::try_from(out.len()).unwrap();
+    let dir_len = u32::try_from(dir_blob.len()).unwrap();
+    let dir_crc = crc32c::crc32c(&dir_blob);
+    out.extend_from_slice(&dir_blob);
+
+    let tail_len = u32::try_from(out.len() + TRAILER_BYTES).unwrap();
+    let mut new_trailer = [0u8; TRAILER_BYTES];
+    new_trailer[0..8].copy_from_slice(&dir_off.to_be_bytes());
+    new_trailer[8..12].copy_from_slice(&dir_len.to_be_bytes());
+    new_trailer[12..16].copy_from_slice(&dir_crc.to_be_bytes());
+    new_trailer[16..20].copy_from_slice(&tail_len.to_be_bytes());
+    new_trailer[20..24].copy_from_slice(&reader.trailer_flags().to_be_bytes());
+    new_trailer[24..32].copy_from_slice(SEGMENT_MAGIC);
+    out.extend_from_slice(&new_trailer);
+    out
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn corrupt_block_meta_event_count_and_cuts_total_fail_without_oom() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 32,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+
+    // (a) BlockMeta.event_count = u32::MAX (and 0) with FLAG_UNIT_STRIDE_SEQ, FLAG_CONSTANT_KIND,
+    // and FLAG_SPARSE_EMPTY on Times/IngestedTimes/Keys/Origins.
+    {
+        let seed_path = dir.path().join("oom-seed-a.eblk");
+        let events: Vec<StoredEvent> = (1..=4u64)
+            .map(|seq| StoredEvent {
+                sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+                event: Event {
+                    source: InstanceName::try_from("s").unwrap(),
+                    kind: Kind::try_from("k").unwrap(),
+                    version: 1,
+                    stream: Stream::try_from("r").unwrap(),
+                    key: None,
+                    at: Timestamp::from_millis(10_000),
+                    ingested_at: Timestamp::from_millis(10_000),
+                    origin: None,
+                    parent: None,
+                    dedup_key: None,
+                    payload: Payload::from(b"hi".as_slice()),
+                },
+            })
+            .collect();
+        write_segment(&seed_path, events, &opts).unwrap();
+        let clean = fs::read(&seed_path).unwrap();
+        let clean_reader = SegmentReader::open(&seed_path, Arc::clone(&codecs)).unwrap();
+        let b0 = clean_reader.all_blocks().unwrap()[0];
+        let descs = clean_reader.read_block_header(&b0).unwrap();
+        assert_ne!(
+            descs[ColumnKind::Sequences as usize].flags & FLAG_UNIT_STRIDE_SEQ,
+            0
+        );
+        assert_ne!(
+            descs[ColumnKind::Kinds as usize].flags & FLAG_CONSTANT_KIND,
+            0
+        );
+        for col in [
+            ColumnKind::Times,
+            ColumnKind::IngestedTimes,
+            ColumnKind::Keys,
+            ColumnKind::Origins,
+        ] {
+            assert_ne!(descs[col as usize].flags & FLAG_SPARSE_EMPTY, 0);
+        }
+
+        for bad_count in [u32::MAX, 0u32] {
+            let mut corrupt_meta = b0;
+            corrupt_meta.event_count = bad_count;
+            if bad_count > 0 {
+                corrupt_meta.max_seq = Sequence::new(
+                    NonZeroU64::new(b0.min_seq.get() + u64::from(bad_count) - 1).unwrap(),
+                );
+            }
+
+            // 1. On-disk CRC-valid block index page must reject in read_page_cached without OOM.
+            let mutated =
+                rewrite_first_block_page_crc_valid(&clean, &clean_reader, &[corrupt_meta]);
+            let p = dir.path().join(format!("corrupt-meta-{bad_count}.eblk"));
+            fs::write(&p, &mutated).unwrap();
+            let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
+            assert!(matches!(r.all_blocks(), Err(SegmentError::Corrupt { .. })));
+            assert!(matches!(
+                r.block_meta_by_id(0),
+                Err(SegmentError::Corrupt { .. })
+            ));
+
+            // 2. Direct decode paths (read_block / decode_block_soa / LazyBlock) must also reject
+            // via per-column minimum byte checks without allocating O(event_count).
+            assert!(matches!(
+                clean_reader.read_block(&corrupt_meta),
+                Err(SegmentError::Corrupt { .. })
+            ));
+            assert!(matches!(
+                clean_reader.decode_block_soa(&corrupt_meta),
+                Err(SegmentError::Corrupt { .. })
+            ));
+            let lazy = LazyBlock::open(&clean_reader, &corrupt_meta).unwrap();
+            let mut out = Vec::new();
+            assert!(matches!(
+                lazy.decode_selected_rows(&[0], &mut out),
+                Err(SegmentError::Corrupt { .. })
+            ));
+            assert!(matches!(
+                LazyBlock::open(&clean_reader, &corrupt_meta)
+                    .unwrap()
+                    .into_cached_block(),
+                Err(SegmentError::Corrupt { .. })
+            ));
+        }
+    }
+
+    // (b) Transposed Cuts with gap + tlen + tail = 3 GiB (CRC-valid) -> Corrupt without OOM.
+    {
+        let seed_path = dir.path().join("oom-seed-b.eblk");
+        let body = "a".repeat(200);
+        let events: Vec<StoredEvent> = (1..=12u64)
+            .map(|seq| StoredEvent {
+                sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+                event: Event {
+                    source: InstanceName::try_from("s").unwrap(),
+                    kind: Kind::try_from("k").unwrap(),
+                    version: 1,
+                    stream: Stream::try_from("r").unwrap(),
+                    key: None,
+                    at: Timestamp::from_millis(20_000),
+                    ingested_at: Timestamp::from_millis(20_000),
+                    origin: None,
+                    parent: None,
+                    dedup_key: None,
+                    payload: Payload::from(body.as_bytes()),
+                },
+            })
+            .collect();
+        write_segment(&seed_path, events, &opts).unwrap();
+        let mut bad = fs::read(&seed_path).unwrap();
+        let clean_reader = SegmentReader::open(&seed_path, Arc::clone(&codecs)).unwrap();
+        let b0 = clean_reader.all_blocks().unwrap()[0];
+        let b0_off = usize::try_from(b0.file_offset).unwrap();
+        let descs = clean_reader.read_block_header(&b0).unwrap();
+        let c_desc = descs[ColumnKind::Cuts as usize];
+        assert_eq!(c_desc.flags, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED);
+        assert_eq!(c_desc.codec, RAW_CODEC);
+        let c_start = b0_off + BLOCK_HEADER_BYTES + c_desc.rel_offset as usize;
+        let c_len = c_desc.packed_len as usize;
+
+        let gib = 1u64 << 30;
+        let mut huge_cuts = Vec::with_capacity(c_len);
+        for _ in 0..3 {
+            encode_uvarint(gib, &mut huge_cuts);
+            for _ in 1..12 {
+                encode_uvarint(0, &mut huge_cuts);
+            }
+        }
+        assert_eq!(huge_cuts.len(), c_len);
+        bad[c_start..c_start + c_len].copy_from_slice(&huge_cuts);
+        let new_crc = crc32c::crc32c(&bad[c_start..c_start + c_len]);
+        let chdr = b0_off + (ColumnKind::Cuts as usize) * 20;
+        bad[chdr + 16..chdr + 20].copy_from_slice(&new_crc.to_be_bytes());
+
+        let p = dir.path().join("corrupt-transposed-3gib.eblk");
+        fs::write(&p, &bad).unwrap();
+        let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
+        assert!(matches!(
+            r.read_block(&b0),
+            Err(SegmentError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            r.decode_block_soa(&b0),
+            Err(SegmentError::Corrupt { .. })
+        ));
+        let lazy = LazyBlock::open(&r, &b0).unwrap();
+        let mut out = Vec::new();
+        assert!(matches!(
+            lazy.decode_selected_rows(&[0], &mut out),
+            Err(SegmentError::Corrupt { .. })
+        ));
+    }
+
+    // (c) Legacy Cuts with total = u64::MAX / 2 (CRC-valid) -> Corrupt without OOM.
+    {
+        let seed_path = dir.path().join("oom-seed-c.eblk");
+        let bin_payload = vec![0xFFu8; 200];
+        let events: Vec<StoredEvent> = (1..=8u64)
+            .map(|seq| StoredEvent {
+                sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+                event: Event {
+                    source: InstanceName::try_from("s").unwrap(),
+                    kind: Kind::try_from("k").unwrap(),
+                    version: 1,
+                    stream: Stream::try_from("r").unwrap(),
+                    key: None,
+                    at: Timestamp::from_millis(30_000),
+                    ingested_at: Timestamp::from_millis(30_000),
+                    origin: None,
+                    parent: None,
+                    dedup_key: None,
+                    payload: Payload::from(bin_payload.as_slice()),
+                },
+            })
+            .collect();
+        write_segment(&seed_path, events, &opts).unwrap();
+        let mut bad = fs::read(&seed_path).unwrap();
+        let clean_reader = SegmentReader::open(&seed_path, Arc::clone(&codecs)).unwrap();
+        let b0 = clean_reader.all_blocks().unwrap()[0];
+        let b0_off = usize::try_from(b0.file_offset).unwrap();
+        let descs = clean_reader.read_block_header(&b0).unwrap();
+        let c_desc = descs[ColumnKind::Cuts as usize];
+        assert_eq!(c_desc.flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, 0);
+        assert_eq!(c_desc.codec, RAW_CODEC);
+        let c_start = b0_off + BLOCK_HEADER_BYTES + c_desc.rel_offset as usize;
+        let c_len = c_desc.packed_len as usize;
+
+        let mut huge_legacy = Vec::with_capacity(c_len);
+        encode_uvarint(u64::MAX / 2, &mut huge_legacy);
+        encode_uvarint(0, &mut huge_legacy);
+        for _ in 1..8 {
+            encode_uvarint(0, &mut huge_legacy);
+            encode_uvarint(0, &mut huge_legacy);
+        }
+        assert_eq!(huge_legacy.len(), c_len);
+        bad[c_start..c_start + c_len].copy_from_slice(&huge_legacy);
+        let new_crc = crc32c::crc32c(&bad[c_start..c_start + c_len]);
+        let chdr = b0_off + (ColumnKind::Cuts as usize) * 20;
+        bad[chdr + 16..chdr + 20].copy_from_slice(&new_crc.to_be_bytes());
+
+        let p = dir.path().join("corrupt-legacy-max-total.eblk");
+        fs::write(&p, &bad).unwrap();
+        let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
+        assert!(matches!(
+            r.read_block(&b0),
+            Err(SegmentError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            r.decode_block_soa(&b0),
+            Err(SegmentError::Corrupt { .. })
+        ));
+        let lazy = LazyBlock::open(&r, &b0).unwrap();
+        let mut out = Vec::new();
+        assert!(matches!(
+            lazy.decode_selected_rows(&[0], &mut out),
+            Err(SegmentError::Corrupt { .. })
+        ));
+    }
+}

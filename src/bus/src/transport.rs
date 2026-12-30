@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -12,21 +12,26 @@ use rustls::{ClientConfig, ServerConfig};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 
 use crate::identity::{NodePublicKey, peer_public_key};
-use crate::wire::{BUS_MAGIC, FLAG_END, Frame, HEADER_BYTES, Message, WireError};
+use crate::wire::{
+    BUS_MAGIC, FLAG_END, FLAG_ZSTD, Frame, FrameKind, HEADER_BYTES, Message, WireError,
+};
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const CREDIT_WAIT_TIMEOUT: Duration = WRITE_TIMEOUT;
 const WRITE_QUEUE: usize = 256;
 const STREAM_QUEUE: usize = 64;
+const CREDIT_REFILL_THRESHOLD: u32 = 32;
 const INCOMING_STREAMS: usize = 128;
 const MAX_REMOTE_STREAMS: usize = 128;
 const MAX_CLOSED_REMOTE_STREAMS: usize = 4_096;
+const MAX_CLOSED_SEND_CREDITS: usize = 4_096;
 const READ_BUF_BYTES: usize = 64 << 10;
 const MAX_VECTORED_FRAMES: usize = 32;
 const MAX_VECTORED_BYTES: usize = 256 << 10;
@@ -66,35 +71,81 @@ pub enum Incoming {
     Stream { stream_id: u32, rx: StreamRx },
 }
 
+struct PendingStreams {
+    next_stream_id: u32,
+    map: HashMap<u32, PendingRx>,
+}
+
+struct ClosedNode {
+    stream_id: u32,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreditSignal {
+    Add(u32),
+    Cancel,
+}
+
+#[derive(Default)]
+struct CreditQueue {
+    pending: Mutex<HashMap<u32, CreditSignal>>,
+    notify: Notify,
+}
+
+enum SendCreditState {
+    Active(Arc<Semaphore>),
+    Closed,
+}
+
+#[derive(Default)]
+struct BoundedClosedIds {
+    map: HashMap<u32, usize>,
+    nodes: Vec<ClosedNode>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+#[derive(Default)]
+struct SendCredits {
+    states: HashMap<u32, SendCreditState>,
+    closed: BoundedClosedIds,
+}
+
 #[derive(Default)]
 struct RemoteStreams {
     open: HashMap<u32, mpsc::Sender<Frame>>,
-    closed: HashSet<u32>,
-    closed_order: VecDeque<u32>,
+    closed: BoundedClosedIds,
 }
 
 enum StreamCleanup {
-    Local(Arc<Mutex<HashMap<u32, PendingRx>>>),
+    Local(Arc<Mutex<PendingStreams>>),
     Remote(Arc<Mutex<RemoteStreams>>),
 }
 
 pub struct StreamRx {
     stream_id: u32,
     rx: mpsc::Receiver<Frame>,
+    credits: Arc<CreditQueue>,
+    send_credits: Arc<Mutex<SendCredits>>,
+    unacked_credits: u32,
     cleanup: StreamCleanup,
     active: bool,
 }
 
 struct UnaryGuard<'a> {
     stream_id: u32,
-    pending: &'a Mutex<HashMap<u32, PendingRx>>,
+    pending: &'a Mutex<PendingStreams>,
     armed: bool,
 }
 
 pub struct Multiplexer {
     writer: mpsc::Sender<Frame>,
-    pending: Arc<Mutex<HashMap<u32, PendingRx>>>,
-    next_stream_id: AtomicU32,
+    credits: Arc<CreditQueue>,
+    pending: Arc<Mutex<PendingStreams>>,
+    send_credits: Arc<Mutex<SendCredits>>,
     is_server: bool,
     compress_frames: bool,
     authed: Arc<AtomicBool>,
@@ -118,35 +169,283 @@ pub struct TlsBusListener {
     acceptor: TlsAcceptor,
 }
 
-impl RemoteStreams {
-    fn mark_closed(&mut self, stream_id: u32) {
-        self.open.remove(&stream_id);
-        if self.closed.insert(stream_id) {
-            self.closed_order.push_back(stream_id);
-            while self.closed_order.len() > MAX_CLOSED_REMOTE_STREAMS {
-                if let Some(evicted) = self.closed_order.pop_front() {
-                    self.closed.remove(&evicted);
-                }
+impl PendingStreams {
+    fn new(is_server: bool) -> Self {
+        Self {
+            next_stream_id: if is_server { 2 } else { 1 },
+            map: HashMap::new(),
+        }
+    }
+
+    fn alloc_id(&mut self, is_server: bool) -> u32 {
+        let first = if is_server { 2 } else { 1 };
+        loop {
+            let candidate = self.next_stream_id;
+            self.next_stream_id = candidate.wrapping_add(2);
+            if candidate == 0 || candidate.is_multiple_of(2) != is_server {
+                self.next_stream_id = first;
+                continue;
+            }
+            if !self.map.contains_key(&candidate) {
+                return candidate;
             }
         }
     }
 
-    fn finish_closed(&mut self, stream_id: u32) {
-        if self.closed.remove(&stream_id)
-            && let Some(pos) = self.closed_order.iter().position(|&id| id == stream_id)
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+}
+
+impl CreditQueue {
+    fn push_add(&self, stream_id: u32, delta: u32) {
+        if delta == 0 {
+            return;
+        }
         {
-            self.closed_order.remove(pos);
+            let mut pending = self.pending.lock();
+            match pending.get_mut(&stream_id) {
+                Some(CreditSignal::Cancel) => {}
+                Some(CreditSignal::Add(cur)) => {
+                    *cur = cur.saturating_add(delta);
+                }
+                None => {
+                    pending.insert(stream_id, CreditSignal::Add(delta));
+                }
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn push_cancel(&self, stream_id: u32) {
+        self.pending.lock().insert(stream_id, CreditSignal::Cancel);
+        self.notify.notify_one();
+    }
+
+    fn drain_batch(&self, out: &mut Vec<Frame>, max_frames: usize) -> bool {
+        if max_frames == 0 {
+            return false;
+        }
+        let mut pending = self.pending.lock();
+        if pending.is_empty() {
+            return false;
+        }
+        let take = pending.len().min(max_frames);
+        let mut keys = Vec::with_capacity(take);
+        for &stream_id in pending.keys().take(take) {
+            keys.push(stream_id);
+        }
+        for stream_id in keys {
+            if let Some(signal) = pending.remove(&stream_id) {
+                let delta = match signal {
+                    CreditSignal::Add(amount) => amount,
+                    CreditSignal::Cancel => 0,
+                };
+                out.push(Frame::credit(stream_id, delta));
+            }
+        }
+        let has_more = !pending.is_empty();
+        drop(pending);
+        if has_more {
+            self.notify.notify_one();
+        }
+        true
+    }
+
+    async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+impl BoundedClosedIds {
+    fn push_tail(&mut self, stream_id: u32) -> usize {
+        let prev = self.tail;
+        let node = ClosedNode {
+            stream_id,
+            prev,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = node;
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(node);
+            slot
+        };
+        match prev {
+            Some(tail) => self.nodes[tail].next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+        idx
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+        self.free.push(idx);
+    }
+
+    fn insert(&mut self, stream_id: u32, max_len: usize) -> Option<u32> {
+        if self.map.contains_key(&stream_id) {
+            return None;
+        }
+        let idx = self.push_tail(stream_id);
+        self.map.insert(stream_id, idx);
+        let mut evicted_last = None;
+        while self.map.len() > max_len {
+            let Some(oldest) = self.head else {
+                break;
+            };
+            let evicted = self.nodes[oldest].stream_id;
+            self.unlink(oldest);
+            self.map.remove(&evicted);
+            evicted_last = Some(evicted);
+        }
+        evicted_last
+    }
+
+    fn remove(&mut self, stream_id: u32) {
+        if let Some(idx) = self.map.remove(&stream_id) {
+            self.unlink(idx);
         }
     }
 
+    fn contains(&self, stream_id: u32) -> bool {
+        self.map.contains_key(&stream_id)
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    #[cfg(test)]
+    fn list_len(&self) -> usize {
+        let mut count = 0usize;
+        let mut cur = self.head;
+        while let Some(idx) = cur {
+            count += 1;
+            cur = self.nodes[idx].next;
+        }
+        count
+    }
+}
+
+impl SendCredits {
+    fn get_or_init_for_send(
+        &mut self,
+        stream_id: u32,
+        end: bool,
+    ) -> Result<Option<Arc<Semaphore>>, TransportError> {
+        match self.states.get(&stream_id) {
+            Some(SendCreditState::Closed) => Err(TransportError::Closed),
+            Some(SendCreditState::Active(sem)) => Ok(Some(Arc::clone(sem))),
+            None if end => Ok(None),
+            None => {
+                let sem = Arc::new(Semaphore::new(STREAM_QUEUE));
+                self.states
+                    .insert(stream_id, SendCreditState::Active(Arc::clone(&sem)));
+                Ok(Some(sem))
+            }
+        }
+    }
+
+    fn add_permits(&self, stream_id: u32, delta: u32) {
+        if let Some(SendCreditState::Active(sem)) = self.states.get(&stream_id) {
+            let cap = STREAM_QUEUE.saturating_sub(sem.available_permits());
+            let add = usize::try_from(delta).unwrap_or(STREAM_QUEUE).min(cap);
+            if add > 0 {
+                sem.add_permits(add);
+            }
+        }
+    }
+
+    fn mark_closed(&mut self, stream_id: u32) {
+        if let Some(SendCreditState::Active(sem)) =
+            self.states.insert(stream_id, SendCreditState::Closed)
+        {
+            sem.close();
+        }
+        if let Some(evicted) = self.closed.insert(stream_id, MAX_CLOSED_SEND_CREDITS)
+            && matches!(self.states.get(&evicted), Some(SendCreditState::Closed))
+        {
+            self.states.remove(&evicted);
+        }
+    }
+
+    fn remove_active(&mut self, stream_id: u32) {
+        if matches!(
+            self.states.get(&stream_id),
+            Some(SendCreditState::Active(_))
+        ) && let Some(SendCreditState::Active(sem)) = self.states.remove(&stream_id)
+        {
+            sem.close();
+        }
+    }
+
+    fn remove_active_if_same(&mut self, stream_id: u32, expected: &Arc<Semaphore>) {
+        if matches!(
+            self.states.get(&stream_id),
+            Some(SendCreditState::Active(cur)) if Arc::ptr_eq(cur, expected)
+        ) {
+            self.states.remove(&stream_id);
+        }
+    }
+
+    fn clear_closed_for_reuse(&mut self, stream_id: u32) {
+        if matches!(self.states.get(&stream_id), Some(SendCreditState::Closed)) {
+            self.states.remove(&stream_id);
+        }
+        self.closed.remove(stream_id);
+    }
+
+    fn clear_and_close_all(&mut self) {
+        for (_, state) in self.states.drain() {
+            if let SendCreditState::Active(sem) = state {
+                sem.close();
+            }
+        }
+        self.closed.clear();
+    }
+}
+
+impl RemoteStreams {
+    fn mark_closed(&mut self, stream_id: u32) {
+        self.open.remove(&stream_id);
+        let _ = self.closed.insert(stream_id, MAX_CLOSED_REMOTE_STREAMS);
+    }
+
+    fn finish_closed(&mut self, stream_id: u32) {
+        self.closed.remove(stream_id);
+    }
+
     fn is_closed(&self, stream_id: u32) -> bool {
-        self.closed.contains(&stream_id)
+        self.closed.contains(stream_id)
     }
 
     fn clear(&mut self) {
         self.open.clear();
         self.closed.clear();
-        self.closed_order.clear();
+    }
+
+    #[cfg(test)]
+    fn closed_list_len(&self) -> usize {
+        self.closed.list_len()
     }
 }
 
@@ -156,9 +455,19 @@ impl StreamRx {
     }
 
     pub async fn recv(&mut self) -> Option<Frame> {
-        let frame = self.rx.recv().await?;
+        let Some(frame) = self.rx.recv().await else {
+            self.active = false;
+            return None;
+        };
         if frame.flags & FLAG_END != 0 {
             self.active = false;
+        } else {
+            self.unacked_credits = self.unacked_credits.saturating_add(1);
+            if self.unacked_credits >= CREDIT_REFILL_THRESHOLD {
+                let delta = self.unacked_credits;
+                self.unacked_credits = 0;
+                self.credits.push_add(self.stream_id, delta);
+            }
         }
         Some(frame)
     }
@@ -175,24 +484,28 @@ impl StreamRx {
 
 impl Drop for StreamRx {
     fn drop(&mut self) {
+        if matches!(self.cleanup, StreamCleanup::Local(_)) {
+            self.send_credits.lock().remove_active(self.stream_id);
+        }
         if !self.active {
             return;
         }
         match &self.cleanup {
             StreamCleanup::Local(pending) => {
-                pending.lock().remove(&self.stream_id);
+                pending.lock().map.remove(&self.stream_id);
             }
             StreamCleanup::Remote(remote) => {
                 remote.lock().mark_closed(self.stream_id);
             }
         }
+        self.credits.push_cancel(self.stream_id);
     }
 }
 
 impl Drop for UnaryGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.pending.lock().remove(&self.stream_id);
+            self.pending.lock().map.remove(&self.stream_id);
         }
     }
 }
@@ -206,31 +519,21 @@ impl Multiplexer {
         self.authed.store(true, Ordering::Release);
     }
 
-    fn alloc_stream_id(&self, map: &HashMap<u32, PendingRx>) -> u32 {
-        let first = if self.is_server { 2 } else { 1 };
-        loop {
-            let candidate = self.next_stream_id.fetch_add(2, Ordering::SeqCst);
-            if candidate == 0 || candidate.is_multiple_of(2) != self.is_server {
-                self.next_stream_id.store(first, Ordering::SeqCst);
-                continue;
-            }
-            if !map.contains_key(&candidate) {
-                return candidate;
-            }
-        }
-    }
-
     pub fn open_stream(&self) -> (u32, StreamRx) {
         let (tx, rx) = mpsc::channel(STREAM_QUEUE);
         let stream_id = {
-            let mut map = self.pending.lock();
-            let id = self.alloc_stream_id(&map);
-            map.insert(id, PendingRx::Stream(tx));
+            let mut pending = self.pending.lock();
+            let id = pending.alloc_id(self.is_server);
+            pending.map.insert(id, PendingRx::Stream(tx));
             id
         };
+        self.send_credits.lock().clear_closed_for_reuse(stream_id);
         let receiver = StreamRx {
             stream_id,
             rx,
+            credits: Arc::clone(&self.credits),
+            send_credits: Arc::clone(&self.send_credits),
+            unacked_credits: 0,
             cleanup: StreamCleanup::Local(Arc::clone(&self.pending)),
             active: true,
         };
@@ -238,10 +541,43 @@ impl Multiplexer {
     }
 
     pub async fn send_frame(&self, frame: Frame) -> Result<(), TransportError> {
-        tokio::select! {
+        let stream_id = frame.stream_id;
+        let end = frame.flags & FLAG_END != 0;
+        let mut held_permit: Option<(Arc<Semaphore>, OwnedSemaphorePermit)> = None;
+        if stream_id != 0 && frame.kind != FrameKind::Credit {
+            let credit_sem = self
+                .send_credits
+                .lock()
+                .get_or_init_for_send(stream_id, end)?;
+            if let Some(sem) = credit_sem {
+                let permit = tokio::select! {
+                    res = timeout(CREDIT_WAIT_TIMEOUT, Arc::clone(&sem).acquire_owned()) => {
+                        if let Ok(Ok(permit)) = res {
+                            permit
+                        } else {
+                            self.send_credits.lock().remove_active_if_same(stream_id, &sem);
+                            return Err(TransportError::Closed);
+                        }
+                    }
+                    () = self.cancel.cancelled() => return Err(TransportError::Closed),
+                };
+                held_permit = Some((sem, permit));
+            }
+        }
+        let send_res = tokio::select! {
             res = self.writer.send(frame) => res.map_err(|_| TransportError::Closed),
             () = self.cancel.cancelled() => Err(TransportError::Closed),
+        };
+        send_res?;
+        if let Some((sem, permit)) = held_permit {
+            permit.forget();
+            if end {
+                self.send_credits
+                    .lock()
+                    .remove_active_if_same(stream_id, &sem);
+            }
         }
+        Ok(())
     }
 
     pub async fn send(
@@ -260,11 +596,12 @@ impl Multiplexer {
     ) -> Result<Message, TransportError> {
         let (tx, rx) = oneshot::channel();
         let stream_id = {
-            let mut map = self.pending.lock();
-            let id = self.alloc_stream_id(&map);
-            map.insert(id, PendingRx::Unary(tx));
+            let mut pending = self.pending.lock();
+            let id = pending.alloc_id(self.is_server);
+            pending.map.insert(id, PendingRx::Unary(tx));
             id
         };
+        self.send_credits.lock().clear_closed_for_reuse(stream_id);
         let mut guard = UnaryGuard {
             stream_id,
             pending: &self.pending,
@@ -429,18 +766,28 @@ where
     let (write_tx, write_rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
     let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(INCOMING_STREAMS);
     let (control_tx, control_rx) = mpsc::channel::<Frame>(STREAM_QUEUE);
-    let pending: Arc<Mutex<HashMap<u32, PendingRx>>> = Arc::default();
+    let pending = Arc::new(Mutex::new(PendingStreams::new(is_server)));
+    let credits = Arc::new(CreditQueue::default());
+    let send_credits: Arc<Mutex<SendCredits>> = Arc::default();
     let authed = Arc::new(AtomicBool::new(!is_server));
     let (closed_tx, closed_rx) = watch::channel(false);
     let conn_cancel = cancel.child_token();
 
-    spawn_writer_task(writer, write_rx, closed_tx.clone(), conn_cancel.clone());
+    spawn_writer_task(
+        writer,
+        write_rx,
+        Arc::clone(&credits),
+        closed_tx.clone(),
+        conn_cancel.clone(),
+    );
 
-    let first_id = if is_server { 2 } else { 1 };
     spawn_reader_task(
         reader,
         is_server,
         Arc::clone(&pending),
+        Arc::clone(&credits),
+        Arc::clone(&send_credits),
+        write_tx.clone(),
         Arc::clone(&authed),
         incoming_tx,
         control_tx,
@@ -449,8 +796,9 @@ where
     );
     let mux = Arc::new(Multiplexer {
         writer: write_tx,
+        credits,
         pending,
-        next_stream_id: AtomicU32::new(first_id),
+        send_credits,
         is_server,
         compress_frames,
         authed,
@@ -467,6 +815,7 @@ where
 fn spawn_writer_task<W>(
     mut writer: W,
     mut write_rx: mpsc::Receiver<Frame>,
+    credits: Arc<CreditQueue>,
     closed_tx: watch::Sender<bool>,
     cancel: CancellationToken,
 ) where
@@ -476,17 +825,42 @@ fn spawn_writer_task<W>(
         let mut frames = Vec::with_capacity(MAX_VECTORED_FRAMES);
         let mut headers = [[0u8; HEADER_BYTES]; MAX_VECTORED_FRAMES];
         loop {
-            let next = tokio::select! {
-                frame = write_rx.recv() => frame,
-                () = cancel.cancelled() => None,
-            };
-            let Some(first) = next else {
-                break;
-            };
             frames.clear();
-            let mut batch_bytes = HEADER_BYTES.saturating_add(first.body.len());
-            frames.push(first);
+            let drained_credits = credits.drain_batch(&mut frames, MAX_VECTORED_FRAMES);
+            if !drained_credits {
+                let first_data = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = credits.notified() => {
+                        let _ = credits.drain_batch(&mut frames, MAX_VECTORED_FRAMES);
+                        None
+                    }
+                    maybe = write_rx.recv() => match maybe {
+                        Some(frame) => Some(frame),
+                        None => break,
+                    },
+                };
+                if let Some(first) = first_data {
+                    let _ = credits.drain_batch(&mut frames, MAX_VECTORED_FRAMES - 1);
+                    frames.push(first);
+                } else if frames.is_empty() {
+                    continue;
+                }
+            }
+            let mut batch_bytes = frames.iter().fold(0usize, |acc, frame| {
+                acc.saturating_add(HEADER_BYTES)
+                    .saturating_add(frame.body.len())
+            });
             while frames.len() < MAX_VECTORED_FRAMES && batch_bytes < MAX_VECTORED_BYTES {
+                let prev_len = frames.len();
+                if credits.drain_batch(&mut frames, MAX_VECTORED_FRAMES - prev_len) {
+                    for frame in &frames[prev_len..] {
+                        batch_bytes = batch_bytes
+                            .saturating_add(HEADER_BYTES)
+                            .saturating_add(frame.body.len());
+                    }
+                    continue;
+                }
                 match write_rx.try_recv() {
                     Ok(frame) => {
                         batch_bytes = batch_bytes
@@ -573,11 +947,24 @@ async fn write_frames_vectored<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
+fn try_send_busy_error(write_tx: &mpsc::Sender<Frame>, stream_id: u32) {
+    let busy = Message::Error {
+        code: 503,
+        message: "server overloaded".to_owned(),
+    };
+    if let Ok(frame) = busy.encode_with_compression(stream_id, true, false) {
+        let _ = write_tx.try_send(frame);
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn spawn_reader_task<R>(
     mut reader: R,
     is_server: bool,
-    pending: Arc<Mutex<HashMap<u32, PendingRx>>>,
+    pending: Arc<Mutex<PendingStreams>>,
+    credits: Arc<CreditQueue>,
+    send_credits: Arc<Mutex<SendCredits>>,
+    write_tx: mpsc::Sender<Frame>,
     authed: Arc<AtomicBool>,
     incoming_tx: mpsc::Sender<Incoming>,
     control_tx: mpsc::Sender<Frame>,
@@ -599,11 +986,7 @@ fn spawn_reader_task<R>(
             let stream_id = frame.stream_id;
             let end = frame.flags & FLAG_END != 0;
             if stream_id == 0 {
-                let sent = tokio::select! {
-                    res = control_tx.send(frame) => res.is_ok(),
-                    () = cancel.cancelled() => false,
-                };
-                if !sent {
+                if control_tx.try_send(frame).is_err() {
                     break;
                 }
                 continue;
@@ -616,6 +999,26 @@ fn spawn_reader_task<R>(
             } else {
                 stream_id % 2 == 0
             };
+            if frame.kind == FrameKind::Credit {
+                if frame.body.len() != 4 || (frame.flags & FLAG_ZSTD) != 0 {
+                    break;
+                }
+                let delta = u32::from_be_bytes([
+                    frame.body[0],
+                    frame.body[1],
+                    frame.body[2],
+                    frame.body[3],
+                ]);
+                if delta == 0 {
+                    send_credits.lock().mark_closed(stream_id);
+                    if is_remote {
+                        remote_streams.lock().mark_closed(stream_id);
+                    }
+                } else {
+                    send_credits.lock().add_permits(stream_id, delta);
+                }
+                continue;
+            }
             if is_remote {
                 let (was_closed, existing) = {
                     let mut map = remote_streams.lock();
@@ -634,25 +1037,25 @@ fn spawn_reader_task<R>(
                     continue;
                 }
                 if let Some(tx) = existing {
-                    let sent = tokio::select! {
-                        res = tx.send(frame) => res.is_ok(),
-                        () = cancel.cancelled() => false,
-                    };
-                    if !sent {
-                        let mut map = remote_streams.lock();
-                        if end {
-                            map.finish_closed(stream_id);
-                        } else {
-                            map.mark_closed(stream_id);
+                    match tx.try_send(frame) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            let mut map = remote_streams.lock();
+                            if end {
+                                map.finish_closed(stream_id);
+                            } else {
+                                map.mark_closed(stream_id);
+                            }
                         }
+                        Err(mpsc::error::TrySendError::Full(_)) => break,
                     }
                 } else if end {
-                    let sent = tokio::select! {
-                        res = incoming_tx.send(Incoming::Unary { stream_id, frame }) => res.is_ok(),
-                        () = cancel.cancelled() => false,
-                    };
-                    if !sent {
-                        break;
+                    match incoming_tx.try_send(Incoming::Unary { stream_id, frame }) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            try_send_busy_error(&write_tx, stream_id);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 } else {
                     let (stx, srx) = mpsc::channel(STREAM_QUEUE);
@@ -666,32 +1069,42 @@ fn spawn_reader_task<R>(
                     let rx = StreamRx {
                         stream_id,
                         rx: srx,
+                        credits: Arc::clone(&credits),
+                        send_credits: Arc::clone(&send_credits),
+                        unacked_credits: 0,
                         cleanup: StreamCleanup::Remote(Arc::clone(&remote_streams)),
                         active: true,
                     };
-                    let dispatched = tokio::select! {
-                        res = incoming_tx.send(Incoming::Stream { stream_id, rx }) => res.is_ok(),
-                        () = cancel.cancelled() => false,
-                    };
-                    if !dispatched {
-                        remote_streams.lock().open.remove(&stream_id);
-                        break;
+                    match incoming_tx.try_send(Incoming::Stream { stream_id, rx }) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(rejected)) => {
+                            drop(rejected);
+                            remote_streams.lock().mark_closed(stream_id);
+                            try_send_busy_error(&write_tx, stream_id);
+                            continue;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(rejected)) => {
+                            drop(rejected);
+                            remote_streams.lock().open.remove(&stream_id);
+                            break;
+                        }
                     }
-                    let sent = tokio::select! {
-                        res = stx.send(frame) => res.is_ok(),
-                        () = cancel.cancelled() => false,
-                    };
-                    if !sent {
-                        remote_streams.lock().mark_closed(stream_id);
+                    match stx.try_send(frame) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            remote_streams.lock().mark_closed(stream_id);
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => break,
                     }
                 }
             } else {
                 let entry = {
-                    let mut map = pending.lock();
-                    if end || matches!(map.get(&stream_id), Some(PendingRx::Unary(_))) {
-                        map.remove(&stream_id)
+                    let mut pending_guard = pending.lock();
+                    if end || matches!(pending_guard.map.get(&stream_id), Some(PendingRx::Unary(_)))
+                    {
+                        pending_guard.map.remove(&stream_id)
                     } else {
-                        match map.get(&stream_id) {
+                        match pending_guard.map.get(&stream_id) {
                             Some(PendingRx::Stream(tx)) => Some(PendingRx::Stream(tx.clone())),
                             _ => None,
                         }
@@ -701,18 +1114,20 @@ fn spawn_reader_task<R>(
                     Some(PendingRx::Unary(tx)) => {
                         let _ = tx.send(frame);
                     }
-                    Some(PendingRx::Stream(tx)) => {
-                        let _ = tokio::select! {
-                            res = tx.send(frame) => res.is_ok(),
-                            () = cancel.cancelled() => false,
-                        };
-                    }
+                    Some(PendingRx::Stream(tx)) => match tx.try_send(frame) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            pending.lock().map.remove(&stream_id);
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => break,
+                    },
                     None => {}
                 }
             }
         }
         pending.lock().clear();
         remote_streams.lock().clear();
+        send_credits.lock().clear_and_close_all();
         cancel.cancel();
         let _ = closed_tx.send(true);
     });
@@ -754,7 +1169,6 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
-    use crate::wire::FrameKind;
 
     struct ShortWriter {
         out: Vec<u8>,
@@ -890,18 +1304,127 @@ mod tests {
     fn remote_streams_tombstone_is_bounded_and_clears_on_end() {
         let mut streams = RemoteStreams::default();
         streams.mark_closed(1);
+        streams.mark_closed(3);
+        streams.mark_closed(5);
         assert!(streams.is_closed(1));
+        assert!(streams.is_closed(3));
+        assert!(streams.is_closed(5));
+        assert_eq!(streams.closed_list_len(), 3);
+        streams.finish_closed(3);
         streams.finish_closed(1);
+        streams.finish_closed(5);
         assert!(!streams.is_closed(1));
+        assert!(!streams.is_closed(3));
+        assert!(!streams.is_closed(5));
+        assert_eq!(streams.closed_list_len(), 0);
 
         for id in 1..=(u32::try_from(MAX_CLOSED_REMOTE_STREAMS).unwrap() + 10) {
             streams.mark_closed(id * 2 + 1);
         }
-        assert_eq!(streams.closed.len(), MAX_CLOSED_REMOTE_STREAMS);
-        assert_eq!(streams.closed_order.len(), MAX_CLOSED_REMOTE_STREAMS);
+        assert_eq!(streams.closed.map.len(), MAX_CLOSED_REMOTE_STREAMS);
+        assert_eq!(streams.closed_list_len(), MAX_CLOSED_REMOTE_STREAMS);
+        assert!(streams.closed.nodes.len() <= MAX_CLOSED_REMOTE_STREAMS + 1);
         assert!(!streams.is_closed(3));
         assert!(
             streams.is_closed((u32::try_from(MAX_CLOSED_REMOTE_STREAMS).unwrap() + 10) * 2 + 1)
         );
+    }
+
+    #[test]
+    fn pending_streams_alloc_id_wraps_cleanly_without_zero_or_collision() {
+        let mut client = PendingStreams::new(false);
+        client.next_stream_id = u32::MAX;
+        assert_eq!(client.alloc_id(false), u32::MAX);
+        let (tx, _rx) = oneshot::channel();
+        client.map.insert(1, PendingRx::Unary(tx));
+        assert_eq!(client.alloc_id(false), 3);
+
+        let mut server = PendingStreams::new(true);
+        server.next_stream_id = u32::MAX - 1;
+        assert_eq!(server.alloc_id(true), u32::MAX - 1);
+        assert_eq!(server.alloc_id(true), 2);
+    }
+
+    #[test]
+    fn credit_queue_coalesces_adds_and_preserves_cancel() {
+        let queue = CreditQueue::default();
+        queue.push_add(1, 32);
+        queue.push_add(1, 32);
+        queue.push_add(3, 16);
+        queue.push_cancel(3);
+        queue.push_add(3, 32);
+
+        let mut frames = Vec::new();
+        assert!(queue.drain_batch(&mut frames, MAX_VECTORED_FRAMES));
+        assert_eq!(frames.len(), 2);
+        frames.sort_by_key(|f| f.stream_id);
+        assert_eq!(frames[0], Frame::credit(1, 64));
+        assert_eq!(frames[1], Frame::credit(3, 0));
+        assert!(!queue.drain_batch(&mut frames, MAX_VECTORED_FRAMES));
+    }
+
+    #[test]
+    fn send_credits_tombstone_rejects_resurrection_and_is_bounded() {
+        let mut credits = SendCredits::default();
+        credits.mark_closed(7);
+        assert!(matches!(
+            credits.get_or_init_for_send(7, false),
+            Err(TransportError::Closed)
+        ));
+        assert!(matches!(
+            credits.get_or_init_for_send(7, true),
+            Err(TransportError::Closed)
+        ));
+
+        let sem = credits.get_or_init_for_send(9, false).unwrap().unwrap();
+        assert_eq!(sem.available_permits(), STREAM_QUEUE);
+        credits.mark_closed(9);
+        assert!(sem.is_closed());
+        assert!(matches!(
+            credits.get_or_init_for_send(9, false),
+            Err(TransportError::Closed)
+        ));
+
+        for id in 0..=(u32::try_from(MAX_CLOSED_SEND_CREDITS).unwrap() + 10) {
+            credits.mark_closed(id * 2 + 11);
+        }
+        assert_eq!(credits.closed.map.len(), MAX_CLOSED_SEND_CREDITS);
+        assert_eq!(credits.closed.list_len(), MAX_CLOSED_SEND_CREDITS);
+        assert!(credits.states.len() <= MAX_CLOSED_SEND_CREDITS);
+    }
+
+    #[tokio::test]
+    async fn send_frame_returns_credit_permit_when_cancelled_awaiting_writer() {
+        let (write_tx, _write_rx) = mpsc::channel::<Frame>(1);
+        write_tx.try_send(Frame::credit(0, 1)).unwrap();
+
+        let mux = Multiplexer {
+            writer: write_tx,
+            credits: Arc::default(),
+            pending: Arc::new(Mutex::new(PendingStreams::new(false))),
+            send_credits: Arc::default(),
+            is_server: false,
+            compress_frames: false,
+            authed: Arc::new(AtomicBool::new(true)),
+            closed: watch::channel(false).1,
+            cancel: CancellationToken::new(),
+        };
+
+        let frame = Frame {
+            stream_id: 1,
+            kind: FrameKind::Ping,
+            flags: 0,
+            body: Arc::from([]),
+        };
+        let timed_out = timeout(Duration::from_millis(20), mux.send_frame(frame)).await;
+        assert!(timed_out.is_err());
+
+        let sem = mux
+            .send_credits
+            .lock()
+            .get_or_init_for_send(1, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sem.available_permits(), STREAM_QUEUE);
     }
 }

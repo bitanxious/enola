@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::sync::mpsc as std_mpsc;
+use std::thread;
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
@@ -32,6 +35,7 @@ const CLOSING_RETRY: Duration = Duration::from_millis(50);
 const SKIPPED_BEFORE_FLUSH: u64 = 4_096;
 const WAL_GROUP_COMMIT_MAX: usize = 8_192;
 const WAL_GROUP_COMMIT_BYTES: usize = 4 << 20;
+const WAL_LANE_DEPTH: usize = 2;
 const CONSUMER_DRAIN_CAP: Duration = Duration::from_secs(2);
 const DRAIN_POLL: Duration = Duration::from_millis(20);
 const IDLE_AFTER: Duration = Duration::from_secs(1);
@@ -276,9 +280,20 @@ struct Ingress {
     live_streak: usize,
 }
 
+struct WalWriteReq {
+    events: Arc<Vec<Event>>,
+    reply: oneshot::Sender<Result<Sequence, StorageError>>,
+}
+
+struct WalWriterLane {
+    tx: Option<std_mpsc::SyncSender<WalWriteReq>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
 struct Writer {
     ingress: Ingress,
     journal: Arc<dyn JournalWriter>,
+    wal_lane: Option<WalWriterLane>,
     shared: Arc<Shared>,
     close: CancellationToken,
     closing_since: Option<Instant>,
@@ -502,6 +517,7 @@ impl Kernel {
             tasks.spawn(supervisor.run());
         }
 
+        let wal_lane = WalWriterLane::spawn(Arc::clone(&self.writer));
         let writer = Writer {
             ingress: Ingress::new(
                 live_rxs,
@@ -509,6 +525,7 @@ impl Kernel {
                 Arc::clone(&self.shared.ingress_wake),
             ),
             journal: self.writer,
+            wal_lane,
             shared: Arc::clone(&self.shared),
             close: stop_writer.clone(),
             closing_since: None,
@@ -1404,16 +1421,66 @@ impl Ingress {
     }
 }
 
+impl WalWriterLane {
+    fn spawn(journal: Arc<dyn JournalWriter>) -> Option<Self> {
+        let (tx, rx) = std_mpsc::sync_channel::<WalWriteReq>(WAL_LANE_DEPTH);
+        let spawned = thread::Builder::new()
+            .name("enola-wal-writer".to_owned())
+            .spawn(move || {
+                while let Ok(req) = rx.recv() {
+                    let res = journal.append_shared(req.events);
+                    let _ = req.reply.send(res);
+                }
+            });
+        match spawned {
+            Ok(handle) => Some(Self {
+                tx: Some(tx),
+                handle: Some(handle),
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "failed to spawn enola-wal-writer thread; falling back to blocking pool"
+                );
+                None
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for WalWriterLane {
+    fn drop(&mut self) {
+        // Never call `JoinHandle::join()` in `Drop`: `KernelHandle::stop()` aborts the
+        // writer task on timeout from a Tokio worker thread.
+        drop(self.tx.take());
+    }
+}
+
 impl Writer {
     async fn run(mut self) -> u64 {
+        let mut lost = 0u64;
         while let Some(first) = self.next().await {
             let batch = self.fill(first).await;
             let size = batch.events.len() as u64;
             if !self.store(batch).await {
-                return size + self.discard();
+                lost = size + self.discard();
+                break;
             }
         }
-        0
+        if let Some(lane) = self.wal_lane.as_mut() {
+            lane.shutdown().await;
+        }
+        lost
     }
 
     async fn next(&mut self) -> Option<Pending> {
@@ -1487,7 +1554,7 @@ impl Writer {
         let events: Arc<Vec<Event>> = Arc::new(events);
         let mut failures = 0u32;
         loop {
-            match self.journal.append_batch(Arc::clone(&events)).await {
+            match self.append_batch(Arc::clone(&events)).await {
                 Ok(first) => {
                     self.confirm(first, events, receipts);
                     release(barriers);
@@ -1519,6 +1586,41 @@ impl Writer {
                 }
             }
             failures = failures.saturating_add(1);
+        }
+    }
+
+    async fn append_batch(&mut self, events: Arc<Vec<Event>>) -> Result<Sequence, StorageError> {
+        let Some(lane) = &self.wal_lane else {
+            return self.journal.append_batch(events).await;
+        };
+        let Some(tx) = &lane.tx else {
+            self.wal_lane = None;
+            return self.journal.append_batch(events).await;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        match tx.try_send(WalWriteReq {
+            events,
+            reply: reply_tx,
+        }) {
+            Ok(()) => {
+                if let Ok(res) = reply_rx.await {
+                    res
+                } else {
+                    tracing::warn!(
+                        "enola-wal-writer thread exited unexpectedly; falling back to blocking pool"
+                    );
+                    self.wal_lane = None;
+                    Err(wal_writer_exited_error())
+                }
+            }
+            Err(std_mpsc::TrySendError::Full(req)) => self.journal.append_batch(req.events).await,
+            Err(std_mpsc::TrySendError::Disconnected(req)) => {
+                tracing::warn!(
+                    "enola-wal-writer channel disconnected; falling back to blocking pool"
+                );
+                self.wal_lane = None;
+                self.journal.append_batch(req.events).await
+            }
         }
     }
 
@@ -1674,8 +1776,119 @@ fn is_permanent_storage_error(error: &StorageError) -> bool {
     }
 }
 
+fn wal_writer_exited_error() -> StorageError {
+    StorageError::Failed {
+        action: "append events",
+        source: Box::new(io::Error::other("wal writer thread exited")),
+    }
+}
+
 fn release(barriers: Vec<oneshot::Sender<()>>) {
     for barrier in barriers {
         let _ = barrier.send(());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{
+        Draft, Event, IngressLane, InstanceName, JournalReader, JournalWriter, Kind, MemoryFiles,
+        MemoryJournal, MemoryState, NodeId, Payload, ReplayOrder, Sequence, StorageError,
+        StoredEvent, Stream,
+    };
+
+    use super::*;
+
+    struct PanicOnceJournal {
+        panicked: AtomicBool,
+        inner: MemoryJournal,
+    }
+
+    impl JournalWriter for PanicOnceJournal {
+        fn last(&self) -> Result<Option<Sequence>, StorageError> {
+            JournalWriter::last(&self.inner)
+        }
+
+        fn append(&self, events: &[Event]) -> Result<Sequence, StorageError> {
+            assert!(
+                self.panicked.swap(true, Ordering::AcqRel),
+                "simulated wal writer crash"
+            );
+            self.inner.append(events)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writer_recovers_via_blocking_pool_when_wal_writer_thread_panics() {
+        let journal = Arc::new(PanicOnceJournal {
+            panicked: AtomicBool::new(false),
+            inner: MemoryJournal::default(),
+        });
+        let reader = Arc::new(MemoryJournal::default());
+        let cfg: Config =
+            "[kernel]\nflushMs = 5\nrestartMinMs = 5\nrestartMaxMs = 20\nshutdownMs = 500\n"
+                .parse()
+                .unwrap();
+        let handle = Kernel::new(
+            NodeId::from_public_key(b"wal-recovery-node"),
+            Registry::default(),
+            cfg,
+            Arc::clone(&journal) as Arc<dyn JournalWriter>,
+            reader as Arc<dyn JournalReader>,
+            Arc::new(MemoryState::default()),
+            Arc::new(MemoryFiles::default()),
+        )
+        .unwrap()
+        .start();
+
+        let client = handle.client();
+        let src = InstanceName::try_from("ops").unwrap();
+        let draft = Draft {
+            kind: Kind::try_from("post").unwrap(),
+            version: 1,
+            stream: Stream::try_from("room").unwrap(),
+            key: None,
+            at: Timestamp::now(),
+            ingested_at: None,
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(b"after-panic".as_slice()),
+        };
+
+        let seq1 = timeout(
+            Duration::from_secs(3),
+            client.ingest_drafts(src.clone(), vec![draft.clone()], IngressLane::Live),
+        )
+        .await
+        .expect("writer wedged after wal writer panic")
+        .unwrap()
+        .unwrap();
+        assert_eq!(seq1, Sequence::FIRST);
+
+        let seq2 = timeout(
+            Duration::from_secs(3),
+            client.ingest_drafts(src, vec![draft], IngressLane::Live),
+        )
+        .await
+        .expect("subsequent write wedged after wal writer recovery")
+        .unwrap()
+        .unwrap();
+        assert_eq!(seq2.get(), 2);
+
+        let rows: Vec<StoredEvent> = journal
+            .inner
+            .read_after(
+                None,
+                NonZeroUsize::new(10).unwrap(),
+                ReplayOrder::StrictSequence,
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+
+        handle.stop().await.unwrap();
     }
 }

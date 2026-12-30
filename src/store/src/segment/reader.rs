@@ -1,0 +1,6216 @@
+//! Segment reader, block caching, lazy column decoding, and coalesced disk I/O.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::num::NonZeroU64;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+#[cfg(feature = "mesh")]
+use std::time::Duration;
+
+use kernel::{
+    CodecError, CodecId, Codecs, Cursor, DedupKey, Event, InstanceName, Key, Kind, NodeId, Origin,
+    Payload, Sequence, StoredEvent, StoredEventRef, StreamId, Timestamp,
+};
+
+use crate::index::{
+    BlockBloomProbe, Bloom4096, FastBuildHasher, Fuse8, TextMatcher, decode_uvarint,
+    encode_uvarint, hash_bytes_u64, shortlex_cmp, shortlex_contains, zigzag_decode,
+};
+#[cfg(feature = "mesh")]
+use crate::object::{ObjectBackendError, ObjectKey};
+#[cfg(feature = "mesh")]
+use crate::placement::{DistributedStorage, run_sync_bridge};
+use crate::postings::{
+    DecodedIngestedPage, DecodedPostingPage, IngestedDir, IngestedPageRef, PostingDir,
+    PostingPageRef, decode_ingested_dir, decode_ingested_page, decode_posting_dir,
+    decode_posting_page, zstd_decompress_tl_into,
+};
+
+use super::format::{
+    BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COALESCE_GAP_BYTES, COALESCE_MAX_SPAN_BYTES,
+    COLUMN_COUNT, ColumnDesc, ColumnKind, Dictionaries, Directory, FLAG_CONSTANT_KIND,
+    FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, FLAG_DELTA_ORIGINS, FLAG_SPARSE_EMPTY, FLAG_TIMES_GCD1000,
+    FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ, IndexPageRef, KEY_FILTER_TAG_BLOOM,
+    KEY_FILTER_TAG_EMPTY, KEY_FILTER_TAG_RANGE, KEY_RANGE_MAX_BYTES, LAZY_METADATA_PREFIX_BYTES,
+    LAZY_SINGLE_READ_MAX_BYTES, MAX_COLUMN_RAW_BYTES, MAX_POSTING_PAGE_BYTES, OverlayEntry,
+    PAGE_BLOCKS, PostingSectionKind, RAW_CODEC, ReaderOverlaysMap, SEGMENT_MAGIC, SEQUENCE_STRIDE,
+    SLAB_PAYLOAD_MAX, SPECULATIVE_DIR_READ_BYTES, SectionRef, SegmentError, SegmentFilter,
+    TAIL_READ_BYTES, TRAILER_BYTES, TRAILER_FLAG_ADAPTIVE_KEY_FILTERS,
+    TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_SHORT_TEXT, ZSTD_CODEC, decode_block_page,
+    decode_dicts, decode_directory, decode_overlays_grouped, decode_sparse_dedups,
+    decode_sparse_parents, decompress_section, find_overlay_in_raw, parse_block_header,
+    slice_in_tail, take,
+};
+
+#[cfg(feature = "mesh")]
+const REMOTE_RANGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) enum SegmentSource {
+    Local(File),
+    #[cfg(feature = "mesh")]
+    Remote {
+        key: ObjectKey,
+        size: u64,
+        storage: Arc<DistributedStorage>,
+        runtime: tokio::runtime::Handle,
+    },
+}
+
+struct CachedPostingDir {
+    dir: PostingDir,
+    inline: Option<Box<[u8]>>,
+}
+
+struct CachedIngestedDir {
+    dir: IngestedDir,
+    inline: Option<Box<[u8]>>,
+}
+
+#[derive(Debug)]
+pub(crate) enum KindCol {
+    Constant {
+        kind: Kind,
+        version: u16,
+    },
+    Dense {
+        kinds: Box<[u16]>,
+        versions: Box<[u16]>,
+        dict: Arc<[Kind]>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum OriginCol {
+    None,
+    UniformNode { node: NodeId, seqs: Box<[u64]> },
+    Sparse { rows: Box<[(u16, Origin)]> },
+}
+
+/// Result of a pure RAM-only cache probe on [`SegmentReader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachedLookup<T> {
+    /// Entry is present and resident in memory.
+    Hit(T),
+    /// Confirmed absent without I/O (empty section or out-of-range id).
+    Absent,
+    /// Backing metadata page or directory has not been loaded yet.
+    Unloaded,
+}
+
+/// Prefetch strategy for opening a [`LazyBlock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockReadHint {
+    /// Prefetch full blocks up to 256 KiB (otherwise 8 KiB metadata prefix).
+    FullOrText,
+    /// Prefetch only the 8 KiB metadata prefix (or full block when `<= 8 KiB`).
+    MetadataPrefix,
+}
+
+/// Reusable raw-block and unpacked-column scratch buffers borrowed by [`LazyBlock`].
+pub(crate) struct LazyScratch {
+    raw_block: Vec<u8>,
+    cols: [Vec<u8>; COLUMN_COUNT],
+    loaded_mask: u16,
+}
+
+enum ScratchStorage<'s> {
+    Owned(Box<LazyScratch>),
+    Borrowed(&'s mut LazyScratch),
+}
+
+enum RawPrefetch {
+    None,
+    Prefix(usize),
+    Full(usize),
+    SharedFull { buf: Arc<[u8]>, range: Range<usize> },
+}
+
+enum TimeMode {
+    Const,
+    UnsignedDelta { gcd1000: bool },
+    ZigzagDelta,
+}
+
+struct TimeColCursor<'a> {
+    raw: &'a [u8],
+    at: usize,
+    prev: i64,
+    mode: TimeMode,
+}
+
+struct SeqColCursor<'a> {
+    raw: &'a [u8],
+    at: usize,
+    prev: u64,
+    unit_stride: bool,
+    next_row: u64,
+}
+
+struct TransposedCuts {
+    gaps: Vec<u32>,
+    tlens: Vec<u32>,
+    tails: Vec<u32>,
+}
+
+#[derive(Debug)]
+enum PayloadCols {
+    /// All payload bytes live directly in `text` (`rest` column was empty).
+    SingleSlab {
+        text: Arc<[u8]>,
+        offsets: Box<[u32]>,
+    },
+    /// Every row has at most one text span and `prefix_len <= u16::MAX`.
+    SplitSingleSpan {
+        text: Box<[u8]>,
+        text_offsets: Box<[u32]>,
+        rest: Box<[u8]>,
+        rest_offsets: Box<[u32]>,
+        prefix_lens: Box<[u16]>,
+    },
+    /// General multi-span or wide-gap rows reconstructed on demand from `cuts`.
+    SplitMultiSpan {
+        text: Box<[u8]>,
+        text_offsets: Box<[u32]>,
+        rest: Box<[u8]>,
+        rest_offsets: Box<[u32]>,
+        cuts: Box<[u8]>,
+        cut_offsets: Box<[u32]>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct CachedBlock {
+    stream: StreamId,
+    len: u32,
+    sequences: Box<[u64]>,
+    times: Box<[i64]>,
+    ingested_times: Box<[i64]>,
+    kinds: KindCol,
+    origins: OriginCol,
+    parents: Box<[(u16, Origin)]>,
+    dedups: Box<[(u16, DedupKey)]>,
+    key_offsets: Box<[u32]>,
+    key_arena: Box<str>,
+    payloads: PayloadCols,
+    single_span_rows: bool,
+    has_unshaped_rest_rows: bool,
+    key_hashes: OnceLock<Box<[(u64, u32)]>>,
+}
+
+pub(crate) struct LazyBlock<'a, 's> {
+    reader: &'a SegmentReader,
+    meta: &'a BlockMeta,
+    descs: [ColumnDesc; COLUMN_COUNT],
+    prefetch: RawPrefetch,
+    scratch: ScratchStorage<'s>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoalescedSpan {
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub file_offset: u64,
+    pub span_len: usize,
+}
+
+type BlockHeaderPage = Box<[OnceLock<[ColumnDesc; COLUMN_COUNT]>]>;
+
+/// Thread-safe reader for immutable `ENOBLK` v2 segment files with lazy page and index caches.
+pub struct SegmentReader {
+    path: PathBuf,
+    source: SegmentSource,
+    pub(super) dir: Directory,
+    dicts: Dictionaries,
+    codecs: Arc<Codecs>,
+    filter: OnceLock<SegmentFilter>,
+    pages_cache: Box<[OnceLock<Box<[BlockMeta]>>]>,
+    block_headers: Box<[OnceLock<BlockHeaderPage>]>,
+    fts_dir: OnceLock<CachedPostingDir>,
+    senders_dir: OnceLock<CachedPostingDir>,
+    parents_dir: OnceLock<CachedPostingDir>,
+    seq_map_dir: OnceLock<CachedPostingDir>,
+    ingested_dir: OnceLock<CachedIngestedDir>,
+}
+
+/// Decoded page of per-block adaptive key filters in word-major `SoA` layout.
+#[derive(Debug)]
+pub(crate) struct KeyFilterPage {
+    tags: Box<[u8]>,
+    slot_to_sub: Box<[u8]>,
+    range_offsets: Box<[u32]>,
+    range_arena: Box<[u8]>,
+    bloom_count: u8,
+    bloom_words: Box<[u64]>,
+}
+
+pub(super) type KeyFilterPageCache = Vec<OnceLock<KeyFilterPage>>;
+
+impl SegmentSource {
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        expected_crc32c: Option<u32>,
+    ) -> io::Result<()> {
+        self.read_exact_at_checked(offset, buf, move |bytes| {
+            expected_crc32c.is_none_or(|crc| crc32c::crc32c(bytes) == crc)
+        })
+    }
+
+    fn read_exact_at_checked<F>(&self, offset: u64, buf: &mut [u8], check: F) -> io::Result<()>
+    where
+        F: Fn(&[u8]) -> bool + Send + Sync + 'static,
+    {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Local(file) => {
+                let _ = check;
+                super::format::read_exact_at(file, offset, buf)
+            }
+            #[cfg(feature = "mesh")]
+            Self::Remote {
+                key,
+                size,
+                storage,
+                runtime,
+            } => {
+                let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "remote segment range offset overflow",
+                    )
+                })?;
+                if end > *size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "remote segment range exceeds object size",
+                    ));
+                }
+                let expected_len = buf.len();
+                let len_u32 = u32::try_from(expected_len).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "remote segment range exceeds u32 length",
+                    )
+                })?;
+                let key = key.clone();
+                let storage = Arc::clone(storage);
+                let bytes = run_sync_bridge(runtime, async move {
+                    tokio::time::timeout(
+                        REMOTE_RANGE_TIMEOUT,
+                        storage.get_range_checked(&key, offset, len_u32, move |bytes| {
+                            bytes.len() == expected_len && check(bytes)
+                        }),
+                    )
+                    .await
+                })?
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "remote segment range read timed out",
+                    )
+                })?
+                .map_err(|err| match err {
+                    ObjectBackendError::Io(io_err) => io_err,
+                    ObjectBackendError::Timeout => {
+                        io::Error::new(io::ErrorKind::TimedOut, "remote range read timed out")
+                    }
+                    ObjectBackendError::NotFound(msg) => {
+                        io::Error::new(io::ErrorKind::NotFound, msg)
+                    }
+                    ObjectBackendError::ChecksumMismatch => {
+                        io::Error::new(io::ErrorKind::InvalidData, "remote range checksum mismatch")
+                    }
+                    ObjectBackendError::Protocol(msg) => {
+                        io::Error::new(io::ErrorKind::InvalidData, msg)
+                    }
+                    other => io::Error::other(other.to_string()),
+                })?;
+                if bytes.len() != expected_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "short remote segment range read: expected {expected_len} bytes, got {}",
+                            bytes.len()
+                        ),
+                    ));
+                }
+                buf.copy_from_slice(&bytes);
+                Ok(())
+            }
+        }
+    }
+
+    fn invalidate_range_cache(&self, offset: u64, len: u32) {
+        match self {
+            Self::Local(_) => {
+                let _ = (offset, len);
+            }
+            #[cfg(feature = "mesh")]
+            Self::Remote { key, storage, .. } => {
+                storage.invalidate_range_cache(key, offset, len);
+            }
+        }
+    }
+
+    fn read_section(&self, path: &Path, section: SectionRef) -> Result<Vec<u8>, SegmentError> {
+        if section.len == 0 {
+            return Ok(Vec::new());
+        }
+        if (section.len as usize) > MAX_COLUMN_RAW_BYTES {
+            return Err(SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "section exceeds maximum size",
+            });
+        }
+        let mut buf = vec![0u8; section.len as usize];
+        self.read_exact_at(section.offset, &mut buf, Some(section.crc32c))?;
+        if crc32c::crc32c(&buf) != section.crc32c {
+            return Err(SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "section checksum mismatch",
+            });
+        }
+        Ok(buf)
+    }
+}
+
+impl LazyScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            raw_block: Vec::new(),
+            cols: std::array::from_fn(|_| Vec::new()),
+            loaded_mask: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.loaded_mask = 0;
+    }
+
+    pub(crate) fn clear_and_trim(&mut self, max_bytes: usize) {
+        self.loaded_mask = 0;
+        if self.raw_block.capacity() > max_bytes {
+            self.raw_block = Vec::new();
+        }
+        for col in &mut self.cols {
+            col.clear();
+            if col.capacity() > max_bytes {
+                *col = Vec::new();
+            }
+        }
+    }
+}
+
+impl ScratchStorage<'_> {
+    #[inline]
+    fn as_ref(&self) -> &LazyScratch {
+        match self {
+            Self::Owned(boxed) => boxed,
+            Self::Borrowed(s) => s,
+        }
+    }
+
+    #[inline]
+    fn as_mut(&mut self) -> &mut LazyScratch {
+        match self {
+            Self::Owned(boxed) => boxed,
+            Self::Borrowed(s) => s,
+        }
+    }
+}
+
+impl<'a> TimeColCursor<'a> {
+    fn new(raw: &'a [u8], flags: u16, earliest: Timestamp, latest: Timestamp) -> Option<Self> {
+        let is_const = flags & FLAG_SPARSE_EMPTY != 0;
+        let unsigned = flags & FLAG_TIMES_UNSIGNED_DELTA != 0;
+        let gcd1000 = flags & FLAG_TIMES_GCD1000 != 0;
+        let mode = if is_const {
+            if !raw.is_empty() || earliest != latest || unsigned || gcd1000 {
+                return None;
+            }
+            TimeMode::Const
+        } else if unsigned {
+            TimeMode::UnsignedDelta { gcd1000 }
+        } else if gcd1000 {
+            return None;
+        } else {
+            TimeMode::ZigzagDelta
+        };
+        Some(Self {
+            raw,
+            at: 0,
+            prev: earliest.as_millis(),
+            mode,
+        })
+    }
+
+    #[inline]
+    const fn is_const(&self) -> bool {
+        matches!(self.mode, TimeMode::Const)
+    }
+
+    #[inline]
+    fn next(&mut self) -> Option<i64> {
+        match self.mode {
+            TimeMode::Const => Some(self.prev),
+            TimeMode::UnsignedDelta { gcd1000 } => {
+                let raw_delta = decode_uvarint(self.raw, &mut self.at)?;
+                let scaled = if gcd1000 {
+                    raw_delta.checked_mul(1_000)?
+                } else {
+                    raw_delta
+                };
+                let delta = i64::try_from(scaled).ok()?;
+                self.prev = self.prev.checked_add(delta)?;
+                Some(self.prev)
+            }
+            TimeMode::ZigzagDelta => {
+                let delta = zigzag_decode(decode_uvarint(self.raw, &mut self.at)?);
+                self.prev = self.prev.wrapping_add(delta);
+                Some(self.prev)
+            }
+        }
+    }
+
+    #[inline]
+    const fn is_eof(&self) -> bool {
+        self.at == self.raw.len()
+    }
+}
+
+impl<'a> SeqColCursor<'a> {
+    fn new(raw: &'a [u8], flags: u16, meta: &BlockMeta) -> Option<Self> {
+        let unit_stride = flags & FLAG_UNIT_STRIDE_SEQ != 0;
+        if unit_stride {
+            if !raw.is_empty() {
+                return None;
+            }
+            let count = u64::from(meta.event_count);
+            if count > 0 && meta.min_seq.get().checked_add(count - 1) != Some(meta.max_seq.get()) {
+                return None;
+            }
+        } else if flags & FLAG_SPARSE_EMPTY != 0 {
+            return None;
+        }
+        Some(Self {
+            raw,
+            at: 0,
+            prev: meta.min_seq.get(),
+            unit_stride,
+            next_row: 0,
+        })
+    }
+
+    #[inline]
+    const fn is_unit_stride(&self) -> bool {
+        self.unit_stride
+    }
+
+    #[inline]
+    fn at_row_unit_stride(&self, row: usize) -> Option<u64> {
+        if !self.unit_stride {
+            return None;
+        }
+        let seq = self.prev.checked_add(u64::try_from(row).ok()?)?;
+        let _ = NonZeroU64::new(seq)?;
+        Some(seq)
+    }
+
+    #[inline]
+    fn next(&mut self) -> Option<u64> {
+        if self.unit_stride {
+            let seq = self.prev.checked_add(self.next_row)?;
+            self.next_row += 1;
+            let _ = NonZeroU64::new(seq)?;
+            return Some(seq);
+        }
+        let seq_delta = zigzag_decode(decode_uvarint(self.raw, &mut self.at)?);
+        self.prev = self.prev.wrapping_add(seq_delta.cast_unsigned());
+        let _ = NonZeroU64::new(self.prev)?;
+        Some(self.prev)
+    }
+
+    #[inline]
+    const fn is_eof(&self) -> bool {
+        self.at == self.raw.len()
+    }
+}
+
+impl KeyFilterPage {
+    fn empty_unfiltered() -> Self {
+        Self {
+            tags: Box::default(),
+            slot_to_sub: Box::default(),
+            range_offsets: Box::default(),
+            range_arena: Box::default(),
+            bloom_count: 0,
+            bloom_words: Box::default(),
+        }
+    }
+
+    fn all_empty(page_len: usize) -> Self {
+        Self {
+            tags: vec![KEY_FILTER_TAG_EMPTY; page_len].into_boxed_slice(),
+            slot_to_sub: vec![0u8; page_len].into_boxed_slice(),
+            range_offsets: Box::default(),
+            range_arena: Box::default(),
+            bloom_count: 0,
+            bloom_words: Box::default(),
+        }
+    }
+
+    pub(super) fn decode_adaptive(bytes: &[u8], expected_blocks: usize) -> Option<Self> {
+        if bytes.len() < 2 {
+            return None;
+        }
+        let page_len = usize::from(bytes[0]);
+        let bloom_count = usize::from(bytes[1]);
+        if page_len == 0 || page_len > PAGE_BLOCKS || bloom_count > page_len {
+            return None;
+        }
+        if expected_blocks > 0 && page_len != expected_blocks {
+            return None;
+        }
+        let mut at = 2usize;
+        let tags_slice = take(bytes, &mut at, page_len)?;
+        let mut slot_to_sub = vec![0u8; page_len];
+        let mut range_count = 0usize;
+        let mut actual_blooms = 0usize;
+        for (slot, &tag) in tags_slice.iter().enumerate() {
+            match tag {
+                KEY_FILTER_TAG_EMPTY => {}
+                KEY_FILTER_TAG_RANGE => {
+                    slot_to_sub[slot] = u8::try_from(range_count).ok()?;
+                    range_count += 1;
+                }
+                KEY_FILTER_TAG_BLOOM => {
+                    slot_to_sub[slot] = u8::try_from(actual_blooms).ok()?;
+                    actual_blooms += 1;
+                }
+                _ => return None,
+            }
+        }
+        if actual_blooms != bloom_count {
+            return None;
+        }
+
+        let mut range_offsets = if range_count > 0 {
+            let mut offs = Vec::with_capacity(range_count * 2 + 1);
+            offs.push(0u32);
+            offs
+        } else {
+            Vec::new()
+        };
+        let mut range_arena = Vec::new();
+        for _ in 0..range_count {
+            let min_len = usize::from(*bytes.get(at)?);
+            at += 1;
+            if !(1..=KEY_RANGE_MAX_BYTES).contains(&min_len) {
+                return None;
+            }
+            let min = take(bytes, &mut at, min_len)?;
+            let max_len = usize::from(*bytes.get(at)?);
+            at += 1;
+            if !(1..=KEY_RANGE_MAX_BYTES).contains(&max_len) {
+                return None;
+            }
+            let max = take(bytes, &mut at, max_len)?;
+            if shortlex_cmp(min, max) == Ordering::Greater {
+                return None;
+            }
+            range_arena.extend_from_slice(min);
+            range_offsets.push(u32::try_from(range_arena.len()).ok()?);
+            range_arena.extend_from_slice(max);
+            range_offsets.push(u32::try_from(range_arena.len()).ok()?);
+        }
+
+        let word_count = bloom_count.checked_mul(64)?;
+        let bloom_bytes = word_count.checked_mul(8)?;
+        if bytes.len().checked_sub(at) != Some(bloom_bytes) {
+            return None;
+        }
+        let mut bloom_words = Vec::with_capacity(word_count);
+        for chunk in bytes[at..].chunks_exact(8) {
+            bloom_words.push(u64::from_le_bytes(chunk.try_into().ok()?));
+        }
+
+        Some(Self {
+            tags: tags_slice.to_vec().into_boxed_slice(),
+            slot_to_sub: slot_to_sub.into_boxed_slice(),
+            range_offsets: range_offsets.into_boxed_slice(),
+            range_arena: range_arena.into_boxed_slice(),
+            bloom_count: u8::try_from(bloom_count).ok()?,
+            bloom_words: bloom_words.into_boxed_slice(),
+        })
+    }
+
+    pub(super) fn decode_legacy(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() {
+            return Some(Self::empty_unfiltered());
+        }
+        if !bytes.len().is_multiple_of(Bloom4096::BYTE_LEN) {
+            return None;
+        }
+        let page_len = bytes.len() / Bloom4096::BYTE_LEN;
+        if page_len > PAGE_BLOCKS {
+            return None;
+        }
+        let mut tags = vec![KEY_FILTER_TAG_EMPTY; page_len];
+        let mut slot_to_sub = vec![0u8; page_len];
+        let mut non_empty_slots = Vec::with_capacity(page_len);
+        for (slot, chunk) in bytes.chunks_exact(Bloom4096::BYTE_LEN).enumerate() {
+            if chunk.iter().any(|&b| b != 0) {
+                let bloom_idx = u8::try_from(non_empty_slots.len()).ok()?;
+                tags[slot] = KEY_FILTER_TAG_BLOOM;
+                slot_to_sub[slot] = bloom_idx;
+                non_empty_slots.push(slot);
+            }
+        }
+        let bloom_count = non_empty_slots.len();
+        let mut bloom_words = vec![0u64; bloom_count.checked_mul(64)?];
+        for (b_idx, &slot) in non_empty_slots.iter().enumerate() {
+            let base = slot * Bloom4096::BYTE_LEN;
+            let block_bytes = &bytes[base..base + Bloom4096::BYTE_LEN];
+            for (word_idx, wchunk) in block_bytes.chunks_exact(8).enumerate() {
+                bloom_words[word_idx * bloom_count + b_idx] =
+                    u64::from_le_bytes(wchunk.try_into().ok()?);
+            }
+        }
+        Some(Self {
+            tags: tags.into_boxed_slice(),
+            slot_to_sub: slot_to_sub.into_boxed_slice(),
+            range_offsets: Box::default(),
+            range_arena: Box::default(),
+            bloom_count: u8::try_from(bloom_count).ok()?,
+            bloom_words: bloom_words.into_boxed_slice(),
+        })
+    }
+
+    #[inline]
+    fn range_slice(&self, range_idx: usize) -> Option<(&[u8], &[u8])> {
+        let base = range_idx.checked_mul(2)?;
+        let min_s = *self.range_offsets.get(base)? as usize;
+        let min_e = *self.range_offsets.get(base + 1)? as usize;
+        let max_e = *self.range_offsets.get(base + 2)? as usize;
+        Some((
+            self.range_arena.get(min_s..min_e)?,
+            self.range_arena.get(min_e..max_e)?,
+        ))
+    }
+
+    pub(crate) fn block_filter(&self, slot: usize) -> Option<BlockKeyFilter> {
+        let &tag = self.tags.get(slot)?;
+        let sub = usize::from(*self.slot_to_sub.get(slot)?);
+        match tag {
+            KEY_FILTER_TAG_EMPTY => Some(BlockKeyFilter::Empty),
+            KEY_FILTER_TAG_RANGE => {
+                let (min, max) = self.range_slice(sub)?;
+                Some(BlockKeyFilter::ShortlexRange {
+                    min: min.into(),
+                    max: max.into(),
+                })
+            }
+            KEY_FILTER_TAG_BLOOM => {
+                let bc = usize::from(self.bloom_count);
+                if sub >= bc {
+                    return None;
+                }
+                let mut words = [0u64; 64];
+                for (w, dst) in words.iter_mut().enumerate() {
+                    *dst = *self.bloom_words.get(w * bc + sub)?;
+                }
+                Some(BlockKeyFilter::Bloom(Box::new(Bloom4096::from_words(
+                    &words,
+                ))))
+            }
+            _ => None,
+        }
+    }
+
+    /// Probes blocks `slot_start..slot_end`, returning bit `slot - slot_start = 1` iff
+    /// block `slot` may contain `key_bytes`.
+    pub(crate) fn probe_page_mask(
+        &self,
+        key_bytes: &[u8],
+        probe: BlockBloomProbe,
+        slot_start: usize,
+        slot_end: usize,
+    ) -> u128 {
+        let page_len = self.tags.len();
+        if page_len == 0 {
+            let count = slot_end.saturating_sub(slot_start).min(PAGE_BLOCKS);
+            return if count == 128 {
+                u128::MAX
+            } else {
+                (1u128 << count) - 1
+            };
+        }
+        let start = slot_start.min(page_len);
+        let end = slot_end.min(page_len);
+        if start >= end {
+            return 0;
+        }
+        let bc = usize::from(self.bloom_count);
+        if bc == page_len {
+            let word_off = probe.word_idx * bc;
+            return store_simd::probe_u64_mask_128(
+                &self.bloom_words[word_off + start..word_off + end],
+                probe.mask,
+            );
+        }
+        let mut bloom_mask: Option<u128> = None;
+        let mut out = 0u128;
+        for slot in start..end {
+            let hit = match self.tags[slot] {
+                KEY_FILTER_TAG_EMPTY => false,
+                KEY_FILTER_TAG_RANGE => {
+                    let r = usize::from(self.slot_to_sub[slot]);
+                    self.range_slice(r)
+                        .is_none_or(|(min, max)| shortlex_contains(key_bytes, min, max))
+                }
+                KEY_FILTER_TAG_BLOOM => {
+                    let mask = *bloom_mask.get_or_insert_with(|| {
+                        if bc == 0 {
+                            0
+                        } else {
+                            let word_off = probe.word_idx * bc;
+                            store_simd::probe_u64_mask_128(
+                                &self.bloom_words[word_off..word_off + bc],
+                                probe.mask,
+                            )
+                        }
+                    });
+                    let b = usize::from(self.slot_to_sub[slot]);
+                    ((mask >> b) & 1) != 0
+                }
+                _ => true,
+            };
+            if hit {
+                out |= 1u128 << (slot - start);
+            }
+        }
+        out
+    }
+
+    /// Returns the approximate in-memory footprint of this key filter page in bytes.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.tags.len()
+            + self.slot_to_sub.len()
+            + self.range_offsets.len() * std::mem::size_of::<u32>()
+            + self.range_arena.len()
+            + self.bloom_words.len() * std::mem::size_of::<u64>()
+    }
+}
+
+impl PayloadCols {
+    #[inline]
+    fn payload_ref_into<'a>(&'a self, row: usize, scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+        match self {
+            Self::SingleSlab { text, offsets } => {
+                let start = *offsets.get(row)? as usize;
+                let end = *offsets.get(row + 1)? as usize;
+                text.get(start..end)
+            }
+            Self::SplitSingleSpan {
+                text,
+                text_offsets,
+                rest,
+                rest_offsets,
+                prefix_lens,
+            } => {
+                let t_s = *text_offsets.get(row)? as usize;
+                let t_e = *text_offsets.get(row + 1)? as usize;
+                let r_s = *rest_offsets.get(row)? as usize;
+                let r_e = *rest_offsets.get(row + 1)? as usize;
+                if t_s == t_e {
+                    return rest.get(r_s..r_e);
+                }
+                if r_s == r_e {
+                    return text.get(t_s..t_e);
+                }
+                let pref = usize::from(*prefix_lens.get(row)?);
+                let rest_slice = rest.get(r_s..r_e)?;
+                let text_slice = text.get(t_s..t_e)?;
+                if pref > rest_slice.len() {
+                    return None;
+                }
+                scratch.clear();
+                scratch.reserve(rest_slice.len().saturating_add(text_slice.len()));
+                scratch.extend_from_slice(&rest_slice[..pref]);
+                scratch.extend_from_slice(text_slice);
+                scratch.extend_from_slice(&rest_slice[pref..]);
+                Some(scratch.as_slice())
+            }
+            Self::SplitMultiSpan {
+                text,
+                text_offsets,
+                rest,
+                rest_offsets,
+                cuts,
+                cut_offsets,
+            } => {
+                let t_s = *text_offsets.get(row)? as usize;
+                let t_e = *text_offsets.get(row + 1)? as usize;
+                let r_s = *rest_offsets.get(row)? as usize;
+                let r_e = *rest_offsets.get(row + 1)? as usize;
+                if t_s == t_e {
+                    return rest.get(r_s..r_e);
+                }
+                if r_s == r_e {
+                    return text.get(t_s..t_e);
+                }
+                let c_s = *cut_offsets.get(row)? as usize;
+                let c_e = *cut_offsets.get(row + 1)? as usize;
+                let row_cuts = cuts.get(c_s..c_e)?;
+                let text_slice = text.get(t_s..t_e)?;
+                let rest_slice = rest.get(r_s..r_e)?;
+                let mut c_at = 0usize;
+                let total = usize::try_from(decode_uvarint(row_cuts, &mut c_at)?).ok()?;
+                let spans = usize::try_from(decode_uvarint(row_cuts, &mut c_at)?).ok()?;
+                scratch.clear();
+                scratch.reserve(total);
+                let mut r_pos = 0usize;
+                let mut t_pos = 0usize;
+                for _ in 0..spans {
+                    let gap = usize::try_from(decode_uvarint(row_cuts, &mut c_at)?).ok()?;
+                    let tlen = usize::try_from(decode_uvarint(row_cuts, &mut c_at)?).ok()?;
+                    scratch.extend_from_slice(take(rest_slice, &mut r_pos, gap)?);
+                    scratch.extend_from_slice(take(text_slice, &mut t_pos, tlen)?);
+                }
+                let rem = total.checked_sub(scratch.len())?;
+                scratch.extend_from_slice(take(rest_slice, &mut r_pos, rem)?);
+                Some(scratch.as_slice())
+            }
+        }
+    }
+
+    fn payload_owned_with_scratch(&self, row: usize, scratch: &mut Vec<u8>) -> Option<Payload> {
+        match self {
+            Self::SingleSlab { text, offsets } => {
+                let start = *offsets.get(row)? as usize;
+                let end = *offsets.get(row + 1)? as usize;
+                Payload::from_shared_slice(Arc::clone(text), start, end.checked_sub(start)?)
+            }
+            Self::SplitSingleSpan { .. } | Self::SplitMultiSpan { .. } => {
+                let slice = self.payload_ref_into(row, scratch)?;
+                Some(Payload::from(slice))
+            }
+        }
+    }
+
+    fn payload_owned(&self, row: usize) -> Option<Payload> {
+        match self {
+            Self::SingleSlab { text, offsets } => {
+                let start = *offsets.get(row)? as usize;
+                let end = *offsets.get(row + 1)? as usize;
+                Payload::from_shared_slice(Arc::clone(text), start, end.checked_sub(start)?)
+            }
+            Self::SplitSingleSpan {
+                text,
+                text_offsets,
+                rest,
+                rest_offsets,
+                ..
+            }
+            | Self::SplitMultiSpan {
+                text,
+                text_offsets,
+                rest,
+                rest_offsets,
+                ..
+            } => {
+                let t_s = *text_offsets.get(row)? as usize;
+                let t_e = *text_offsets.get(row + 1)? as usize;
+                let r_s = *rest_offsets.get(row)? as usize;
+                let r_e = *rest_offsets.get(row + 1)? as usize;
+                if t_s == t_e {
+                    return Some(Payload::from(rest.get(r_s..r_e)?));
+                }
+                if r_s == r_e {
+                    return Some(Payload::from(text.get(t_s..t_e)?));
+                }
+                let mut buf = Vec::new();
+                let slice = self.payload_ref_into(row, &mut buf)?;
+                Some(Payload::from(slice))
+            }
+        }
+    }
+
+    #[inline]
+    fn text_scan_slab(&self) -> (&[u8], &[u32], bool) {
+        match self {
+            Self::SingleSlab { text, offsets } => (text, offsets, false),
+            Self::SplitSingleSpan {
+                text, text_offsets, ..
+            }
+            | Self::SplitMultiSpan {
+                text, text_offsets, ..
+            } => (text, text_offsets, true),
+        }
+    }
+
+    #[inline]
+    fn separated_text_at(&self, row: usize) -> Option<&[u8]> {
+        match self {
+            Self::SingleSlab { .. } => None,
+            Self::SplitSingleSpan {
+                text, text_offsets, ..
+            }
+            | Self::SplitMultiSpan {
+                text, text_offsets, ..
+            } => {
+                let start = *text_offsets.get(row)? as usize;
+                let end = *text_offsets.get(row + 1)? as usize;
+                text.get(start..end)
+            }
+        }
+    }
+
+    fn approx_heap_bytes(&self) -> usize {
+        match self {
+            Self::SingleSlab { text, offsets } => {
+                text.len() + offsets.len() * std::mem::size_of::<u32>()
+            }
+            Self::SplitSingleSpan {
+                text,
+                text_offsets,
+                rest,
+                rest_offsets,
+                prefix_lens,
+            } => {
+                text.len()
+                    + text_offsets.len() * std::mem::size_of::<u32>()
+                    + rest.len()
+                    + rest_offsets.len() * std::mem::size_of::<u32>()
+                    + prefix_lens.len() * std::mem::size_of::<u16>()
+            }
+            Self::SplitMultiSpan {
+                text,
+                text_offsets,
+                rest,
+                rest_offsets,
+                cuts,
+                cut_offsets,
+            } => {
+                text.len()
+                    + text_offsets.len() * std::mem::size_of::<u32>()
+                    + rest.len()
+                    + rest_offsets.len() * std::mem::size_of::<u32>()
+                    + cuts.len()
+                    + cut_offsets.len() * std::mem::size_of::<u32>()
+            }
+        }
+    }
+}
+
+impl CachedBlock {
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub(crate) fn sequences(&self) -> &[u64] {
+        &self.sequences
+    }
+
+    #[inline]
+    pub(crate) fn times(&self) -> &[i64] {
+        &self.times
+    }
+
+    #[inline]
+    pub(crate) fn ingested_times(&self) -> &[i64] {
+        &self.ingested_times
+    }
+
+    #[inline]
+    pub(crate) fn sequence_at(&self, row: usize) -> Option<Sequence> {
+        let raw = *self.sequences.get(row)?;
+        NonZeroU64::new(raw).map(Sequence::new)
+    }
+
+    #[inline]
+    pub(crate) fn cursor_at(&self, row: usize) -> Option<Cursor> {
+        let at = Timestamp::from_millis(*self.times.get(row)?);
+        let sequence = self.sequence_at(row)?;
+        Some(Cursor { at, sequence })
+    }
+
+    #[inline]
+    pub(crate) fn kind_at(&self, row: usize) -> Option<(&Kind, u16)> {
+        match &self.kinds {
+            KindCol::Constant { kind, version } => {
+                (row < self.len as usize).then_some((kind, *version))
+            }
+            KindCol::Dense {
+                kinds,
+                versions,
+                dict,
+            } => {
+                let kid = usize::from(*kinds.get(row)?);
+                let version = *versions.get(row)?;
+                Some((dict.get(kid)?, version))
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn origin_at(&self, row: usize) -> Option<Origin> {
+        match &self.origins {
+            OriginCol::None => None,
+            OriginCol::UniformNode { node, seqs } => {
+                let seq = NonZeroU64::new(*seqs.get(row)?)?;
+                Some(Origin {
+                    node: *node,
+                    sequence: Sequence::new(seq),
+                })
+            }
+            OriginCol::Sparse { rows } => {
+                let target = u16::try_from(row).ok()?;
+                let pos = rows.binary_search_by_key(&target, |&(r, _)| r).ok()?;
+                Some(rows[pos].1)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn parent_at(&self, row: usize) -> Option<Origin> {
+        if self.parents.is_empty() {
+            return None;
+        }
+        let target = u16::try_from(row).ok()?;
+        let pos = self
+            .parents
+            .binary_search_by_key(&target, |&(r, _)| r)
+            .ok()?;
+        Some(self.parents[pos].1)
+    }
+
+    #[inline]
+    pub(crate) fn dedup_at(&self, row: usize) -> Option<DedupKey> {
+        if self.dedups.is_empty() {
+            return None;
+        }
+        let target = u16::try_from(row).ok()?;
+        let pos = self
+            .dedups
+            .binary_search_by_key(&target, |&(r, _)| r)
+            .ok()?;
+        Some(self.dedups[pos].1)
+    }
+
+    #[inline]
+    pub(crate) fn key_str_at(&self, row: usize) -> Option<&str> {
+        let start = *self.key_offsets.get(row)? as usize;
+        let end = *self.key_offsets.get(row + 1)? as usize;
+        if start == end {
+            return None;
+        }
+        self.key_arena.get(start..end)
+    }
+
+    #[inline]
+    pub(crate) fn key_bytes_at(&self, row: usize) -> Option<&[u8]> {
+        self.key_str_at(row).map(str::as_bytes)
+    }
+
+    /// Borrows the reconstructed payload for `row`, stitching split rows into `scratch` without allocating.
+    #[inline]
+    pub(crate) fn payload_ref_into<'a>(
+        &'a self,
+        row: usize,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<&'a [u8]> {
+        self.payloads.payload_ref_into(row, scratch)
+    }
+
+    #[inline]
+    pub(crate) fn text_scan_slab(&self) -> (&[u8], &[u32], bool) {
+        self.payloads.text_scan_slab()
+    }
+
+    #[inline]
+    pub(crate) const fn has_single_span_rows(&self) -> bool {
+        self.single_span_rows
+    }
+
+    #[inline]
+    pub(crate) const fn has_unshaped_rest_rows(&self) -> bool {
+        self.has_unshaped_rest_rows
+    }
+
+    #[inline]
+    pub(crate) fn single_span_text_at(&self, row: usize) -> Option<&[u8]> {
+        if !self.single_span_rows {
+            return None;
+        }
+        self.payloads.separated_text_at(row)
+    }
+
+    #[inline]
+    pub(crate) fn row_for_offset(offsets: &[u32], lo: usize, hi: usize, offset: usize) -> usize {
+        lo + offsets[lo + 1..=hi].partition_point(|&end| (end as usize) <= offset)
+    }
+
+    #[inline]
+    pub(crate) fn row_ref<'a>(
+        &'a self,
+        row: usize,
+        payload_buf: &'a mut Vec<u8>,
+    ) -> Option<StoredEventRef<'a>> {
+        let sequence = self.sequence_at(row)?;
+        let at = Timestamp::from_millis(*self.times.get(row)?);
+        let ingested_at = Timestamp::from_millis(*self.ingested_times.get(row)?);
+        let (kind, version) = self.kind_at(row)?;
+        let payload = self.payload_ref_into(row, payload_buf)?;
+        Some(StoredEventRef {
+            sequence,
+            source: &self.stream.source,
+            kind,
+            version,
+            stream: &self.stream.stream,
+            key: self.key_str_at(row),
+            at,
+            ingested_at,
+            origin: self.origin_at(row),
+            parent: self.parent_at(row),
+            dedup_key: self.dedup_at(row),
+            payload,
+        })
+    }
+
+    pub(crate) fn materialize_row_with_scratch(
+        &self,
+        row: usize,
+        payload_buf: &mut Vec<u8>,
+    ) -> Option<StoredEvent> {
+        let sequence = self.sequence_at(row)?;
+        let at = Timestamp::from_millis(*self.times.get(row)?);
+        let ingested_at = Timestamp::from_millis(*self.ingested_times.get(row)?);
+        let (kind, version) = self.kind_at(row)?;
+        let key = match self.key_str_at(row) {
+            Some(text) => Some(Key::try_from(text).ok()?),
+            None => None,
+        };
+        let payload = self.payloads.payload_owned_with_scratch(row, payload_buf)?;
+        Some(StoredEvent {
+            sequence,
+            event: Event {
+                source: self.stream.source.clone(),
+                kind: kind.clone(),
+                version,
+                stream: self.stream.stream.clone(),
+                key,
+                at,
+                ingested_at,
+                origin: self.origin_at(row),
+                parent: self.parent_at(row),
+                dedup_key: self.dedup_at(row),
+                payload,
+            },
+        })
+    }
+
+    pub(crate) fn materialize_row(&self, row: usize) -> Option<StoredEvent> {
+        let sequence = self.sequence_at(row)?;
+        let at = Timestamp::from_millis(*self.times.get(row)?);
+        let ingested_at = Timestamp::from_millis(*self.ingested_times.get(row)?);
+        let (kind, version) = self.kind_at(row)?;
+        let key = match self.key_str_at(row) {
+            Some(text) => Some(Key::try_from(text).ok()?),
+            None => None,
+        };
+        let payload = self.payloads.payload_owned(row)?;
+        Some(StoredEvent {
+            sequence,
+            event: Event {
+                source: self.stream.source.clone(),
+                kind: kind.clone(),
+                version,
+                stream: self.stream.stream.clone(),
+                key,
+                at,
+                ingested_at,
+                origin: self.origin_at(row),
+                parent: self.parent_at(row),
+                dedup_key: self.dedup_at(row),
+                payload,
+            },
+        })
+    }
+
+    pub(crate) fn key_hashes(&self) -> &[(u64, u32)] {
+        self.key_hashes.get_or_init(|| {
+            let count = self.len as usize;
+            let mut pairs = Vec::with_capacity(count);
+            for row in 0..count {
+                if let Some(bytes) = self.key_bytes_at(row) {
+                    let hash = hash_bytes_u64(bytes);
+                    pairs.push((hash, u32::try_from(row).unwrap_or(u32::MAX)));
+                }
+            }
+            pairs.sort_unstable_by_key(|&(hash, idx)| (hash, idx));
+            pairs.into_boxed_slice()
+        })
+    }
+
+    pub(crate) fn visit_key(
+        &self,
+        key: &Key,
+        key_hash: u64,
+        payload_buf: &mut Vec<u8>,
+        mut visit: impl FnMut(StoredEventRef<'_>) -> bool,
+    ) -> bool {
+        let hashes = self.key_hashes();
+        let target = key.as_ref();
+        let start = hashes.partition_point(|&(h, _)| h < key_hash);
+        for &(h, idx) in &hashes[start..] {
+            if h != key_hash {
+                break;
+            }
+            let row = idx as usize;
+            if self.key_str_at(row) == Some(target)
+                && let Some(stored) = self.row_ref(row, payload_buf)
+                && !visit(stored)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn newest_for_key(
+        &self,
+        key: &Key,
+        key_hash: u64,
+        found: &mut HashMap<Key, StoredEvent>,
+    ) {
+        let hashes = self.key_hashes();
+        let target = key.as_ref().as_bytes();
+        let start = hashes.partition_point(|&(h, _)| h < key_hash);
+        let mut best_row: Option<(Sequence, usize)> = None;
+        for &(h, idx) in &hashes[start..] {
+            if h != key_hash {
+                break;
+            }
+            let row = idx as usize;
+            if self.key_bytes_at(row) == Some(target)
+                && let Some(seq) = self.sequence_at(row)
+                && best_row.is_none_or(|(best_seq, _)| seq > best_seq)
+            {
+                best_row = Some((seq, row));
+            }
+        }
+        if let Some((seq, row)) = best_row {
+            if found
+                .get(key)
+                .is_some_and(|existing| existing.sequence >= seq)
+            {
+                return;
+            }
+            if let Some(stored) = self.materialize_row(row) {
+                found.insert(key.clone(), stored);
+            }
+        }
+    }
+
+    pub(crate) fn partition_point_cursor_lt(&self, before: Cursor) -> usize {
+        let target_at = before.at.as_millis();
+        let target_seq = before.sequence.get();
+        let mut lo = 0usize;
+        let mut hi = self.len as usize;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = self.times[mid];
+            let lt = at < target_at || (at == target_at && self.sequences[mid] < target_seq);
+            if lt {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Returns the approximate heap bytes held by this cached columnar block.
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        let base = self.sequences.len() * std::mem::size_of::<u64>()
+            + self.times.len() * std::mem::size_of::<i64>()
+            + self.ingested_times.len() * std::mem::size_of::<i64>()
+            + self.parents.len() * std::mem::size_of::<(u16, Origin)>()
+            + self.dedups.len() * std::mem::size_of::<(u16, DedupKey)>()
+            + self.key_offsets.len() * std::mem::size_of::<u32>()
+            + self.key_arena.len()
+            + self.payloads.approx_heap_bytes();
+        let kind_bytes = match &self.kinds {
+            KindCol::Constant { .. } => 0,
+            KindCol::Dense {
+                kinds, versions, ..
+            } => (kinds.len() + versions.len()) * std::mem::size_of::<u16>(),
+        };
+        let origin_bytes = match &self.origins {
+            OriginCol::None => 0,
+            OriginCol::UniformNode { seqs, .. } => seqs.len() * std::mem::size_of::<u64>(),
+            OriginCol::Sparse { rows } => rows.len() * std::mem::size_of::<(u16, Origin)>(),
+        };
+        base + kind_bytes + origin_bytes
+    }
+
+    pub(crate) fn key_hashes_bytes(&self) -> usize {
+        self.key_hashes
+            .get()
+            .map_or(0, |h| h.len() * std::mem::size_of::<(u64, u32)>())
+    }
+}
+
+impl Drop for LazyBlock<'_, '_> {
+    fn drop(&mut self) {
+        self.scratch.as_mut().loaded_mask = 0;
+    }
+}
+
+impl<'a> LazyBlock<'a, 'static> {
+    #[cfg(test)]
+    pub(crate) fn open(
+        reader: &'a SegmentReader,
+        meta: &'a BlockMeta,
+    ) -> Result<Self, SegmentError> {
+        Self::open_with_hint(reader, meta, BlockReadHint::FullOrText)
+    }
+
+    pub(crate) fn open_with_hint(
+        reader: &'a SegmentReader,
+        meta: &'a BlockMeta,
+        hint: BlockReadHint,
+    ) -> Result<Self, SegmentError> {
+        Self::open_into_storage(
+            reader,
+            meta,
+            hint,
+            ScratchStorage::Owned(Box::new(LazyScratch::new())),
+        )
+    }
+
+    pub(crate) fn open_with_preloaded_text(
+        reader: &'a SegmentReader,
+        meta: &'a BlockMeta,
+        hint: BlockReadHint,
+        text: Box<[u8]>,
+    ) -> Result<Self, SegmentError> {
+        let mut lazy = Self::open_with_hint(reader, meta, hint)?;
+        lazy.preload_text_col(text);
+        Ok(lazy)
+    }
+}
+
+impl<'a, 's> LazyBlock<'a, 's> {
+    pub(crate) fn open_with_scratch(
+        reader: &'a SegmentReader,
+        meta: &'a BlockMeta,
+        hint: BlockReadHint,
+        scratch: &'s mut LazyScratch,
+    ) -> Result<Self, SegmentError> {
+        Self::open_into_storage(reader, meta, hint, ScratchStorage::Borrowed(scratch))
+    }
+
+    pub(crate) fn open_with_preloaded_text_scratch(
+        reader: &'a SegmentReader,
+        meta: &'a BlockMeta,
+        hint: BlockReadHint,
+        text: Box<[u8]>,
+        scratch: &'s mut LazyScratch,
+    ) -> Result<Self, SegmentError> {
+        let mut lazy = Self::open_with_scratch(reader, meta, hint, scratch)?;
+        lazy.preload_text_col(text);
+        Ok(lazy)
+    }
+
+    pub(crate) fn open_from_shared_scratch(
+        reader: &'a SegmentReader,
+        meta: &'a BlockMeta,
+        buf: Arc<[u8]>,
+        range: Range<usize>,
+        scratch: &'s mut LazyScratch,
+    ) -> Result<Self, SegmentError> {
+        let slice = buf
+            .get(range.clone())
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: reader.path.clone(),
+                reason: "coalesced block slice out of bounds",
+            })?;
+        if slice.len() < BLOCK_HEADER_BYTES {
+            return Err(SegmentError::Corrupt {
+                path: reader.path.clone(),
+                reason: "block shorter than header",
+            });
+        }
+        let body_len = (slice.len() - BLOCK_HEADER_BYTES) as u64;
+        if !validate_block_header_bytes(&slice[..BLOCK_HEADER_BYTES], body_len) {
+            return Err(SegmentError::Corrupt {
+                path: reader.path.clone(),
+                reason: "malformed block header",
+            });
+        }
+        let parsed = parse_block_header(&slice[..BLOCK_HEADER_BYTES]);
+        if let Some(slot) = reader.block_header_slot(meta.block_id) {
+            let _ = slot.set(parsed);
+        }
+        scratch.reset();
+        Ok(Self {
+            reader,
+            meta,
+            descs: parsed,
+            prefetch: RawPrefetch::SharedFull { buf, range },
+            scratch: ScratchStorage::Borrowed(scratch),
+        })
+    }
+
+    fn open_into_storage(
+        reader: &'a SegmentReader,
+        meta: &'a BlockMeta,
+        hint: BlockReadHint,
+        mut storage: ScratchStorage<'s>,
+    ) -> Result<Self, SegmentError> {
+        let body_len = u64::from(meta.block_len)
+            .checked_sub(BLOCK_HEADER_BYTES as u64)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: reader.path.clone(),
+                reason: "block shorter than header",
+            })?;
+        let full_threshold = match hint {
+            BlockReadHint::FullOrText => LAZY_SINGLE_READ_MAX_BYTES,
+            BlockReadHint::MetadataPrefix => LAZY_METADATA_PREFIX_BYTES,
+        };
+        let scratch = storage.as_mut();
+        scratch.reset();
+        let (descs, prefetch) = if meta.block_len <= full_threshold {
+            let need = meta.block_len as usize;
+            if scratch.raw_block.len() < need {
+                scratch.raw_block.resize(need, 0);
+            }
+            let raw = &mut scratch.raw_block[..need];
+            reader
+                .source
+                .read_exact_at_checked(meta.file_offset, raw, validate_raw_block_bytes)?;
+            if !validate_block_header_bytes(&raw[..BLOCK_HEADER_BYTES], body_len) {
+                return Err(SegmentError::Corrupt {
+                    path: reader.path.clone(),
+                    reason: "malformed block header",
+                });
+            }
+            let parsed = parse_block_header(&raw[..BLOCK_HEADER_BYTES]);
+            if let Some(slot) = reader.block_header_slot(meta.block_id) {
+                let _ = slot.set(parsed);
+            }
+            (parsed, RawPrefetch::Full(need))
+        } else {
+            let prefix_len = meta.block_len.min(LAZY_METADATA_PREFIX_BYTES) as usize;
+            if scratch.raw_block.len() < prefix_len {
+                scratch.raw_block.resize(prefix_len, 0);
+            }
+            let raw = &mut scratch.raw_block[..prefix_len];
+            reader
+                .source
+                .read_exact_at_checked(meta.file_offset, raw, move |bytes| {
+                    validate_block_prefix_bytes(bytes, body_len)
+                })?;
+            if !validate_block_header_bytes(&raw[..BLOCK_HEADER_BYTES], body_len) {
+                return Err(SegmentError::Corrupt {
+                    path: reader.path.clone(),
+                    reason: "malformed block header",
+                });
+            }
+            let parsed = parse_block_header(&raw[..BLOCK_HEADER_BYTES]);
+            if let Some(slot) = reader.block_header_slot(meta.block_id) {
+                let _ = slot.set(parsed);
+            }
+            (parsed, RawPrefetch::Prefix(prefix_len))
+        };
+        Ok(Self {
+            reader,
+            meta,
+            descs,
+            prefetch,
+            scratch: storage,
+        })
+    }
+
+    fn preload_text_col(&mut self, text: Box<[u8]>) {
+        let idx = ColumnKind::Text as usize;
+        let scratch = self.scratch.as_mut();
+        scratch.cols[idx] = text.into_vec();
+        scratch.loaded_mask |= 1u16 << idx;
+    }
+
+    pub(crate) fn take_text_col(&mut self) -> Option<Box<[u8]>> {
+        let idx = ColumnKind::Text as usize;
+        let bit = 1u16 << idx;
+        let scratch = self.scratch.as_mut();
+        if (scratch.loaded_mask & bit) == 0 {
+            return None;
+        }
+        scratch.loaded_mask &= !bit;
+        Some(std::mem::take(&mut scratch.cols[idx]).into_boxed_slice())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_col_loaded(&self, col: ColumnKind) -> bool {
+        (self.scratch.as_ref().loaded_mask & (1u16 << (col as usize))) != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_full_prefetch(&self) -> bool {
+        matches!(self.prefetch, RawPrefetch::Full(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_prefix_prefetch(&self) -> bool {
+        matches!(self.prefetch, RawPrefetch::Prefix(_))
+    }
+
+    pub(crate) fn ensure_col(&mut self, col: ColumnKind) -> Result<&[u8], SegmentError> {
+        let idx = col as usize;
+        let bit = 1u16 << idx;
+        if (self.scratch.as_ref().loaded_mask & bit) == 0 {
+            let desc = self.descs[idx];
+            if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+                let scratch = self.scratch.as_mut();
+                scratch.cols[idx].clear();
+                scratch.loaded_mask |= bit;
+            } else {
+                let unpacked_from_prefetch = {
+                    let scratch = self.scratch.as_mut();
+                    let raw_block = &scratch.raw_block;
+                    let col_out = &mut scratch.cols[idx];
+                    let prefetched_slice: Option<&[u8]> =
+                        match &self.prefetch {
+                            RawPrefetch::Full(len) => {
+                                let body = &raw_block[BLOCK_HEADER_BYTES..*len];
+                                let start = desc.rel_offset as usize;
+                                let end = start.checked_add(desc.packed_len as usize).ok_or_else(
+                                    || SegmentError::Corrupt {
+                                        path: self.reader.path.clone(),
+                                        reason: "column slice out of bounds",
+                                    },
+                                )?;
+                                Some(body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
+                                    path: self.reader.path.clone(),
+                                    reason: "column slice out of bounds",
+                                })?)
+                            }
+                            RawPrefetch::SharedFull { buf, range } => {
+                                let body = &buf[range.start + BLOCK_HEADER_BYTES..range.end];
+                                let start = desc.rel_offset as usize;
+                                let end = start.checked_add(desc.packed_len as usize).ok_or_else(
+                                    || SegmentError::Corrupt {
+                                        path: self.reader.path.clone(),
+                                        reason: "column slice out of bounds",
+                                    },
+                                )?;
+                                Some(body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
+                                    path: self.reader.path.clone(),
+                                    reason: "column slice out of bounds",
+                                })?)
+                            }
+                            RawPrefetch::Prefix(len) => {
+                                let body = &raw_block[BLOCK_HEADER_BYTES..*len];
+                                let start = desc.rel_offset as usize;
+                                start
+                                    .checked_add(desc.packed_len as usize)
+                                    .and_then(|end| body.get(start..end))
+                            }
+                            RawPrefetch::None => None,
+                        };
+                    if let Some(packed) = prefetched_slice {
+                        if crc32c::crc32c(packed) != desc.crc32c {
+                            return Err(SegmentError::Corrupt {
+                                path: self.reader.path.clone(),
+                                reason: "column checksum mismatch",
+                            });
+                        }
+                        unpack_column_into(
+                            desc.codec,
+                            packed,
+                            desc.raw_len as usize,
+                            &self.reader.codecs,
+                            col_out,
+                        )?;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !unpacked_from_prefetch {
+                    let col_out = &mut self.scratch.as_mut().cols[idx];
+                    read_col_from_disk_into(self.reader, self.meta, desc, col_out)?;
+                }
+                self.scratch.as_mut().loaded_mask |= bit;
+            }
+        }
+        Ok(self.scratch.as_ref().cols[idx].as_slice())
+    }
+
+    pub(crate) fn filter_rows_by_kind(
+        &mut self,
+        wanted_kind_idx: u16,
+        rows: &mut Vec<usize>,
+    ) -> Result<(), SegmentError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if !self.meta.may_contain_kind(wanted_kind_idx) {
+            rows.clear();
+            return Ok(());
+        }
+        let constant_kind = self.descs[ColumnKind::Kinds as usize].flags & FLAG_CONSTANT_KIND != 0;
+        let path = self.reader.path.clone();
+        let expected_len = (self.meta.event_count as usize).saturating_mul(4);
+        let raw = self.ensure_col(ColumnKind::Kinds)?;
+        if constant_kind {
+            if raw.len() != 4 {
+                return Err(SegmentError::Corrupt {
+                    path,
+                    reason: "malformed constant kind column",
+                });
+            }
+            let kid = u16::from_be_bytes([raw[0], raw[1]]);
+            if kid != wanted_kind_idx {
+                rows.clear();
+            }
+            return Ok(());
+        }
+        if raw.len() != expected_len {
+            return Err(SegmentError::Corrupt {
+                path,
+                reason: "truncated kinds column",
+            });
+        }
+        rows.retain(|&row| {
+            let base = row * 4;
+            raw.get(base..base + 2)
+                .is_some_and(|kb| u16::from_be_bytes([kb[0], kb[1]]) == wanted_kind_idx)
+        });
+        Ok(())
+    }
+
+    pub(crate) fn filter_rows_by_parent(
+        &mut self,
+        wanted_parent: Origin,
+        rows: &mut Vec<usize>,
+    ) -> Result<(), SegmentError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if !self.meta.has_parents {
+            rows.clear();
+            return Ok(());
+        }
+        let Some(wanted_nid) = self
+            .reader
+            .dicts
+            .nodes
+            .iter()
+            .position(|node| *node == wanted_parent.node)
+            .and_then(|idx| u16::try_from(idx).ok())
+        else {
+            rows.clear();
+            return Ok(());
+        };
+        let path = self.reader.path.clone();
+        let raw = self.ensure_col(ColumnKind::Parents)?;
+        let parents = decode_sparse_parents(raw).ok_or(SegmentError::Corrupt {
+            path,
+            reason: "malformed parents column",
+        })?;
+        let wanted_seq = wanted_parent.sequence.get();
+        let mut p_cursor = 0usize;
+        let mut write = 0usize;
+        for read in 0..rows.len() {
+            let row = rows[read];
+            while p_cursor < parents.len() && usize::from(parents[p_cursor].0) < row {
+                p_cursor += 1;
+            }
+            if p_cursor < parents.len()
+                && usize::from(parents[p_cursor].0) == row
+                && parents[p_cursor].1 == wanted_nid
+                && parents[p_cursor].2 == wanted_seq
+            {
+                rows[write] = row;
+                write += 1;
+                p_cursor += 1;
+            }
+        }
+        rows.truncate(write);
+        Ok(())
+    }
+
+    pub(crate) fn filter_rows_by_time(
+        &mut self,
+        col: ColumnKind,
+        since: Option<Timestamp>,
+        until: Option<Timestamp>,
+        rows: &mut Vec<usize>,
+    ) -> Result<(), SegmentError> {
+        if rows.is_empty() || (since.is_none() && until.is_none()) {
+            return Ok(());
+        }
+        let (earliest, latest) = match col {
+            ColumnKind::Times => (self.meta.earliest_at, self.meta.latest_at),
+            ColumnKind::IngestedTimes => {
+                (self.meta.earliest_ingested_at, self.meta.latest_ingested_at)
+            }
+            _ => return Ok(()),
+        };
+        let Some(&last_row) = rows.last() else {
+            return Ok(());
+        };
+        if last_row >= self.meta.event_count as usize {
+            return Err(SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "row index out of block bounds",
+            });
+        }
+        let flags = self.descs[col as usize].flags;
+        let path = self.reader.path.clone();
+        let raw = self.ensure_col(col)?;
+        let mut cursor = TimeColCursor::new(raw, flags, earliest, latest).ok_or_else(|| {
+            SegmentError::Corrupt {
+                path: path.clone(),
+                reason: "malformed time column",
+            }
+        })?;
+        if cursor.is_const() {
+            if since.is_some_and(|s| earliest < s) || until.is_some_and(|u| earliest > u) {
+                rows.clear();
+            }
+            return Ok(());
+        }
+        let mut r_cursor = 0usize;
+        let mut write = 0usize;
+        for row in 0..=last_row {
+            let ms = cursor.next().ok_or_else(|| SegmentError::Corrupt {
+                path: path.clone(),
+                reason: "malformed time column",
+            })?;
+            if r_cursor < rows.len() && rows[r_cursor] == row {
+                r_cursor += 1;
+                let ts = Timestamp::from_millis(ms);
+                if since.is_none_or(|s| ts >= s) && until.is_none_or(|u| ts <= u) {
+                    rows[write] = row;
+                    write += 1;
+                }
+            }
+        }
+        rows.truncate(write);
+        Ok(())
+    }
+
+    /// Returns `true` when this block may contain unshaped binary rows (`spans == 0 && total > 0`)
+    /// stored solely in `Rest`, using only cached column descriptors with zero extra I/O.
+    #[inline]
+    pub(crate) const fn may_have_unshaped_rest_rows(&self) -> bool {
+        self.descs[ColumnKind::Rest as usize].raw_len > 0
+            && (self.descs[ColumnKind::Cuts as usize].flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED) == 0
+    }
+
+    pub(crate) fn text_column_matches(
+        &mut self,
+        matcher: &TextMatcher,
+        lower_scratch: &mut String,
+    ) -> Result<bool, SegmentError> {
+        let raw = self.ensure_col(ColumnKind::Text)?;
+        if raw.is_empty() {
+            return Ok(false);
+        }
+        Ok(matcher.matches_bytes(raw, lower_scratch))
+    }
+
+    /// Pre-filters `rows` by unpacking only `Cuts` and `Text` before loading the remaining columns.
+    ///
+    /// Preserves unshaped binary rows (`spans == 0 && total > 0`) whenever `needle_is_ascii` is
+    /// `true` so raw-binary ASCII substring queries retain exact parity with full payload extraction.
+    /// Returns `true` when every surviving row's extracted text spans were directly verified here,
+    /// allowing callers to skip redundant shape extraction for text verification.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn filter_rows_by_text_cuts(
+        &mut self,
+        matcher: &TextMatcher,
+        needle_is_ascii: bool,
+        shapes_empty: bool,
+        rows: &mut Vec<usize>,
+        lower_scratch: &mut String,
+    ) -> Result<bool, SegmentError> {
+        if rows.is_empty() {
+            return Ok(true);
+        }
+        let Some(&last_row) = rows.last() else {
+            return Ok(true);
+        };
+        let count = self.meta.event_count as usize;
+        if last_row >= count {
+            return Err(SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "row index out of block bounds",
+            });
+        }
+        let _ = self.ensure_col(ColumnKind::Text)?;
+        let _ = self.ensure_col(ColumnKind::Cuts)?;
+        let scratch_ref = self.scratch.as_ref();
+        let cuts_col = scratch_ref.cols[ColumnKind::Cuts as usize].as_slice();
+        let text_col = scratch_ref.cols[ColumnKind::Text as usize].as_slice();
+        let path = &self.reader.path;
+        let fixed_len = matcher.byte_len();
+        let mut next_hit_abs = if fixed_len.is_some() {
+            matcher.find_byte_offset(text_col).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        let transposed =
+            self.descs[ColumnKind::Cuts as usize].flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED != 0;
+        if transposed {
+            let decoded =
+                decode_transposed_cuts(cuts_col, count).ok_or_else(|| SegmentError::Corrupt {
+                    path: path.clone(),
+                    reason: "malformed transposed cuts column",
+                })?;
+            let mut txt_at = 0usize;
+            let mut r_cursor = 0usize;
+            let mut write = 0usize;
+            let mut all_spans_verified = true;
+            for row in 0..=last_row {
+                let gap = decoded.gaps[row] as usize;
+                let tlen = decoded.tlens[row] as usize;
+                let tail = decoded.tails[row] as usize;
+                let _total = gap
+                    .checked_add(tlen)
+                    .and_then(|v| v.checked_add(tail))
+                    .ok_or_else(|| SegmentError::Corrupt {
+                        path: path.clone(),
+                        reason: "transposed cuts length overflow",
+                    })?;
+                let span_start = txt_at;
+                let span_end =
+                    span_start
+                        .checked_add(tlen)
+                        .ok_or_else(|| SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "text column offset overflow",
+                        })?;
+                let span_slice =
+                    text_col
+                        .get(span_start..span_end)
+                        .ok_or_else(|| SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "truncated text column",
+                        })?;
+                txt_at = span_end;
+                if r_cursor >= rows.len() || rows[r_cursor] != row {
+                    continue;
+                }
+                r_cursor += 1;
+                let row_hit = if let Some(nlen) = fixed_len {
+                    if tlen < nlen {
+                        false
+                    } else {
+                        if next_hit_abs < span_start {
+                            next_hit_abs = matcher
+                                .find_byte_offset(&text_col[span_start..])
+                                .map_or(usize::MAX, |rel| span_start + rel);
+                        }
+                        next_hit_abs.saturating_add(nlen) <= span_end
+                    }
+                } else {
+                    matcher.matches_bytes(span_slice, lower_scratch)
+                };
+                if row_hit {
+                    let row_separated = gap > 0 || tail > 0;
+                    if !row_separated && !shapes_empty {
+                        all_spans_verified = false;
+                    }
+                    rows[write] = row;
+                    write += 1;
+                }
+            }
+            rows.truncate(write);
+            return Ok(all_spans_verified);
+        }
+
+        let mut c_at = 0usize;
+        let mut txt_at = 0usize;
+        let mut r_cursor = 0usize;
+        let mut write = 0usize;
+        let mut all_spans_verified = true;
+
+        for row in 0..=last_row {
+            let total = usize::try_from(decode_uvarint(cuts_col, &mut c_at).ok_or_else(|| {
+                SegmentError::Corrupt {
+                    path: path.clone(),
+                    reason: "malformed cuts column",
+                }
+            })?)
+            .map_err(|_| SegmentError::Corrupt {
+                path: path.clone(),
+                reason: "cuts total length overflow",
+            })?;
+            let spans = usize::try_from(decode_uvarint(cuts_col, &mut c_at).ok_or_else(|| {
+                SegmentError::Corrupt {
+                    path: path.clone(),
+                    reason: "malformed cuts column",
+                }
+            })?)
+            .map_err(|_| SegmentError::Corrupt {
+                path: path.clone(),
+                reason: "cuts span count overflow",
+            })?;
+
+            let wanted = r_cursor < rows.len() && rows[r_cursor] == row;
+            if !wanted {
+                for _ in 0..spans {
+                    let _gap = decode_uvarint(cuts_col, &mut c_at).ok_or_else(|| {
+                        SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "malformed cuts column",
+                        }
+                    })?;
+                    let tlen =
+                        usize::try_from(decode_uvarint(cuts_col, &mut c_at).ok_or_else(|| {
+                            SegmentError::Corrupt {
+                                path: path.clone(),
+                                reason: "malformed cuts column",
+                            }
+                        })?)
+                        .map_err(|_| SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "cuts span length overflow",
+                        })?;
+                    txt_at = txt_at
+                        .checked_add(tlen)
+                        .ok_or_else(|| SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "text column offset overflow",
+                        })?;
+                    if txt_at > text_col.len() {
+                        return Err(SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "truncated text column",
+                        });
+                    }
+                }
+                continue;
+            }
+
+            r_cursor += 1;
+            if spans == 0 {
+                if total > 0 && needle_is_ascii {
+                    rows[write] = row;
+                    write += 1;
+                    all_spans_verified = false;
+                }
+                continue;
+            }
+
+            let mut row_hit = false;
+            let mut row_separated = false;
+            for _ in 0..spans {
+                let gap =
+                    decode_uvarint(cuts_col, &mut c_at).ok_or_else(|| SegmentError::Corrupt {
+                        path: path.clone(),
+                        reason: "malformed cuts column",
+                    })?;
+                let tlen =
+                    usize::try_from(decode_uvarint(cuts_col, &mut c_at).ok_or_else(|| {
+                        SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "malformed cuts column",
+                        }
+                    })?)
+                    .map_err(|_| SegmentError::Corrupt {
+                        path: path.clone(),
+                        reason: "cuts span length overflow",
+                    })?;
+                if gap > 0 || tlen < total {
+                    row_separated = true;
+                }
+                let span_start = txt_at;
+                let span_end =
+                    span_start
+                        .checked_add(tlen)
+                        .ok_or_else(|| SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "text column offset overflow",
+                        })?;
+                let span_slice =
+                    text_col
+                        .get(span_start..span_end)
+                        .ok_or_else(|| SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "truncated text column",
+                        })?;
+                txt_at = span_end;
+                if row_hit {
+                    continue;
+                }
+                if let Some(nlen) = fixed_len {
+                    if tlen < nlen {
+                        continue;
+                    }
+                    if next_hit_abs < span_start {
+                        next_hit_abs = matcher
+                            .find_byte_offset(&text_col[span_start..])
+                            .map_or(usize::MAX, |rel| span_start + rel);
+                    }
+                    if next_hit_abs.saturating_add(nlen) <= span_end {
+                        row_hit = true;
+                    }
+                } else if matcher.matches_bytes(span_slice, lower_scratch) {
+                    row_hit = true;
+                }
+            }
+            if row_hit {
+                if !row_separated && !shapes_empty {
+                    all_spans_verified = false;
+                }
+                rows[write] = row;
+                write += 1;
+            }
+        }
+        rows.truncate(write);
+        Ok(all_spans_verified)
+    }
+
+    pub(crate) fn scan_key_rows(
+        &mut self,
+        wanted: &Key,
+        out: &mut Vec<usize>,
+    ) -> Result<(), SegmentError> {
+        out.clear();
+        let path = self.reader.path.clone();
+        let count = self.meta.event_count as usize;
+        let keys_empty = self.descs[ColumnKind::Keys as usize].flags & FLAG_SPARSE_EMPTY != 0;
+        let target = wanted.as_ref().as_bytes();
+        let raw = self.ensure_col(ColumnKind::Keys)?;
+        if keys_empty {
+            if !raw.is_empty() {
+                return Err(SegmentError::Corrupt {
+                    path,
+                    reason: "non-empty sparse keys column",
+                });
+            }
+            return Ok(());
+        }
+        let mut at = 0usize;
+        for row in 0..count {
+            let len = usize::try_from(decode_uvarint(raw, &mut at).ok_or_else(|| {
+                SegmentError::Corrupt {
+                    path: path.clone(),
+                    reason: "malformed keys column",
+                }
+            })?)
+            .map_err(|_| SegmentError::Corrupt {
+                path: path.clone(),
+                reason: "key length overflow",
+            })?;
+            if len == 0 {
+                continue;
+            }
+            let slice = take(raw, &mut at, len).ok_or_else(|| SegmentError::Corrupt {
+                path: path.clone(),
+                reason: "truncated key slice",
+            })?;
+            if slice == target {
+                out.push(row);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn scan_multi_key_rows(
+        &mut self,
+        wanted: &[(&Key, u64)],
+        out: &mut Vec<(usize, usize)>,
+    ) -> Result<(), SegmentError> {
+        out.clear();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let path = self.reader.path.clone();
+        let count = self.meta.event_count as usize;
+        let keys_empty = self.descs[ColumnKind::Keys as usize].flags & FLAG_SPARSE_EMPTY != 0;
+        let raw = self.ensure_col(ColumnKind::Keys)?;
+        if keys_empty {
+            if !raw.is_empty() {
+                return Err(SegmentError::Corrupt {
+                    path,
+                    reason: "non-empty sparse keys column",
+                });
+            }
+            return Ok(());
+        }
+        let lookup: Option<HashMap<&[u8], usize, FastBuildHasher>> = if wanted.len() > 16 {
+            let mut map = HashMap::with_capacity_and_hasher(wanted.len(), FastBuildHasher);
+            for (slot, &(key, _)) in wanted.iter().enumerate() {
+                map.insert(key.as_ref().as_bytes(), slot);
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let mut at = 0usize;
+        for row in 0..count {
+            let len = usize::try_from(decode_uvarint(raw, &mut at).ok_or_else(|| {
+                SegmentError::Corrupt {
+                    path: path.clone(),
+                    reason: "malformed keys column",
+                }
+            })?)
+            .map_err(|_| SegmentError::Corrupt {
+                path: path.clone(),
+                reason: "key length overflow",
+            })?;
+            if len == 0 {
+                continue;
+            }
+            let slice = take(raw, &mut at, len).ok_or_else(|| SegmentError::Corrupt {
+                path: path.clone(),
+                reason: "truncated key slice",
+            })?;
+            if let Some(map) = &lookup {
+                if let Some(&slot) = map.get(slice) {
+                    out.push((row, slot));
+                }
+            } else {
+                for (slot, &(key, _)) in wanted.iter().enumerate() {
+                    if slice == key.as_ref().as_bytes() {
+                        out.push((row, slot));
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn select_newest_key_rows(
+        &mut self,
+        candidates: &[(usize, usize)],
+        min_seqs: &[Option<Sequence>],
+        out: &mut Vec<usize>,
+    ) -> Result<(), SegmentError> {
+        out.clear();
+        let Some(&(last_row, _)) = candidates.last() else {
+            return Ok(());
+        };
+        if last_row >= self.meta.event_count as usize {
+            return Err(SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "row index out of block bounds",
+            });
+        }
+        let path = self.reader.path.clone();
+        let meta = *self.meta;
+        let seq_flags = self.descs[ColumnKind::Sequences as usize].flags;
+        let raw = self.ensure_col(ColumnKind::Sequences)?;
+        let mut seq_cursor =
+            SeqColCursor::new(raw, seq_flags, &meta).ok_or_else(|| SegmentError::Corrupt {
+                path: path.clone(),
+                reason: "malformed sequence column",
+            })?;
+        let mut best: Vec<Option<(Sequence, Option<usize>)>> = min_seqs
+            .iter()
+            .map(|opt| opt.map(|seq| (seq, None)))
+            .collect();
+        if seq_cursor.is_unit_stride() {
+            for &(row, slot) in candidates {
+                let raw_seq =
+                    seq_cursor
+                        .at_row_unit_stride(row)
+                        .ok_or_else(|| SegmentError::Corrupt {
+                            path: path.clone(),
+                            reason: "sequence overflow in block",
+                        })?;
+                let nz = NonZeroU64::new(raw_seq).ok_or_else(|| SegmentError::Corrupt {
+                    path: path.clone(),
+                    reason: "zero sequence in block",
+                })?;
+                let seq = Sequence::new(nz);
+                if let Some(entry) = best.get_mut(slot)
+                    && entry.is_none_or(|(cur, _)| seq > cur)
+                {
+                    *entry = Some((seq, Some(row)));
+                }
+            }
+        } else {
+            let mut c_cursor = 0usize;
+            for row in 0..=last_row {
+                let raw_seq = seq_cursor.next().ok_or_else(|| SegmentError::Corrupt {
+                    path: path.clone(),
+                    reason: "malformed sequence column",
+                })?;
+                if c_cursor < candidates.len() && candidates[c_cursor].0 == row {
+                    let slot = candidates[c_cursor].1;
+                    c_cursor += 1;
+                    let nz = NonZeroU64::new(raw_seq).ok_or_else(|| SegmentError::Corrupt {
+                        path: path.clone(),
+                        reason: "zero sequence in block",
+                    })?;
+                    let seq = Sequence::new(nz);
+                    if let Some(entry) = best.get_mut(slot)
+                        && entry.is_none_or(|(cur, _)| seq > cur)
+                    {
+                        *entry = Some((seq, Some(row)));
+                    }
+                }
+            }
+        }
+        for item in best.into_iter().flatten() {
+            if let Some(row) = item.1 {
+                out.push(row);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(())
+    }
+
+    pub(crate) fn decode_selected_rows(
+        mut self,
+        wanted_rows: &[usize],
+        out: &mut Vec<StoredEvent>,
+    ) -> Result<(), SegmentError> {
+        if wanted_rows.is_empty() {
+            return Ok(());
+        }
+        let count = self.meta.event_count as usize;
+        if wanted_rows
+            .windows(2)
+            .any(|w| w[0] >= w[1] || w[1] >= count)
+            || wanted_rows[0] >= count
+        {
+            return Err(SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "invalid selected row indices",
+            });
+        }
+        self.load_remaining_cols()?;
+        let stream = self
+            .reader
+            .dicts
+            .streams
+            .get(self.meta.stream_idx as usize)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "invalid stream index",
+            })?;
+        decode_block_columns_into(
+            self.meta,
+            &self.descs,
+            stream,
+            &self.reader.dicts,
+            &self.scratch.as_ref().cols,
+            Some(wanted_rows),
+            out,
+        )
+        .ok_or_else(|| SegmentError::Corrupt {
+            path: self.reader.path.clone(),
+            reason: "malformed column data",
+        })
+    }
+
+    pub(crate) fn into_cached_block(mut self) -> Result<CachedBlock, SegmentError> {
+        self.load_remaining_cols()?;
+        let stream = self
+            .reader
+            .dicts
+            .streams
+            .get(self.meta.stream_idx as usize)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "invalid stream index",
+            })?;
+        decode_columns_to_soa(
+            self.meta,
+            &self.descs,
+            stream,
+            &self.reader.dicts,
+            &mut self.scratch.as_mut().cols,
+        )
+        .ok_or_else(|| SegmentError::Corrupt {
+            path: self.reader.path.clone(),
+            reason: "malformed column data",
+        })
+    }
+
+    fn load_remaining_cols(&mut self) -> Result<(), SegmentError> {
+        match std::mem::replace(&mut self.prefetch, RawPrefetch::None) {
+            RawPrefetch::Full(len) => {
+                let scratch = self.scratch.as_mut();
+                let body = &scratch.raw_block[BLOCK_HEADER_BYTES..len];
+                unpack_remaining_cols_from_body(
+                    &self.reader.path,
+                    &self.reader.codecs,
+                    &self.descs,
+                    body,
+                    &mut scratch.cols,
+                    &mut scratch.loaded_mask,
+                )?;
+            }
+            RawPrefetch::SharedFull { buf, range } => {
+                let scratch = self.scratch.as_mut();
+                let body = &buf[range.start + BLOCK_HEADER_BYTES..range.end];
+                unpack_remaining_cols_from_body(
+                    &self.reader.path,
+                    &self.reader.codecs,
+                    &self.descs,
+                    body,
+                    &mut scratch.cols,
+                    &mut scratch.loaded_mask,
+                )?;
+            }
+            RawPrefetch::Prefix(len) => {
+                {
+                    let scratch = self.scratch.as_mut();
+                    let body = &scratch.raw_block[BLOCK_HEADER_BYTES..len];
+                    for idx in 0..COLUMN_COUNT {
+                        let bit = 1u16 << idx;
+                        if (scratch.loaded_mask & bit) != 0 {
+                            continue;
+                        }
+                        let desc = self.descs[idx];
+                        if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+                            scratch.cols[idx].clear();
+                            scratch.loaded_mask |= bit;
+                            continue;
+                        }
+                        let start = desc.rel_offset as usize;
+                        let Some(end) = start.checked_add(desc.packed_len as usize) else {
+                            continue;
+                        };
+                        let Some(packed) = body.get(start..end) else {
+                            continue;
+                        };
+                        if crc32c::crc32c(packed) != desc.crc32c {
+                            return Err(SegmentError::Corrupt {
+                                path: self.reader.path.clone(),
+                                reason: "column checksum mismatch",
+                            });
+                        }
+                        unpack_column_into(
+                            desc.codec,
+                            packed,
+                            desc.raw_len as usize,
+                            &self.reader.codecs,
+                            &mut scratch.cols[idx],
+                        )?;
+                        scratch.loaded_mask |= bit;
+                    }
+                }
+                self.load_remaining_cols_coalesced()?;
+            }
+            RawPrefetch::None => {
+                self.load_remaining_cols_coalesced()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_remaining_cols_coalesced(&mut self) -> Result<(), SegmentError> {
+        let pending = self.collect_pending_cols()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let body_base = self
+            .meta
+            .file_offset
+            .checked_add(BLOCK_HEADER_BYTES as u64)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "block offset overflow",
+            })?;
+        let mut buf = Vec::new();
+        let mut i = 0usize;
+        while i < pending.len() {
+            let group_start = pending[i].1;
+            let mut group_end = pending[i].2;
+            let mut j = i + 1;
+            while j < pending.len() {
+                let (_, next_start, next_end) = pending[j];
+                if next_start < group_end {
+                    break;
+                }
+                let gap = next_start - group_end;
+                let span = next_end.saturating_sub(group_start);
+                if gap <= COALESCE_GAP_BYTES && span <= COALESCE_MAX_SPAN_BYTES {
+                    group_end = next_end;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let span_len =
+                usize::try_from(group_end - group_start).map_err(|_| SegmentError::Corrupt {
+                    path: self.reader.path.clone(),
+                    reason: "column span overflow",
+                })?;
+            let read_offset =
+                body_base
+                    .checked_add(group_start)
+                    .ok_or_else(|| SegmentError::Corrupt {
+                        path: self.reader.path.clone(),
+                        reason: "column offset overflow",
+                    })?;
+            let mut col_checks = Vec::with_capacity(j - i);
+            for &(idx, start, end) in &pending[i..j] {
+                let rel_s =
+                    usize::try_from(start - group_start).map_err(|_| SegmentError::Corrupt {
+                        path: self.reader.path.clone(),
+                        reason: "column slice out of bounds",
+                    })?;
+                let rel_e =
+                    usize::try_from(end - group_start).map_err(|_| SegmentError::Corrupt {
+                        path: self.reader.path.clone(),
+                        reason: "column slice out of bounds",
+                    })?;
+                col_checks.push((rel_s, rel_e, self.descs[idx].crc32c));
+            }
+            buf.resize(span_len, 0);
+            if let Err(err) =
+                self.reader
+                    .source
+                    .read_exact_at_checked(read_offset, &mut buf, move |bytes| {
+                        col_checks.iter().all(|&(rel_s, rel_e, expected_crc)| {
+                            bytes
+                                .get(rel_s..rel_e)
+                                .is_some_and(|slice| crc32c::crc32c(slice) == expected_crc)
+                        })
+                    })
+            {
+                if err.kind() == io::ErrorKind::InvalidData {
+                    self.reader.source.invalidate_range_cache(
+                        self.meta.file_offset,
+                        u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
+                    );
+                }
+                return Err(SegmentError::Io(err));
+            }
+            self.unpack_coalesced_col_group(&pending[i..j], group_start, &buf)?;
+            i = j;
+        }
+        Ok(())
+    }
+
+    fn collect_pending_cols(&mut self) -> Result<Vec<(usize, u64, u64)>, SegmentError> {
+        let body_len = u64::from(self.meta.block_len)
+            .checked_sub(BLOCK_HEADER_BYTES as u64)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "block shorter than header",
+            })?;
+        let mut pending: Vec<(usize, u64, u64)> = Vec::with_capacity(COLUMN_COUNT);
+        let scratch = self.scratch.as_mut();
+        for idx in 0..COLUMN_COUNT {
+            let bit = 1u16 << idx;
+            if (scratch.loaded_mask & bit) != 0 {
+                continue;
+            }
+            let desc = self.descs[idx];
+            if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+                scratch.cols[idx].clear();
+                scratch.loaded_mask |= bit;
+                continue;
+            }
+            let start = u64::from(desc.rel_offset);
+            let end = start
+                .checked_add(u64::from(desc.packed_len))
+                .ok_or_else(|| SegmentError::Corrupt {
+                    path: self.reader.path.clone(),
+                    reason: "column slice out of bounds",
+                })?;
+            if end > body_len {
+                return Err(SegmentError::Corrupt {
+                    path: self.reader.path.clone(),
+                    reason: "column slice out of bounds",
+                });
+            }
+            pending.push((idx, start, end));
+        }
+        pending.sort_unstable_by_key(|&(_, start, _)| start);
+        Ok(pending)
+    }
+
+    fn unpack_coalesced_col_group(
+        &mut self,
+        group: &[(usize, u64, u64)],
+        group_start: u64,
+        buf: &[u8],
+    ) -> Result<(), SegmentError> {
+        let scratch = self.scratch.as_mut();
+        for &(idx, start, end) in group {
+            let desc = self.descs[idx];
+            let rel_s =
+                usize::try_from(start - group_start).map_err(|_| SegmentError::Corrupt {
+                    path: self.reader.path.clone(),
+                    reason: "column slice out of bounds",
+                })?;
+            let rel_e = usize::try_from(end - group_start).map_err(|_| SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "column slice out of bounds",
+            })?;
+            let packed = buf.get(rel_s..rel_e).ok_or_else(|| SegmentError::Corrupt {
+                path: self.reader.path.clone(),
+                reason: "column slice out of bounds",
+            })?;
+            if crc32c::crc32c(packed) != desc.crc32c {
+                return Err(SegmentError::Corrupt {
+                    path: self.reader.path.clone(),
+                    reason: "column checksum mismatch",
+                });
+            }
+            unpack_column_into(
+                desc.codec,
+                packed,
+                desc.raw_len as usize,
+                &self.reader.codecs,
+                &mut scratch.cols[idx],
+            )?;
+            scratch.loaded_mask |= 1u16 << idx;
+        }
+        Ok(())
+    }
+}
+
+fn read_col_from_disk_into(
+    reader: &SegmentReader,
+    meta: &BlockMeta,
+    desc: ColumnDesc,
+    out: &mut Vec<u8>,
+) -> Result<(), SegmentError> {
+    let body_len = u64::from(meta.block_len)
+        .checked_sub(BLOCK_HEADER_BYTES as u64)
+        .ok_or_else(|| SegmentError::Corrupt {
+            path: reader.path.clone(),
+            reason: "block shorter than header",
+        })?;
+    let end = u64::from(desc.rel_offset)
+        .checked_add(u64::from(desc.packed_len))
+        .ok_or_else(|| SegmentError::Corrupt {
+            path: reader.path.clone(),
+            reason: "column slice out of bounds",
+        })?;
+    if end > body_len || (desc.packed_len as usize) > MAX_COLUMN_RAW_BYTES {
+        return Err(SegmentError::Corrupt {
+            path: reader.path.clone(),
+            reason: "column slice out of bounds",
+        });
+    }
+    let col_offset = meta
+        .file_offset
+        .checked_add(BLOCK_HEADER_BYTES as u64)
+        .and_then(|base| base.checked_add(u64::from(desc.rel_offset)))
+        .ok_or_else(|| SegmentError::Corrupt {
+            path: reader.path.clone(),
+            reason: "column offset overflow",
+        })?;
+    let mut packed = vec![0u8; desc.packed_len as usize];
+    if let Err(err) = reader
+        .source
+        .read_exact_at(col_offset, &mut packed, Some(desc.crc32c))
+    {
+        if err.kind() == io::ErrorKind::InvalidData {
+            reader.source.invalidate_range_cache(
+                meta.file_offset,
+                u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
+            );
+        }
+        return Err(SegmentError::Io(err));
+    }
+    if crc32c::crc32c(&packed) != desc.crc32c {
+        reader.source.invalidate_range_cache(
+            meta.file_offset,
+            u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
+        );
+        return Err(SegmentError::Corrupt {
+            path: reader.path.clone(),
+            reason: "column checksum mismatch",
+        });
+    }
+    unpack_column_into(
+        desc.codec,
+        &packed,
+        desc.raw_len as usize,
+        &reader.codecs,
+        out,
+    )
+}
+
+fn unpack_remaining_cols_from_body(
+    path: &Path,
+    codecs: &Codecs,
+    descs: &[ColumnDesc; COLUMN_COUNT],
+    body: &[u8],
+    cols: &mut [Vec<u8>; COLUMN_COUNT],
+    loaded_mask: &mut u16,
+) -> Result<(), SegmentError> {
+    for idx in 0..COLUMN_COUNT {
+        let bit = 1u16 << idx;
+        if (*loaded_mask & bit) != 0 {
+            continue;
+        }
+        let desc = descs[idx];
+        if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+            cols[idx].clear();
+            *loaded_mask |= bit;
+            continue;
+        }
+        let start = desc.rel_offset as usize;
+        let end =
+            start
+                .checked_add(desc.packed_len as usize)
+                .ok_or_else(|| SegmentError::Corrupt {
+                    path: path.to_path_buf(),
+                    reason: "column slice out of bounds",
+                })?;
+        let packed = body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "column slice out of bounds",
+        })?;
+        if crc32c::crc32c(packed) != desc.crc32c {
+            return Err(SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "column checksum mismatch",
+            });
+        }
+        unpack_column_into(
+            desc.codec,
+            packed,
+            desc.raw_len as usize,
+            codecs,
+            &mut cols[idx],
+        )?;
+        *loaded_mask |= bit;
+    }
+    Ok(())
+}
+
+impl SegmentReader {
+    pub fn open(path: &Path, codecs: Arc<Codecs>) -> Result<Self, SegmentError> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Self::open_source_with_size(path, SegmentSource::Local(file), len, codecs)
+    }
+
+    pub fn open_with_size(
+        path: &Path,
+        size_bytes: u64,
+        codecs: Arc<Codecs>,
+    ) -> Result<Self, SegmentError> {
+        let file = File::open(path)?;
+        Self::open_source_with_size(path, SegmentSource::Local(file), size_bytes, codecs)
+    }
+
+    /// Opens an immutable remote segment backed by verified range reads over [`DistributedStorage`].
+    #[cfg(feature = "mesh")]
+    pub(crate) fn open_remote(
+        key: ObjectKey,
+        size_bytes: u64,
+        storage: Arc<DistributedStorage>,
+        runtime: tokio::runtime::Handle,
+        codecs: Arc<Codecs>,
+    ) -> Result<Self, SegmentError> {
+        let path = PathBuf::from(key.as_str());
+        let source = SegmentSource::Remote {
+            key,
+            size: size_bytes,
+            storage,
+            runtime,
+        };
+        Self::open_source_with_size(&path, source, size_bytes, codecs)
+    }
+
+    pub(crate) const fn is_local(&self) -> bool {
+        matches!(self.source, SegmentSource::Local(_))
+    }
+
+    fn open_source_with_size(
+        path: &Path,
+        source: SegmentSource,
+        len: u64,
+        codecs: Arc<Codecs>,
+    ) -> Result<Self, SegmentError> {
+        if len < (SEGMENT_MAGIC.len() + TRAILER_BYTES) as u64 {
+            return Err(SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "segment file is too short",
+            });
+        }
+        let tail_read = len.min(TAIL_READ_BYTES);
+        let tail_start = len - tail_read;
+        let mut tail_buf = vec![0u8; tail_read as usize];
+        source.read_exact_at_checked(tail_start, &mut tail_buf, move |bytes| {
+            validate_trailer_bytes(bytes, len, tail_start)
+        })?;
+        let trailer = verify_segment_magic(path, tail_start, &tail_buf)?;
+        let dir_ref = SectionRef {
+            offset: u64::from_be_bytes(trailer[0..8].try_into().unwrap_or([0; 8])),
+            len: u32::from_be_bytes(trailer[8..12].try_into().unwrap_or([0; 4])),
+            crc32c: u32::from_be_bytes(trailer[12..16].try_into().unwrap_or([0; 4])),
+        };
+        let trailer_flags = u32::from_be_bytes(trailer[20..24].try_into().unwrap_or([0; 4]));
+        let dir_bytes = read_section_cow_from_tail(&source, path, dir_ref, tail_start, &tail_buf)?;
+        let mut dir =
+            decode_directory(&dir_bytes, dir_ref.offset).ok_or_else(|| SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "malformed top-level directory",
+            })?;
+        dir.trailer_flags = trailer_flags;
+        if !validate_directory_sections(&dir, len) {
+            return Err(SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "directory section out of file bounds",
+            });
+        }
+        let dicts_bytes =
+            read_section_cow_from_tail(&source, path, dir.dicts, tail_start, &tail_buf)?;
+        let dicts_raw: Cow<'_, [u8]> = if (dir.trailer_flags & TRAILER_FLAG_COMPRESSED_META) != 0 {
+            let decompressed =
+                decompress_section(&dicts_bytes).ok_or_else(|| SegmentError::Corrupt {
+                    path: path.to_path_buf(),
+                    reason: "malformed compressed segment dictionaries",
+                })?;
+            Cow::Owned(decompressed)
+        } else {
+            dicts_bytes
+        };
+        let dicts = decode_dicts(&dicts_raw).ok_or_else(|| SegmentError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "malformed segment dictionaries",
+        })?;
+
+        let max_expected_blocks = dir.pages.len().saturating_mul(PAGE_BLOCKS);
+        if (dir.block_count as usize) > max_expected_blocks {
+            return Err(SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "block_count exceeds directory pages",
+            });
+        }
+        let pages_cache: Vec<OnceLock<Box<[BlockMeta]>>> =
+            (0..dir.pages.len()).map(|_| OnceLock::new()).collect();
+        let block_headers: Vec<OnceLock<BlockHeaderPage>> =
+            (0..dir.pages.len()).map(|_| OnceLock::new()).collect();
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            source,
+            dir,
+            dicts,
+            codecs,
+            filter: OnceLock::new(),
+            pages_cache: pages_cache.into_boxed_slice(),
+            block_headers: block_headers.into_boxed_slice(),
+            fts_dir: OnceLock::new(),
+            senders_dir: OnceLock::new(),
+            parents_dir: OnceLock::new(),
+            seq_map_dir: OnceLock::new(),
+            ingested_dir: OnceLock::new(),
+        })
+    }
+
+    pub const fn event_count(&self) -> u64 {
+        self.dir.event_count
+    }
+
+    pub const fn block_count(&self) -> u32 {
+        self.dir.block_count
+    }
+
+    pub(super) const fn page_count(&self) -> usize {
+        self.dir.pages.len()
+    }
+
+    /// Returns a conservative in-memory footprint estimate for this reader, including lazy metadata.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let dir_pages = self.dir.pages.len() * std::mem::size_of::<IndexPageRef>();
+        let filter_bytes = self.filter.get().map_or(0, |filter| {
+            filter.fts_fuse.as_ref().map_or(0, Fuse8::encoded_len)
+                + filter.sender_fuse.as_ref().map_or(0, Fuse8::encoded_len)
+                + filter.parent_fuse.as_ref().map_or(0, Fuse8::encoded_len)
+        });
+        let initialized_block_metas = self
+            .pages_cache
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|page| page.len() * std::mem::size_of::<BlockMeta>())
+            .sum::<usize>();
+        let estimated_block_metas =
+            (self.dir.block_count as usize).saturating_mul(std::mem::size_of::<BlockMeta>());
+        let pages_cache_bytes = self
+            .pages_cache
+            .len()
+            .saturating_mul(std::mem::size_of::<OnceLock<Box<[BlockMeta]>>>())
+            .saturating_add(initialized_block_metas.max(estimated_block_metas));
+        let initialized_block_headers = self
+            .block_headers
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|page| page.len() * std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>())
+            .sum::<usize>();
+        let estimated_block_headers = (self.dir.block_count as usize)
+            .saturating_mul(std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>());
+        let block_headers_bytes = self
+            .block_headers
+            .len()
+            .saturating_mul(std::mem::size_of::<OnceLock<BlockHeaderPage>>())
+            .saturating_add(initialized_block_headers.max(estimated_block_headers));
+        std::mem::size_of::<Self>()
+            .saturating_add(self.path.capacity())
+            .saturating_add(dir_pages)
+            .saturating_add(filter_bytes)
+            .saturating_add(dicts_bytes(&self.dicts))
+            .saturating_add(pages_cache_bytes)
+            .saturating_add(block_headers_bytes)
+            .saturating_add(posting_dir_approx_bytes(self.dir.fts, &self.fts_dir))
+            .saturating_add(posting_dir_approx_bytes(
+                self.dir.senders,
+                &self.senders_dir,
+            ))
+            .saturating_add(posting_dir_approx_bytes(
+                self.dir.parents,
+                &self.parents_dir,
+            ))
+            .saturating_add(posting_dir_approx_bytes(
+                self.dir.seq_map,
+                &self.seq_map_dir,
+            ))
+            .saturating_add(ingested_dir_approx_bytes(
+                self.dir.ingested_index,
+                &self.ingested_dir,
+            ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_raw_overlays_section(&self) -> Result<Vec<u8>, SegmentError> {
+        self.source.read_section(&self.path, self.dir.overlays)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn block_header_page_count(&self) -> usize {
+        self.block_headers.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_block_header_page_loaded(&self, page_idx: usize) -> bool {
+        self.block_headers[page_idx].get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn corrupt_first_page_block_range(&mut self, first_block: u32, last_block: u32) {
+        self.dir.pages[0].first_block = first_block;
+        self.dir.pages[0].last_block = last_block;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_inline_fts_dir(&self) -> bool {
+        self.fts_dir
+            .get()
+            .is_some_and(|cached| cached.inline.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_inline_ingested_dir(&self) -> bool {
+        self.ingested_dir
+            .get()
+            .is_some_and(|cached| cached.inline.is_some())
+    }
+
+    pub const fn min_seq(&self) -> Sequence {
+        self.dir.min_seq
+    }
+
+    pub const fn max_seq(&self) -> Sequence {
+        self.dir.max_seq
+    }
+
+    pub const fn row_bits(&self) -> u8 {
+        self.dir.row_bits
+    }
+
+    pub(crate) const fn trailer_flags(&self) -> u32 {
+        self.dir.trailer_flags
+    }
+
+    #[inline]
+    pub(crate) const fn has_overlays(&self) -> bool {
+        self.dir.overlays.len > 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_adaptive_key_filters(&self) -> bool {
+        (self.dir.trailer_flags & TRAILER_FLAG_ADAPTIVE_KEY_FILTERS) != 0
+    }
+
+    pub(crate) const fn has_seq_and_ingested(&self) -> bool {
+        self.dir.seq_map.len > 0 && self.dir.ingested_index.len > 0
+    }
+
+    pub(crate) fn kinds(&self) -> &[Kind] {
+        &self.dicts.kinds
+    }
+
+    pub(crate) fn nodes(&self) -> &[NodeId] {
+        &self.dicts.nodes
+    }
+
+    #[inline]
+    pub const fn split_doc_id(&self, doc_id: u32) -> (u32, usize) {
+        let mask = (1u32 << self.dir.row_bits) - 1;
+        (doc_id >> self.dir.row_bits, (doc_id & mask) as usize)
+    }
+
+    pub fn streams(&self) -> &[StreamId] {
+        &self.dicts.streams
+    }
+
+    pub fn stream_at(&self, stream_idx: u32) -> Option<&StreamId> {
+        self.dicts.streams.get(stream_idx as usize)
+    }
+
+    pub fn has_source(&self, source: &InstanceName) -> bool {
+        let idx = self
+            .dicts
+            .streams
+            .partition_point(|stream| &stream.source < source);
+        self.dicts
+            .streams
+            .get(idx)
+            .is_some_and(|stream| &stream.source == source)
+    }
+
+    pub fn kind_index(&self, kind: &Kind) -> Option<u16> {
+        self.dicts
+            .kinds
+            .iter()
+            .position(|k| k == kind)
+            .and_then(|idx| u16::try_from(idx).ok())
+    }
+
+    /// Lazily loads and caches the segment-level filter from disk on first access.
+    pub fn filter(&self) -> Result<&SegmentFilter, SegmentError> {
+        if let Some(filter) = self.filter.get() {
+            return Ok(filter);
+        }
+        let (offset, len) = self.dir.filter_span;
+        let expected_crc = self.dir.filter_crc32c;
+        if (len as usize) > MAX_COLUMN_RAW_BYTES {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "segment filter exceeds maximum size",
+            });
+        }
+        let mut buf = vec![0u8; len as usize];
+        self.source
+            .read_exact_at_checked(offset, &mut buf, move |bytes| {
+                crc32c::crc32c(bytes) == expected_crc
+            })?;
+        if crc32c::crc32c(&buf) != expected_crc {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "segment filter checksum mismatch",
+            });
+        }
+        let decoded = SegmentFilter::decode(&buf).ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed segment filter",
+        })?;
+        let _ = self.filter.set(decoded);
+        self.filter.get().ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "segment filter unavailable",
+        })
+    }
+
+    pub(crate) const fn ascii_chars(&self) -> [u64; 2] {
+        self.dir.ascii_chars
+    }
+
+    pub const fn has_short_text(&self) -> bool {
+        (self.dir.trailer_flags & TRAILER_FLAG_SHORT_TEXT) != 0 && self.dir.has_short_text
+    }
+
+    #[inline]
+    pub fn stream_index(&self, stream: &StreamId) -> Option<u32> {
+        self.dicts
+            .streams
+            .binary_search(stream)
+            .ok()
+            .and_then(|idx| u32::try_from(idx).ok())
+    }
+
+    pub fn all_blocks(&self) -> Result<Vec<BlockMeta>, SegmentError> {
+        let cap =
+            (self.dir.block_count as usize).min(self.dir.pages.len().saturating_mul(PAGE_BLOCKS));
+        let mut all = Vec::with_capacity(cap);
+        for page_idx in 0..self.dir.pages.len() {
+            all.extend_from_slice(self.read_page_cached(page_idx)?);
+        }
+        Ok(all)
+    }
+
+    pub fn blocks_for_stream(&self, stream: &StreamId) -> Result<Vec<BlockMeta>, SegmentError> {
+        let mut found = Vec::new();
+        self.for_each_stream_block(stream, |meta| {
+            found.push(*meta);
+            Ok::<bool, SegmentError>(true)
+        })?;
+        Ok(found)
+    }
+
+    #[inline]
+    pub(crate) fn page_cached(&self, page_idx: usize) -> Option<&[BlockMeta]> {
+        self.pages_cache.get(page_idx)?.get().map(AsRef::as_ref)
+    }
+
+    #[inline]
+    pub(crate) fn page_has_key_filters(&self, page_idx: usize) -> bool {
+        self.dir
+            .pages
+            .get(page_idx)
+            .is_some_and(|page| page.key_filters.len > 0)
+    }
+
+    #[inline]
+    pub(crate) fn page_key_filters_all_empty(&self, page_idx: usize) -> bool {
+        self.has_adaptive_key_filters()
+            && self
+                .dir
+                .pages
+                .get(page_idx)
+                .is_some_and(|page| page.key_filters.len == 0)
+    }
+
+    pub fn block_meta_by_id(&self, block_id: u32) -> Result<Option<BlockMeta>, SegmentError> {
+        let page_idx = (block_id as usize) / PAGE_BLOCKS;
+        if page_idx >= self.dir.pages.len() {
+            return Ok(None);
+        }
+        let page = self.read_page_cached(page_idx)?;
+        let Some(offset) =
+            (block_id as usize).checked_sub(self.dir.pages[page_idx].first_block as usize)
+        else {
+            return Ok(None);
+        };
+        Ok(page.get(offset).copied().filter(|m| m.block_id == block_id))
+    }
+
+    /// Returns cached block metadata without performing I/O.
+    pub(crate) fn block_meta_by_id_cached(&self, block_id: u32) -> CachedLookup<BlockMeta> {
+        let page_idx = (block_id as usize) / PAGE_BLOCKS;
+        let Some(page_ref) = self.dir.pages.get(page_idx) else {
+            return CachedLookup::Absent;
+        };
+        let Some(page) = self.page_cached(page_idx) else {
+            return CachedLookup::Unloaded;
+        };
+        let Some(offset) = (block_id as usize).checked_sub(page_ref.first_block as usize) else {
+            return CachedLookup::Absent;
+        };
+        match page.get(offset).copied().filter(|m| m.block_id == block_id) {
+            Some(meta) => CachedLookup::Hit(meta),
+            None => CachedLookup::Absent,
+        }
+    }
+
+    #[inline]
+    fn stream_page_range(&self, idx: u32) -> Range<usize> {
+        let first_p = self.dir.pages.partition_point(|p| p.last_stream < idx);
+        let end_p = self.dir.pages.partition_point(|p| p.first_stream <= idx);
+        first_p..end_p
+    }
+
+    pub(crate) fn stream_block_id_range(
+        &self,
+        stream: &StreamId,
+    ) -> Result<Option<(u32, u32)>, SegmentError> {
+        let Some(idx) = self.stream_index(stream) else {
+            return Ok(None);
+        };
+        let page_range = self.stream_page_range(idx);
+        if page_range.is_empty() {
+            return Ok(None);
+        }
+        let first_p = page_range.start;
+        let last_p = page_range.end - 1;
+        let first_page = self.read_page_cached(first_p)?;
+        let lo_pos = first_page.partition_point(|m| m.stream_idx < idx);
+        let Some(first_meta) = first_page.get(lo_pos).filter(|m| m.stream_idx == idx) else {
+            return Ok(None);
+        };
+        let lo_bid = first_meta.block_id;
+        if last_p == first_p {
+            let hi_end = lo_pos + first_page[lo_pos..].partition_point(|m| m.stream_idx == idx);
+            let hi_bid = first_page[hi_end - 1].block_id;
+            return Ok(Some((lo_bid, hi_bid)));
+        }
+        let last_page = self.read_page_cached(last_p)?;
+        let hi_start = last_page.partition_point(|m| m.stream_idx < idx);
+        let hi_end = hi_start + last_page[hi_start..].partition_point(|m| m.stream_idx == idx);
+        if hi_end == hi_start {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "stream missing from directory tail page",
+            });
+        }
+        let hi_bid = last_page[hi_end - 1].block_id;
+        Ok(Some((lo_bid, hi_bid)))
+    }
+
+    /// Returns cached inclusive block-id bounds for `stream` without performing I/O.
+    pub(crate) fn stream_block_id_range_cached(
+        &self,
+        stream: &StreamId,
+    ) -> CachedLookup<(u32, u32)> {
+        let Some(idx) = self.stream_index(stream) else {
+            return CachedLookup::Absent;
+        };
+        let page_range = self.stream_page_range(idx);
+        if page_range.is_empty() {
+            return CachedLookup::Absent;
+        }
+        let first_p = page_range.start;
+        let last_p = page_range.end - 1;
+        let Some(first_page) = self.page_cached(first_p) else {
+            return CachedLookup::Unloaded;
+        };
+        let lo_pos = first_page.partition_point(|m| m.stream_idx < idx);
+        let Some(first_meta) = first_page.get(lo_pos).filter(|m| m.stream_idx == idx) else {
+            return CachedLookup::Absent;
+        };
+        let lo_bid = first_meta.block_id;
+        if last_p == first_p {
+            let hi_end = lo_pos + first_page[lo_pos..].partition_point(|m| m.stream_idx == idx);
+            let hi_bid = first_page[hi_end - 1].block_id;
+            return CachedLookup::Hit((lo_bid, hi_bid));
+        }
+        let Some(last_page) = self.page_cached(last_p) else {
+            return CachedLookup::Unloaded;
+        };
+        let hi_start = last_page.partition_point(|m| m.stream_idx < idx);
+        let hi_end = hi_start + last_page[hi_start..].partition_point(|m| m.stream_idx == idx);
+        if hi_end == hi_start {
+            return CachedLookup::Unloaded;
+        }
+        let hi_bid = last_page[hi_end - 1].block_id;
+        CachedLookup::Hit((lo_bid, hi_bid))
+    }
+
+    /// Visits cached blocks for `stream` in forward order without performing I/O.
+    pub(crate) fn for_each_stream_block_cached(
+        &self,
+        stream: &StreamId,
+        mut visit: impl FnMut(&BlockMeta) -> Option<bool>,
+    ) -> Option<bool> {
+        let Some(idx) = self.stream_index(stream) else {
+            return Some(true);
+        };
+        for page_idx in self.stream_page_range(idx) {
+            let page_blocks = self.page_cached(page_idx)?;
+            let start = page_blocks.partition_point(|m| m.stream_idx < idx);
+            for meta in &page_blocks[start..] {
+                if meta.stream_idx != idx {
+                    break;
+                }
+                if !visit(meta)? {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
+
+    /// Visits cached blocks for `stream` in reverse order without performing I/O.
+    pub(crate) fn for_each_stream_block_rev_cached(
+        &self,
+        stream: &StreamId,
+        mut visit: impl FnMut(&BlockMeta) -> Option<bool>,
+    ) -> Option<bool> {
+        let Some(idx) = self.stream_index(stream) else {
+            return Some(true);
+        };
+        for page_idx in self.stream_page_range(idx).rev() {
+            let page_blocks = self.page_cached(page_idx)?;
+            let start = page_blocks.partition_point(|m| m.stream_idx < idx);
+            let end = start + page_blocks[start..].partition_point(|m| m.stream_idx == idx);
+            for meta in page_blocks[start..end].iter().rev() {
+                if !visit(meta)? {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
+
+    /// Visits cached block slices for `stream` grouped by directory page without performing I/O.
+    pub(crate) fn for_each_stream_page_cached(
+        &self,
+        stream: &StreamId,
+        mut visit: impl FnMut(usize, usize, &[BlockMeta]) -> Option<bool>,
+    ) -> Option<bool> {
+        let Some(idx) = self.stream_index(stream) else {
+            return Some(true);
+        };
+        for page_idx in self.stream_page_range(idx) {
+            let page_blocks = self.page_cached(page_idx)?;
+            let start = page_blocks.partition_point(|m| m.stream_idx < idx);
+            let end = start + page_blocks[start..].partition_point(|m| m.stream_idx == idx);
+            if start < end && !visit(page_idx, start, &page_blocks[start..end])? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    /// Visits all cached blocks in forward order without performing I/O.
+    pub(crate) fn for_each_all_blocks_cached(
+        &self,
+        mut visit: impl FnMut(&BlockMeta) -> Option<bool>,
+    ) -> Option<bool> {
+        for page_idx in 0..self.dir.pages.len() {
+            let page_blocks = self.page_cached(page_idx)?;
+            for meta in page_blocks {
+                if !visit(meta)? {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
+
+    pub fn for_each_stream_block<E>(
+        &self,
+        stream: &StreamId,
+        mut visit: impl FnMut(&BlockMeta) -> Result<bool, E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        let Some(idx) = self.stream_index(stream) else {
+            return Ok(());
+        };
+        for page_idx in self.stream_page_range(idx) {
+            let page_blocks = self.read_page_cached(page_idx)?;
+            let start = page_blocks.partition_point(|m| m.stream_idx < idx);
+            for meta in &page_blocks[start..] {
+                if meta.stream_idx != idx {
+                    break;
+                }
+                if !visit(meta)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_each_stream_page<E>(
+        &self,
+        stream: &StreamId,
+        mut visit: impl FnMut(usize, usize, &[BlockMeta]) -> Result<bool, E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        let Some(idx) = self.stream_index(stream) else {
+            return Ok(());
+        };
+        for page_idx in self.stream_page_range(idx) {
+            let page_blocks = self.read_page_cached(page_idx)?;
+            let start = page_blocks.partition_point(|m| m.stream_idx < idx);
+            let end = start + page_blocks[start..].partition_point(|m| m.stream_idx == idx);
+            if start < end && !visit(page_idx, start, &page_blocks[start..end])? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn for_each_stream_block_rev<E>(
+        &self,
+        stream: &StreamId,
+        mut visit: impl FnMut(&BlockMeta) -> Result<bool, E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        let Some(idx) = self.stream_index(stream) else {
+            return Ok(());
+        };
+        for page_idx in self.stream_page_range(idx).rev() {
+            let page_blocks = self.read_page_cached(page_idx)?;
+            let start = page_blocks.partition_point(|m| m.stream_idx < idx);
+            let end = start + page_blocks[start..].partition_point(|m| m.stream_idx == idx);
+            for meta in page_blocks[start..end].iter().rev() {
+                if !visit(meta)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_each_stream_page_rev<E>(
+        &self,
+        stream: &StreamId,
+        mut visit: impl FnMut(usize, usize, &[BlockMeta]) -> Result<bool, E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        let Some(idx) = self.stream_index(stream) else {
+            return Ok(());
+        };
+        for page_idx in self.stream_page_range(idx).rev() {
+            let page_blocks = self.read_page_cached(page_idx)?;
+            let start = page_blocks.partition_point(|m| m.stream_idx < idx);
+            let end = start + page_blocks[start..].partition_point(|m| m.stream_idx == idx);
+            if start < end && !visit(page_idx, start, &page_blocks[start..end])? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn for_each_all_blocks<E>(
+        &self,
+        mut visit: impl FnMut(&BlockMeta) -> Result<bool, E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        for page_idx in 0..self.dir.pages.len() {
+            let page_blocks = self.read_page_cached(page_idx)?;
+            for meta in page_blocks {
+                if !visit(meta)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn for_each_block_by_ids<E>(
+        &self,
+        wanted: &[u32],
+        mut visit: impl FnMut(&BlockMeta) -> Result<bool, E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        for (page_idx, page) in self.dir.pages.iter().enumerate() {
+            let lo = wanted.partition_point(|&id| id < page.first_block);
+            if lo >= wanted.len() || wanted[lo] > page.last_block {
+                continue;
+            }
+            let page_blocks = self.read_page_cached(page_idx)?;
+            for &id in &wanted[lo..] {
+                if id > page.last_block {
+                    break;
+                }
+                let offset = (id - page.first_block) as usize;
+                if let Some(meta) = page_blocks.get(offset)
+                    && meta.block_id == id
+                    && !visit(meta)?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_key_filter_page(
+        &self,
+        page_idx: usize,
+    ) -> Result<KeyFilterPage, SegmentError> {
+        let Some(page) = self.dir.pages.get(page_idx) else {
+            return Ok(KeyFilterPage::empty_unfiltered());
+        };
+        let expected_blocks = page
+            .last_block
+            .checked_sub(page.first_block)
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "invalid page block range",
+            })?;
+        if expected_blocks > PAGE_BLOCKS {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "page block range exceeds page capacity",
+            });
+        }
+        if page.key_filters.len == 0 {
+            if self.has_adaptive_key_filters() {
+                return Ok(KeyFilterPage::all_empty(expected_blocks));
+            }
+            return Ok(KeyFilterPage::empty_unfiltered());
+        }
+        let bytes = self.source.read_section(&self.path, page.key_filters)?;
+        let raw_bytes = if (self.dir.trailer_flags & TRAILER_FLAG_COMPRESSED_META) != 0 {
+            decompress_section(&bytes).ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed compressed key filter page",
+            })?
+        } else {
+            bytes
+        };
+        if self.has_adaptive_key_filters() {
+            KeyFilterPage::decode_adaptive(&raw_bytes, expected_blocks).ok_or_else(|| {
+                SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "malformed adaptive key filter page",
+                }
+            })
+        } else {
+            KeyFilterPage::decode_legacy(&raw_bytes).ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed key filter page",
+            })
+        }
+    }
+
+    fn read_section_speculative_prefix<F>(
+        &self,
+        section: SectionRef,
+        crc_reason: &'static str,
+        validate: F,
+    ) -> Result<Vec<u8>, SegmentError>
+    where
+        F: Fn(&[u8]) -> bool + Send + Sync + 'static,
+    {
+        let section_len = section.len as usize;
+        let spec_len = section_len.min(SPECULATIVE_DIR_READ_BYTES);
+        let mut spec_buf = vec![0u8; spec_len];
+        if spec_len == section_len {
+            self.source
+                .read_exact_at(section.offset, &mut spec_buf, Some(section.crc32c))?;
+            if crc32c::crc32c(&spec_buf) != section.crc32c {
+                self.source
+                    .invalidate_range_cache(section.offset, section.len);
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: crc_reason,
+                });
+            }
+        } else {
+            self.source
+                .read_exact_at_checked(section.offset, &mut spec_buf, validate)?;
+        }
+        Ok(spec_buf)
+    }
+
+    fn load_posting_dir_entry(
+        &self,
+        kind: PostingSectionKind,
+    ) -> Result<Option<&CachedPostingDir>, SegmentError> {
+        let (section, cell) = match kind {
+            PostingSectionKind::Fts => (self.dir.fts, &self.fts_dir),
+            PostingSectionKind::Senders => (self.dir.senders, &self.senders_dir),
+            PostingSectionKind::Parents => (self.dir.parents, &self.parents_dir),
+            PostingSectionKind::SeqMap => (self.dir.seq_map, &self.seq_map_dir),
+        };
+        if section.len == 0 {
+            return Ok(None);
+        }
+        if let Some(entry) = cell.get() {
+            return Ok(Some(entry));
+        }
+        let section_len = section.len as usize;
+        if section_len < 4 {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "posting section shorter than header",
+            });
+        }
+        let mut spec_buf = self.read_section_speculative_prefix(
+            section,
+            "posting section checksum mismatch",
+            move |bytes| validate_posting_dir_bytes(bytes, section_len),
+        )?;
+        let spec_len = spec_buf.len();
+        let count =
+            u32::from_le_bytes([spec_buf[0], spec_buf[1], spec_buf[2], spec_buf[3]]) as usize;
+        let dir_bytes_len = 4usize
+            .checked_add(count.checked_mul(24).ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "posting dir overflow",
+            })?)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "posting dir overflow",
+            })?;
+        if dir_bytes_len > section_len {
+            self.source
+                .invalidate_range_cache(section.offset, u32::try_from(spec_len).unwrap_or(0));
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "posting dir exceeds section",
+            });
+        }
+        let keep_inline = if dir_bytes_len > spec_len {
+            let prefix_for_check = if matches!(self.source, SegmentSource::Local(_)) {
+                Vec::new()
+            } else {
+                spec_buf.clone()
+            };
+            spec_buf.resize(dir_bytes_len, 0);
+            if let Err(err) = self.source.read_exact_at_checked(
+                section.offset + spec_len as u64,
+                &mut spec_buf[spec_len..],
+                move |tail| {
+                    let mut combined = Vec::with_capacity(prefix_for_check.len() + tail.len());
+                    combined.extend_from_slice(&prefix_for_check);
+                    combined.extend_from_slice(tail);
+                    validate_posting_dir_bytes(&combined, section_len)
+                },
+            ) {
+                self.source
+                    .invalidate_range_cache(section.offset, u32::try_from(spec_len).unwrap_or(0));
+                return Err(SegmentError::Io(err));
+            }
+            false
+        } else {
+            spec_buf.len() > dir_bytes_len
+        };
+        let parsed = decode_posting_dir(&spec_buf[..dir_bytes_len]).ok_or_else(|| {
+            SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed posting directory",
+            }
+        })?;
+        for page in &parsed.pages {
+            let end = u64::from(page.rel_offset).checked_add(u64::from(page.packed_len));
+            if end.is_none_or(|e| e > u64::from(section.len))
+                || (page.packed_len as usize) > MAX_POSTING_PAGE_BYTES
+            {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "posting page out of section bounds",
+                });
+            }
+        }
+        let inline = keep_inline.then(|| spec_buf.into_boxed_slice());
+        let _ = cell.set(CachedPostingDir {
+            dir: parsed,
+            inline,
+        });
+        Ok(cell.get())
+    }
+
+    pub(crate) fn posting_dir(
+        &self,
+        kind: PostingSectionKind,
+    ) -> Result<Option<&PostingDir>, SegmentError> {
+        Ok(self.load_posting_dir_entry(kind)?.map(|entry| &entry.dir))
+    }
+
+    /// Returns a cached posting directory without performing I/O.
+    pub(crate) fn posting_dir_cached(&self, kind: PostingSectionKind) -> CachedLookup<&PostingDir> {
+        let (section, cell) = match kind {
+            PostingSectionKind::Fts => (self.dir.fts, &self.fts_dir),
+            PostingSectionKind::Senders => (self.dir.senders, &self.senders_dir),
+            PostingSectionKind::Parents => (self.dir.parents, &self.parents_dir),
+            PostingSectionKind::SeqMap => (self.dir.seq_map, &self.seq_map_dir),
+        };
+        if section.len == 0 {
+            return CachedLookup::Absent;
+        }
+        match cell.get() {
+            Some(entry) => CachedLookup::Hit(&entry.dir),
+            None => CachedLookup::Unloaded,
+        }
+    }
+
+    pub(crate) fn read_posting_page(
+        &self,
+        kind: PostingSectionKind,
+        page_ref: PostingPageRef,
+    ) -> Result<DecodedPostingPage, SegmentError> {
+        let (section, cell) = match kind {
+            PostingSectionKind::Fts => (self.dir.fts, &self.fts_dir),
+            PostingSectionKind::Senders => (self.dir.senders, &self.senders_dir),
+            PostingSectionKind::Parents => (self.dir.parents, &self.parents_dir),
+            PostingSectionKind::SeqMap => (self.dir.seq_map, &self.seq_map_dir),
+        };
+        if (page_ref.packed_len as usize) > MAX_POSTING_PAGE_BYTES
+            || u64::from(page_ref.rel_offset)
+                .checked_add(u64::from(page_ref.packed_len))
+                .is_none_or(|end| end > u64::from(section.len))
+        {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "posting page exceeds section",
+            });
+        }
+        if let Some(inline) = cell.get().and_then(|entry| entry.inline.as_deref()) {
+            let start = page_ref.rel_offset as usize;
+            if let Some(end) = start.checked_add(page_ref.packed_len as usize)
+                && let Some(slice) = inline.get(start..end)
+            {
+                return decode_posting_page(slice, page_ref).ok_or_else(|| SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "malformed posting page",
+                });
+            }
+        }
+        let abs_offset = section.offset + u64::from(page_ref.rel_offset);
+        let mut packed = vec![0u8; page_ref.packed_len as usize];
+        self.source
+            .read_exact_at(abs_offset, &mut packed, Some(page_ref.crc32c))?;
+        decode_posting_page(&packed, page_ref).ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed posting page",
+        })
+    }
+
+    fn load_ingested_dir_entry(&self) -> Result<Option<&CachedIngestedDir>, SegmentError> {
+        let section = self.dir.ingested_index;
+        if section.len == 0 {
+            return Ok(None);
+        }
+        if let Some(entry) = self.ingested_dir.get() {
+            return Ok(Some(entry));
+        }
+        let section_len = section.len as usize;
+        if section_len < 4 {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "ingested section shorter than header",
+            });
+        }
+        let mut spec_buf = self.read_section_speculative_prefix(
+            section,
+            "ingested section checksum mismatch",
+            move |bytes| validate_ingested_dir_bytes(bytes, section_len),
+        )?;
+        let spec_len = spec_buf.len();
+        let count =
+            u32::from_le_bytes([spec_buf[0], spec_buf[1], spec_buf[2], spec_buf[3]]) as usize;
+        let dir_bytes_len = 4usize
+            .checked_add(count.checked_mul(32).ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "ingested dir overflow",
+            })?)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "ingested dir overflow",
+            })?;
+        if dir_bytes_len > section_len {
+            self.source
+                .invalidate_range_cache(section.offset, u32::try_from(spec_len).unwrap_or(0));
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "ingested dir exceeds section",
+            });
+        }
+        let keep_inline = if dir_bytes_len > spec_len {
+            let prefix_for_check = if matches!(self.source, SegmentSource::Local(_)) {
+                Vec::new()
+            } else {
+                spec_buf.clone()
+            };
+            spec_buf.resize(dir_bytes_len, 0);
+            if let Err(err) = self.source.read_exact_at_checked(
+                section.offset + spec_len as u64,
+                &mut spec_buf[spec_len..],
+                move |tail| {
+                    let mut combined = Vec::with_capacity(prefix_for_check.len() + tail.len());
+                    combined.extend_from_slice(&prefix_for_check);
+                    combined.extend_from_slice(tail);
+                    validate_ingested_dir_bytes(&combined, section_len)
+                },
+            ) {
+                self.source
+                    .invalidate_range_cache(section.offset, u32::try_from(spec_len).unwrap_or(0));
+                return Err(SegmentError::Io(err));
+            }
+            false
+        } else {
+            spec_buf.len() > dir_bytes_len
+        };
+        let parsed = decode_ingested_dir(&spec_buf[..dir_bytes_len]).ok_or_else(|| {
+            SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed ingested directory",
+            }
+        })?;
+        for page in &parsed.pages {
+            let end = u64::from(page.rel_offset).checked_add(u64::from(page.packed_len));
+            if end.is_none_or(|e| e > u64::from(section.len))
+                || (page.packed_len as usize) > MAX_POSTING_PAGE_BYTES
+            {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "ingested page out of section bounds",
+                });
+            }
+        }
+        let inline = keep_inline.then(|| spec_buf.into_boxed_slice());
+        let _ = self.ingested_dir.set(CachedIngestedDir {
+            dir: parsed,
+            inline,
+        });
+        Ok(self.ingested_dir.get())
+    }
+
+    pub(crate) fn ingested_dir(&self) -> Result<Option<&IngestedDir>, SegmentError> {
+        Ok(self.load_ingested_dir_entry()?.map(|entry| &entry.dir))
+    }
+
+    /// Returns a cached ingested-time directory without performing I/O.
+    pub(crate) fn ingested_dir_cached(&self) -> CachedLookup<&IngestedDir> {
+        if self.dir.ingested_index.len == 0 {
+            return CachedLookup::Absent;
+        }
+        match self.ingested_dir.get() {
+            Some(entry) => CachedLookup::Hit(&entry.dir),
+            None => CachedLookup::Unloaded,
+        }
+    }
+
+    pub(crate) fn read_ingested_page(
+        &self,
+        page_ref: IngestedPageRef,
+    ) -> Result<DecodedIngestedPage, SegmentError> {
+        let section = self.dir.ingested_index;
+        if (page_ref.packed_len as usize) > MAX_POSTING_PAGE_BYTES
+            || u64::from(page_ref.rel_offset)
+                .checked_add(u64::from(page_ref.packed_len))
+                .is_none_or(|end| end > u64::from(section.len))
+        {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "ingested page exceeds section",
+            });
+        }
+        if let Some(inline) = self
+            .ingested_dir
+            .get()
+            .and_then(|entry| entry.inline.as_deref())
+        {
+            let start = page_ref.rel_offset as usize;
+            if let Some(end) = start.checked_add(page_ref.packed_len as usize)
+                && let Some(slice) = inline.get(start..end)
+            {
+                return decode_ingested_page(slice, page_ref).ok_or_else(|| {
+                    SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: "malformed ingested page",
+                    }
+                });
+            }
+        }
+        let abs_offset = section.offset + u64::from(page_ref.rel_offset);
+        let mut packed = vec![0u8; page_ref.packed_len as usize];
+        self.source
+            .read_exact_at(abs_offset, &mut packed, Some(page_ref.crc32c))?;
+        decode_ingested_page(&packed, page_ref).ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed ingested page",
+        })
+    }
+
+    /// Reads and decodes multiple ingested-time index pages, serving inline pages without I/O and
+    /// coalescing contiguous on-disk runs up to [`COALESCE_MAX_SPAN_BYTES`] into single `pread` calls.
+    pub(crate) fn read_ingested_pages_coalesced(
+        &self,
+        page_refs: &[IngestedPageRef],
+    ) -> Result<Vec<DecodedIngestedPage>, SegmentError> {
+        let inline = self
+            .ingested_dir
+            .get()
+            .and_then(|entry| entry.inline.as_deref());
+        self.read_section_pages_coalesced(
+            self.dir.ingested_index,
+            inline,
+            page_refs,
+            |pref| (pref.rel_offset, pref.packed_len, pref.crc32c),
+            decode_ingested_page,
+            "ingested page exceeds section",
+            "malformed ingested page",
+        )
+    }
+
+    /// Reads and decodes multiple `SeqMap` posting pages, serving inline pages without I/O and
+    /// coalescing contiguous on-disk runs up to [`COALESCE_MAX_SPAN_BYTES`] into single `pread` calls.
+    pub(crate) fn read_seq_map_pages_coalesced(
+        &self,
+        page_refs: &[PostingPageRef],
+    ) -> Result<Vec<DecodedPostingPage>, SegmentError> {
+        let inline = self
+            .seq_map_dir
+            .get()
+            .and_then(|entry| entry.inline.as_deref());
+        self.read_section_pages_coalesced(
+            self.dir.seq_map,
+            inline,
+            page_refs,
+            |pref| (pref.rel_offset, pref.packed_len, pref.crc32c),
+            decode_posting_page,
+            "posting page exceeds section",
+            "malformed posting page",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn read_section_pages_coalesced<R: Copy, P>(
+        &self,
+        section: SectionRef,
+        inline: Option<&[u8]>,
+        page_refs: &[R],
+        meta_of: impl Fn(R) -> (u32, u32, u32),
+        decode: impl Fn(&[u8], R) -> Option<P>,
+        bounds_reason: &'static str,
+        decode_reason: &'static str,
+    ) -> Result<Vec<P>, SegmentError> {
+        if page_refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<Option<P>> = (0..page_refs.len()).map(|_| None).collect();
+        let mut disk_reqs: Vec<(usize, R, u32, u32, u32)> = Vec::new();
+
+        for (out_idx, &page_ref) in page_refs.iter().enumerate() {
+            let (rel_offset, packed_len, crc32c) = meta_of(page_ref);
+            if (packed_len as usize) > MAX_POSTING_PAGE_BYTES
+                || u64::from(rel_offset)
+                    .checked_add(u64::from(packed_len))
+                    .is_none_or(|end| end > u64::from(section.len))
+            {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: bounds_reason,
+                });
+            }
+            if let Some(inline_buf) = inline {
+                let start = rel_offset as usize;
+                if let Some(end) = start.checked_add(packed_len as usize)
+                    && let Some(slice) = inline_buf.get(start..end)
+                {
+                    let decoded = decode(slice, page_ref).ok_or_else(|| SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: decode_reason,
+                    })?;
+                    out[out_idx] = Some(decoded);
+                    continue;
+                }
+            }
+            disk_reqs.push((out_idx, page_ref, rel_offset, packed_len, crc32c));
+        }
+
+        if !disk_reqs.is_empty() {
+            disk_reqs.sort_unstable_by_key(|&(_, _, rel_offset, _, _)| rel_offset);
+            let mut buf = Vec::new();
+            let mut i = 0usize;
+            while i < disk_reqs.len() {
+                let group_start = u64::from(disk_reqs[i].2);
+                let mut group_end = group_start + u64::from(disk_reqs[i].3);
+                let mut j = i + 1;
+                while j < disk_reqs.len() {
+                    let next_start = u64::from(disk_reqs[j].2);
+                    let next_end = next_start + u64::from(disk_reqs[j].3);
+                    if next_start < group_end {
+                        break;
+                    }
+                    let gap = next_start - group_end;
+                    let span = next_end.saturating_sub(group_start);
+                    if gap <= COALESCE_GAP_BYTES && span <= COALESCE_MAX_SPAN_BYTES {
+                        group_end = next_end;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let span_len = usize::try_from(group_end - group_start).map_err(|_| {
+                    SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: "coalesced page span overflow",
+                    }
+                })?;
+                let mut checks = Vec::with_capacity(j - i);
+                for &(_, _, rel_offset, packed_len, crc32c) in &disk_reqs[i..j] {
+                    let rel_s =
+                        usize::try_from(u64::from(rel_offset) - group_start).map_err(|_| {
+                            SegmentError::Corrupt {
+                                path: self.path.clone(),
+                                reason: bounds_reason,
+                            }
+                        })?;
+                    let rel_e = rel_s.checked_add(packed_len as usize).ok_or_else(|| {
+                        SegmentError::Corrupt {
+                            path: self.path.clone(),
+                            reason: bounds_reason,
+                        }
+                    })?;
+                    checks.push((rel_s, rel_e, crc32c));
+                }
+                buf.resize(span_len, 0);
+                self.source.read_exact_at_checked(
+                    section.offset + group_start,
+                    &mut buf,
+                    move |bytes| {
+                        checks.iter().all(|&(rel_s, rel_e, expected_crc)| {
+                            bytes
+                                .get(rel_s..rel_e)
+                                .is_some_and(|slice| crc32c::crc32c(slice) == expected_crc)
+                        })
+                    },
+                )?;
+                for &(out_idx, page_ref, rel_offset, packed_len, _) in &disk_reqs[i..j] {
+                    let rel_s =
+                        usize::try_from(u64::from(rel_offset) - group_start).map_err(|_| {
+                            SegmentError::Corrupt {
+                                path: self.path.clone(),
+                                reason: bounds_reason,
+                            }
+                        })?;
+                    let rel_e = rel_s.checked_add(packed_len as usize).ok_or_else(|| {
+                        SegmentError::Corrupt {
+                            path: self.path.clone(),
+                            reason: bounds_reason,
+                        }
+                    })?;
+                    let slice = buf.get(rel_s..rel_e).ok_or_else(|| SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: bounds_reason,
+                    })?;
+                    let decoded = decode(slice, page_ref).ok_or_else(|| SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: decode_reason,
+                    })?;
+                    out[out_idx] = Some(decoded);
+                }
+                i = j;
+            }
+        }
+
+        let mut pages = Vec::with_capacity(out.len());
+        for slot in out {
+            let page = slot.ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: decode_reason,
+            })?;
+            pages.push(page);
+        }
+        Ok(pages)
+    }
+
+    /// Reads a coalesced byte span covering `blocks` into a shared buffer for parallel wave decoding.
+    pub(crate) fn read_coalesced_blocks_raw(
+        &self,
+        span_offset: u64,
+        span_len: usize,
+        blocks: &[BlockMeta],
+    ) -> Result<Arc<[u8]>, SegmentError> {
+        let mut block_slices = Vec::with_capacity(blocks.len());
+        for meta in blocks {
+            let rel_start = meta
+                .file_offset
+                .checked_sub(span_offset)
+                .and_then(|d| usize::try_from(d).ok())
+                .ok_or_else(|| SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "coalesced block offset out of bounds",
+                })?;
+            let rel_end = rel_start
+                .checked_add(meta.block_len as usize)
+                .ok_or_else(|| SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "coalesced block length overflow",
+                })?;
+            block_slices.push((rel_start, rel_end));
+        }
+        let mut raw = vec![0u8; span_len];
+        self.source
+            .read_exact_at_checked(span_offset, &mut raw, move |bytes| {
+                block_slices.iter().all(|&(rel_start, rel_end)| {
+                    bytes
+                        .get(rel_start..rel_end)
+                        .is_some_and(validate_raw_block_bytes)
+                })
+            })?;
+        Ok(Arc::from(raw))
+    }
+
+    pub fn blocks_in_sequence_range(
+        &self,
+        min_wanted: Sequence,
+        max_wanted: Sequence,
+    ) -> Result<Vec<BlockMeta>, SegmentError> {
+        if min_wanted > self.dir.max_seq || max_wanted < self.dir.min_seq {
+            return Ok(Vec::new());
+        }
+        if min_wanted <= self.dir.min_seq && max_wanted >= self.dir.max_seq {
+            return self.all_blocks();
+        }
+        let Some(dir) = self.posting_dir(PostingSectionKind::SeqMap)? else {
+            return self.all_blocks();
+        };
+        let min_stride = min_wanted.get() / SEQUENCE_STRIDE;
+        let max_stride = max_wanted.get() / SEQUENCE_STRIDE;
+        let start_page = dir.first_page_ge(min_stride);
+        let end_page = start_page
+            + dir.pages[start_page..].partition_point(|page_ref| page_ref.first_key <= max_stride);
+        let pages = self.read_seq_map_pages_coalesced(&dir.pages[start_page..end_page])?;
+        let mut ids = Vec::new();
+        for page in pages {
+            page.collect_range(min_stride, max_stride, &mut ids);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut out = Vec::with_capacity(ids.len());
+        self.for_each_block_by_ids(&ids, |meta| {
+            if meta.max_seq >= min_wanted && meta.min_seq <= max_wanted {
+                out.push(*meta);
+            }
+            Ok::<bool, SegmentError>(true)
+        })?;
+        Ok(out)
+    }
+
+    pub fn overlay_for(
+        &self,
+        stream: &StreamId,
+        key: &Key,
+    ) -> Result<Option<OverlayEntry>, SegmentError> {
+        let Some(stream_idx) = self.stream_index(stream) else {
+            return Ok(None);
+        };
+        if self.dir.overlays.len == 0 {
+            return Ok(None);
+        }
+        let bytes = self.source.read_section(&self.path, self.dir.overlays)?;
+        let raw = decompress_section(&bytes).ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed overlay section",
+        })?;
+        find_overlay_in_raw(&raw, stream_idx, key.as_ref()).map_err(|()| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed overlay entries",
+        })
+    }
+
+    pub(crate) fn read_all_overlays(&self) -> Result<ReaderOverlaysMap, SegmentError> {
+        if self.dir.overlays.len == 0 {
+            return Ok(HashMap::with_hasher(FastBuildHasher));
+        }
+        let bytes = self.source.read_section(&self.path, self.dir.overlays)?;
+        let raw = decompress_section(&bytes).ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed overlay section",
+        })?;
+        decode_overlays_grouped(&raw).ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed overlay entries",
+        })
+    }
+
+    fn scan_block_key_rows(
+        &self,
+        meta: &BlockMeta,
+        wanted: &Key,
+    ) -> Result<Vec<usize>, SegmentError> {
+        let descs = self.read_block_header(meta)?;
+        let keys_desc = descs[ColumnKind::Keys as usize];
+        if keys_desc.flags & FLAG_SPARSE_EMPTY != 0 {
+            if keys_desc.raw_len != 0 {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "non-empty sparse keys column",
+                });
+            }
+            return Ok(Vec::new());
+        }
+        let keys_raw = self.read_column(meta, ColumnKind::Keys)?;
+        let target = wanted.as_ref().as_bytes();
+        let mut at = 0usize;
+        let mut matched_rows = Vec::new();
+        for row in 0..(meta.event_count as usize) {
+            let len = usize::try_from(decode_uvarint(&keys_raw, &mut at).ok_or_else(|| {
+                SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "malformed keys column",
+                }
+            })?)
+            .map_err(|_| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "key length overflow",
+            })?;
+            if len == 0 {
+                continue;
+            }
+            let slice = take(&keys_raw, &mut at, len).ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "truncated key slice",
+            })?;
+            if slice == target {
+                matched_rows.push(row);
+            }
+        }
+        Ok(matched_rows)
+    }
+
+    fn row_kind_is_deleted(
+        &self,
+        constant_kind: bool,
+        const_deleted: bool,
+        kinds_col: &[u8],
+        row: usize,
+    ) -> Result<bool, SegmentError> {
+        if constant_kind {
+            return Ok(const_deleted);
+        }
+        let base = row * 4;
+        let kbytes = kinds_col
+            .get(base..base + 2)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "truncated kinds column",
+            })?;
+        let kind_idx = u16::from_be_bytes([kbytes[0], kbytes[1]]) as usize;
+        let entry_kind = self
+            .dicts
+            .kinds
+            .get(kind_idx)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "invalid kind id",
+            })?;
+        Ok(entry_kind.as_ref().ends_with("deleted"))
+    }
+
+    pub(super) fn scan_block_all_keys(
+        &self,
+        meta: &BlockMeta,
+        out: &mut Vec<(usize, Key)>,
+    ) -> Result<(), SegmentError> {
+        out.clear();
+        let descs = self.read_block_header(meta)?;
+        let keys_desc = descs[ColumnKind::Keys as usize];
+        if keys_desc.flags & FLAG_SPARSE_EMPTY != 0 {
+            if keys_desc.raw_len != 0 {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "non-empty sparse keys column",
+                });
+            }
+            return Ok(());
+        }
+        let keys_raw = self.read_column(meta, ColumnKind::Keys)?;
+        if keys_raw.is_empty() {
+            return Ok(());
+        }
+        let mut at = 0usize;
+        for row in 0..(meta.event_count as usize) {
+            let len = usize::try_from(decode_uvarint(&keys_raw, &mut at).ok_or_else(|| {
+                SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "malformed keys column",
+                }
+            })?)
+            .map_err(|_| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "key length overflow",
+            })?;
+            if len == 0 {
+                continue;
+            }
+            let slice = take(&keys_raw, &mut at, len).ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "truncated key slice",
+            })?;
+            let text = std::str::from_utf8(slice).map_err(|_| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "invalid utf-8 key slice",
+            })?;
+            let key = Key::try_from(text).map_err(|_| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "invalid key slice",
+            })?;
+            out.push((row, key));
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_block_key_overlays(
+        &self,
+        meta: &BlockMeta,
+        target_rows: &[(usize, Key)],
+        check_deleted: bool,
+        mut sink: impl FnMut(&Key, OverlayEntry),
+    ) -> Result<(), SegmentError> {
+        let Some(&(last_row, _)) = target_rows.last() else {
+            return Ok(());
+        };
+        let descs = self.read_block_header(meta)?;
+        let seq_col = self.read_column(meta, ColumnKind::Sequences)?;
+        let times_col = self.read_column(meta, ColumnKind::Times)?;
+        let mut seq_cursor =
+            SeqColCursor::new(&seq_col, descs[ColumnKind::Sequences as usize].flags, meta)
+                .ok_or_else(|| SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "malformed sequence column",
+                })?;
+        let mut times_cursor = TimeColCursor::new(
+            &times_col,
+            descs[ColumnKind::Times as usize].flags,
+            meta.earliest_at,
+            meta.latest_at,
+        )
+        .ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed time column",
+        })?;
+        let (constant_kind, const_deleted, kinds_col) = if check_deleted {
+            let constant = descs[ColumnKind::Kinds as usize].flags & FLAG_CONSTANT_KIND != 0;
+            let col = self.read_column(meta, ColumnKind::Kinds)?;
+            let c_del = if constant {
+                if col.len() != 4 {
+                    return Err(SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: "malformed constant kind column",
+                    });
+                }
+                let kind_idx = u16::from_be_bytes([col[0], col[1]]) as usize;
+                let entry_kind =
+                    self.dicts
+                        .kinds
+                        .get(kind_idx)
+                        .ok_or_else(|| SegmentError::Corrupt {
+                            path: self.path.clone(),
+                            reason: "invalid kind id",
+                        })?;
+                entry_kind.as_bytes().ends_with(b"deleted")
+            } else {
+                false
+            };
+            (constant, c_del, col)
+        } else {
+            (true, false, Vec::new())
+        };
+
+        let mut cursor = 0usize;
+        for row in 0..=last_row {
+            let raw_seq = seq_cursor.next().ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed sequence column",
+            })?;
+            let at_ms = times_cursor.next().ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed time column",
+            })?;
+
+            if cursor < target_rows.len() && target_rows[cursor].0 == row {
+                let nz = NonZeroU64::new(raw_seq).ok_or_else(|| SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "zero sequence in block",
+                })?;
+                let deleted = if check_deleted {
+                    self.row_kind_is_deleted(constant_kind, const_deleted, &kinds_col, row)?
+                } else {
+                    false
+                };
+                sink(
+                    &target_rows[cursor].1,
+                    OverlayEntry {
+                        latest_seq: Sequence::new(nz),
+                        latest_at: Timestamp::from_millis(at_ms),
+                        deleted,
+                    },
+                );
+                cursor += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn block_key_overlay_info(
+        &self,
+        meta: &BlockMeta,
+        wanted: &Key,
+        known_latest_seq: Sequence,
+    ) -> Result<Option<(u32, Option<OverlayEntry>)>, SegmentError> {
+        let matched_rows = self.scan_block_key_rows(meta, wanted)?;
+        if matched_rows.is_empty() {
+            return Ok(None);
+        }
+        let hits = u32::try_from(matched_rows.len()).unwrap_or(u32::MAX);
+        if meta.max_seq < known_latest_seq {
+            return Ok(Some((hits, None)));
+        }
+
+        let descs = self.read_block_header(meta)?;
+        let constant_kind = descs[ColumnKind::Kinds as usize].flags & FLAG_CONSTANT_KIND != 0;
+        let seq_col = self.read_column(meta, ColumnKind::Sequences)?;
+        let times_col = self.read_column(meta, ColumnKind::Times)?;
+        let kinds_col = self.read_column(meta, ColumnKind::Kinds)?;
+        let mut seq_cursor =
+            SeqColCursor::new(&seq_col, descs[ColumnKind::Sequences as usize].flags, meta)
+                .ok_or_else(|| SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "malformed sequence column",
+                })?;
+        let mut times_cursor = TimeColCursor::new(
+            &times_col,
+            descs[ColumnKind::Times as usize].flags,
+            meta.earliest_at,
+            meta.latest_at,
+        )
+        .ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed time column",
+        })?;
+        let const_deleted = if constant_kind {
+            if kinds_col.len() != 4 {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "malformed constant kind column",
+                });
+            }
+            let kind_idx = u16::from_be_bytes([kinds_col[0], kinds_col[1]]) as usize;
+            let entry_kind =
+                self.dicts
+                    .kinds
+                    .get(kind_idx)
+                    .ok_or_else(|| SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: "invalid kind id",
+                    })?;
+            entry_kind.as_ref().ends_with("deleted")
+        } else {
+            false
+        };
+
+        let last_row = matched_rows[matched_rows.len() - 1];
+        let mut m_cursor = 0usize;
+        let mut best: Option<OverlayEntry> = None;
+
+        for row in 0..=last_row {
+            let raw_seq = seq_cursor.next().ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed sequence column",
+            })?;
+            let at_ms = times_cursor.next().ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed time column",
+            })?;
+
+            if m_cursor < matched_rows.len() && matched_rows[m_cursor] == row {
+                m_cursor += 1;
+                let nz = NonZeroU64::new(raw_seq).ok_or_else(|| SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "zero sequence in block",
+                })?;
+                let deleted =
+                    self.row_kind_is_deleted(constant_kind, const_deleted, &kinds_col, row)?;
+                let entry = OverlayEntry {
+                    latest_seq: Sequence::new(nz),
+                    latest_at: Timestamp::from_millis(at_ms),
+                    deleted,
+                };
+                if best.is_none_or(|b| entry.latest_seq >= b.latest_seq) {
+                    best = Some(entry);
+                }
+            }
+        }
+        Ok(Some((hits, best)))
+    }
+
+    pub fn read_column(&self, meta: &BlockMeta, col: ColumnKind) -> Result<Vec<u8>, SegmentError> {
+        let descs = self.read_block_header(meta)?;
+        let desc = descs[col as usize];
+        if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+            return Ok(Vec::new());
+        }
+        let body_len = u64::from(meta.block_len)
+            .checked_sub(BLOCK_HEADER_BYTES as u64)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "block shorter than header",
+            })?;
+        let end = u64::from(desc.rel_offset)
+            .checked_add(u64::from(desc.packed_len))
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "column slice out of bounds",
+            })?;
+        if end > body_len || (desc.packed_len as usize) > MAX_COLUMN_RAW_BYTES {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "column slice out of bounds",
+            });
+        }
+        let col_offset = meta
+            .file_offset
+            .checked_add(BLOCK_HEADER_BYTES as u64)
+            .and_then(|base| base.checked_add(u64::from(desc.rel_offset)))
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "column offset overflow",
+            })?;
+        let mut packed = vec![0u8; desc.packed_len as usize];
+        if let Err(err) = self
+            .source
+            .read_exact_at(col_offset, &mut packed, Some(desc.crc32c))
+        {
+            if err.kind() == io::ErrorKind::InvalidData {
+                self.source.invalidate_range_cache(
+                    meta.file_offset,
+                    u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
+                );
+            }
+            return Err(SegmentError::Io(err));
+        }
+        if crc32c::crc32c(&packed) != desc.crc32c {
+            self.source.invalidate_range_cache(
+                meta.file_offset,
+                u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
+            );
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "column checksum mismatch",
+            });
+        }
+        let mut out = Vec::new();
+        unpack_column_into(
+            desc.codec,
+            &packed,
+            desc.raw_len as usize,
+            &self.codecs,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    pub fn read_block(&self, meta: &BlockMeta) -> Result<Vec<StoredEvent>, SegmentError> {
+        let mut raw_buf = Vec::new();
+        let mut cols: [Vec<u8>; COLUMN_COUNT] = std::array::from_fn(|_| Vec::new());
+        let mut out = Vec::with_capacity((meta.event_count as usize).min(65_536));
+        self.read_block_into_with_scratch(meta, &mut raw_buf, &mut cols, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn decode_block_soa(&self, meta: &BlockMeta) -> Result<CachedBlock, SegmentError> {
+        let mut raw_buf = Vec::new();
+        let mut cols: [Vec<u8>; COLUMN_COUNT] = std::array::from_fn(|_| Vec::new());
+        let descs = self.unpack_all_columns_into(meta, &mut raw_buf, &mut cols)?;
+        let stream = self
+            .dicts
+            .streams
+            .get(meta.stream_idx as usize)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "invalid stream index",
+            })?;
+        decode_columns_to_soa(meta, &descs, stream, &self.dicts, &mut cols).ok_or_else(|| {
+            SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed column data",
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_each_block_coalesced<E>(
+        &self,
+        blocks: &[BlockMeta],
+        gap_bytes: u64,
+        max_span_bytes: u64,
+        raw_buf: &mut Vec<u8>,
+        cols: &mut [Vec<u8>; COLUMN_COUNT],
+        tmp: &mut Vec<StoredEvent>,
+        mut visit_block: impl FnMut(&BlockMeta, &mut Vec<StoredEvent>) -> Result<bool, E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let spans = plan_coalesced_spans(blocks, gap_bytes, max_span_bytes).ok_or_else(|| {
+            SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "coalesced block offset overflow",
+            }
+        })?;
+        for span in spans {
+            let mut block_slices = Vec::with_capacity(span.end_idx - span.start_idx);
+            for meta in &blocks[span.start_idx..span.end_idx] {
+                let rel_start = meta
+                    .file_offset
+                    .checked_sub(span.file_offset)
+                    .and_then(|d| usize::try_from(d).ok())
+                    .ok_or_else(|| SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: "coalesced block offset out of bounds",
+                    })?;
+                let rel_end = rel_start
+                    .checked_add(meta.block_len as usize)
+                    .ok_or_else(|| SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: "coalesced block length overflow",
+                    })?;
+                block_slices.push((rel_start, rel_end));
+            }
+            raw_buf.resize(span.span_len, 0);
+            self.source
+                .read_exact_at_checked(span.file_offset, raw_buf, move |bytes| {
+                    block_slices.iter().all(|&(rel_start, rel_end)| {
+                        bytes
+                            .get(rel_start..rel_end)
+                            .is_some_and(validate_raw_block_bytes)
+                    })
+                })
+                .map_err(SegmentError::Io)?;
+            for meta in &blocks[span.start_idx..span.end_idx] {
+                let rel_start = meta
+                    .file_offset
+                    .checked_sub(span.file_offset)
+                    .and_then(|d| usize::try_from(d).ok())
+                    .ok_or_else(|| SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: "coalesced block offset out of bounds",
+                    })?;
+                let rel_end = rel_start
+                    .checked_add(meta.block_len as usize)
+                    .ok_or_else(|| SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: "coalesced block length overflow",
+                    })?;
+                let block_slice =
+                    raw_buf
+                        .get(rel_start..rel_end)
+                        .ok_or_else(|| SegmentError::Corrupt {
+                            path: self.path.clone(),
+                            reason: "coalesced block slice out of bounds",
+                        })?;
+                let descs = self.validate_raw_block_slice(meta, block_slice)?;
+                tmp.clear();
+                self.decode_block_from_raw_buf(meta, &descs, block_slice, cols, tmp)?;
+                if !visit_block(meta, tmp)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_block_into_with_scratch(
+        &self,
+        meta: &BlockMeta,
+        raw_buf: &mut Vec<u8>,
+        cols: &mut [Vec<u8>; COLUMN_COUNT],
+        out: &mut Vec<StoredEvent>,
+    ) -> Result<(), SegmentError> {
+        let descs = self.unpack_all_columns_into(meta, raw_buf, cols)?;
+        let stream = self
+            .dicts
+            .streams
+            .get(meta.stream_idx as usize)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "invalid stream index",
+            })?;
+        decode_block_columns_into(meta, &descs, stream, &self.dicts, cols, None, out).ok_or_else(
+            || SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed column data",
+            },
+        )
+    }
+
+    fn validate_raw_block_slice(
+        &self,
+        meta: &BlockMeta,
+        raw_slice: &[u8],
+    ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
+        if raw_slice.len() < BLOCK_HEADER_BYTES {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "block shorter than header",
+            });
+        }
+        let body = &raw_slice[BLOCK_HEADER_BYTES..];
+        if !validate_block_header_bytes(&raw_slice[..BLOCK_HEADER_BYTES], body.len() as u64) {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed block header",
+            });
+        }
+        let descs = parse_block_header(&raw_slice[..BLOCK_HEADER_BYTES]);
+        for desc in &descs {
+            if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+                continue;
+            }
+            let start = desc.rel_offset as usize;
+            let end = start.checked_add(desc.packed_len as usize).ok_or_else(|| {
+                SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "column slice out of bounds",
+                }
+            })?;
+            let packed = body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "column slice out of bounds",
+            })?;
+            if crc32c::crc32c(packed) != desc.crc32c {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "column checksum mismatch",
+                });
+            }
+        }
+        if let Some(slot) = self.block_header_slot(meta.block_id) {
+            let _ = slot.set(descs);
+        }
+        Ok(descs)
+    }
+
+    pub(super) fn read_raw_block_into(
+        &self,
+        meta: &BlockMeta,
+        raw_buf: &mut Vec<u8>,
+    ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
+        raw_buf.resize(meta.block_len as usize, 0);
+        self.source
+            .read_exact_at_checked(meta.file_offset, raw_buf, validate_raw_block_bytes)?;
+        self.validate_raw_block_slice(meta, raw_buf)
+    }
+
+    pub(super) fn unpack_single_column_from_body(
+        &self,
+        desc: ColumnDesc,
+        body: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SegmentError> {
+        if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+            out.clear();
+            return Ok(());
+        }
+        let start = desc.rel_offset as usize;
+        let end =
+            start
+                .checked_add(desc.packed_len as usize)
+                .ok_or_else(|| SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "column slice out of bounds",
+                })?;
+        let packed = body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "column slice out of bounds",
+        })?;
+        unpack_column_into(desc.codec, packed, desc.raw_len as usize, &self.codecs, out)
+    }
+
+    fn unpack_columns_from_body(
+        &self,
+        descs: &[ColumnDesc; COLUMN_COUNT],
+        body: &[u8],
+        cols: &mut [Vec<u8>; COLUMN_COUNT],
+    ) -> Result<(), SegmentError> {
+        for (idx, desc) in descs.iter().enumerate() {
+            if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+                cols[idx].clear();
+                continue;
+            }
+            let start = desc.rel_offset as usize;
+            let end = start.checked_add(desc.packed_len as usize).ok_or_else(|| {
+                SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "column slice out of bounds",
+                }
+            })?;
+            let packed = body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "column slice out of bounds",
+            })?;
+            unpack_column_into(
+                desc.codec,
+                packed,
+                desc.raw_len as usize,
+                &self.codecs,
+                &mut cols[idx],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode_block_from_raw_buf(
+        &self,
+        meta: &BlockMeta,
+        descs: &[ColumnDesc; COLUMN_COUNT],
+        raw_buf: &[u8],
+        cols: &mut [Vec<u8>; COLUMN_COUNT],
+        out: &mut Vec<StoredEvent>,
+    ) -> Result<(), SegmentError> {
+        self.unpack_columns_from_body(descs, &raw_buf[BLOCK_HEADER_BYTES..], cols)?;
+        let stream = self
+            .dicts
+            .streams
+            .get(meta.stream_idx as usize)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "invalid stream index",
+            })?;
+        decode_block_columns_into(meta, descs, stream, &self.dicts, cols, None, out).ok_or_else(
+            || SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed column data",
+            },
+        )
+    }
+
+    fn unpack_all_columns_into(
+        &self,
+        meta: &BlockMeta,
+        raw_buf: &mut Vec<u8>,
+        cols: &mut [Vec<u8>; COLUMN_COUNT],
+    ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
+        let descs = self.read_raw_block_into(meta, raw_buf)?;
+        self.unpack_columns_from_body(&descs, &raw_buf[BLOCK_HEADER_BYTES..], cols)?;
+        Ok(descs)
+    }
+
+    pub(super) fn read_key_filter_cached(
+        &self,
+        cache: &[OnceLock<KeyFilterPage>],
+        block_id: u32,
+    ) -> Result<BlockKeyFilter, SegmentError> {
+        let page_idx = (block_id as usize) / PAGE_BLOCKS;
+        let Some(page_ref) = self.dir.pages.get(page_idx) else {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "key filter page index out of bounds",
+            });
+        };
+        let Some(slot) = (block_id as usize).checked_sub(page_ref.first_block as usize) else {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "key filter block slot out of bounds",
+            });
+        };
+        if let Some(cell) = cache.get(page_idx) {
+            if let Some(cached) = cell.get() {
+                return cached
+                    .block_filter(slot)
+                    .ok_or_else(|| SegmentError::Corrupt {
+                        path: self.path.clone(),
+                        reason: "key filter slot out of bounds",
+                    });
+            }
+            let loaded = self.read_key_filter_page(page_idx)?;
+            let filter = loaded
+                .block_filter(slot)
+                .ok_or_else(|| SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "key filter slot out of bounds",
+                })?;
+            let _ = cell.set(loaded);
+            return Ok(filter);
+        }
+        let loaded = self.read_key_filter_page(page_idx)?;
+        loaded
+            .block_filter(slot)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "key filter slot out of bounds",
+            })
+    }
+
+    pub(super) fn cached_block_header(&self, block_id: u32) -> Option<[ColumnDesc; COLUMN_COUNT]> {
+        let page_idx = (block_id as usize) / PAGE_BLOCKS;
+        let page_ref = self.dir.pages.get(page_idx)?;
+        if block_id < page_ref.first_block || block_id > page_ref.last_block {
+            return None;
+        }
+        let offset = (block_id - page_ref.first_block) as usize;
+        let slots = self.block_headers.get(page_idx)?.get()?;
+        slots.get(offset)?.get().copied()
+    }
+
+    pub(super) fn block_header_slot(
+        &self,
+        block_id: u32,
+    ) -> Option<&OnceLock<[ColumnDesc; COLUMN_COUNT]>> {
+        let page_idx = (block_id as usize) / PAGE_BLOCKS;
+        let page_ref = self.dir.pages.get(page_idx)?;
+        if block_id < page_ref.first_block || block_id > page_ref.last_block {
+            return None;
+        }
+        let span = (page_ref.last_block - page_ref.first_block) as usize;
+        if span >= PAGE_BLOCKS {
+            return None;
+        }
+        let page_len = span + 1;
+        let offset = (block_id - page_ref.first_block) as usize;
+        let page_cell = self.block_headers.get(page_idx)?;
+        let slots = page_cell.get_or_init(|| {
+            (0..page_len)
+                .map(|_| OnceLock::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        slots.get(offset)
+    }
+
+    pub(super) fn read_block_header(
+        &self,
+        meta: &BlockMeta,
+    ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
+        if let Some(cached) = self.cached_block_header(meta.block_id) {
+            return Ok(cached);
+        }
+        let body_len = u64::from(meta.block_len)
+            .checked_sub(BLOCK_HEADER_BYTES as u64)
+            .ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "block shorter than header",
+            })?;
+        let mut header = [0u8; BLOCK_HEADER_BYTES];
+        self.source
+            .read_exact_at_checked(meta.file_offset, &mut header, move |bytes| {
+                validate_block_header_bytes(bytes, body_len)
+            })?;
+        if !validate_block_header_bytes(&header, body_len) {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed block header",
+            });
+        }
+        let parsed = parse_block_header(&header);
+        if let Some(slot) = self.block_header_slot(meta.block_id) {
+            let _ = slot.set(parsed);
+        }
+        Ok(parsed)
+    }
+
+    fn read_page_cached(&self, page_idx: usize) -> Result<&[BlockMeta], SegmentError> {
+        if let Some(cached) = self.pages_cache[page_idx].get() {
+            return Ok(cached);
+        }
+        let section = self.dir.pages[page_idx].section;
+        let bytes = self.source.read_section(&self.path, section)?;
+        let raw_bytes = if (self.dir.trailer_flags & TRAILER_FLAG_COMPRESSED_META) != 0 {
+            decompress_section(&bytes).ok_or_else(|| SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed compressed block index page",
+            })?
+        } else {
+            bytes
+        };
+        let decoded = decode_block_page(&raw_bytes).ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed block index page",
+        })?;
+        let max_rows = 1u32 << self.dir.row_bits;
+        if decoded
+            .iter()
+            .any(|meta| meta.event_count == 0 || meta.event_count > max_rows)
+        {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "block event count out of bounds",
+            });
+        }
+        let _ = self.pages_cache[page_idx].set(decoded.into_boxed_slice());
+        Ok(self.pages_cache[page_idx]
+            .get()
+            .map_or(&[], |boxed| boxed.as_ref()))
+    }
+}
+
+fn read_section_cow_from_tail<'a>(
+    source: &SegmentSource,
+    path: &Path,
+    section: SectionRef,
+    tail_start: u64,
+    tail_buf: &'a [u8],
+) -> Result<Cow<'a, [u8]>, SegmentError> {
+    if let Some(slice) = slice_in_tail(section, tail_start, tail_buf) {
+        if crc32c::crc32c(slice) != section.crc32c {
+            return Err(SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "section checksum mismatch",
+            });
+        }
+        return Ok(Cow::Borrowed(slice));
+    }
+    Ok(Cow::Owned(source.read_section(path, section)?))
+}
+
+fn verify_segment_magic<'a>(
+    path: &Path,
+    tail_start: u64,
+    tail_buf: &'a [u8],
+) -> Result<&'a [u8], SegmentError> {
+    let trailer = &tail_buf[tail_buf.len() - TRAILER_BYTES..];
+    if &trailer[24..32] != SEGMENT_MAGIC {
+        return Err(SegmentError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "bad segment trailer magic",
+        });
+    }
+    if tail_start == 0 && &tail_buf[..SEGMENT_MAGIC.len()] != SEGMENT_MAGIC {
+        return Err(SegmentError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "bad segment header magic",
+        });
+    }
+    Ok(trailer)
+}
+
+fn validate_trailer_bytes(bytes: &[u8], file_len: u64, tail_start: u64) -> bool {
+    if bytes.len() < TRAILER_BYTES {
+        return false;
+    }
+    let trailer = &bytes[bytes.len() - TRAILER_BYTES..];
+    if &trailer[24..32] != SEGMENT_MAGIC {
+        return false;
+    }
+    let Ok(off_arr) = <[u8; 8]>::try_from(&trailer[0..8]) else {
+        return false;
+    };
+    let Ok(len_arr) = <[u8; 4]>::try_from(&trailer[8..12]) else {
+        return false;
+    };
+    let Ok(crc_arr) = <[u8; 4]>::try_from(&trailer[12..16]) else {
+        return false;
+    };
+    let dir_ref = SectionRef {
+        offset: u64::from_be_bytes(off_arr),
+        len: u32::from_be_bytes(len_arr),
+        crc32c: u32::from_be_bytes(crc_arr),
+    };
+    if dir_ref.len == 0 {
+        return false;
+    }
+    let max_end = file_len.saturating_sub(TRAILER_BYTES as u64);
+    if dir_ref
+        .offset
+        .checked_add(u64::from(dir_ref.len))
+        .is_none_or(|end| end > max_end)
+    {
+        return false;
+    }
+    if let Some(dir_slice) = slice_in_tail(dir_ref, tail_start, bytes) {
+        if crc32c::crc32c(dir_slice) != dir_ref.crc32c {
+            return false;
+        }
+        let Some(dir) = decode_directory(dir_slice, dir_ref.offset) else {
+            return false;
+        };
+        if let Some(dicts_slice) = slice_in_tail(dir.dicts, tail_start, bytes)
+            && crc32c::crc32c(dicts_slice) != dir.dicts.crc32c
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_directory_sections(dir: &Directory, file_len: u64) -> bool {
+    let valid = |sec: SectionRef| -> bool {
+        (sec.len as usize) <= MAX_COLUMN_RAW_BYTES
+            && sec
+                .offset
+                .checked_add(u64::from(sec.len))
+                .is_some_and(|end| end <= file_len)
+    };
+    valid(dir.dicts)
+        && valid(dir.overlays)
+        && valid(dir.fts)
+        && valid(dir.senders)
+        && valid(dir.parents)
+        && valid(dir.seq_map)
+        && valid(dir.ingested_index)
+        && dir
+            .pages
+            .iter()
+            .all(|page| valid(page.section) && valid(page.key_filters))
+}
+
+fn validate_block_header_bytes(header: &[u8], body_len: u64) -> bool {
+    if header.len() != BLOCK_HEADER_BYTES {
+        return false;
+    }
+    let descs = parse_block_header(header);
+    let known_flags = FLAG_SPARSE_EMPTY
+        | FLAG_CONSTANT_KIND
+        | FLAG_DELTA_ORIGINS
+        | FLAG_UNIT_STRIDE_SEQ
+        | FLAG_TIMES_UNSIGNED_DELTA
+        | FLAG_TIMES_GCD1000
+        | FLAG_CUTS_SINGLE_SPAN_TRANSPOSED;
+    let mut cursor = 0u64;
+    for desc in &descs {
+        if (desc.flags & !known_flags) != 0 {
+            return false;
+        }
+        if (desc.raw_len as usize) > MAX_COLUMN_RAW_BYTES {
+            return false;
+        }
+        if u64::from(desc.rel_offset) != cursor {
+            return false;
+        }
+        if desc.flags & FLAG_SPARSE_EMPTY != 0
+            && (desc.raw_len != 0
+                || desc.packed_len != 0
+                || desc.crc32c != 0
+                || desc.codec != RAW_CODEC)
+        {
+            return false;
+        }
+        let Some(next) = cursor.checked_add(u64::from(desc.packed_len)) else {
+            return false;
+        };
+        cursor = next;
+    }
+    cursor == body_len
+}
+
+fn validate_block_prefix_bytes(raw: &[u8], body_len: u64) -> bool {
+    if raw.len() < BLOCK_HEADER_BYTES {
+        return false;
+    }
+    if !validate_block_header_bytes(&raw[..BLOCK_HEADER_BYTES], body_len) {
+        return false;
+    }
+    let body = &raw[BLOCK_HEADER_BYTES..];
+    let descs = parse_block_header(&raw[..BLOCK_HEADER_BYTES]);
+    for desc in &descs {
+        if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+            continue;
+        }
+        let start = desc.rel_offset as usize;
+        let Some(end) = start.checked_add(desc.packed_len as usize) else {
+            return false;
+        };
+        if let Some(packed) = body.get(start..end)
+            && crc32c::crc32c(packed) != desc.crc32c
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_raw_block_bytes(raw: &[u8]) -> bool {
+    if raw.len() < BLOCK_HEADER_BYTES {
+        return false;
+    }
+    let body = &raw[BLOCK_HEADER_BYTES..];
+    if !validate_block_header_bytes(&raw[..BLOCK_HEADER_BYTES], body.len() as u64) {
+        return false;
+    }
+    let descs = parse_block_header(&raw[..BLOCK_HEADER_BYTES]);
+    for desc in &descs {
+        if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+            continue;
+        }
+        let start = desc.rel_offset as usize;
+        let Some(end) = start.checked_add(desc.packed_len as usize) else {
+            return false;
+        };
+        let Some(packed) = body.get(start..end) else {
+            return false;
+        };
+        if crc32c::crc32c(packed) != desc.crc32c {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_posting_dir_bytes(bytes: &[u8], section_len: usize) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let Some(dir_end) = count.checked_mul(24).and_then(|n| n.checked_add(4)) else {
+        return false;
+    };
+    if dir_end > section_len {
+        return false;
+    }
+    let full_dir = bytes.len() >= dir_end;
+    let available_entries = if full_dir {
+        count
+    } else {
+        (bytes.len() - 4) / 24
+    };
+    let mut cursor = dir_end;
+    let mut prev_key: Option<u64> = None;
+    for idx in 0..available_entries {
+        let base = 4 + idx * 24;
+        let Ok(first_key_arr) = <[u8; 8]>::try_from(&bytes[base..base + 8]) else {
+            return false;
+        };
+        let Ok(rel_arr) = <[u8; 4]>::try_from(&bytes[base + 8..base + 12]) else {
+            return false;
+        };
+        let Ok(len_arr) = <[u8; 4]>::try_from(&bytes[base + 12..base + 16]) else {
+            return false;
+        };
+        let Ok(crc_arr) = <[u8; 4]>::try_from(&bytes[base + 20..base + 24]) else {
+            return false;
+        };
+        let first_key = u64::from_le_bytes(first_key_arr);
+        if prev_key.is_some_and(|prev| first_key < prev) {
+            return false;
+        }
+        prev_key = Some(first_key);
+        let rel_offset = u32::from_le_bytes(rel_arr) as usize;
+        let packed_len = (u32::from_le_bytes(len_arr) & 0x7fff_ffff) as usize;
+        let expected_crc = u32::from_le_bytes(crc_arr);
+        if rel_offset != cursor || packed_len > MAX_POSTING_PAGE_BYTES {
+            return false;
+        }
+        let Some(end) = rel_offset.checked_add(packed_len) else {
+            return false;
+        };
+        if end > section_len {
+            return false;
+        }
+        if let Some(page_slice) = bytes.get(rel_offset..end)
+            && crc32c::crc32c(page_slice) != expected_crc
+        {
+            return false;
+        }
+        cursor = end;
+    }
+    !full_dir || cursor == section_len
+}
+
+fn validate_ingested_dir_bytes(bytes: &[u8], section_len: usize) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let Some(dir_end) = count.checked_mul(32).and_then(|n| n.checked_add(4)) else {
+        return false;
+    };
+    if dir_end > section_len {
+        return false;
+    }
+    let full_dir = bytes.len() >= dir_end;
+    let available_entries = if full_dir {
+        count
+    } else {
+        (bytes.len() - 4) / 32
+    };
+    let mut cursor = dir_end;
+    let mut prev_ts: Option<i64> = None;
+    for idx in 0..available_entries {
+        let base = 4 + idx * 32;
+        let Ok(first_ts_arr) = <[u8; 8]>::try_from(&bytes[base..base + 8]) else {
+            return false;
+        };
+        let Ok(last_ts_arr) = <[u8; 8]>::try_from(&bytes[base + 8..base + 16]) else {
+            return false;
+        };
+        let Ok(rel_arr) = <[u8; 4]>::try_from(&bytes[base + 16..base + 20]) else {
+            return false;
+        };
+        let Ok(len_arr) = <[u8; 4]>::try_from(&bytes[base + 20..base + 24]) else {
+            return false;
+        };
+        let Ok(crc_arr) = <[u8; 4]>::try_from(&bytes[base + 28..base + 32]) else {
+            return false;
+        };
+        let first_ts = i64::from_le_bytes(first_ts_arr);
+        let last_ts = i64::from_le_bytes(last_ts_arr);
+        if first_ts > last_ts || prev_ts.is_some_and(|prev| first_ts < prev) {
+            return false;
+        }
+        prev_ts = Some(first_ts);
+        let rel_offset = u32::from_le_bytes(rel_arr) as usize;
+        let packed_len = (u32::from_le_bytes(len_arr) & 0x7fff_ffff) as usize;
+        let expected_crc = u32::from_le_bytes(crc_arr);
+        if rel_offset != cursor || packed_len > MAX_POSTING_PAGE_BYTES {
+            return false;
+        }
+        let Some(end) = rel_offset.checked_add(packed_len) else {
+            return false;
+        };
+        if end > section_len {
+            return false;
+        }
+        if let Some(page_slice) = bytes.get(rel_offset..end)
+            && crc32c::crc32c(page_slice) != expected_crc
+        {
+            return false;
+        }
+        cursor = end;
+    }
+    !full_dir || cursor == section_len
+}
+
+fn unpack_column_into(
+    codec_id: CodecId,
+    packed: &[u8],
+    raw_len: usize,
+    codecs: &Codecs,
+    out: &mut Vec<u8>,
+) -> Result<(), SegmentError> {
+    if raw_len > MAX_COLUMN_RAW_BYTES {
+        return Err(SegmentError::Codec(CodecError::TooLarge(raw_len)));
+    }
+    if codec_id == RAW_CODEC {
+        if packed.len() != raw_len {
+            return Err(SegmentError::Codec(CodecError::Damaged(
+                "raw column length mismatch",
+            )));
+        }
+        out.clear();
+        out.extend_from_slice(packed);
+        return Ok(());
+    }
+    if codec_id == ZSTD_CODEC {
+        if zstd_decompress_tl_into(packed, raw_len, out) {
+            return Ok(());
+        }
+        return Err(SegmentError::Codec(CodecError::Damaged("zstd column body")));
+    }
+    *out = codecs.decode(codec_id, packed, raw_len)?;
+    Ok(())
+}
+
+pub(crate) fn plan_coalesced_spans(
+    blocks: &[BlockMeta],
+    gap_bytes: u64,
+    max_span_bytes: u64,
+) -> Option<Vec<CoalescedSpan>> {
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < blocks.len() {
+        let start_offset = blocks[i].file_offset;
+        let mut end_offset = start_offset.checked_add(u64::from(blocks[i].block_len))?;
+        let mut j = i + 1;
+        while j < blocks.len() {
+            let next_start = blocks[j].file_offset;
+            if next_start < end_offset {
+                break;
+            }
+            let next_end = next_start.checked_add(u64::from(blocks[j].block_len))?;
+            let gap = next_start - end_offset;
+            let total_span = next_end.saturating_sub(start_offset);
+            if gap <= gap_bytes && total_span <= max_span_bytes {
+                end_offset = next_end;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let span_len = usize::try_from(end_offset - start_offset).ok()?;
+        spans.push(CoalescedSpan {
+            start_idx: i,
+            end_idx: j,
+            file_offset: start_offset,
+            span_len,
+        });
+        i = j;
+    }
+    Some(spans)
+}
+
+fn decode_transposed_cuts(cuts_col: &[u8], count: usize) -> Option<TransposedCuts> {
+    if count
+        .checked_mul(3)
+        .is_none_or(|min_bytes| min_bytes > cuts_col.len())
+    {
+        return None;
+    }
+    let mut at = 0usize;
+    let mut gaps = Vec::with_capacity(count);
+    for _ in 0..count {
+        gaps.push(u32::try_from(decode_uvarint(cuts_col, &mut at)?).ok()?);
+    }
+    let mut tlens = Vec::with_capacity(count);
+    for _ in 0..count {
+        tlens.push(u32::try_from(decode_uvarint(cuts_col, &mut at)?).ok()?);
+    }
+    let mut tails = Vec::with_capacity(count);
+    for _ in 0..count {
+        tails.push(u32::try_from(decode_uvarint(cuts_col, &mut at)?).ok()?);
+    }
+    if at != cuts_col.len() {
+        return None;
+    }
+    Some(TransposedCuts { gaps, tlens, tails })
+}
+
+type SynthesizedCuts = (Box<[u8]>, Box<[u32]>);
+
+fn synthesize_legacy_cuts_from_transposed(transposed: &TransposedCuts) -> Option<SynthesizedCuts> {
+    let count = transposed.gaps.len();
+    let mut cuts = Vec::with_capacity(count * 5);
+    let mut offsets = Vec::with_capacity(count + 1);
+    offsets.push(0u32);
+    for idx in 0..count {
+        let gap = u64::from(transposed.gaps[idx]);
+        let tlen = u64::from(transposed.tlens[idx]);
+        let tail = u64::from(transposed.tails[idx]);
+        let total = gap.checked_add(tlen)?.checked_add(tail)?;
+        encode_uvarint(total, &mut cuts);
+        encode_uvarint(1, &mut cuts);
+        encode_uvarint(gap, &mut cuts);
+        encode_uvarint(tlen, &mut cuts);
+        offsets.push(u32::try_from(cuts.len()).ok()?);
+    }
+    Some((cuts.into_boxed_slice(), offsets.into_boxed_slice()))
+}
+
+fn validate_block_column_bounds(
+    count: usize,
+    descs: &[ColumnDesc; COLUMN_COUNT],
+    cols: &[Vec<u8>; COLUMN_COUNT],
+) -> Option<()> {
+    if count == 0 {
+        return None;
+    }
+    let seq_flags = descs[ColumnKind::Sequences as usize].flags;
+    let kinds_flags = descs[ColumnKind::Kinds as usize].flags;
+    let times_flags = descs[ColumnKind::Times as usize].flags;
+    let ing_flags = descs[ColumnKind::IngestedTimes as usize].flags;
+    let keys_flags = descs[ColumnKind::Keys as usize].flags;
+    let orig_flags = descs[ColumnKind::Origins as usize].flags;
+    let cuts_flags = descs[ColumnKind::Cuts as usize].flags;
+
+    let unit_stride_seq = seq_flags & FLAG_UNIT_STRIDE_SEQ != 0;
+    let constant_kind = kinds_flags & FLAG_CONSTANT_KIND != 0;
+    let times_const = times_flags & FLAG_SPARSE_EMPTY != 0;
+    let ing_const = ing_flags & FLAG_SPARSE_EMPTY != 0;
+    let keys_empty = keys_flags & FLAG_SPARSE_EMPTY != 0;
+    let origins_empty = orig_flags & FLAG_SPARSE_EMPTY != 0;
+    let delta_origins = orig_flags & FLAG_DELTA_ORIGINS != 0;
+    let cuts_transposed = cuts_flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED != 0;
+
+    if origins_empty && delta_origins {
+        return None;
+    }
+
+    let seq_col = &cols[ColumnKind::Sequences as usize];
+    let kinds_col = &cols[ColumnKind::Kinds as usize];
+    let times_col = &cols[ColumnKind::Times as usize];
+    let ing_col = &cols[ColumnKind::IngestedTimes as usize];
+    let keys_col = &cols[ColumnKind::Keys as usize];
+    let orig_col = &cols[ColumnKind::Origins as usize];
+    let cuts_col = &cols[ColumnKind::Cuts as usize];
+
+    let cuts_min_bytes = count.checked_mul(if cuts_transposed { 3 } else { 2 })?;
+    let kinds_expected_len = if constant_kind {
+        4
+    } else {
+        count.checked_mul(4)?
+    };
+
+    if (!unit_stride_seq && count > seq_col.len())
+        || kinds_col.len() != kinds_expected_len
+        || (!times_const && count > times_col.len())
+        || (!ing_const && count > ing_col.len())
+        || (!keys_empty && count > keys_col.len())
+        || (keys_empty && !keys_col.is_empty())
+        || (origins_empty && !orig_col.is_empty())
+        || (!origins_empty && !delta_origins && count > orig_col.len())
+        || (delta_origins && (orig_col.len() < 2 || count > orig_col.len() - 2))
+        || cuts_min_bytes > cuts_col.len()
+    {
+        return None;
+    }
+    Some(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_columns_to_soa(
+    meta: &BlockMeta,
+    descs: &[ColumnDesc; COLUMN_COUNT],
+    stream: &StreamId,
+    dicts: &Dictionaries,
+    cols: &mut [Vec<u8>; COLUMN_COUNT],
+) -> Option<CachedBlock> {
+    let count = meta.event_count as usize;
+    validate_block_column_bounds(count, descs, cols)?;
+
+    let seq_flags = descs[ColumnKind::Sequences as usize].flags;
+    let times_flags = descs[ColumnKind::Times as usize].flags;
+    let ing_flags = descs[ColumnKind::IngestedTimes as usize].flags;
+    let keys_flags = descs[ColumnKind::Keys as usize].flags;
+    let orig_flags = descs[ColumnKind::Origins as usize].flags;
+    let cuts_flags = descs[ColumnKind::Cuts as usize].flags;
+
+    let keys_empty = keys_flags & FLAG_SPARSE_EMPTY != 0;
+    let origins_empty = orig_flags & FLAG_SPARSE_EMPTY != 0;
+    let constant_kind = descs[ColumnKind::Kinds as usize].flags & FLAG_CONSTANT_KIND != 0;
+    let delta_origins = orig_flags & FLAG_DELTA_ORIGINS != 0;
+    let cuts_transposed = cuts_flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED != 0;
+
+    let kinds_col = &cols[ColumnKind::Kinds as usize];
+    let kinds = if constant_kind {
+        let kid = u16::from_be_bytes([kinds_col[0], kinds_col[1]]) as usize;
+        let version = u16::from_be_bytes([kinds_col[2], kinds_col[3]]);
+        KindCol::Constant {
+            kind: dicts.kinds.get(kid)?.clone(),
+            version,
+        }
+    } else {
+        let mut kind_ids = Vec::with_capacity(count);
+        let mut versions = Vec::with_capacity(count);
+        for chunk in kinds_col.chunks_exact(4) {
+            let kid = u16::from_be_bytes([chunk[0], chunk[1]]);
+            if usize::from(kid) >= dicts.kinds.len() {
+                return None;
+            }
+            let ver = u16::from_be_bytes([chunk[2], chunk[3]]);
+            kind_ids.push(kid);
+            versions.push(ver);
+        }
+        KindCol::Dense {
+            kinds: kind_ids.into_boxed_slice(),
+            versions: versions.into_boxed_slice(),
+            dict: Arc::clone(&dicts.kinds),
+        }
+    };
+
+    let raw_parents = decode_sparse_parents(&cols[ColumnKind::Parents as usize])?;
+    let mut parents = Vec::with_capacity(raw_parents.len());
+    for (row, nid, seq) in raw_parents {
+        if usize::from(row) >= count {
+            return None;
+        }
+        let node = *dicts.nodes.get(usize::from(nid))?;
+        let sequence = Sequence::new(NonZeroU64::new(seq)?);
+        parents.push((row, Origin { node, sequence }));
+    }
+    if !parents.is_sorted_by_key(|&(row, _)| row) {
+        parents.sort_unstable_by_key(|&(row, _)| row);
+    }
+
+    let raw_dedups = decode_sparse_dedups(&cols[ColumnKind::DedupKeys as usize])?;
+    let mut dedups = Vec::with_capacity(raw_dedups.len());
+    for (row, key_bytes) in raw_dedups {
+        if usize::from(row) >= count {
+            return None;
+        }
+        dedups.push((row, DedupKey::from(key_bytes)));
+    }
+    if !dedups.is_sorted_by_key(|&(row, _)| row) {
+        dedups.sort_unstable_by_key(|&(row, _)| row);
+    }
+
+    let seq_col = &cols[ColumnKind::Sequences as usize];
+    let times_col = &cols[ColumnKind::Times as usize];
+    let ing_col = &cols[ColumnKind::IngestedTimes as usize];
+    let keys_col = &cols[ColumnKind::Keys as usize];
+    let orig_col = &cols[ColumnKind::Origins as usize];
+    let cuts_col = &cols[ColumnKind::Cuts as usize];
+    let text_col = &cols[ColumnKind::Text as usize];
+    let rest_col = &cols[ColumnKind::Rest as usize];
+
+    let mut seq_cursor = SeqColCursor::new(seq_col, seq_flags, meta)?;
+    let mut times_cursor =
+        TimeColCursor::new(times_col, times_flags, meta.earliest_at, meta.latest_at)?;
+    let mut ing_cursor = TimeColCursor::new(
+        ing_col,
+        ing_flags,
+        meta.earliest_ingested_at,
+        meta.latest_ingested_at,
+    )?;
+    let transposed_cuts = if cuts_transposed {
+        Some(decode_transposed_cuts(cuts_col, count)?)
+    } else {
+        None
+    };
+
+    let mut sequences = Vec::with_capacity(count);
+    let mut times = Vec::with_capacity(count);
+    let mut ingested_times = Vec::with_capacity(count);
+    let mut key_offsets = Vec::with_capacity(count + 1);
+    key_offsets.push(0u32);
+    let mut key_arena = String::with_capacity(keys_col.len());
+    let has_rest = !rest_col.is_empty();
+    let mut text_offsets = Vec::with_capacity(count + 1);
+    text_offsets.push(0u32);
+    let mut rest_offsets = if has_rest {
+        let mut offs = Vec::with_capacity(count + 1);
+        offs.push(0u32);
+        offs
+    } else {
+        Vec::new()
+    };
+    let mut prefix_lens = if has_rest {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut single_span_rows = true;
+    let mut can_split_single = has_rest;
+    let mut has_unshaped_rest_rows = false;
+
+    let (delta_node, mut o_at) = if delta_origins {
+        let nid = u16::from_be_bytes([orig_col[0], orig_col[1]]) as usize;
+        (Some(*dicts.nodes.get(nid)?), 2usize)
+    } else {
+        (None, 0usize)
+    };
+    let mut uniform_origin_seqs = if delta_node.is_some() {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut sparse_origins: Vec<(u16, Origin)> = Vec::new();
+
+    let (mut key_at, mut c_at, mut txt_at, mut rst_at) = (0usize, 0usize, 0usize, 0usize);
+    let mut origin_seq_acc = 0u64;
+
+    for row in 0..count {
+        sequences.push(seq_cursor.next()?);
+        times.push(times_cursor.next()?);
+        ingested_times.push(ing_cursor.next()?);
+
+        if origins_empty {
+            // All origins are None.
+        } else if delta_node.is_some() {
+            let odelta = zigzag_decode(decode_uvarint(orig_col, &mut o_at)?);
+            origin_seq_acc = origin_seq_acc.wrapping_add(odelta.cast_unsigned());
+            let _ = NonZeroU64::new(origin_seq_acc)?;
+            uniform_origin_seqs.push(origin_seq_acc);
+        } else {
+            let tag = *orig_col.get(o_at)?;
+            o_at += 1;
+            if tag == 1 {
+                let nid =
+                    u16::from_be_bytes(take(orig_col, &mut o_at, 2)?.try_into().ok()?) as usize;
+                let oseq = decode_uvarint(orig_col, &mut o_at)?;
+                let node = *dicts.nodes.get(nid)?;
+                let sequence = Sequence::new(NonZeroU64::new(oseq)?);
+                let row_u16 = u16::try_from(row).ok()?;
+                sparse_origins.push((row_u16, Origin { node, sequence }));
+            } else if tag != 0 {
+                return None;
+            }
+        }
+
+        if !keys_empty {
+            let key_len = usize::try_from(decode_uvarint(keys_col, &mut key_at)?).ok()?;
+            if key_len > 0 {
+                let slice = take(keys_col, &mut key_at, key_len)?;
+                let text = std::str::from_utf8(slice).ok()?;
+                let _ = Key::try_from(text).ok()?;
+                key_arena.push_str(text);
+            }
+        }
+        key_offsets.push(u32::try_from(key_arena.len()).ok()?);
+
+        let mut row_prefix = 0u16;
+        if let Some(ref tc) = transposed_cuts {
+            let gap = tc.gaps[row] as usize;
+            let tlen = tc.tlens[row] as usize;
+            let tail = tc.tails[row] as usize;
+            let _total = gap.checked_add(tlen)?.checked_add(tail)?;
+            rst_at = rst_at.checked_add(gap)?.checked_add(tail)?;
+            txt_at = txt_at.checked_add(tlen)?;
+            if can_split_single {
+                if let Ok(pref_u16) = u16::try_from(gap) {
+                    row_prefix = pref_u16;
+                } else {
+                    can_split_single = false;
+                }
+            }
+        } else {
+            let total = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+            let spans = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+            if spans > 1 {
+                single_span_rows = false;
+                can_split_single = false;
+            } else if spans == 0 && total > 0 {
+                has_unshaped_rest_rows = true;
+                single_span_rows = false;
+            }
+            let mut consumed = 0usize;
+            for span_idx in 0..spans {
+                let gap = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+                let tlen = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+                rst_at = rst_at.checked_add(gap)?;
+                txt_at = txt_at.checked_add(tlen)?;
+                consumed = consumed.checked_add(gap)?.checked_add(tlen)?;
+                if span_idx == 0 && can_split_single {
+                    if let Ok(pref_u16) = u16::try_from(gap) {
+                        row_prefix = pref_u16;
+                    } else {
+                        can_split_single = false;
+                    }
+                }
+            }
+            let rem = total.checked_sub(consumed)?;
+            rst_at = rst_at.checked_add(rem)?;
+        }
+        if txt_at > text_col.len() || rst_at > rest_col.len() {
+            return None;
+        }
+        text_offsets.push(u32::try_from(txt_at).ok()?);
+        if has_rest {
+            rest_offsets.push(u32::try_from(rst_at).ok()?);
+            if can_split_single {
+                prefix_lens.push(row_prefix);
+            }
+        }
+    }
+
+    if !seq_cursor.is_eof()
+        || !times_cursor.is_eof()
+        || !ing_cursor.is_eof()
+        || key_at != keys_col.len()
+        || o_at != orig_col.len()
+        || (!cuts_transposed && c_at != cuts_col.len())
+        || txt_at != text_col.len()
+        || rst_at != rest_col.len()
+    {
+        return None;
+    }
+    if key_offsets.last().copied() != u32::try_from(key_arena.len()).ok() {
+        return None;
+    }
+
+    let origins = if let Some(node) = delta_node {
+        OriginCol::UniformNode {
+            node,
+            seqs: uniform_origin_seqs.into_boxed_slice(),
+        }
+    } else if sparse_origins.is_empty() {
+        OriginCol::None
+    } else {
+        OriginCol::Sparse {
+            rows: sparse_origins.into_boxed_slice(),
+        }
+    };
+
+    let payloads = if !has_rest {
+        PayloadCols::SingleSlab {
+            text: Arc::from(std::mem::take(&mut cols[ColumnKind::Text as usize])),
+            offsets: text_offsets.into_boxed_slice(),
+        }
+    } else if can_split_single {
+        PayloadCols::SplitSingleSpan {
+            text: std::mem::take(&mut cols[ColumnKind::Text as usize]).into_boxed_slice(),
+            text_offsets: text_offsets.into_boxed_slice(),
+            rest: std::mem::take(&mut cols[ColumnKind::Rest as usize]).into_boxed_slice(),
+            rest_offsets: rest_offsets.into_boxed_slice(),
+            prefix_lens: prefix_lens.into_boxed_slice(),
+        }
+    } else if let Some(tc) = transposed_cuts {
+        let (cuts, cut_offsets) = synthesize_legacy_cuts_from_transposed(&tc)?;
+        PayloadCols::SplitMultiSpan {
+            text: std::mem::take(&mut cols[ColumnKind::Text as usize]).into_boxed_slice(),
+            text_offsets: text_offsets.into_boxed_slice(),
+            rest: std::mem::take(&mut cols[ColumnKind::Rest as usize]).into_boxed_slice(),
+            rest_offsets: rest_offsets.into_boxed_slice(),
+            cuts,
+            cut_offsets,
+        }
+    } else {
+        let cut_offsets = build_cut_offsets(&cols[ColumnKind::Cuts as usize], count)?;
+        PayloadCols::SplitMultiSpan {
+            text: std::mem::take(&mut cols[ColumnKind::Text as usize]).into_boxed_slice(),
+            text_offsets: text_offsets.into_boxed_slice(),
+            rest: std::mem::take(&mut cols[ColumnKind::Rest as usize]).into_boxed_slice(),
+            rest_offsets: rest_offsets.into_boxed_slice(),
+            cuts: std::mem::take(&mut cols[ColumnKind::Cuts as usize]).into_boxed_slice(),
+            cut_offsets,
+        }
+    };
+
+    Some(CachedBlock {
+        stream: stream.clone(),
+        len: meta.event_count,
+        sequences: sequences.into_boxed_slice(),
+        times: times.into_boxed_slice(),
+        ingested_times: ingested_times.into_boxed_slice(),
+        kinds,
+        origins,
+        parents: parents.into_boxed_slice(),
+        dedups: dedups.into_boxed_slice(),
+        key_offsets: key_offsets.into_boxed_slice(),
+        key_arena: key_arena.into_boxed_str(),
+        payloads,
+        single_span_rows,
+        has_unshaped_rest_rows,
+        key_hashes: OnceLock::new(),
+    })
+}
+
+fn build_cut_offsets(cuts_col: &[u8], count: usize) -> Option<Box<[u32]>> {
+    let mut offsets = Vec::with_capacity(count + 1);
+    offsets.push(0u32);
+    let mut at = 0usize;
+    for _ in 0..count {
+        let _total = decode_uvarint(cuts_col, &mut at)?;
+        let spans = usize::try_from(decode_uvarint(cuts_col, &mut at)?).ok()?;
+        for _ in 0..spans {
+            let _gap = decode_uvarint(cuts_col, &mut at)?;
+            let _tlen = decode_uvarint(cuts_col, &mut at)?;
+        }
+        offsets.push(u32::try_from(at).ok()?);
+    }
+    (at == cuts_col.len()).then(|| offsets.into_boxed_slice())
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_block_columns_into(
+    meta: &BlockMeta,
+    descs: &[ColumnDesc; COLUMN_COUNT],
+    stream: &StreamId,
+    dicts: &Dictionaries,
+    cols: &[Vec<u8>; COLUMN_COUNT],
+    wanted_rows: Option<&[usize]>,
+    out: &mut Vec<StoredEvent>,
+) -> Option<()> {
+    let count = meta.event_count as usize;
+    validate_block_column_bounds(count, descs, cols)?;
+
+    let seq_flags = descs[ColumnKind::Sequences as usize].flags;
+    let times_flags = descs[ColumnKind::Times as usize].flags;
+    let ing_flags = descs[ColumnKind::IngestedTimes as usize].flags;
+    let keys_flags = descs[ColumnKind::Keys as usize].flags;
+    let orig_flags = descs[ColumnKind::Origins as usize].flags;
+    let cuts_flags = descs[ColumnKind::Cuts as usize].flags;
+
+    let keys_empty = keys_flags & FLAG_SPARSE_EMPTY != 0;
+    let origins_empty = orig_flags & FLAG_SPARSE_EMPTY != 0;
+    let constant_kind = descs[ColumnKind::Kinds as usize].flags & FLAG_CONSTANT_KIND != 0;
+    let delta_origins = orig_flags & FLAG_DELTA_ORIGINS != 0;
+    let cuts_transposed = cuts_flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED != 0;
+
+    let const_kv = if constant_kind {
+        let kb = &cols[ColumnKind::Kinds as usize];
+        let kid = u16::from_be_bytes([kb[0], kb[1]]) as usize;
+        let ver = u16::from_be_bytes([kb[2], kb[3]]);
+        Some((dicts.kinds.get(kid)?.clone(), ver))
+    } else {
+        None
+    };
+
+    let delta_node = if delta_origins {
+        let ob = &cols[ColumnKind::Origins as usize];
+        let nid = u16::from_be_bytes([ob[0], ob[1]]) as usize;
+        Some(*dicts.nodes.get(nid)?)
+    } else {
+        None
+    };
+
+    let parents = decode_sparse_parents(&cols[ColumnKind::Parents as usize])?;
+    let dedups = decode_sparse_dedups(&cols[ColumnKind::DedupKeys as usize])?;
+    let mut p_cursor = 0usize;
+    let mut d_cursor = 0usize;
+
+    let seq_col = &cols[ColumnKind::Sequences as usize];
+    let kinds_col = &cols[ColumnKind::Kinds as usize];
+    let times_col = &cols[ColumnKind::Times as usize];
+    let ing_col = &cols[ColumnKind::IngestedTimes as usize];
+    let keys_col = &cols[ColumnKind::Keys as usize];
+    let orig_col = &cols[ColumnKind::Origins as usize];
+    let cuts_col = &cols[ColumnKind::Cuts as usize];
+    let text_col = &cols[ColumnKind::Text as usize];
+    let rest_col = &cols[ColumnKind::Rest as usize];
+
+    let mut seq_cursor = SeqColCursor::new(seq_col, seq_flags, meta)?;
+    let mut times_cursor =
+        TimeColCursor::new(times_col, times_flags, meta.earliest_at, meta.latest_at)?;
+    let mut ing_cursor = TimeColCursor::new(
+        ing_col,
+        ing_flags,
+        meta.earliest_ingested_at,
+        meta.latest_ingested_at,
+    )?;
+    let transposed_cuts = if cuts_transposed {
+        Some(decode_transposed_cuts(cuts_col, count)?)
+    } else {
+        None
+    };
+
+    let (mut k_at, mut key_at, mut o_at) = (0usize, 0usize, if delta_origins { 2 } else { 0 });
+    let (mut c_at, mut txt_at, mut rst_at) = (0usize, 0usize, 0usize);
+    let mut origin_seq_acc = 0u64;
+
+    let reserve_n = wanted_rows.map_or(count, |rows| rows.len().min(count));
+    out.reserve(reserve_n);
+    let max_payload_bytes = text_col.len().saturating_add(rest_col.len());
+    let mut slab = Vec::with_capacity(if wanted_rows.is_some() {
+        reserve_n.saturating_mul(128).min(max_payload_bytes)
+    } else {
+        max_payload_bytes
+    });
+    let mut slab_slots: Vec<(usize, usize, usize)> = Vec::new();
+    let mut w_cursor = 0usize;
+    let last_wanted = wanted_rows.and_then(|rows| rows.last().copied());
+
+    for row in 0..count {
+        if let Some(limit_row) = last_wanted
+            && row > limit_row
+        {
+            break;
+        }
+        let raw_seq = seq_cursor.next()?;
+        let sequence = Sequence::new(NonZeroU64::new(raw_seq)?);
+        let at_ms = times_cursor.next()?;
+        let ing_ms = ing_cursor.next()?;
+
+        let origin = if origins_empty {
+            None
+        } else if let Some(node) = delta_node {
+            let odelta = zigzag_decode(decode_uvarint(orig_col, &mut o_at)?);
+            origin_seq_acc = origin_seq_acc.wrapping_add(odelta.cast_unsigned());
+            Some(Origin {
+                node,
+                sequence: Sequence::new(NonZeroU64::new(origin_seq_acc)?),
+            })
+        } else {
+            let tag = *orig_col.get(o_at)?;
+            o_at += 1;
+            if tag == 0 {
+                None
+            } else if tag == 1 {
+                let nid =
+                    u16::from_be_bytes(take(orig_col, &mut o_at, 2)?.try_into().ok()?) as usize;
+                let oseq = decode_uvarint(orig_col, &mut o_at)?;
+                Some(Origin {
+                    node: *dicts.nodes.get(nid)?,
+                    sequence: Sequence::new(NonZeroU64::new(oseq)?),
+                })
+            } else {
+                return None;
+            }
+        };
+
+        let key_slice = if keys_empty {
+            None
+        } else {
+            let key_len = usize::try_from(decode_uvarint(keys_col, &mut key_at)?).ok()?;
+            if key_len == 0 {
+                None
+            } else {
+                Some(take(keys_col, &mut key_at, key_len)?)
+            }
+        };
+
+        let keep = if let Some(wanted) = wanted_rows {
+            while w_cursor < wanted.len() && wanted[w_cursor] < row {
+                w_cursor += 1;
+            }
+            w_cursor < wanted.len() && wanted[w_cursor] == row
+        } else {
+            true
+        };
+
+        if let Some(ref tc) = transposed_cuts {
+            let gap = tc.gaps[row] as usize;
+            let tlen = tc.tlens[row] as usize;
+            let tail = tc.tails[row] as usize;
+            let total = gap.checked_add(tlen)?.checked_add(tail)?;
+            if !keep {
+                if !constant_kind {
+                    k_at = k_at.checked_add(4)?;
+                    if k_at > kinds_col.len() {
+                        return None;
+                    }
+                }
+                rst_at = rst_at.checked_add(gap)?.checked_add(tail)?;
+                txt_at = txt_at.checked_add(tlen)?;
+                if rst_at > rest_col.len() || txt_at > text_col.len() {
+                    return None;
+                }
+                continue;
+            }
+
+            let (kind, version) = if let Some((k, v)) = &const_kv {
+                (k.clone(), *v)
+            } else {
+                let kid =
+                    u16::from_be_bytes(take(kinds_col, &mut k_at, 2)?.try_into().ok()?) as usize;
+                let ver = u16::from_be_bytes(take(kinds_col, &mut k_at, 2)?.try_into().ok()?);
+                (dicts.kinds.get(kid)?.clone(), ver)
+            };
+
+            let key = if let Some(bytes) = key_slice {
+                Some(Key::try_from(std::str::from_utf8(bytes).ok()?).ok()?)
+            } else {
+                None
+            };
+
+            while p_cursor < parents.len() && usize::from(parents[p_cursor].0) < row {
+                p_cursor += 1;
+            }
+            let parent = if p_cursor < parents.len() && usize::from(parents[p_cursor].0) == row {
+                let (_, nid, seq) = parents[p_cursor];
+                p_cursor += 1;
+                Some(Origin {
+                    node: *dicts.nodes.get(usize::from(nid))?,
+                    sequence: Sequence::new(NonZeroU64::new(seq)?),
+                })
+            } else {
+                None
+            };
+
+            while d_cursor < dedups.len() && usize::from(dedups[d_cursor].0) < row {
+                d_cursor += 1;
+            }
+            let dedup_key = if d_cursor < dedups.len() && usize::from(dedups[d_cursor].0) == row {
+                let (_, raw_dk) = dedups[d_cursor];
+                d_cursor += 1;
+                Some(DedupKey::from(raw_dk))
+            } else {
+                None
+            };
+
+            let out_idx = out.len();
+            let payload = if total <= SLAB_PAYLOAD_MAX {
+                let s_start = slab.len();
+                slab.extend_from_slice(take(rest_col, &mut rst_at, gap)?);
+                slab.extend_from_slice(take(text_col, &mut txt_at, tlen)?);
+                slab.extend_from_slice(take(rest_col, &mut rst_at, tail)?);
+                slab_slots.push((out_idx, s_start, total));
+                Payload::default()
+            } else {
+                if gap
+                    .checked_add(tail)
+                    .is_none_or(|r| r > rest_col.len().saturating_sub(rst_at))
+                    || tlen > text_col.len().saturating_sub(txt_at)
+                {
+                    return None;
+                }
+                let mut buf = Vec::with_capacity(total);
+                buf.extend_from_slice(take(rest_col, &mut rst_at, gap)?);
+                buf.extend_from_slice(take(text_col, &mut txt_at, tlen)?);
+                buf.extend_from_slice(take(rest_col, &mut rst_at, tail)?);
+                Payload::from(buf)
+            };
+
+            out.push(StoredEvent {
+                sequence,
+                event: Event {
+                    source: stream.source.clone(),
+                    kind,
+                    version,
+                    stream: stream.stream.clone(),
+                    key,
+                    at: Timestamp::from_millis(at_ms),
+                    ingested_at: Timestamp::from_millis(ing_ms),
+                    origin,
+                    parent,
+                    dedup_key,
+                    payload,
+                },
+            });
+            continue;
+        }
+
+        let total = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+        let spans = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+
+        if !keep {
+            if !constant_kind {
+                k_at = k_at.checked_add(4)?;
+                if k_at > kinds_col.len() {
+                    return None;
+                }
+            }
+            let mut consumed = 0usize;
+            for _ in 0..spans {
+                let gap = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+                let tlen = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+                rst_at = rst_at.checked_add(gap)?;
+                txt_at = txt_at.checked_add(tlen)?;
+                consumed = consumed.checked_add(gap)?.checked_add(tlen)?;
+            }
+            let rem = total.checked_sub(consumed)?;
+            rst_at = rst_at.checked_add(rem)?;
+            if rst_at > rest_col.len() || txt_at > text_col.len() {
+                return None;
+            }
+            continue;
+        }
+
+        let (kind, version) = if let Some((k, v)) = &const_kv {
+            (k.clone(), *v)
+        } else {
+            let kid = u16::from_be_bytes(take(kinds_col, &mut k_at, 2)?.try_into().ok()?) as usize;
+            let ver = u16::from_be_bytes(take(kinds_col, &mut k_at, 2)?.try_into().ok()?);
+            (dicts.kinds.get(kid)?.clone(), ver)
+        };
+
+        let key = if let Some(bytes) = key_slice {
+            Some(Key::try_from(std::str::from_utf8(bytes).ok()?).ok()?)
+        } else {
+            None
+        };
+
+        while p_cursor < parents.len() && usize::from(parents[p_cursor].0) < row {
+            p_cursor += 1;
+        }
+        let parent = if p_cursor < parents.len() && usize::from(parents[p_cursor].0) == row {
+            let (_, nid, seq) = parents[p_cursor];
+            p_cursor += 1;
+            Some(Origin {
+                node: *dicts.nodes.get(usize::from(nid))?,
+                sequence: Sequence::new(NonZeroU64::new(seq)?),
+            })
+        } else {
+            None
+        };
+
+        while d_cursor < dedups.len() && usize::from(dedups[d_cursor].0) < row {
+            d_cursor += 1;
+        }
+        let dedup_key = if d_cursor < dedups.len() && usize::from(dedups[d_cursor].0) == row {
+            let (_, raw_dk) = dedups[d_cursor];
+            d_cursor += 1;
+            Some(DedupKey::from(raw_dk))
+        } else {
+            None
+        };
+
+        let out_idx = out.len();
+        let payload = if total <= SLAB_PAYLOAD_MAX {
+            let s_start = slab.len();
+            for _ in 0..spans {
+                let gap = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+                let tlen = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+                slab.extend_from_slice(take(rest_col, &mut rst_at, gap)?);
+                slab.extend_from_slice(take(text_col, &mut txt_at, tlen)?);
+            }
+            let rem = total.checked_sub(slab.len() - s_start)?;
+            slab.extend_from_slice(take(rest_col, &mut rst_at, rem)?);
+            slab_slots.push((out_idx, s_start, total));
+            Payload::default()
+        } else {
+            if total
+                > rest_col
+                    .len()
+                    .saturating_sub(rst_at)
+                    .saturating_add(text_col.len().saturating_sub(txt_at))
+            {
+                return None;
+            }
+            let mut buf = Vec::with_capacity(total);
+            for _ in 0..spans {
+                let gap = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+                let tlen = usize::try_from(decode_uvarint(cuts_col, &mut c_at)?).ok()?;
+                buf.extend_from_slice(take(rest_col, &mut rst_at, gap)?);
+                buf.extend_from_slice(take(text_col, &mut txt_at, tlen)?);
+            }
+            let rem = total.checked_sub(buf.len())?;
+            buf.extend_from_slice(take(rest_col, &mut rst_at, rem)?);
+            Payload::from(buf)
+        };
+
+        out.push(StoredEvent {
+            sequence,
+            event: Event {
+                source: stream.source.clone(),
+                kind,
+                version,
+                stream: stream.stream.clone(),
+                key,
+                at: Timestamp::from_millis(at_ms),
+                ingested_at: Timestamp::from_millis(ing_ms),
+                origin,
+                parent,
+                dedup_key,
+                payload,
+            },
+        });
+    }
+
+    if !slab_slots.is_empty() {
+        let shared: Arc<[u8]> = Arc::from(slab);
+        for (idx, s_start, plen) in slab_slots {
+            out[idx].event.payload =
+                Payload::from_shared_slice(Arc::clone(&shared), s_start, plen)?;
+        }
+    }
+    if wanted_rows.is_none()
+        && (!seq_cursor.is_eof()
+            || !times_cursor.is_eof()
+            || !ing_cursor.is_eof()
+            || key_at != keys_col.len()
+            || o_at != orig_col.len()
+            || (!cuts_transposed && c_at != cuts_col.len())
+            || txt_at != text_col.len()
+            || rst_at != rest_col.len())
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn posting_dir_approx_bytes(section: SectionRef, cell: &OnceLock<CachedPostingDir>) -> usize {
+    let actual = cached_posting_dir_bytes(cell);
+    if section.len == 0 {
+        return actual;
+    }
+    let sec_len = section.len as usize;
+    let inline_est = sec_len.min(SPECULATIVE_DIR_READ_BYTES);
+    let pages_est = (sec_len / 4_096)
+        .max(1)
+        .saturating_mul(std::mem::size_of::<PostingPageRef>());
+    actual.max(inline_est.saturating_add(pages_est))
+}
+
+fn ingested_dir_approx_bytes(section: SectionRef, cell: &OnceLock<CachedIngestedDir>) -> usize {
+    let actual = cached_ingested_dir_bytes(cell);
+    if section.len == 0 {
+        return actual;
+    }
+    let sec_len = section.len as usize;
+    let inline_est = sec_len.min(SPECULATIVE_DIR_READ_BYTES);
+    let pages_est = (sec_len / 4_096)
+        .max(1)
+        .saturating_mul(std::mem::size_of::<IngestedPageRef>());
+    actual.max(inline_est.saturating_add(pages_est))
+}
+
+fn cached_posting_dir_bytes(cell: &OnceLock<CachedPostingDir>) -> usize {
+    cell.get().map_or(0, |entry| {
+        entry.dir.pages.len() * std::mem::size_of::<PostingPageRef>()
+            + entry.inline.as_ref().map_or(0, |bytes| bytes.len())
+    })
+}
+
+fn cached_ingested_dir_bytes(cell: &OnceLock<CachedIngestedDir>) -> usize {
+    cell.get().map_or(0, |entry| {
+        entry.dir.pages.len() * std::mem::size_of::<IngestedPageRef>()
+            + entry.inline.as_ref().map_or(0, |bytes| bytes.len())
+    })
+}
+
+fn dicts_bytes(dicts: &Dictionaries) -> usize {
+    let streams_bytes = dicts.streams.len() * std::mem::size_of::<StreamId>()
+        + dicts
+            .streams
+            .iter()
+            .map(|s| s.source.as_ref().len() + s.stream.as_ref().len())
+            .sum::<usize>();
+    let kinds_bytes = dicts.kinds.len() * std::mem::size_of::<Kind>()
+        + dicts.kinds.iter().map(|k| k.as_ref().len()).sum::<usize>();
+    let nodes_bytes = dicts.nodes.len() * std::mem::size_of::<NodeId>();
+    streams_bytes + kinds_bytes + nodes_bytes
+}

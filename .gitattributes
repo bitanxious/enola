@@ -5,4 +5,11 @@
 *.jpeg binary
 *.bin binary
 *.compact binary
+*.eblk binary
+*.elog binary
+*.db binary
+*.pack binary
+*.idx binary
+*.dict binary
+*.chat2 binary
 *.patch text eol=lf

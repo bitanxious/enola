@@ -4,7 +4,7 @@
   </p>
   <h1 align="center">Enola H.</h1>
   <p align="center">
-    <em>Columnar event store, content-addressed media engine, and binary mesh core in Rust.</em>
+    <em>Embeddable and single-binary Rust columnar archive for high-volume structured events and messages.</em>
   </p>
   <p align="center">
     <a href="https://github.com/bitanxious/enola/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/bitanxious/enola/ci.yml?branch=main&style=flat-square&label=ci&color=111111" alt="ci" /></a>
@@ -13,29 +13,66 @@
     <img src="https://img.shields.io/badge/license-mit-111111?style=flat-square" alt="license mit" />
   </p>
   <p align="center">
+    <a href="#quickstart">Quickstart</a> |
     <a href="#how-it-works">How It Works</a> |
     <a href="#benchmarks">Benchmarks</a> |
-    <a href="#build-and-test">Build and Test</a> |
+    <a href="#cargo-features">Features</a> |
     <a href="docs/operations.md">Operations</a>
   </p>
 </div>
 
-Enola H. is a single-binary storage and relay core for archiving high-volume event streams and media assets. Collector and processor modules attach in-process or over the binary `ENOBUS` protocol without tying the core to any specific upstream source.
+Enola H. is an embeddable or single-binary Rust columnar archive built for high-volume structured events and messages. It delivers ClickHouse-class disk density (~31 B/event indexed) with sub-millisecond substring, key, and timeline search and zero cluster dependencies. Optional Cargo features extend the core with content-addressed file packs (`files`), `ENOBUS` mTLS relay and R2 replication (`mesh`), and domain chat codecs (`chat-codecs`).
 
 Every event records source time (`at`), node ingest time (`ingested_at`), origin (`NodeId`, `Sequence`), and an optional `parent` origin so derived events trace back to the raw record that produced them.
 
+## Quickstart
+
+### Binary (30 Seconds)
+
+Start a local server (binds `127.0.0.1:8080` in loopback dev mode, writing segments to `./data`):
+
+```bash
+cargo run --release -p enola -- serve --data ./data
+```
+
+In a second terminal, ingest NDJSON events and query them over HTTP (`--url http://127.0.0.1:8080` is the default, or pass `--data ./data` when no server is running):
+
+```bash
+printf '{"stream":"chat-1","kind":"message","key":"m-1","payload":{"body":"hello enola"}}\n' \
+  | cargo run --release -p enola -- ingest --source app
+
+cargo run --release -p enola -- query --text "hello enola"
+```
+
+### Embedded Rust
+
+Depend on `store` and start storing and querying events in seven lines:
+
+```rust
+use store::{Event, InstanceName, Kind, Query, Store, Stream};
+
+let store = Store::open_default("./data")?;
+store.append(&[Event::new(
+    InstanceName::try_from("app")?,
+    Stream::try_from("chat-1")?,
+    Kind::try_from("message")?,
+    br#"{"body":"hello enola"}"#.as_slice(),
+)])?;
+let hits = store.query(&Query { text: Some("hello".into()), limit: 10, ..Query::default() })?;
+```
+
 ## How It Works
 
-A single `enola` binary runs as an edge collector, a query hub, a storage peer, or any mix via `enola.toml`.
+A single `enola` binary runs as a standalone single-node event store, an edge collector, a query hub, a storage peer, or any mix via `enola.toml`.
 
 ```mermaid
 flowchart LR
     Modules["Modules / HTTP / ENOBUS"] --> Kernel["Kernel"]
     Kernel --> WAL["WAL"]
     WAL --> LSM["ENOBLK v2 LSM"]
-    Kernel --> Media["ENOFIL v2 Packs"]
+    Kernel --> Files["ENOFIL v2 Packs"]
     LSM -.-> Remote["Peers / R2"]
-    Media -.-> Remote
+    Files -.-> Remote
 ```
 
 ### Event Store
@@ -44,13 +81,33 @@ Live and backfill lanes feed a group-commit WAL backed by `fsync` and directory 
 
 Each segment stores independent compressed columns and CRC-verified indexes for full-text trigrams, senders, parents, sequence maps, and ingest time. Reads prune segments in memory through a lock-free bit-sliced catalog with Binary Fuse8 filters, then decode only the matching columns on demand.
 
-### Media Store
+### File Store (`files`)
 
 Blobs are content-addressed by SHA-256 in `ENOFIL v2`. Small objects pack sequentially into 1 GiB `.pack` files; large assets stream in 4 MiB chunks with constant memory. Locations live in 256 sorted `.idx` shard tables with per-shard Bloom filters so cold startup skips pack scanning and missing hashes reject without disk I/O.
 
-### Relay and Replication
+### Relay and Replication (`mesh`)
 
 Nodes sync over `ENOBUS v1`, a multiplexed binary protocol with credit-based flow control and pinned Ed25519 mTLS 1.3. Edge nodes spool offline and push pipelined batches to hubs, which deduplicate retries via per-origin high-water marks and semantic `DedupKey` windows. Sealed segments and packs replicate to Rendezvous-selected storage peers and Cloudflare R2 with hedged remote reads into a local NVMe cache.
+
+### Scope
+
+| Built For | Out of Scope |
+| --- | --- |
+| High-volume chat, audit, and telemetry archives | SQL joins and ad-hoc relational aggregations |
+| Embedded Rust apps and single-binary servers | In-place row updates or deletes |
+| Offline edge collectors syncing over mTLS (`mesh`) | Multi-master Raft or Paxos consensus |
+
+## Cargo Features
+
+| Feature | Crate(s) | Enables |
+| --- | --- | --- |
+| `default` | `enola`, `store`, `codec` | Core `ENOBLK v2` event store, `zstd`/`raw` codecs, HTTP `/v1` API, `--data` and `--url` CLI |
+| `files` | `enola`, `store` | `ENOFIL v2` content-addressed file packs, `/v1/files` HTTP endpoints, `put-file` and `get-file` |
+| `mesh` | `enola`, `store` | `ENOBUS v1` Unix/mTLS server and CLI (`--socket`, `--connect`), relay, peer replication, R2, and cold-offload tiering (implies `files`) |
+| `chat-codecs` | `enola`, `codec` | Static `chat-1` and dictionary-trained `chat-2` text codecs plus `enola train-dict` |
+| `full` | `enola` | All optional features (`files`, `mesh`, `chat-codecs`) |
+
+Media and image codecs (`still-1`, `photo-1`, `photo-2`) are maintained in the standalone sibling [mycroft](https://github.com/bitanxious/mycroft) workspace and can be wired into `kernel::Codecs` via a thin codec adapter when needed.
 
 ## Benchmarks
 
@@ -123,39 +180,43 @@ Text corpus: 1,089,840 B across 16 blocks of 512 lines (`chat-2` 16 KiB dictiona
 | `chat-2` | 56,548 | 19.27 | 5.7 | 2,904.7 |
 | `chat-2` (Fast) | 61,710 | 17.66 | 123.5 | 2,635.5 |
 
-Lossless JPEG recompression (`photo-1` and SIMD/parallel-strip `photo-2`):
+### Reproduce Locally
 
-| Image | Raw Size (B) | `photo-1` Size (B) | `photo-2` Size (B) | `photo-1` Decode (ms) | `photo-2` Decode (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `portrait.jpg` | 4,598 | 2,780 | 2,785 | 11.17 | 11.03 |
-| `standard.jpg` | 8,958 | 6,284 | 6,289 | 19.25 | 19.26 |
-| `wide.jpg` | 2,625 | 1,748 | 1,753 | 6.39 | 6.35 |
+Run the benchmark and bounded-resource soak harness against bundled SQLite FTS5 on local hardware:
+
+```bash
+./scripts/bench.sh
+./scripts/bench.sh --events 1000000
+./scripts/bench.sh --soak-secs 30
+```
 
 ## Workspace
 
 | Crate | Path | Role |
 | --- | --- | --- |
 | `kernel` | `src/kernel` | Runtime, event types, provenance, live ring, and module traits |
+| `store-simd` | `src/store/simd` | Audited NEON/AVX2 substring scan kernels for the query engine |
+| `store` | `src/store` | `ENOBLK v2` LSM store, query engine, optional `ENOFIL v2` packs (`files`), and replication/tiering (`mesh`) |
+| `codec` | `src/codec` | `zstd` block codec plus optional `chat-1` and `chat-2` text codecs (`chat-codecs`) |
 | `bus` | `src/bus` | `ENOBUS v1` framing, Unix IPC, mTLS 1.3, and multi-node relay |
-| `store` | `src/store` | `ENOBLK v2` LSM store, query engine, `ENOFIL v2` packs, and tiering |
-| `codec` | `src/codec` | `chat-1`, `chat-2`, `photo-1`, `photo-2`, and `src/codec/simd` |
-| `media` | `src/media` | `still-1` AV1 intra still codec (`media`, `mixing`, `still`, `rav1d`) |
-| `enola` | `src/enola` | Daemon, config, HTTP API, metrics, and CLI |
+| `enola` | `src/enola` | Daemon (`serve`), config, HTTP API and client, metrics, and CLI |
 
 ## Build and Test
 
 Requires Rust 1.94+ (Edition 2024).
 
 ```bash
-cargo build --workspace --release
-cargo test --workspace
-cargo test -p codec --no-default-features
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release
+cargo build --release -p enola --features full
+cargo test
+cargo test --workspace --all-features
+cargo fmt --all -- --check
+cargo clippy --workspace --all-features --all-targets -- -D warnings
 ```
 
 ## Documentation
 
+- [Engineering Guarantees](docs/guarantees.md)
 - [Operations and API](docs/operations.md)
 - [Codecs and Tiering](docs/codecs.md)
 - [Security Policy](SECURITY.md)

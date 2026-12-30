@@ -6,14 +6,18 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+files = ["store/files"]
+mesh = ["files", "store/mesh", "dep:bus", "dep:parking_lot"]
+chat-codecs = ["codec/builtin-chat-1"]
+full = ["files", "mesh", "chat-codecs"]
+
 [dependencies]
 anyhow = "1"
-bus = { path = "../bus" }
 clap = { version = "4", features = ["derive"] }
 codec = { path = "../codec" }
 kernel = { path = "../kernel" }
-media = { path = "../media" }
-parking_lot = "0.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
@@ -28,6 +32,10 @@ tokio-util = "0.7"
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+webpki-roots = "0.26"
+
+bus = { path = "../bus", optional = true }
+parking_lot = { version = "0.12", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

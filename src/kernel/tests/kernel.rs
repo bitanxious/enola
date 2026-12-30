@@ -1064,3 +1064,126 @@ async fn ingest_drafts_allows_concurrent_writers_and_strips_client_provenance() 
 
     handle.stop().await.unwrap();
 }
+
+struct ThreadRecordingJournal {
+    inner: MemoryJournal,
+    append_threads: Mutex<Vec<Option<String>>>,
+}
+
+impl JournalWriter for ThreadRecordingJournal {
+    fn append(&self, events: &[Event]) -> Result<Sequence, StorageError> {
+        self.append_threads
+            .lock()
+            .push(std::thread::current().name().map(str::to_owned));
+        self.inner.append(events)
+    }
+
+    fn last(&self) -> Result<Option<Sequence>, StorageError> {
+        JournalWriter::last(&self.inner)
+    }
+}
+
+impl JournalReader for ThreadRecordingJournal {
+    fn last(&self) -> Result<Option<Sequence>, StorageError> {
+        JournalReader::last(&self.inner)
+    }
+
+    fn read_after(
+        &self,
+        position: Option<Sequence>,
+        limit: NonZeroUsize,
+        order: ReplayOrder,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.inner.read_after(position, limit, order)
+    }
+
+    fn latest(
+        &self,
+        stream: &StreamId,
+        before: Option<Cursor>,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.inner.latest(stream, before, limit)
+    }
+
+    fn find(&self, stream: &StreamId, key: &Key) -> Result<Vec<StoredEvent>, StorageError> {
+        self.inner.find(stream, key)
+    }
+
+    fn newest_of(
+        &self,
+        stream: &StreamId,
+        keys: &HashSet<Key>,
+    ) -> Result<HashMap<Key, StoredEvent>, StorageError> {
+        self.inner.newest_of(stream, keys)
+    }
+
+    fn query(&self, query: &Query) -> Result<Vec<StoredEvent>, StorageError> {
+        self.inner.query(query)
+    }
+
+    fn streams(&self) -> Result<Vec<StreamId>, StorageError> {
+        self.inner.streams()
+    }
+
+    fn health(&self) -> StoreHealth {
+        self.inner.health()
+    }
+}
+
+#[tokio::test]
+async fn wal_writer_lane_persists_on_dedicated_thread_and_joins_before_stop_returns() {
+    let journal = Arc::new(ThreadRecordingJournal {
+        inner: MemoryJournal::default(),
+        append_threads: Mutex::new(Vec::new()),
+    });
+    let handle = Kernel::new(
+        node(b"wal-lane-node"),
+        Registry::default(),
+        fast_config(""),
+        Arc::clone(&journal) as Arc<dyn JournalWriter>,
+        Arc::clone(&journal) as Arc<dyn JournalReader>,
+        Arc::new(MemoryState::default()),
+        Arc::new(MemoryFiles::default()),
+    )
+    .unwrap()
+    .start();
+
+    let src = InstanceName::try_from("wal_probe").unwrap();
+    let seq1 = handle
+        .client()
+        .ingest_drafts(
+            src.clone(),
+            vec![draft("s1", Some("k1"), "first")],
+            IngressLane::Live,
+        )
+        .await
+        .unwrap();
+    let seq2 = handle
+        .client()
+        .ingest_drafts(
+            src,
+            vec![draft("s1", Some("k2"), "second")],
+            IngressLane::Live,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seq1, Some(Sequence::FIRST));
+    assert_eq!(seq2, Some(Sequence::FIRST.plus(1)));
+
+    handle.stop().await.unwrap();
+
+    // `enola-wal-writer` must have joined and dropped its `Arc<dyn JournalWriter>`
+    // before `KernelHandle::stop()` returned.
+    assert_eq!(Arc::strong_count(&journal), 1);
+
+    let threads = journal.append_threads.lock().clone();
+    assert!(!threads.is_empty());
+    assert!(
+        threads
+            .iter()
+            .all(|name| name.as_deref() == Some("enola-wal-writer")),
+        "expected all appends on enola-wal-writer, got {threads:?}"
+    );
+    assert_eq!(journal.inner.query(&Query::default()).unwrap().len(), 2);
+}

@@ -8,7 +8,8 @@ use kernel::{
     Activity, Capabilities, CodecId, Cursor, DedupKey, DeliveryMode, Draft, Event, FileHash,
     FileMeta, HandleOutcome, IngressLane, InstanceName, Interest, KernelStatus, Key, Kind,
     KindFilter, KindVersion, Manifest, MediaHint, ModuleStatus, NodeId, Origin, Payload, Query,
-    ReplayOrder, Sequence, StartPosition, StoredEvent, Stream, StreamId, Timestamp, WriterStatus,
+    ReplayOrder, Sequence, StartPosition, StoredEvent, StoredEventRef, Stream, StreamId, Timestamp,
+    WriterStatus,
 };
 
 use crate::identity::PeerRole;
@@ -330,6 +331,17 @@ impl TryFrom<u8> for FrameKind {
 }
 
 impl Frame {
+    /// Creates an uncompressed `Credit` flow-control frame for `stream_id`.
+    #[must_use]
+    pub fn credit(stream_id: u32, delta: u32) -> Self {
+        Self {
+            stream_id,
+            kind: FrameKind::Credit,
+            flags: 0,
+            body: Arc::from(delta.to_be_bytes()),
+        }
+    }
+
     pub fn header(&self) -> Result<[u8; HEADER_BYTES], WireError> {
         let len = u32::try_from(self.body.len())
             .map_err(|_| WireError::FrameTooLarge(self.body.len()))?;
@@ -376,10 +388,15 @@ impl QueryReplyEncoder {
     }
 
     pub fn push(&mut self, stored: &StoredEvent) -> Result<(), WireError> {
+        self.push_ref(stored.as_ref())
+    }
+
+    /// Appends a borrowed [`StoredEventRef`] to the in-progress query reply frame.
+    pub fn push_ref(&mut self, stored: StoredEventRef<'_>) -> Result<(), WireError> {
         if (self.count as usize) >= MAX_ITEMS {
             return Err(WireError::Invalid("list too large"));
         }
-        self.writer.stored_event(stored)?;
+        self.writer.stored_event_ref(stored)?;
         if self.writer.0.len() > MAX_FRAME_BYTES {
             return Err(WireError::FrameTooLarge(self.writer.0.len()));
         }
@@ -388,13 +405,18 @@ impl QueryReplyEncoder {
     }
 
     pub fn should_flush(&self, next: &StoredEvent) -> bool {
+        self.should_flush_ref(next.as_ref())
+    }
+
+    /// Returns `true` if flushing before appending `next` avoids exceeding batch budgets.
+    pub fn should_flush_ref(&self, next: StoredEventRef<'_>) -> bool {
         self.count > 0
             && ((self.count as usize) >= MAX_ITEMS
                 || self
                     .writer
                     .0
                     .len()
-                    .saturating_add(estimate_event_wire_bytes(&next.event) + 16)
+                    .saturating_add(estimate_event_ref_wire_bytes(next) + 16)
                     > MAX_BATCH_WIRE_BUDGET)
     }
 
@@ -1387,8 +1409,25 @@ impl Writer {
     }
 
     fn stored_event(&mut self, stored: &StoredEvent) -> Result<(), WireError> {
+        self.stored_event_ref(stored.as_ref())
+    }
+
+    fn stored_event_ref(&mut self, stored: StoredEventRef<'_>) -> Result<(), WireError> {
         self.u64(stored.sequence.get());
-        self.event(&stored.event)
+        self.str(stored.source.as_ref())?;
+        self.str(stored.kind.as_ref())?;
+        self.u16(stored.version);
+        self.str(stored.stream.as_ref())?;
+        self.opt_str(stored.key)?;
+        self.i64(stored.at.as_millis());
+        self.i64(stored.ingested_at.as_millis());
+        self.opt_origin(stored.origin);
+        self.opt_origin(stored.parent);
+        self.opt(stored.dedup_key.as_ref(), |w, key| {
+            w.bytes(key.as_bytes());
+            Ok(())
+        })?;
+        self.blob(stored.payload)
     }
 
     fn query(&mut self, query: &Query) -> Result<(), WireError> {
@@ -1926,6 +1965,15 @@ pub(crate) fn estimate_event_wire_bytes(event: &Event) -> usize {
         .saturating_add(event.payload.as_ref().len())
 }
 
+pub(crate) fn estimate_event_ref_wire_bytes(stored: StoredEventRef<'_>) -> usize {
+    128usize
+        .saturating_add(stored.source.as_ref().len())
+        .saturating_add(stored.kind.as_ref().len())
+        .saturating_add(stored.stream.as_ref().len())
+        .saturating_add(stored.key.map_or(0, str::len))
+        .saturating_add(stored.payload.len())
+}
+
 fn finish_frame(
     stream_id: u32,
     kind: FrameKind,
@@ -2137,6 +2185,25 @@ mod tests {
         assert_ne!(frame.flags & FLAG_END, 0);
         let decoded = Message::decode(&frame).unwrap();
         assert_eq!(decoded, message);
+    }
+
+    #[test]
+    fn credit_frame_round_trips_uncompressed() {
+        let frame = Frame::credit(9, 32);
+        assert_eq!(frame.stream_id, 9);
+        assert_eq!(frame.kind, FrameKind::Credit);
+        assert_eq!(frame.flags, 0);
+        assert_eq!(frame.body.len(), 4);
+        assert_eq!(
+            Message::decode(&frame).unwrap(),
+            Message::Credit { delta: 32 }
+        );
+
+        let cancel = Frame::credit(11, 0);
+        assert_eq!(
+            Message::decode(&cancel).unwrap(),
+            Message::Credit { delta: 0 }
+        );
     }
 
     #[test]

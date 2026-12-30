@@ -15,29 +15,48 @@ pub(crate) enum PoolError {
     WorkerPanicked,
 }
 
-type TaskFn = dyn Fn(usize) + Send + Sync + 'static;
+type WorkFn = dyn Fn(&BatchState) + Send + Sync + 'static;
+type CollectBuckets<T> = Arc<Mutex<Vec<Vec<(usize, T)>>>>;
+
+#[repr(align(128))]
+struct PaddedAtomicUsize(AtomicUsize);
 
 struct BatchState {
     count: usize,
-    next: AtomicUsize,
-    remaining: AtomicUsize,
+    next: PaddedAtomicUsize,
+    remaining: PaddedAtomicUsize,
     panicked: AtomicBool,
     done_mu: Mutex<()>,
     done_cv: Condvar,
-    task: RwLock<Option<Box<TaskFn>>>,
+    work: RwLock<Option<Box<WorkFn>>>,
 }
 
-struct RemainingGuard<'a>(&'a BatchState);
+struct WorkerFlushGuard<'a> {
+    batch: &'a BatchState,
+    done: usize,
+}
+
+struct BackgroundDoneGuard {
+    done: Arc<(Mutex<bool>, Condvar)>,
+    finished_cleanly: Arc<AtomicBool>,
+    clean: bool,
+}
 
 #[derive(Default)]
 struct PoolQueue {
-    jobs: VecDeque<Arc<BatchState>>,
+    jobs: VecDeque<(Arc<BatchState>, usize)>,
     shutdown: bool,
 }
 
 struct PoolShared {
     queue: Mutex<PoolQueue>,
     cv: Condvar,
+}
+
+pub(crate) struct PoolHandle {
+    done: Arc<(Mutex<bool>, Condvar)>,
+    cancel: Arc<AtomicBool>,
+    finished_cleanly: Arc<AtomicBool>,
 }
 
 pub(crate) struct SegmentWorkerPool {
@@ -48,12 +67,64 @@ pub(crate) struct SegmentWorkerPool {
 static GLOBAL_POOL: OnceLock<SegmentWorkerPool> = OnceLock::new();
 static MAX_THREADS_LIMIT: AtomicUsize = AtomicUsize::new(0);
 
-impl Drop for RemainingGuard<'_> {
+impl BatchState {
+    #[inline]
+    fn claim_next(&self) -> Option<usize> {
+        let idx = self.next.0.fetch_add(1, Ordering::Relaxed);
+        (idx < self.count).then_some(idx)
+    }
+
+    #[inline]
+    fn is_exhausted(&self) -> bool {
+        self.next.0.load(Ordering::Relaxed) >= self.count
+    }
+}
+
+impl Drop for WorkerFlushGuard<'_> {
     fn drop(&mut self) {
-        if self.0.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _lock = self.0.done_mu.lock();
-            self.0.done_cv.notify_all();
+        if self.done > 0 {
+            let prev = self
+                .batch
+                .remaining
+                .0
+                .fetch_sub(self.done, Ordering::AcqRel);
+            if prev == self.done {
+                let _lock = self.batch.done_mu.lock();
+                self.batch.done_cv.notify_all();
+            }
         }
+    }
+}
+
+impl Drop for BackgroundDoneGuard {
+    fn drop(&mut self) {
+        if self.clean {
+            self.finished_cleanly.store(true, Ordering::Release);
+        }
+        let mut done = self.done.0.lock();
+        *done = true;
+        self.done.1.notify_all();
+    }
+}
+
+impl PoolHandle {
+    /// Signals cancellation, waits for completion, and returns whether the task finished cleanly.
+    pub(crate) fn cancel_and_join(&self) -> bool {
+        self.cancel.store(true, Ordering::Release);
+        let mut done = self.done.0.lock();
+        while !*done {
+            self.done.1.wait(&mut done);
+        }
+        self.finished_cleanly.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn join(&self) -> bool {
+        let mut done = self.done.0.lock();
+        while !*done {
+            self.done.1.wait(&mut done);
+        }
+        self.finished_cleanly.load(Ordering::Acquire)
     }
 }
 
@@ -97,56 +168,18 @@ impl SegmentWorkerPool {
             return Ok(());
         }
 
-        let batch = Arc::new(BatchState {
-            count,
-            next: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(count),
-            panicked: AtomicBool::new(false),
-            done_mu: Mutex::new(()),
-            done_cv: Condvar::new(),
-            task: RwLock::new(Some(Box::new(task))),
-        });
-
-        let helpers = (workers - 1).min(self.workers.len());
-        {
-            let mut queue = self.shared.queue.lock();
-            while let Some(front) = queue.jobs.front() {
-                if front.next.load(Ordering::Relaxed) >= front.count {
-                    queue.jobs.pop_front();
-                } else {
-                    break;
+        self.run_work(count, workers, move |batch| {
+            let mut flush = WorkerFlushGuard { batch, done: 0 };
+            while let Some(idx) = batch.claim_next() {
+                flush.done += 1;
+                if batch.panicked.load(Ordering::Acquire) {
+                    continue;
+                }
+                if catch_unwind(AssertUnwindSafe(|| task(idx))).is_err() {
+                    batch.panicked.store(true, Ordering::Release);
                 }
             }
-            if queue.jobs.len() > MAX_POOL_WORKERS * 4 {
-                queue
-                    .jobs
-                    .retain(|job| job.next.load(Ordering::Relaxed) < job.count);
-            }
-            for _ in 0..helpers {
-                queue.jobs.push_back(Arc::clone(&batch));
-            }
-            if helpers == 1 {
-                self.shared.cv.notify_one();
-            } else {
-                self.shared.cv.notify_all();
-            }
-        }
-
-        drain_batch(&batch);
-
-        if batch.remaining.load(Ordering::Acquire) != 0 {
-            let mut lock = batch.done_mu.lock();
-            while batch.remaining.load(Ordering::Acquire) != 0 {
-                batch.done_cv.wait(&mut lock);
-            }
-        }
-
-        *batch.task.write() = None;
-
-        if batch.panicked.load(Ordering::Acquire) {
-            return Err(PoolError::WorkerPanicked);
-        }
-        Ok(())
+        })
     }
 
     pub(crate) fn run_collect<T: Send + 'static>(
@@ -170,22 +203,166 @@ impl SegmentWorkerPool {
             return Ok(out);
         }
 
-        let slots: Arc<[Mutex<Option<T>>]> =
-            Arc::from((0..count).map(|_| Mutex::new(None)).collect::<Vec<_>>());
-        let slots_for_workers = Arc::clone(&slots);
-        self.run_batch(count, workers, move |idx| {
-            let val = task(idx);
-            *slots_for_workers[idx].lock() = Some(val);
+        let buckets: CollectBuckets<T> = Arc::new(Mutex::new(Vec::with_capacity(workers)));
+        let buckets_for_workers = Arc::clone(&buckets);
+        self.run_work(count, workers, move |batch| {
+            let mut local: Vec<(usize, T)> = Vec::new();
+            let mut flush = WorkerFlushGuard { batch, done: 0 };
+            while let Some(idx) = batch.claim_next() {
+                flush.done += 1;
+                if batch.panicked.load(Ordering::Acquire) {
+                    continue;
+                }
+                match catch_unwind(AssertUnwindSafe(|| task(idx))) {
+                    Ok(val) => local.push((idx, val)),
+                    Err(_) => batch.panicked.store(true, Ordering::Release),
+                }
+            }
+            if !local.is_empty() && !batch.panicked.load(Ordering::Acquire) {
+                buckets_for_workers.lock().push(local);
+            }
+            drop(flush);
         })?;
 
+        let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+        for bucket in std::mem::take(&mut *buckets.lock()) {
+            for (idx, val) in bucket {
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = Some(val);
+                }
+            }
+        }
         let mut out = Vec::with_capacity(count);
-        for slot in slots.iter() {
-            let Some(val) = slot.lock().take() else {
+        for slot in slots {
+            let Some(val) = slot else {
                 return Err(PoolError::WorkerPanicked);
             };
             out.push(val);
         }
         Ok(out)
+    }
+
+    fn run_work(
+        &self,
+        count: usize,
+        workers: usize,
+        work: impl Fn(&BatchState) + Send + Sync + 'static,
+    ) -> Result<(), PoolError> {
+        let batch = Arc::new(BatchState {
+            count,
+            next: PaddedAtomicUsize(AtomicUsize::new(0)),
+            remaining: PaddedAtomicUsize(AtomicUsize::new(count)),
+            panicked: AtomicBool::new(false),
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
+            work: RwLock::new(Some(Box::new(work))),
+        });
+
+        let helpers = (workers - 1).min(self.workers.len());
+        {
+            let mut queue = self.shared.queue.lock();
+            while let Some((front, _)) = queue.jobs.front() {
+                if front.is_exhausted() {
+                    queue.jobs.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if queue.jobs.len() > MAX_POOL_WORKERS * 4 {
+                queue.jobs.retain(|(job, _)| !job.is_exhausted());
+            }
+            queue.jobs.push_back((Arc::clone(&batch), helpers));
+            for _ in 0..helpers {
+                self.shared.cv.notify_one();
+            }
+        }
+
+        drain_batch(&batch);
+
+        if batch.remaining.0.load(Ordering::Acquire) != 0 {
+            let mut lock = batch.done_mu.lock();
+            while batch.remaining.0.load(Ordering::Acquire) != 0 {
+                batch.done_cv.wait(&mut lock);
+            }
+        }
+
+        *batch.work.write() = None;
+
+        if batch.panicked.load(Ordering::Acquire) {
+            return Err(PoolError::WorkerPanicked);
+        }
+        Ok(())
+    }
+
+    /// Enqueues a non-blocking single-item background task on the pool and returns a cancel/join handle.
+    pub(crate) fn spawn_background(
+        &self,
+        task: impl FnOnce(&AtomicBool) -> bool + Send + 'static,
+    ) -> PoolHandle {
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let finished_cleanly = Arc::new(AtomicBool::new(false));
+
+        if self.workers.is_empty() {
+            let mut guard = BackgroundDoneGuard {
+                done: Arc::clone(&done),
+                finished_cleanly: Arc::clone(&finished_cleanly),
+                clean: false,
+            };
+            if let Ok(clean) = catch_unwind(AssertUnwindSafe(|| task(&cancel))) {
+                guard.clean = clean;
+            }
+            drop(guard);
+            return PoolHandle {
+                done,
+                cancel,
+                finished_cleanly,
+            };
+        }
+
+        let guard = BackgroundDoneGuard {
+            done: Arc::clone(&done),
+            finished_cleanly: Arc::clone(&finished_cleanly),
+            clean: false,
+        };
+        let slot = Mutex::new(Some((task, guard)));
+        let cancel_ref = Arc::clone(&cancel);
+        let batch = Arc::new(BatchState {
+            count: 1,
+            next: PaddedAtomicUsize(AtomicUsize::new(0)),
+            remaining: PaddedAtomicUsize(AtomicUsize::new(1)),
+            panicked: AtomicBool::new(false),
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
+            work: RwLock::new(Some(Box::new(move |batch| {
+                let mut flush = WorkerFlushGuard { batch, done: 0 };
+                if batch.claim_next().is_some() {
+                    flush.done += 1;
+                    if let Some((work, mut done_guard)) = slot.lock().take()
+                        && let Ok(clean) = catch_unwind(AssertUnwindSafe(|| work(&cancel_ref)))
+                    {
+                        done_guard.clean = clean;
+                    }
+                }
+            }))),
+        });
+        {
+            let mut queue = self.shared.queue.lock();
+            while let Some((front, _)) = queue.jobs.front() {
+                if front.is_exhausted() {
+                    queue.jobs.pop_front();
+                } else {
+                    break;
+                }
+            }
+            queue.jobs.push_back((batch, 1));
+            self.shared.cv.notify_one();
+        }
+        PoolHandle {
+            done,
+            cancel,
+            finished_cleanly,
+        }
     }
 }
 
@@ -236,7 +413,21 @@ fn worker_loop(shared: &PoolShared) {
         let batch = {
             let mut queue = shared.queue.lock();
             loop {
-                if let Some(job) = queue.jobs.pop_front() {
+                let mut picked = None;
+                while let Some((front, helpers_left)) = queue.jobs.front_mut() {
+                    if front.is_exhausted() || *helpers_left == 0 {
+                        queue.jobs.pop_front();
+                        continue;
+                    }
+                    if *helpers_left <= 1 {
+                        picked = queue.jobs.pop_front().map(|(job, _)| job);
+                    } else {
+                        *helpers_left -= 1;
+                        picked = Some(Arc::clone(front));
+                    }
+                    break;
+                }
+                if let Some(job) = picked {
                     break Some(job);
                 }
                 if queue.shutdown {
@@ -253,25 +444,15 @@ fn worker_loop(shared: &PoolShared) {
 }
 
 fn drain_batch(batch: &BatchState) {
-    if batch.next.load(Ordering::Acquire) >= batch.count {
+    if batch.is_exhausted() {
         return;
     }
-    let guard = batch.task.read();
-    let Some(task) = guard.as_deref() else {
+    let guard = batch.work.read();
+    let Some(work) = guard.as_deref() else {
         return;
     };
-    loop {
-        let idx = batch.next.fetch_add(1, Ordering::Relaxed);
-        if idx >= batch.count {
-            break;
-        }
-        let _rem = RemainingGuard(batch);
-        if batch.panicked.load(Ordering::Acquire) {
-            continue;
-        }
-        if catch_unwind(AssertUnwindSafe(|| task(idx))).is_err() {
-            batch.panicked.store(true, Ordering::Release);
-        }
+    if catch_unwind(AssertUnwindSafe(|| work(batch))).is_err() {
+        batch.panicked.store(true, Ordering::Release);
     }
 }
 
@@ -395,5 +576,40 @@ mod tests {
         assert_eq!(resolve_max_threads(4, 32), 4);
         assert_eq!(resolve_max_threads(1, 32), 1);
         assert_eq!(resolve_max_threads(512, 32), MAX_POOL_WORKERS);
+    }
+
+    #[test]
+    fn background_handle_reports_clean_completion_cancellation_and_panic() {
+        let pool = SegmentWorkerPool::new(2);
+
+        let clean = pool.spawn_background(|cancel| !cancel.load(Ordering::Acquire));
+        assert!(clean.join());
+        assert!(clean.cancel_and_join());
+
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let started_ref = Arc::clone(&started);
+        let cancelled = pool.spawn_background(move |cancel| {
+            {
+                let mut flag = started_ref.0.lock();
+                *flag = true;
+                started_ref.1.notify_one();
+            }
+            while !cancel.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            false
+        });
+        {
+            let mut flag = started.0.lock();
+            while !*flag {
+                started.1.wait(&mut flag);
+            }
+        }
+        assert!(!cancelled.cancel_and_join());
+
+        let panicked = pool.spawn_background(|_| {
+            panic!("intentional background panic");
+        });
+        assert!(!panicked.join());
     }
 }

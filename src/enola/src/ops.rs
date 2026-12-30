@@ -1,40 +1,68 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
+#[cfg(feature = "mesh")]
 use bus::NodeSecret;
-use codec::{DictFetcher, DictId, DictStore, Photo2, TrainConfig, train_chat_dict};
-use kernel::Codecs;
-use media::Quality;
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
+use codec::DictFetcher;
+#[cfg(feature = "chat-codecs")]
+use codec::{DictId, DictStore, TrainConfig, train_chat_dict};
+use kernel::{Codecs, NodeId};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "mesh")]
 use store::{
-    CloudflareR2Backend, DictMeta, DiskReadCache, DistributedStorage, FileStore, FileStoreConfig,
-    LocalFsBackend, LocalObjectHandler, ManifestDb, ManifestSnapshot, ObjectBackend, ObjectKey,
-    REPLICA_BIT_LOCAL, SegmentReader, ShardTableReader, Store, hash_file_path_streaming,
-    read_sealed_pack_footer,
+    CloudflareR2Backend, DiskReadCache, DistributedStorage, LocalFsBackend, LocalObjectHandler,
+    ObjectBackend, ObjectKey,
+};
+#[cfg(feature = "chat-codecs")]
+use store::{DictMeta, Store};
+#[cfg(feature = "files")]
+use store::{FileStore, FileStoreConfig, ShardTableReader, read_sealed_pack_footer};
+use store::{
+    ManifestDb, ManifestSnapshot, REPLICA_BIT_LOCAL, SegmentReader, hash_file_path_streaming,
 };
 
+#[cfg(feature = "mesh")]
 use crate::config::NodeConfig;
 
-pub const ALLOWED_OBJECT_PREFIXES: &[&str] = &["blocks/", "files/packs/", "dicts/"];
+const SNAPSHOT_DICT_PREFIX: &str = "dicts/";
+const SNAPSHOT_BLOCK_PREFIX: &str = "blocks/";
+const SNAPSHOT_PACK_PREFIX: &str = "files/packs/";
 
+#[cfg(feature = "mesh")]
+pub const ALLOWED_OBJECT_PREFIXES: &[&str] = &[
+    SNAPSHOT_BLOCK_PREFIX,
+    SNAPSHOT_PACK_PREFIX,
+    SNAPSHOT_DICT_PREFIX,
+];
+
+const MAX_SNAPSHOT_REL_PATH_BYTES: usize = 512;
+#[cfg(feature = "chat-codecs")]
 const DEFAULT_DICT_CACHE: usize = 32;
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
 const DICT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "chat-codecs")]
 const MAX_SAMPLE_DEPTH: usize = 16;
+#[cfg(feature = "chat-codecs")]
 const MAX_SAMPLE_FILES: usize = 50_000;
+#[cfg(feature = "chat-codecs")]
 const MAX_SAMPLE_BYTES: usize = 256 << 20;
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct DataDirLock {
-    _file: File,
+    file: File,
     path: PathBuf,
 }
 
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
 pub struct DistributedDictFetcher {
     storage: Arc<DistributedStorage>,
     manifest: Arc<ManifestDb>,
@@ -71,7 +99,7 @@ impl DataDirLock {
             .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
         file.try_lock().map_err(|_| {
             anyhow!(
-                "data directory {} is already locked by another enola process",
+                "data directory {} is locked by a running enola server; omit --data or pass --url http://127.0.0.1:8080",
                 data_dir.display()
             )
         })?;
@@ -79,7 +107,7 @@ impl DataDirLock {
         let _ = writeln!(file, "{}", std::process::id());
         let _ = file.sync_all();
         Ok(Self {
-            _file: file,
+            file,
             path: lock_path,
         })
     }
@@ -89,6 +117,13 @@ impl DataDirLock {
     }
 }
 
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
 impl DistributedDictFetcher {
     pub fn new(
         storage: Arc<DistributedStorage>,
@@ -103,6 +138,7 @@ impl DistributedDictFetcher {
     }
 }
 
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
 impl DictFetcher for DistributedDictFetcher {
     fn fetch(&self, id: DictId) -> Option<Vec<u8>> {
         let dicts = self.manifest.live_dicts().ok()?;
@@ -118,16 +154,71 @@ impl DictFetcher for DistributedDictFetcher {
     }
 }
 
-pub fn install_media_panic_hook() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if media::is_contained() {
-            return;
+/// Loads or creates a persistent 16-byte local [`NodeId`] in `data_dir/node.id` without
+/// generating a mesh keypair, or returns a deterministic local ID for in-memory runs.
+pub fn load_or_create_local_node_id(data_dir: Option<&Path>) -> Result<NodeId> {
+    let Some(dir) = data_dir else {
+        return Ok(NodeId::from_public_key(b"enola-local"));
+    };
+    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let id_path = dir.join("node.id");
+    match fs::read(&id_path) {
+        Ok(raw) => return parse_local_node_id(&id_path, raw),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", id_path.display()));
         }
-        default_hook(info);
-    }));
+    }
+
+    let bytes = generate_local_node_id_bytes(dir);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&id_path)
+    {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                let _ = fs::remove_file(&id_path);
+                return Err(err).with_context(|| format!("failed to write {}", id_path.display()));
+            }
+            sync_parent_dir(&id_path);
+            Ok(NodeId::from(bytes))
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let raw = fs::read(&id_path)
+                .with_context(|| format!("failed to read {}", id_path.display()))?;
+            parse_local_node_id(&id_path, raw)
+        }
+        Err(err) => Err(err).with_context(|| format!("failed to create {}", id_path.display())),
+    }
 }
 
+fn parse_local_node_id(id_path: &Path, raw: Vec<u8>) -> Result<NodeId> {
+    let bytes: [u8; 16] = raw.try_into().map_err(|_| {
+        anyhow!(
+            "corrupt local node id {}: expected 16 bytes",
+            id_path.display()
+        )
+    })?;
+    Ok(NodeId::from(bytes))
+}
+
+fn generate_local_node_id_bytes(dir: &Path) -> [u8; 16] {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let mut hasher = Sha256::new();
+    hasher.update(b"enola-local-node-id-v1");
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(dir.as_os_str().as_encoded_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes
+}
+
+#[cfg(feature = "mesh")]
 pub fn scoped_local_object_handler(data_dir: &Path) -> Result<Arc<LocalObjectHandler>> {
     let local_fs = Arc::new(
         LocalFsBackend::new(data_dir)
@@ -142,12 +233,20 @@ pub fn scoped_local_object_handler(data_dir: &Path) -> Result<Arc<LocalObjectHan
     )))
 }
 
+#[cfg(feature = "mesh")]
 pub fn build_distributed_storage(
     cfg: &NodeConfig,
     data_dir: &Path,
-    secret: &Arc<NodeSecret>,
+    secret: Option<&Arc<NodeSecret>>,
 ) -> Result<Option<Arc<DistributedStorage>>> {
-    let peers = cfg.build_peer_targets(secret);
+    let peers = if cfg.cluster.storage_peers.is_empty() {
+        Vec::new()
+    } else {
+        let sec = secret.ok_or_else(|| {
+            anyhow!("node key is required when cluster.storagePeers is configured")
+        })?;
+        cfg.build_peer_targets(sec)
+    };
     let r2_backend: Option<Arc<dyn ObjectBackend>> = if let Some(r2_cfg) = cfg.build_r2_config()? {
         Some(Arc::new(
             CloudflareR2Backend::new(r2_cfg).context("failed to initialize r2 backend")?,
@@ -183,9 +282,24 @@ pub fn build_distributed_storage(
     ))))
 }
 
-pub fn build_codecs(
+/// Registers available exact codecs for the current build configuration.
+pub fn build_codecs(data_dir: Option<&Path>) -> Result<Codecs> {
+    #[cfg(feature = "chat-codecs")]
+    {
+        build_codecs_with_dicts(data_dir, None).map(|(codecs, _)| codecs)
+    }
+    #[cfg(not(feature = "chat-codecs"))]
+    {
+        let _ = data_dir;
+        let mut codecs = Codecs::default();
+        codec::register(&mut codecs).context("failed to register exact codecs")?;
+        Ok(codecs)
+    }
+}
+
+#[cfg(feature = "chat-codecs")]
+pub fn build_codecs_with_dicts(
     data_dir: Option<&Path>,
-    still_quality: u8,
     active_dict: Option<DictId>,
 ) -> Result<(Codecs, Option<Arc<DictStore>>)> {
     let mut codecs = Codecs::default();
@@ -195,27 +309,47 @@ pub fn build_codecs(
             DictStore::open(&dicts_dir, DEFAULT_DICT_CACHE)
                 .with_context(|| format!("failed to open {}", dicts_dir.display()))?,
         );
-        let photo2 = Photo2::open_or_cache_zstd(&dicts_dir.join("photo-2.zst"))
-            .unwrap_or_else(|_| Photo2::new());
-        codec::register_with_dicts(&mut codecs, Arc::clone(&dicts), active_dict, photo2)
+        codec::register_with_dicts(&mut codecs, Arc::clone(&dicts), active_dict)
             .context("failed to register exact codecs")?;
         Some(dicts)
     } else {
         codec::register(&mut codecs).context("failed to register exact codecs")?;
         None
     };
-    let quality = Quality::new(still_quality)
-        .ok_or_else(|| anyhow!("invalid still quality {still_quality}"))?;
-    media::register(&mut codecs, quality).context("failed to register close codecs")?;
     Ok((codecs, dict_store))
 }
 
-pub fn register_active_dict(
+#[cfg(feature = "chat-codecs")]
+pub fn register_active_dict(store: &Store, data_dir: &Path, dict_id: DictId) -> Result<()> {
+    register_active_dict_inner(
+        store,
+        data_dir,
+        dict_id,
+        #[cfg(feature = "mesh")]
+        None,
+        #[cfg(feature = "mesh")]
+        None,
+    )
+}
+
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
+pub fn register_active_dict_distributed(
     store: &Store,
     data_dir: &Path,
     dict_id: DictId,
     distributed: Option<&Arc<DistributedStorage>>,
     runtime: Option<&tokio::runtime::Handle>,
+) -> Result<()> {
+    register_active_dict_inner(store, data_dir, dict_id, distributed, runtime)
+}
+
+#[cfg(feature = "chat-codecs")]
+fn register_active_dict_inner(
+    store: &Store,
+    data_dir: &Path,
+    dict_id: DictId,
+    #[cfg(feature = "mesh")] distributed: Option<&Arc<DistributedStorage>>,
+    #[cfg(feature = "mesh")] runtime: Option<&tokio::runtime::Handle>,
 ) -> Result<()> {
     let rel_path = format!("dicts/{}", dict_id.filename());
     let abs_path = data_dir.join(&rel_path);
@@ -245,7 +379,9 @@ pub fn register_active_dict(
         ));
     }
 
+    #[cfg_attr(not(feature = "mesh"), allow(unused_mut))]
     let mut replicas = existing.as_ref().map_or(0, |d| d.replicas) | REPLICA_BIT_LOCAL;
+    #[cfg_attr(not(feature = "mesh"), allow(unused_mut))]
     let mut needs_commit = existing.as_ref().is_none_or(|d| {
         d.rel_path != rel_path
             || d.size_bytes != size_bytes
@@ -253,6 +389,7 @@ pub fn register_active_dict(
             || (d.replicas & REPLICA_BIT_LOCAL) == 0
     });
 
+    #[cfg(feature = "mesh")]
     if (replicas & !REPLICA_BIT_LOCAL) == 0
         && let (Some(dist), Some(rt)) = (distributed, runtime)
     {
@@ -285,6 +422,7 @@ pub fn register_active_dict(
     Ok(())
 }
 
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
 fn replicate_dict_object(
     dist: &Arc<DistributedStorage>,
     rt: &tokio::runtime::Handle,
@@ -309,8 +447,7 @@ fn replicate_dict_object(
 #[allow(clippy::too_many_lines)]
 pub fn verify_data_dir(data_dir: &Path) -> Result<VerifyReport> {
     let _lock = DataDirLock::acquire(data_dir)?;
-    let (codecs, _) = build_codecs(Some(data_dir), 55, None)?;
-    let codecs = Arc::new(codecs);
+    let codecs = Arc::new(build_codecs(Some(data_dir))?);
     let manifest_path = data_dir.join("manifest.db");
     if !manifest_path.exists() {
         return Err(anyhow!(
@@ -372,11 +509,14 @@ pub fn verify_data_dir(data_dir: &Path) -> Result<VerifyReport> {
                     report
                         .errors
                         .push(format!("pack {} sha256 mismatch", pack.rel_path));
-                } else if let Err(err) = read_sealed_pack_footer(&abs) {
-                    report
-                        .errors
-                        .push(format!("pack {} corrupt footer: {err}", pack.rel_path));
                 } else {
+                    #[cfg(feature = "files")]
+                    if let Err(err) = read_sealed_pack_footer(&abs) {
+                        report
+                            .errors
+                            .push(format!("pack {} corrupt footer: {err}", pack.rel_path));
+                        continue;
+                    }
                     report.packs_verified += 1;
                 }
             }
@@ -388,25 +528,28 @@ pub fn verify_data_dir(data_dir: &Path) -> Result<VerifyReport> {
         }
     }
 
-    let index_dir = data_dir.join("files/index");
-    if index_dir.exists() {
-        for sub in fs::read_dir(&index_dir)? {
-            let sub_path = sub?.path();
-            if !sub_path.is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(&sub_path)? {
-                let path = entry?.path();
-                if path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
-                {
-                    match ShardTableReader::open(&path, 0).and_then(|r| r.verify_crc()) {
-                        Ok(()) => report.shards_verified += 1,
-                        Err(err) => {
-                            report
-                                .errors
-                                .push(format!("shard {} corrupt: {err}", path.display()));
+    #[cfg(feature = "files")]
+    {
+        let index_dir = data_dir.join("files/index");
+        if index_dir.exists() {
+            for sub in fs::read_dir(&index_dir)? {
+                let sub_path = sub?.path();
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                for entry in fs::read_dir(&sub_path)? {
+                    let path = entry?.path();
+                    if path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
+                    {
+                        match ShardTableReader::open(&path, 0).and_then(|r| r.verify_crc()) {
+                            Ok(()) => report.shards_verified += 1,
+                            Err(err) => {
+                                report
+                                    .errors
+                                    .push(format!("shard {} corrupt: {err}", path.display()));
+                            }
                         }
                     }
                 }
@@ -453,20 +596,208 @@ pub fn export_snapshot(data_dir: &Path, output: &Path) -> Result<ManifestSnapsho
     Ok(snapshot)
 }
 
-#[allow(clippy::too_many_lines)]
-pub async fn restore_from_snapshot(
-    snapshot_path: &Path,
-    target_dir: &Path,
-    source_backend: Arc<dyn ObjectBackend>,
-    force: bool,
-) -> Result<RestoreReport> {
-    let raw = fs::read(snapshot_path)
-        .with_context(|| format!("failed to read snapshot {}", snapshot_path.display()))?;
-    let snapshot: ManifestSnapshot =
-        serde_json::from_slice(&raw).context("failed to parse manifest snapshot json")?;
+/// Validates a snapshot relative path against traversal, prefix escape, drive prefixes, and control bytes.
+pub fn validate_snapshot_rel_path(rel_path: &str, expected_prefix: &str) -> Result<()> {
+    if !matches!(
+        expected_prefix,
+        SNAPSHOT_DICT_PREFIX | SNAPSHOT_BLOCK_PREFIX | SNAPSHOT_PACK_PREFIX
+    ) {
+        return Err(anyhow!("unsupported snapshot prefix {expected_prefix:?}"));
+    }
+    if rel_path.is_empty() || rel_path.len() > MAX_SNAPSHOT_REL_PATH_BYTES {
+        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+    }
+    if rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains("//")
+        || rel_path.contains('\\')
+    {
+        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+    }
+    if rel_path.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+    }
+    let mut segments = rel_path.split('/');
+    let Some(first_seg) = segments.next() else {
+        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+    };
+    if first_seg.is_empty() || first_seg == "." || first_seg == ".." || first_seg.contains(':') {
+        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+    }
+    for segment in segments {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+        }
+    }
+    if !rel_path.starts_with(expected_prefix) || rel_path.len() <= expected_prefix.len() {
+        return Err(anyhow!(
+            "snapshot relative path {rel_path:?} must stay under {expected_prefix:?}"
+        ));
+    }
+    let path = Path::new(rel_path);
+    if path.components().next().is_none()
+        || !path.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(anyhow!("invalid snapshot relative path {rel_path:?}"));
+    }
+    Ok(())
+}
 
-    let _lock = DataDirLock::acquire(target_dir)?;
+fn validate_snapshot_paths(snapshot: &ManifestSnapshot) -> Result<()> {
+    for dict in &snapshot.dicts {
+        validate_snapshot_rel_path(&dict.rel_path, SNAPSHOT_DICT_PREFIX)?;
+    }
+    for seg in &snapshot.segments {
+        validate_snapshot_rel_path(&seg.rel_path, SNAPSHOT_BLOCK_PREFIX)?;
+    }
+    for pack in &snapshot.packs {
+        validate_snapshot_rel_path(&pack.rel_path, SNAPSHOT_PACK_PREFIX)?;
+    }
+    Ok(())
+}
+
+fn ensure_no_symlink_under(root: &Path, path: &Path) -> Result<()> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| anyhow!("path {} escapes root {}", path.display(), root.display()))?;
+    let mut cur = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(seg) = component else {
+            return Err(anyhow!(
+                "non-normal path component under {}: {}",
+                root.display(),
+                path.display()
+            ));
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(anyhow!("refusing to traverse symlink at {}", cur.display()));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", cur.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_dir_all_no_symlink(root: &Path, dir: &Path) -> Result<()> {
+    let rel = dir.strip_prefix(root).map_err(|_| {
+        anyhow!(
+            "directory {} escapes root {}",
+            dir.display(),
+            root.display()
+        )
+    })?;
+    let mut cur = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(seg) = component else {
+            return Err(anyhow!(
+                "non-normal directory component under {}: {}",
+                root.display(),
+                dir.display()
+            ));
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(anyhow!(
+                        "refusing to traverse symlink directory {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(anyhow!("expected directory at {}", cur.display()));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur)
+                        .with_context(|| format!("failed to inspect {}", cur.display()))?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(anyhow!(
+                            "refusing to use non-directory or symlink at {}",
+                            cur.display()
+                        ));
+                    }
+                }
+                Err(create_err) => {
+                    return Err(create_err)
+                        .with_context(|| format!("failed to create {}", cur.display()));
+                }
+            },
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", cur.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_regular_file_under(root: &Path, rel_path: &str) -> Result<Vec<u8>> {
+    let abs = root.join(rel_path);
+    ensure_no_symlink_under(root, &abs)?;
+    let meta = fs::symlink_metadata(&abs)
+        .with_context(|| format!("failed to inspect {}", abs.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(anyhow!(
+            "refusing to read non-regular file {}",
+            abs.display()
+        ));
+    }
+    let mut file = File::open(&abs).with_context(|| format!("failed to open {}", abs.display()))?;
+    if !file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", abs.display()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(anyhow!(
+            "refusing to read non-regular file {}",
+            abs.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", abs.display()))?;
+    Ok(bytes)
+}
+
+fn write_file_atomic_under(root: &Path, rel_path: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let abs = root.join(rel_path);
+    if let Some(parent) = abs.parent() {
+        create_dir_all_no_symlink(root, parent)?;
+    }
+    ensure_no_symlink_under(root, &abs)?;
+    if let Ok(meta) = fs::symlink_metadata(&abs)
+        && meta.file_type().is_dir()
+    {
+        return Err(anyhow!("refusing to overwrite directory {}", abs.display()));
+    }
+    write_file_atomic(&abs, bytes)?;
+    Ok(abs)
+}
+
+fn prepare_restore_target(target_dir: &Path, force: bool) -> Result<PathBuf> {
     let manifest_path = target_dir.join("manifest.db");
+    for rel in [
+        "manifest.db",
+        "manifest.db-wal",
+        "manifest.db-shm",
+        "dicts",
+        "blocks",
+        "files",
+        "files/packs",
+        "files/index",
+    ] {
+        ensure_no_symlink_under(target_dir, &target_dir.join(rel))?;
+    }
     if manifest_path.exists() {
         if !force {
             return Err(anyhow!(
@@ -478,6 +809,33 @@ pub async fn restore_from_snapshot(
         let _ = fs::remove_file(target_dir.join("manifest.db-wal"));
         let _ = fs::remove_file(target_dir.join("manifest.db-shm"));
     }
+    Ok(manifest_path)
+}
+
+/// Restores a manifest snapshot synchronously from a local backup directory.
+#[allow(clippy::too_many_lines)]
+pub fn restore_from_dir(
+    snapshot_path: &Path,
+    target_dir: &Path,
+    source_dir: &Path,
+    force: bool,
+) -> Result<RestoreReport> {
+    let raw = fs::read(snapshot_path)
+        .with_context(|| format!("failed to read snapshot {}", snapshot_path.display()))?;
+    let snapshot: ManifestSnapshot =
+        serde_json::from_slice(&raw).context("failed to parse manifest snapshot json")?;
+    validate_snapshot_paths(&snapshot)?;
+
+    #[cfg(not(feature = "files"))]
+    if !snapshot.packs.is_empty() {
+        return Err(anyhow!(
+            "snapshot contains {} file pack(s); rebuild enola with --features files to restore packs",
+            snapshot.packs.len()
+        ));
+    }
+
+    let _lock = DataDirLock::acquire(target_dir)?;
+    let manifest_path = prepare_restore_target(target_dir, force)?;
 
     let manifest = Arc::new(
         ManifestDb::open(&manifest_path, snapshot.partition, snapshot.epoch.max(1))
@@ -485,8 +843,106 @@ pub async fn restore_from_snapshot(
     );
     let epoch = manifest.epoch()?;
     let mut report = RestoreReport::default();
-    let (codecs, _) = build_codecs(Some(target_dir), 55, None)?;
-    let codecs = Arc::new(codecs);
+    let codecs = Arc::new(build_codecs(Some(target_dir))?);
+
+    for dict in &snapshot.dicts {
+        let bytes = read_regular_file_under(source_dir, &dict.rel_path)
+            .with_context(|| format!("failed to read dict {}", dict.rel_path))?;
+        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+        if actual != dict.sha256 {
+            return Err(anyhow!(
+                "dict {} sha256 mismatch during restore",
+                dict.rel_path
+            ));
+        }
+        write_file_atomic_under(target_dir, &dict.rel_path, &bytes)?;
+        let mut restored_dict = dict.clone();
+        restored_dict.replicas |= REPLICA_BIT_LOCAL;
+        manifest.commit_dict(epoch, &restored_dict)?;
+        report.dicts_restored += 1;
+    }
+
+    let mut seg_refs = Vec::with_capacity(snapshot.segments.len());
+    for seg in &snapshot.segments {
+        let bytes = read_regular_file_under(source_dir, &seg.rel_path)
+            .with_context(|| format!("failed to read segment {}", seg.rel_path))?;
+        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+        if actual != seg.sha256 {
+            return Err(anyhow!(
+                "segment {} sha256 mismatch during restore",
+                seg.rel_path
+            ));
+        }
+        let abs = write_file_atomic_under(target_dir, &seg.rel_path, &bytes)?;
+        let reader = SegmentReader::open_with_size(&abs, seg.size_bytes, Arc::clone(&codecs))
+            .with_context(|| format!("failed to validate restored segment {}", seg.rel_path))?;
+        let filter_blob = reader
+            .filter()
+            .with_context(|| format!("failed to load filter for segment {}", seg.rel_path))?
+            .encode();
+        let mut restored_seg = seg.clone();
+        restored_seg.replicas |= REPLICA_BIT_LOCAL;
+        seg_refs.push((restored_seg, filter_blob));
+        report.segments_restored += 1;
+    }
+    if !seg_refs.is_empty() {
+        let add_slice: Vec<(&store::SegmentMeta, &[u8])> =
+            seg_refs.iter().map(|(m, b)| (m, b.as_slice())).collect();
+        manifest.commit_compaction(epoch, &[], &add_slice)?;
+    }
+
+    #[cfg(feature = "files")]
+    if !snapshot.packs.is_empty() {
+        for pack in &snapshot.packs {
+            let bytes = read_regular_file_under(source_dir, &pack.rel_path)
+                .with_context(|| format!("failed to read pack {}", pack.rel_path))?;
+            let actual: [u8; 32] = Sha256::digest(&bytes).into();
+            if actual != pack.sha256 {
+                return Err(anyhow!(
+                    "pack {} sha256 mismatch during restore",
+                    pack.rel_path
+                ));
+            }
+            let abs = write_file_atomic_under(target_dir, &pack.rel_path, &bytes)?;
+            let _ = read_sealed_pack_footer(&abs)
+                .with_context(|| format!("failed to validate restored pack {}", pack.rel_path))?;
+            report.packs_restored += 1;
+        }
+        let _files = FileStore::open_with_manifest(
+            FileStoreConfig::new(target_dir),
+            codecs,
+            Arc::clone(&manifest),
+        )
+        .context("failed to rebuild pack shard indices during restore")?;
+    }
+
+    Ok(report)
+}
+
+#[cfg(feature = "mesh")]
+#[allow(clippy::too_many_lines)]
+pub async fn restore_from_snapshot(
+    snapshot_path: &Path,
+    target_dir: &Path,
+    source_backend: Arc<dyn ObjectBackend>,
+    force: bool,
+) -> Result<RestoreReport> {
+    let raw = fs::read(snapshot_path)
+        .with_context(|| format!("failed to read snapshot {}", snapshot_path.display()))?;
+    let snapshot: ManifestSnapshot =
+        serde_json::from_slice(&raw).context("failed to parse manifest snapshot json")?;
+    validate_snapshot_paths(&snapshot)?;
+
+    let _lock = DataDirLock::acquire(target_dir)?;
+    let manifest_path = prepare_restore_target(target_dir, force)?;
+
+    let manifest = Arc::new(
+        ManifestDb::open(&manifest_path, snapshot.partition, snapshot.epoch.max(1))
+            .context("failed to initialize restored manifest")?,
+    );
+    let epoch = manifest.epoch()?;
+    let mut report = RestoreReport::default();
+    let codecs = Arc::new(build_codecs(Some(target_dir))?);
 
     for dict in &snapshot.dicts {
         let key = ObjectKey::try_from(dict.rel_path.as_str())
@@ -502,7 +958,7 @@ pub async fn restore_from_snapshot(
                 dict.rel_path
             ));
         }
-        write_file_atomic(&target_dir.join(&dict.rel_path), &bytes)?;
+        write_file_atomic_under(target_dir, &dict.rel_path, &bytes)?;
         let mut restored_dict = dict.clone();
         restored_dict.replicas |= REPLICA_BIT_LOCAL;
         manifest.commit_dict(epoch, &restored_dict)?;
@@ -524,11 +980,13 @@ pub async fn restore_from_snapshot(
                 seg.rel_path
             ));
         }
-        let abs = target_dir.join(&seg.rel_path);
-        write_file_atomic(&abs, &bytes)?;
+        let abs = write_file_atomic_under(target_dir, &seg.rel_path, &bytes)?;
         let reader = SegmentReader::open_with_size(&abs, seg.size_bytes, Arc::clone(&codecs))
             .with_context(|| format!("failed to validate restored segment {}", seg.rel_path))?;
-        let filter_blob = reader.filter().encode();
+        let filter_blob = reader
+            .filter()
+            .with_context(|| format!("failed to load filter for segment {}", seg.rel_path))?
+            .encode();
         let mut restored_seg = seg.clone();
         restored_seg.replicas |= REPLICA_BIT_LOCAL;
         seg_refs.push((restored_seg, filter_blob));
@@ -554,8 +1012,7 @@ pub async fn restore_from_snapshot(
                 pack.rel_path
             ));
         }
-        let abs = target_dir.join(&pack.rel_path);
-        write_file_atomic(&abs, &bytes)?;
+        let abs = write_file_atomic_under(target_dir, &pack.rel_path, &bytes)?;
         let _ = read_sealed_pack_footer(&abs)
             .with_context(|| format!("failed to validate restored pack {}", pack.rel_path))?;
         report.packs_restored += 1;
@@ -570,6 +1027,7 @@ pub async fn restore_from_snapshot(
     Ok(report)
 }
 
+#[cfg(feature = "chat-codecs")]
 pub fn train_dict_hardened(
     input: &Path,
     output: &Path,
@@ -592,6 +1050,7 @@ pub fn train_dict_hardened(
     Ok((id, bytes.len(), buffers.len()))
 }
 
+#[cfg(feature = "chat-codecs")]
 fn collect_samples_bounded(
     path: &Path,
     depth: usize,
@@ -643,6 +1102,19 @@ fn collect_samples_bounded(
 }
 
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(anyhow!(
+                "refusing to write atomically to symlink {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -667,6 +1139,11 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("failed to rename {}", path.display()));
     }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -674,9 +1151,11 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     {
         let _ = dir.sync_all();
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
+#[cfg(feature = "chat-codecs")]
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -685,22 +1164,127 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(all(feature = "mesh", feature = "chat-codecs"))]
 fn run_ops_async<F, T>(handle: &tokio::runtime::Handle, fut: F) -> io::Result<T>
 where
     F: std::future::Future<Output = T> + Send,
     T: Send,
 {
-    if let Ok(current) = tokio::runtime::Handle::try_current() {
-        if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-            return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
+    match tokio::runtime::Handle::try_current() {
+        Ok(current) if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
         }
-        let h = handle.clone();
-        return std::thread::scope(|scope| {
-            scope
-                .spawn(move || h.block_on(fut))
-                .join()
-                .map_err(|_| io::Error::other("ops async bridge panicked"))
-        });
+        Ok(current)
+            if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+                && current.id() == handle.id() =>
+        {
+            Err(io::Error::other(
+                "sync storage bridge cannot run directly on a current_thread tokio runtime; use spawn_blocking or a multi_thread runtime",
+            ))
+        }
+        Ok(_) => {
+            let h = handle.clone();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || h.block_on(fut))
+                    .join()
+                    .map_err(|_| io::Error::other("ops async bridge panicked"))
+            })
+        }
+        Err(_) => Ok(handle.block_on(fut)),
     }
-    Ok(handle.block_on(fut))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_rel_path_validation_enforces_prefix_and_rejects_traversal() {
+        assert!(validate_snapshot_rel_path("blocks/L2/b0a/00000001.eblk", "blocks/").is_ok());
+        assert!(validate_snapshot_rel_path("dicts/0123456789abcdef.dict", "dicts/").is_ok());
+        assert!(
+            validate_snapshot_rel_path("files/packs/p0000000000000001.pack", "files/packs/")
+                .is_ok()
+        );
+
+        for (bad, prefix) in [
+            ("", "blocks/"),
+            ("/etc/passwd", "blocks/"),
+            ("blocks/", "blocks/"),
+            ("dicts/", "dicts/"),
+            ("files/packs/", "files/packs/"),
+            ("blocks//L0/1.eblk", "blocks/"),
+            ("blocks\\L0\\1.eblk", "blocks/"),
+            (".", "blocks/"),
+            ("..", "blocks/"),
+            ("./blocks/1.eblk", "blocks/"),
+            ("blocks/./1.eblk", "blocks/"),
+            ("blocks/../secret", "blocks/"),
+            ("blocks/../../etc/passwd", "blocks/"),
+            ("blocks/1.eblk\0extra", "blocks/"),
+            ("blocks/\n1.eblk", "blocks/"),
+            ("LOCK", "dicts/"),
+            ("manifest.db", "dicts/"),
+            ("node.id", "dicts/"),
+            ("C:/evil", "dicts/"),
+            ("C:foo", "dicts/"),
+            ("dicts/0123456789abcdef.dict", "blocks/"),
+            ("blocks/L0/00000001.eblk", "dicts/"),
+            ("files/packs/p1.pack", "blocks/"),
+            ("dicts/a.dict", "other/"),
+        ] {
+            assert!(
+                validate_snapshot_rel_path(bad, prefix).is_err(),
+                "{bad:?} under {prefix:?}"
+            );
+        }
+        let oversized = format!("blocks/{}", "a".repeat(MAX_SNAPSHOT_REL_PATH_BYTES));
+        assert!(validate_snapshot_rel_path(&oversized, "blocks/").is_err());
+    }
+
+    #[test]
+    fn local_node_id_persists_non_destructively_without_creating_node_key() {
+        let ephemeral = load_or_create_local_node_id(None).unwrap();
+        assert_eq!(ephemeral, NodeId::from_public_key(b"enola-local"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = load_or_create_local_node_id(Some(dir.path())).unwrap();
+        let second = load_or_create_local_node_id(Some(dir.path())).unwrap();
+        assert_eq!(first, second);
+        assert!(dir.path().join("node.id").exists());
+        assert!(!dir.path().join("node.key").exists());
+
+        let preset = [0x42u8; 16];
+        fs::write(dir.path().join("node.id"), preset).unwrap();
+        let loaded = load_or_create_local_node_id(Some(dir.path())).unwrap();
+        assert_eq!(loaded, NodeId::from(preset));
+        assert_eq!(fs::read(dir.path().join("node.id")).unwrap(), preset);
+
+        fs::write(dir.path().join("node.id"), b"short").unwrap();
+        assert!(load_or_create_local_node_id(Some(dir.path())).is_err());
+        assert_eq!(fs::read(dir.path().join("node.id")).unwrap(), b"short");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_guards_reject_symlink_targets_and_ancestors() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, b"outside").unwrap();
+
+        std::os::unix::fs::symlink(&outside_file, root.path().join("link.txt")).unwrap();
+        assert!(write_file_atomic(&root.path().join("link.txt"), b"overwrite").is_err());
+        assert_eq!(fs::read(&outside_file).unwrap(), b"outside");
+
+        std::os::unix::fs::symlink(outside.path(), root.path().join("blocks")).unwrap();
+        assert!(
+            write_file_atomic_under(root.path(), "blocks/L0/00000001.eblk", b"payload").is_err()
+        );
+        assert!(!outside.path().join("L0/00000001.eblk").exists());
+
+        assert!(read_regular_file_under(root.path(), "blocks/secret.txt").is_err());
+        assert!(read_regular_file_under(root.path(), "link.txt").is_err());
+    }
 }

@@ -80,39 +80,62 @@ impl SmallStr {
     }
 
     #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(len.get()).min(INLINE_STR_CAP)],
+            Self::Heap(arc) => arc.as_bytes(),
+        }
+    }
+
+    #[inline]
     fn as_str(&self) -> &str {
         match self {
-            Self::Inline { len, bytes } => {
-                std::str::from_utf8(&bytes[..usize::from(len.get())]).unwrap_or("")
-            }
+            Self::Inline { .. } => std::str::from_utf8(self.as_bytes()).unwrap_or(""),
             Self::Heap(arc) => arc.as_ref(),
         }
     }
 }
 
 impl PartialEq for SmallStr {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        match (self, other) {
+            (
+                Self::Inline {
+                    len: a_len,
+                    bytes: a_bytes,
+                },
+                Self::Inline {
+                    len: b_len,
+                    bytes: b_bytes,
+                },
+            ) => a_len == b_len && a_bytes == b_bytes,
+            _ => self.as_bytes() == other.as_bytes(),
+        }
     }
 }
 
 impl Eq for SmallStr {}
 
 impl PartialOrd for SmallStr {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for SmallStr {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.as_str().cmp(other.as_str())
+        self.as_bytes().cmp(other.as_bytes())
     }
 }
 
 impl Hash for SmallStr {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
+        state.write(self.as_bytes());
+        state.write_u8(0xff);
     }
 }
 
@@ -152,6 +175,14 @@ macro_rules! label_type {
             }
         }
 
+        impl $name {
+            /// Returns the underlying UTF-8 bytes without re-validating.
+            #[inline]
+            pub fn as_bytes(&self) -> &[u8] {
+                self.0.as_bytes()
+            }
+        }
+
         impl AsRef<str> for $name {
             fn as_ref(&self) -> &str {
                 self.0.as_str()
@@ -186,6 +217,14 @@ macro_rules! name_type {
 
             fn try_from(name: String) -> Result<Self, NameError> {
                 Self::try_from(name.as_str())
+            }
+        }
+
+        impl $name {
+            /// Returns the underlying UTF-8 bytes without re-validating.
+            #[inline]
+            pub fn as_bytes(&self) -> &[u8] {
+                self.0.as_bytes()
             }
         }
 
@@ -301,6 +340,23 @@ pub struct StoredEvent {
     pub event: Event,
 }
 
+/// Borrowed zero-copy view of a stored journal event emitted by streaming visitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredEventRef<'a> {
+    pub sequence: Sequence,
+    pub source: &'a InstanceName,
+    pub kind: &'a Kind,
+    pub version: u16,
+    pub stream: &'a Stream,
+    pub key: Option<&'a str>,
+    pub at: Timestamp,
+    pub ingested_at: Timestamp,
+    pub origin: Option<Origin>,
+    pub parent: Option<Origin>,
+    pub dedup_key: Option<DedupKey>,
+    pub payload: &'a [u8],
+}
+
 impl NodeId {
     pub fn from_public_key(bytes: &[u8]) -> Self {
         let digest = Sha256::digest(bytes);
@@ -414,6 +470,71 @@ impl Timestamp {
 }
 
 impl Event {
+    /// Creates an event with schema version 1, current source and ingest timestamps, and empty optional metadata.
+    pub fn new(
+        source: InstanceName,
+        stream: Stream,
+        kind: Kind,
+        payload: impl Into<Payload>,
+    ) -> Self {
+        let now = Timestamp::now();
+        Self {
+            source,
+            kind,
+            version: 1,
+            stream,
+            key: None,
+            at: now,
+            ingested_at: now,
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: payload.into(),
+        }
+    }
+
+    /// Sets the optional per-stream lookup key for this event.
+    #[must_use]
+    pub fn with_key(mut self, key: Key) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// Sets the event's source timestamp.
+    #[must_use]
+    pub const fn with_at(mut self, at: Timestamp) -> Self {
+        self.at = at;
+        self
+    }
+
+    /// Sets the originating node and sequence for provenance tracking.
+    #[must_use]
+    pub const fn with_origin(mut self, origin: Origin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// Sets the parent origin for derived events.
+    #[must_use]
+    pub const fn with_parent(mut self, parent: Origin) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    /// Sets the semantic deduplication key for relay and ingest idempotency.
+    #[must_use]
+    pub const fn with_dedup_key(mut self, dedup_key: DedupKey) -> Self {
+        self.dedup_key = Some(dedup_key);
+        self
+    }
+
+    /// Sets the schema version of the event kind.
+    #[must_use]
+    pub const fn with_version(mut self, version: u16) -> Self {
+        self.version = version;
+        self
+    }
+
     pub const fn ingest_lag_ms(&self) -> i64 {
         self.ingested_at
             .as_millis()
@@ -421,10 +542,67 @@ impl Event {
     }
 }
 
+impl StoredEvent {
+    /// Returns a borrowed zero-copy view of this stored event.
+    #[inline]
+    pub fn as_ref(&self) -> StoredEventRef<'_> {
+        StoredEventRef::from_parts(self.sequence, &self.event)
+    }
+}
+
+impl<'a> StoredEventRef<'a> {
+    /// Borrows a [`StoredEventRef`] from a sequence number and an [`Event`].
+    #[inline]
+    pub fn from_parts(sequence: Sequence, event: &'a Event) -> Self {
+        Self {
+            sequence,
+            source: &event.source,
+            kind: &event.kind,
+            version: event.version,
+            stream: &event.stream,
+            key: event.key.as_ref().map(AsRef::as_ref),
+            at: event.at,
+            ingested_at: event.ingested_at,
+            origin: event.origin,
+            parent: event.parent,
+            dedup_key: event.dedup_key,
+            payload: event.payload.as_slice(),
+        }
+    }
+
+    /// Clones this borrowed view into an owned [`StoredEvent`].
+    pub fn to_owned(self) -> StoredEvent {
+        StoredEvent {
+            sequence: self.sequence,
+            event: Event {
+                source: self.source.clone(),
+                kind: self.kind.clone(),
+                version: self.version,
+                stream: self.stream.clone(),
+                key: self.key.and_then(|k| Key::try_from(k).ok()),
+                at: self.at,
+                ingested_at: self.ingested_at,
+                origin: self.origin,
+                parent: self.parent,
+                dedup_key: self.dedup_key,
+                payload: Payload::from(self.payload),
+            },
+        }
+    }
+}
+
 impl Cursor {
     pub const fn of(stored: &StoredEvent) -> Self {
         Self {
             at: stored.event.at,
+            sequence: stored.sequence,
+        }
+    }
+
+    /// Builds a cursor from a borrowed [`StoredEventRef`].
+    pub const fn of_ref(stored: StoredEventRef<'_>) -> Self {
+        Self {
+            at: stored.at,
             sequence: stored.sequence,
         }
     }
@@ -465,7 +643,7 @@ impl KindVersion {
     }
 
     pub fn matches(&self, kind: &Kind, version: u16) -> bool {
-        self.kind.as_ref() == kind.as_ref() && self.version == version
+        self.version == version && self.kind.as_bytes() == kind.as_bytes()
     }
 }
 
@@ -548,7 +726,8 @@ impl AsRef<[u8]> for Payload {
 }
 
 impl Draft {
-    pub(crate) fn into_event(self, source: InstanceName, fallback_ingested_at: Timestamp) -> Event {
+    /// Converts this draft into a full [`Event`] using `source` and `fallback_ingested_at` when unset.
+    pub fn into_event(self, source: InstanceName, fallback_ingested_at: Timestamp) -> Event {
         Event {
             source,
             kind: self.kind,
@@ -602,5 +781,125 @@ mod tests {
         assert_eq!(slice.as_ref(), b"world");
         let id = NodeId::from_public_key(b"public-key");
         assert_eq!(id.to_string().len(), 32);
+    }
+
+    #[test]
+    fn event_builder_sets_defaults_and_optional_metadata() {
+        let origin = Origin {
+            node: NodeId::from_public_key(b"origin"),
+            sequence: Sequence::FIRST,
+        };
+        let parent = Origin {
+            node: NodeId::from_public_key(b"parent"),
+            sequence: Sequence::FIRST.plus(4),
+        };
+        let dedup = DedupKey::of(b"dedup");
+        let base = Event::new(
+            InstanceName::try_from("app").unwrap(),
+            Stream::try_from("chat-1").unwrap(),
+            Kind::try_from("message").unwrap(),
+            b"hello".as_slice(),
+        );
+        assert_eq!(base.version, 1);
+        assert_eq!(base.at, base.ingested_at);
+        assert!(base.key.is_none());
+        assert!(base.origin.is_none());
+        assert!(base.parent.is_none());
+        assert!(base.dedup_key.is_none());
+
+        let built = base
+            .with_key(Key::try_from("k-1").unwrap())
+            .with_at(Timestamp::from_millis(1_700_000_000_000))
+            .with_origin(origin)
+            .with_parent(parent)
+            .with_dedup_key(dedup)
+            .with_version(2);
+        assert_eq!(built.key.as_ref().unwrap().as_ref(), "k-1");
+        assert_eq!(built.at.as_millis(), 1_700_000_000_000);
+        assert_eq!(built.origin, Some(origin));
+        assert_eq!(built.parent, Some(parent));
+        assert_eq!(built.dedup_key, Some(dedup));
+        assert_eq!(built.version, 2);
+
+        let stored = StoredEvent {
+            sequence: Sequence::FIRST.plus(9),
+            event: built,
+        };
+        let borrowed = stored.as_ref();
+        assert_eq!(borrowed.sequence, stored.sequence);
+        assert_eq!(borrowed.source, &stored.event.source);
+        assert_eq!(borrowed.kind, &stored.event.kind);
+        assert_eq!(borrowed.version, stored.event.version);
+        assert_eq!(borrowed.stream, &stored.event.stream);
+        assert_eq!(borrowed.key, Some("k-1"));
+        assert_eq!(borrowed.payload, b"hello");
+        assert_eq!(Cursor::of_ref(borrowed), Cursor::of(&stored));
+        assert_eq!(borrowed.to_owned(), stored);
+    }
+
+    #[test]
+    fn small_str_byte_domain_hash_eq_and_ord_match_str() {
+        use std::collections::hash_map::DefaultHasher;
+
+        fn hash_of<T: Hash + ?Sized>(value: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let long_a = "x".repeat(23);
+        let long_b = format!("{}y", "x".repeat(22));
+        let long_c = "z".repeat(64);
+        let samples = [
+            "a",
+            "0",
+            "42",
+            "-9223372036854775808",
+            "exactly-22-bytes-long!",
+            "привет-мир",
+            long_a.as_str(),
+            long_b.as_str(),
+            long_c.as_str(),
+        ];
+
+        for &sample in &samples {
+            let key = Key::try_from(sample).unwrap();
+            assert_eq!(key.as_bytes(), sample.as_bytes());
+            assert_eq!(hash_of(&key), hash_of(key.as_ref()));
+
+            let stream = Stream::try_from(sample).unwrap();
+            assert_eq!(stream.as_bytes(), sample.as_bytes());
+            assert_eq!(hash_of(&stream), hash_of(stream.as_ref()));
+        }
+
+        for num in [i64::MIN, -1, 0, 1, 42, i64::MAX] {
+            let from_int = Key::from(num);
+            let s = num.to_string();
+            let from_str = Key::try_from(s.as_str()).unwrap();
+            assert_eq!(from_int, from_str);
+            assert_eq!(from_int.as_bytes(), s.as_bytes());
+            assert_eq!(hash_of(&from_int), hash_of(from_int.as_ref()));
+            assert_eq!(hash_of(&from_int), hash_of(&from_str));
+        }
+
+        for &name in &["node_1.a-b", "msg.deleted", "a".repeat(32).as_str()] {
+            let inst = InstanceName::try_from(name).unwrap();
+            let kind = Kind::try_from(name).unwrap();
+            assert_eq!(inst.as_bytes(), name.as_bytes());
+            assert_eq!(kind.as_bytes(), name.as_bytes());
+            assert_eq!(hash_of(&inst), hash_of(inst.as_ref()));
+            assert_eq!(hash_of(&kind), hash_of(kind.as_ref()));
+            assert!(KindVersion::owned(name.to_owned(), 3).matches(&kind, 3));
+            assert!(!KindVersion::owned(name.to_owned(), 3).matches(&kind, 2));
+        }
+
+        for &a in &samples {
+            for &b in &samples {
+                let ka = Key::try_from(a).unwrap();
+                let kb = Key::try_from(b).unwrap();
+                assert_eq!(ka == kb, a == b);
+                assert_eq!(ka.cmp(&kb), a.cmp(b));
+            }
+        }
     }
 }

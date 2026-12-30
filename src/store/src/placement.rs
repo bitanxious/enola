@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 use crate::index::{hash_bytes_u64, splitmix64};
+use crate::manifest::{REPLICA_BIT_LOCAL, REPLICA_BIT_R2};
 use crate::object::{LocalFsBackend, ObjectBackend, ObjectBackendError, ObjectKey};
 
 const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(50);
@@ -22,8 +23,6 @@ const ASYNC_REPL_RETRIES: u32 = 4;
 const ASYNC_REPL_BASE_DELAY: Duration = Duration::from_millis(50);
 const ASYNC_REPL_MAX_INFLIGHT: usize = 16;
 const CACHE_HEADER_MAGIC: &[u8; 4] = b"ECAC";
-pub const REPLICA_BIT_LOCAL: u64 = 1 << 0;
-pub const REPLICA_BIT_R2: u64 = 1 << 63;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -94,7 +93,7 @@ impl Default for PlacementPolicy {
     fn default() -> Self {
         Self {
             vps_replicas: 2,
-            use_r2: true,
+            use_r2: false,
             durability: DurabilityMode::LocalThenAsync,
             hedge_delay: DEFAULT_HEDGE_DELAY,
             cache_max_bytes: DEFAULT_CACHE_MAX_BYTES,
@@ -585,10 +584,29 @@ impl DistributedStorage {
         len: u32,
         expected_crc32c: Option<u32>,
     ) -> Result<Vec<u8>, ObjectBackendError> {
+        self.get_range_checked(key, offset, len, move |bytes| {
+            verify_optional_crc(bytes, expected_crc32c)
+        })
+        .await
+    }
+
+    /// Reads an object range, validating cached, local, and hedged remote replies with `check`
+    /// before accepting or caching bytes in [`DiskReadCache`].
+    pub async fn get_range_checked<F>(
+        &self,
+        key: &ObjectKey,
+        offset: u64,
+        len: u32,
+        check: F,
+    ) -> Result<Vec<u8>, ObjectBackendError>
+    where
+        F: Fn(&[u8]) -> bool + Send + Sync + 'static,
+    {
+        let check = Arc::new(check);
         if let Some(cache) = &self.cache
             && let Some(hit) = cache.get(key, offset, len)
         {
-            if verify_optional_crc(&hit, expected_crc32c) {
+            if check(&hit) {
                 return Ok(hit);
             }
             cache.evict(key, offset, len);
@@ -597,10 +615,10 @@ impl DistributedStorage {
         if let Some(local) = &self.local
             && let Ok(bytes) = local.get_range(key, offset, len).await
         {
-            if verify_optional_crc(&bytes, expected_crc32c) {
+            if check(&bytes) {
                 return Ok(bytes);
             }
-            tracing::warn!(%key, offset, len, "local replica failed crc32c; failing over");
+            tracing::warn!(%key, offset, len, "local replica failed validation; failing over");
         }
 
         let candidates = self.ordered_remote_candidates(key);
@@ -609,7 +627,7 @@ impl DistributedStorage {
         }
 
         if let Some(bytes) = self
-            .fetch_range_hedged(&candidates, key, offset, len, expected_crc32c)
+            .fetch_range_hedged(&candidates, key, offset, len, Arc::clone(&check))
             .await?
         {
             if let Some(cache) = &self.cache {
@@ -618,6 +636,13 @@ impl DistributedStorage {
             return Ok(bytes);
         }
         Err(ObjectBackendError::NotFound(key.to_string()))
+    }
+
+    /// Evicts a cached range entry from [`DiskReadCache`], if configured.
+    pub fn invalidate_range_cache(&self, key: &ObjectKey, offset: u64, len: u32) {
+        if let Some(cache) = &self.cache {
+            cache.evict(key, offset, len);
+        }
     }
 
     pub async fn get_all_verified(
@@ -635,27 +660,12 @@ impl DistributedStorage {
             tracing::warn!(%key, "local object failed sha256; failing over");
         }
 
-        let mut last_err = ObjectBackendError::NotFound(key.to_string());
-        for backend in self.ordered_remote_candidates(key) {
-            match backend.get_all(key).await {
-                Ok((bytes, _)) => {
-                    let actual: [u8; 32] = Sha256::digest(&bytes).into();
-                    if actual == expected_sha256 {
-                        return Ok(bytes);
-                    }
-                    tracing::warn!(
-                        %key,
-                        backend = backend.name(),
-                        "remote object failed sha256; trying next replica"
-                    );
-                    last_err = ObjectBackendError::ChecksumMismatch;
-                }
-                Err(error) => {
-                    last_err = prefer_non_not_found(last_err, error);
-                }
-            }
+        let candidates = self.ordered_remote_candidates(key);
+        if candidates.is_empty() {
+            return Err(ObjectBackendError::NotFound(key.to_string()));
         }
-        Err(last_err)
+        self.fetch_all_hedged(&candidates, key, expected_sha256)
+            .await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -867,14 +877,17 @@ impl DistributedStorage {
         report
     }
 
-    async fn fetch_range_hedged(
+    async fn fetch_range_hedged<F>(
         &self,
         candidates: &[Arc<dyn ObjectBackend>],
         key: &ObjectKey,
         offset: u64,
         len: u32,
-        expected_crc32c: Option<u32>,
-    ) -> Result<Option<Vec<u8>>, ObjectBackendError> {
+        check: Arc<F>,
+    ) -> Result<Option<Vec<u8>>, ObjectBackendError>
+    where
+        F: Fn(&[u8]) -> bool + Send + Sync + 'static,
+    {
         let mut in_flight: JoinSet<Result<Vec<u8>, ObjectBackendError>> = JoinSet::new();
         let mut next_idx = 0usize;
         let mut last_err: Option<ObjectBackendError> = None;
@@ -887,8 +900,9 @@ impl DistributedStorage {
                 let backend = Arc::clone(&candidates[*idx]);
                 *idx += 1;
                 let k = key.clone();
+                let check_c = Arc::clone(&check);
                 set.spawn(async move {
-                    check_range_result(backend.get_range(&k, offset, len).await, expected_crc32c)
+                    check_range_result(backend.get_range(&k, offset, len).await, &*check_c)
                 });
                 true
             };
@@ -956,6 +970,102 @@ impl DistributedStorage {
             Some(ObjectBackendError::NotFound(_)) | None => Ok(None),
             Some(other) => Err(other),
         }
+    }
+
+    async fn fetch_all_hedged(
+        &self,
+        candidates: &[Arc<dyn ObjectBackend>],
+        key: &ObjectKey,
+        expected_sha256: [u8; 32],
+    ) -> Result<Vec<u8>, ObjectBackendError> {
+        let mut in_flight: JoinSet<Result<Vec<u8>, ObjectBackendError>> = JoinSet::new();
+        let mut next_idx = 0usize;
+        let mut last_err: Option<ObjectBackendError> = None;
+
+        let launch_next =
+            |set: &mut JoinSet<Result<Vec<u8>, ObjectBackendError>>, idx: &mut usize| -> bool {
+                if *idx >= candidates.len() {
+                    return false;
+                }
+                let backend = Arc::clone(&candidates[*idx]);
+                *idx += 1;
+                let k = key.clone();
+                set.spawn(async move {
+                    let (bytes, _) = backend.get_all(&k).await?;
+                    let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                    if actual != expected_sha256 {
+                        tracing::warn!(
+                            key = %k,
+                            backend = backend.name(),
+                            "remote object failed sha256; trying next replica"
+                        );
+                        return Err(ObjectBackendError::ChecksumMismatch);
+                    }
+                    Ok(bytes)
+                });
+                true
+            };
+
+        if !launch_next(&mut in_flight, &mut next_idx) {
+            return Err(ObjectBackendError::NotFound(key.to_string()));
+        }
+
+        loop {
+            if next_idx < candidates.len() && !self.policy.hedge_delay.is_zero() {
+                tokio::select! {
+                    joined = in_flight.join_next() => {
+                        match joined {
+                            Some(Ok(Ok(bytes))) => {
+                                in_flight.abort_all();
+                                return Ok(bytes);
+                            }
+                            Some(Ok(Err(err))) => {
+                                last_err = Some(match last_err {
+                                    Some(prev) => prefer_non_not_found(prev, err),
+                                    None => err,
+                                });
+                                let _ = launch_next(&mut in_flight, &mut next_idx);
+                            }
+                            Some(Err(_)) => {
+                                let _ = launch_next(&mut in_flight, &mut next_idx);
+                            }
+                            None => {
+                                if !launch_next(&mut in_flight, &mut next_idx) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    () = sleep(self.policy.hedge_delay) => {
+                        let _ = launch_next(&mut in_flight, &mut next_idx);
+                    }
+                }
+            } else {
+                match in_flight.join_next().await {
+                    Some(Ok(Ok(bytes))) => {
+                        in_flight.abort_all();
+                        return Ok(bytes);
+                    }
+                    Some(Ok(Err(err))) => {
+                        last_err = Some(match last_err {
+                            Some(prev) => prefer_non_not_found(prev, err),
+                            None => err,
+                        });
+                        let _ = launch_next(&mut in_flight, &mut next_idx);
+                    }
+                    Some(Err(_)) => {
+                        let _ = launch_next(&mut in_flight, &mut next_idx);
+                    }
+                    None => {
+                        if !launch_next(&mut in_flight, &mut next_idx) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| ObjectBackendError::NotFound(key.to_string())))
     }
 }
 
@@ -1071,16 +1181,50 @@ fn prefer_non_not_found(prev: ObjectBackendError, next: ObjectBackendError) -> O
     }
 }
 
+/// Runs an async future from synchronous storage code without deadlocking a `current_thread` runtime.
+pub(crate) fn run_sync_bridge<F, T>(handle: &tokio::runtime::Handle, fut: F) -> io::Result<T>
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(current) if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+        }
+        Ok(current)
+            if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+                && current.id() == handle.id() =>
+        {
+            Err(io::Error::other(
+                "sync storage bridge cannot run directly on a current_thread tokio runtime; use spawn_blocking or a multi_thread runtime",
+            ))
+        }
+        Ok(_) => {
+            let h = handle.clone();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || h.block_on(fut))
+                    .join()
+                    .map_err(|_| io::Error::other("sync storage bridge panicked"))
+            })
+        }
+        Err(_) => Ok(handle.block_on(fut)),
+    }
+}
+
 fn verify_optional_crc(bytes: &[u8], expected: Option<u32>) -> bool {
     expected.is_none_or(|crc| crc32c::crc32c(bytes) == crc)
 }
 
-fn check_range_result(
+fn check_range_result<F>(
     res: Result<Vec<u8>, ObjectBackendError>,
-    expected_crc32c: Option<u32>,
-) -> Result<Vec<u8>, ObjectBackendError> {
+    check: &F,
+) -> Result<Vec<u8>, ObjectBackendError>
+where
+    F: Fn(&[u8]) -> bool,
+{
     let bytes = res?;
-    if !verify_optional_crc(&bytes, expected_crc32c) {
+    if !check(&bytes) {
         return Err(ObjectBackendError::ChecksumMismatch);
     }
     Ok(bytes)
@@ -1092,27 +1236,33 @@ async fn replicate_bytes_with_backoff(
     sha256: [u8; 32],
     targets: Vec<(u64, Arc<dyn ObjectBackend>)>,
 ) {
+    let mut set = JoinSet::new();
     for (_, backend) in targets {
-        let mut delay = ASYNC_REPL_BASE_DELAY;
-        for attempt in 0..ASYNC_REPL_RETRIES {
-            match backend.put(&key, &bytes, sha256).await {
-                Ok(_) => break,
-                Err(error) => {
-                    if attempt + 1 == ASYNC_REPL_RETRIES {
-                        tracing::warn!(
-                            %key,
-                            backend = backend.name(),
-                            %error,
-                            "async replication failed after retries"
-                        );
-                    } else {
-                        sleep(delay).await;
-                        delay = delay.saturating_mul(2);
+        let key = key.clone();
+        let bytes = Arc::clone(&bytes);
+        set.spawn(async move {
+            let mut delay = ASYNC_REPL_BASE_DELAY;
+            for attempt in 0..ASYNC_REPL_RETRIES {
+                match backend.put(&key, &bytes, sha256).await {
+                    Ok(_) => break,
+                    Err(error) => {
+                        if attempt + 1 == ASYNC_REPL_RETRIES {
+                            tracing::warn!(
+                                %key,
+                                backend = backend.name(),
+                                %error,
+                                "async replication failed after retries"
+                            );
+                        } else {
+                            sleep(delay).await;
+                            delay = delay.saturating_mul(2);
+                        }
                     }
                 }
             }
-        }
+        });
     }
+    while set.join_next().await.is_some() {}
 }
 
 async fn replicate_file_with_backoff(
@@ -1122,27 +1272,34 @@ async fn replicate_file_with_backoff(
     sha256: [u8; 32],
     targets: Vec<(u64, Arc<dyn ObjectBackend>)>,
 ) {
+    let shared_path: Arc<Path> = Arc::from(path.as_path());
+    let mut set = JoinSet::new();
     for (_, backend) in targets {
-        let mut delay = ASYNC_REPL_BASE_DELAY;
-        for attempt in 0..ASYNC_REPL_RETRIES {
-            match backend.put_file(&key, &path, size, sha256).await {
-                Ok(_) => break,
-                Err(error) => {
-                    if attempt + 1 == ASYNC_REPL_RETRIES {
-                        tracing::warn!(
-                            %key,
-                            backend = backend.name(),
-                            %error,
-                            "async file replication failed after retries"
-                        );
-                    } else {
-                        sleep(delay).await;
-                        delay = delay.saturating_mul(2);
+        let key = key.clone();
+        let path = Arc::clone(&shared_path);
+        set.spawn(async move {
+            let mut delay = ASYNC_REPL_BASE_DELAY;
+            for attempt in 0..ASYNC_REPL_RETRIES {
+                match backend.put_file(&key, &path, size, sha256).await {
+                    Ok(_) => break,
+                    Err(error) => {
+                        if attempt + 1 == ASYNC_REPL_RETRIES {
+                            tracing::warn!(
+                                %key,
+                                backend = backend.name(),
+                                %error,
+                                "async file replication failed after retries"
+                            );
+                        } else {
+                            sleep(delay).await;
+                            delay = delay.saturating_mul(2);
+                        }
                     }
                 }
             }
-        }
+        });
     }
+    while set.join_next().await.is_some() {}
 }
 
 #[cfg(test)]

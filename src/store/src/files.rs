@@ -9,25 +9,28 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kernel::{
-    Codec, CodecId, Codecs, FileHash, FileMeta, FileReader, Files, MediaHint, Raw, SavedFile,
-    StorageError,
+    Codec, CodecError, CodecId, Codecs, FileHash, FileMeta, FileReader, Files, MediaHint, Raw,
+    SavedFile, StorageError,
 };
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 
 use crate::cache::ShardedArcCache;
 use crate::index::splitmix64;
-use crate::manifest::{ManifestDb, PackMeta};
+use crate::manifest::{ManifestDb, PackId, PackMeta, REPLICA_BIT_LOCAL, hash_file_path_streaming};
+#[cfg(feature = "mesh")]
 use crate::object::ObjectKey;
+#[cfg(feature = "mesh")]
+use crate::pack::read_sealed_pack_footer_bytes;
 use crate::pack::{
     ActivePackWriter, BlobLocation, ChunkManifest, ChunkRef, DEFAULT_CHUNK_SIZE,
     DEFAULT_LARGE_BLOB_THRESHOLD, DEFAULT_PACK_TARGET_BYTES, FLAG_CHUNK_MEMBER, FLAG_CHUNKED,
-    FLAG_CLOSE_COPY, PackError, PackId, SealedPackSummary, ShardTableReader,
-    hash_file_path_streaming, read_exact_at, read_sealed_pack_footer,
-    read_sealed_pack_footer_bytes, write_shard_table,
+    FLAG_CLOSE_COPY, PackError, SealedPackSummary, ShardTableReader, read_exact_at,
+    read_sealed_pack_footer, write_shard_table,
 };
-use crate::placement::{DistributedStorage, REPLICA_BIT_LOCAL};
-use crate::postings::zstd_compress_tl;
+#[cfg(feature = "mesh")]
+use crate::placement::{DistributedStorage, run_sync_bridge};
+use crate::postings::{zstd_compress_tl, zstd_decompress_tl};
 use crate::wal::sync_dir;
 
 const DEFAULT_SHARD_COMPACT_TRIGGER: usize = 4;
@@ -81,6 +84,7 @@ struct ActivePackState {
     next_pack_id: u64,
 }
 
+#[cfg(feature = "mesh")]
 struct DistributedBridge {
     storage: Arc<DistributedStorage>,
     runtime: tokio::runtime::Handle,
@@ -90,6 +94,7 @@ struct FileStoreInner {
     config: FileStoreConfig,
     codecs: Arc<Codecs>,
     manifest: Option<Arc<ManifestDb>>,
+    #[cfg(feature = "mesh")]
     distributed: Option<DistributedBridge>,
     active: Mutex<ActivePackState>,
     active_entries: RwLock<HashMap<FileHash, BlobLocation>>,
@@ -207,8 +212,19 @@ impl PackLease {
 }
 
 impl FileStore {
+    /// Opens or recovers a [`FileStore`] in `data_dir` with default settings and codecs.
+    pub fn open_default(data_dir: impl Into<PathBuf>) -> Result<Self, PackError> {
+        Self::open(FileStoreConfig::new(data_dir), Arc::new(Codecs::default()))
+    }
+
     pub fn open(config: FileStoreConfig, codecs: Arc<Codecs>) -> Result<Self, PackError> {
-        Self::open_internal(config, codecs, None, None)
+        Self::open_internal(
+            config,
+            codecs,
+            None,
+            #[cfg(feature = "mesh")]
+            None,
+        )
     }
 
     pub fn open_with_manifest(
@@ -216,9 +232,16 @@ impl FileStore {
         codecs: Arc<Codecs>,
         manifest: Arc<ManifestDb>,
     ) -> Result<Self, PackError> {
-        Self::open_internal(config, codecs, Some(manifest), None)
+        Self::open_internal(
+            config,
+            codecs,
+            Some(manifest),
+            #[cfg(feature = "mesh")]
+            None,
+        )
     }
 
+    #[cfg(feature = "mesh")]
     pub fn open_distributed(
         config: FileStoreConfig,
         codecs: Arc<Codecs>,
@@ -239,13 +262,12 @@ impl FileStore {
         config: FileStoreConfig,
         codecs: Arc<Codecs>,
         manifest: Option<Arc<ManifestDb>>,
-        distributed: Option<DistributedBridge>,
+        #[cfg(feature = "mesh")] distributed: Option<DistributedBridge>,
     ) -> Result<Self, PackError> {
         let packs_dir = config.data_dir.join("files/packs");
         let index_dir = config.data_dir.join("files/index");
         fs::create_dir_all(&packs_dir)?;
         fs::create_dir_all(&index_dir)?;
-        sweep_index_temps(&index_dir);
 
         let mut max_pack_id = 0u64;
         let mut active_candidates: Vec<(u64, PathBuf)> = Vec::new();
@@ -334,6 +356,7 @@ impl FileStore {
                 config,
                 codecs,
                 manifest,
+                #[cfg(feature = "mesh")]
                 distributed,
                 active: Mutex::new(ActivePackState {
                     writer: recovered_writer,
@@ -390,6 +413,7 @@ impl FileStore {
         self.inner.manifest.as_ref()
     }
 
+    #[cfg(feature = "mesh")]
     pub fn distributed_storage(
         &self,
     ) -> Option<(&Arc<DistributedStorage>, &tokio::runtime::Handle)> {
@@ -499,11 +523,19 @@ impl ShardIndex {
         if dir.exists() {
             for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && let Some(gen_id) = parse_idx_gen(name)
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if name.len() >= 4
+                    && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".tmp")
+                    && entry.file_type().is_ok_and(|ft| ft.is_file())
                 {
-                    found.push((gen_id, path));
+                    let _ = fs::remove_file(entry.path());
+                    continue;
+                }
+                if let Some(gen_id) = parse_idx_gen(name) {
+                    found.push((gen_id, entry.path()));
                 }
             }
         }
@@ -764,11 +796,15 @@ impl FileStoreInner {
             }
         }
 
+        #[cfg(feature = "mesh")]
         let replicas = self.replicate_sealed_pack(&sealed_rel, &sealed_abs, &summary)?;
+        #[cfg(not(feature = "mesh"))]
+        let replicas = REPLICA_BIT_LOCAL;
         self.commit_manifest_pack(pack_id, sealed_rel, &summary, replicas)?;
         Ok(Some(summary))
     }
 
+    #[cfg(feature = "mesh")]
     fn replicate_sealed_pack(
         &self,
         sealed_rel: &str,
@@ -785,7 +821,7 @@ impl FileStoreInner {
             let path = sealed_abs.to_path_buf();
             let size = summary.size_bytes;
             let sha = summary.sha256;
-            let report = run_async(&bridge.runtime, async move {
+            let report = run_sync_bridge(&bridge.runtime, async move {
                 storage.put_file_immutable(&key, &path, size, sha).await
             })?
             .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
@@ -835,6 +871,7 @@ impl FileStoreInner {
             Err(PackError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
+        #[cfg(feature = "mesh")]
         if let Some(bridge) = &self.distributed
             && let Some(sha) = expected_sha256
         {
@@ -843,13 +880,15 @@ impl FileStoreInner {
                 reason: "invalid pack object key",
             })?;
             let storage = Arc::clone(&bridge.storage);
-            let bytes = run_async(&bridge.runtime, async move {
+            let bytes = run_sync_bridge(&bridge.runtime, async move {
                 storage.get_all_verified(&key, sha).await
             })?
             .map_err(|err| PackError::Io(io::Error::other(err.to_string())))?;
             let (_, entries) = read_sealed_pack_footer_bytes(&bytes, &abs)?;
             return Ok(entries);
         }
+        #[cfg(not(feature = "mesh"))]
+        let _ = expected_sha256;
         Err(PackError::Io(io::Error::new(
             io::ErrorKind::NotFound,
             format!("pack {} not found", pack_id.0),
@@ -904,7 +943,10 @@ impl FileStoreInner {
                 .insert(entry.hash, hash_file_hash(&entry.hash), Arc::new(entry));
         }
 
+        #[cfg(feature = "mesh")]
         let replicas = self.replicate_sealed_pack(&sealed_rel, &sealed_abs, &summary)?;
+        #[cfg(not(feature = "mesh"))]
+        let replicas = REPLICA_BIT_LOCAL;
         self.commit_manifest_pack(pack_id, sealed_rel, &summary, replicas)?;
         Ok(Some(summary))
     }
@@ -1103,19 +1145,27 @@ impl FileStoreInner {
             if crc32c::crc32c(&bytes) == loc.crc32c {
                 return Ok(bytes);
             }
-            if self.distributed.is_none() {
+            #[cfg(feature = "mesh")]
+            if self.distributed.is_some() {
+                tracing::warn!(
+                    pack_id = loc.pack_id.0,
+                    hash = %loc.hash,
+                    "local pack crc32c failed; failing over to distributed replicas"
+                );
+            } else {
                 return Err(PackError::Corrupt {
                     path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
                     reason: "blob crc32c mismatch",
                 });
             }
-            tracing::warn!(
-                pack_id = loc.pack_id.0,
-                hash = %loc.hash,
-                "local pack crc32c failed; failing over to distributed replicas"
-            );
+            #[cfg(not(feature = "mesh"))]
+            return Err(PackError::Corrupt {
+                path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
+                reason: "blob crc32c mismatch",
+            });
         }
 
+        #[cfg(feature = "mesh")]
         if let Some(bridge) = &self.distributed {
             let rel = sealed_pack_rel_path(loc.pack_id);
             let key = ObjectKey::try_from(rel.as_str()).map_err(|_| PackError::Corrupt {
@@ -1126,7 +1176,7 @@ impl FileStoreInner {
             let offset = loc.data_offset;
             let len = loc.packed_size;
             let crc = loc.crc32c;
-            let bytes = run_async(&bridge.runtime, async move {
+            let bytes = run_sync_bridge(&bridge.runtime, async move {
                 storage
                     .get_range_verified(&key, offset, len, Some(crc))
                     .await
@@ -1189,36 +1239,26 @@ impl FileStoreInner {
             let close = self
                 .codecs
                 .close_by_id(loc.codec)
-                .ok_or_else(|| PackError::Corrupt {
-                    path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
-                    reason: "unknown close codec",
-                })?;
-            return close.restore(&packed).map_err(|_| PackError::Corrupt {
-                path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
-                reason: "close codec decode failed",
-            });
+                .ok_or(PackError::Codec(CodecError::UnknownId(loc.codec)))?;
+            return close.restore(&packed).map_err(PackError::Codec);
         }
         if loc.codec == Raw.id() {
             return Ok(packed);
         }
         let raw_len = if loc.is_chunked() {
-            let decoded = self
-                .codecs
-                .decode(loc.codec, &packed, loc.packed_size as usize)
-                .map_err(|_| PackError::Corrupt {
-                    path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
-                    reason: "chunk manifest decode failed",
-                })?;
-            return Ok(decoded);
+            usize::try_from(loc.packed_size).map_err(|_| PackError::TooLarge(usize::MAX))?
         } else {
             usize::try_from(loc.raw_size).map_err(|_| PackError::TooLarge(usize::MAX))?
         };
+        if loc.codec == ZSTD_CODEC {
+            return zstd_decompress_tl(&packed, raw_len).ok_or_else(|| PackError::Corrupt {
+                path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
+                reason: "zstd blob decode failed",
+            });
+        }
         self.codecs
             .decode(loc.codec, &packed, raw_len)
-            .map_err(|_| PackError::Corrupt {
-                path: self.config.data_dir.join(sealed_pack_rel_path(loc.pack_id)),
-                reason: "exact codec decode failed",
-            })
+            .map_err(PackError::Codec)
     }
 
     fn pack_blob_bytes(&self, raw: &[u8], hint: MediaHint) -> (CodecId, Vec<u8>) {
@@ -1522,30 +1562,6 @@ impl Seek for ChunkedFileReader {
     }
 }
 
-fn sweep_index_temps(index_dir: &Path) {
-    let Ok(subs) = fs::read_dir(index_dir) else {
-        return;
-    };
-    for sub in subs.flatten() {
-        let sub_path = sub.path();
-        if !sub_path.is_dir() {
-            continue;
-        }
-        let Ok(files) = fs::read_dir(&sub_path) else {
-            continue;
-        };
-        for file in files.flatten() {
-            let path = file.path();
-            if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
-            {
-                let _ = fs::remove_file(path);
-            }
-        }
-    }
-}
-
 fn read_full_chunk(reader: &mut dyn Read, buf: &mut [u8]) -> Result<usize, io::Error> {
     let mut total = 0usize;
     while total < buf.len() {
@@ -1606,26 +1622,6 @@ fn parse_idx_gen(name: &str) -> Option<u64> {
 fn hash_file_hash(hash: &FileHash) -> u64 {
     let b = hash.as_bytes();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-}
-
-fn run_async<F, T>(handle: &tokio::runtime::Handle, fut: F) -> Result<T, PackError>
-where
-    F: std::future::Future<Output = T> + Send,
-    T: Send,
-{
-    if let Ok(current) = tokio::runtime::Handle::try_current() {
-        if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-            return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
-        }
-        let h = handle.clone();
-        return std::thread::scope(|scope| {
-            scope
-                .spawn(move || h.block_on(fut))
-                .join()
-                .map_err(|_| PackError::Io(io::Error::other("file store async bridge panicked")))
-        });
-    }
-    Ok(handle.block_on(fut))
 }
 
 fn now_epoch_ms() -> i64 {
@@ -1965,5 +1961,130 @@ mod tests {
                 .unwrap();
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn zstd_blob_round_trips_with_default_codecs_and_missing_codec_hints_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::open(
+            FileStoreConfig::new(dir.path()),
+            Arc::new(Codecs::default()),
+        )
+        .unwrap();
+
+        let payload = b"highly compressible enola file store payload repeated ".repeat(32);
+        assert!(payload.len() >= ZSTD_MIN_BYTES);
+        let saved = store.put_bytes(&payload, MediaHint::Auto).unwrap();
+        let loc = store.lookup_location(&saved.hash).unwrap().unwrap();
+        assert_eq!(loc.codec, ZSTD_CODEC);
+        assert!(u64::from(loc.packed_size) < loc.raw_size);
+
+        let loaded = store.get_bytes(&saved.hash).unwrap().unwrap();
+        assert_eq!(loaded.bytes, payload);
+
+        let _ = store.seal_active_pack().unwrap().unwrap();
+        drop(store);
+
+        let reopened = FileStore::open(
+            FileStoreConfig::new(dir.path()),
+            Arc::new(Codecs::default()),
+        )
+        .unwrap();
+        let loaded_after_reopen = reopened.get_bytes(&saved.hash).unwrap().unwrap();
+        assert_eq!(loaded_after_reopen.bytes, payload);
+
+        let mut missing_exact = loc;
+        missing_exact.codec = CodecId(6);
+        let exact_err = reopened.read_decoded_entry(&missing_exact).unwrap_err();
+        assert!(matches!(
+            exact_err,
+            PackError::Codec(CodecError::UnknownId(CodecId(6)))
+        ));
+        assert!(exact_err.to_string().contains("mycroft"));
+
+        let mut missing_close = loc;
+        missing_close.codec = CodecId(4);
+        missing_close.flags |= FLAG_CLOSE_COPY;
+        let close_err = reopened.read_decoded_entry(&missing_close).unwrap_err();
+        assert!(matches!(
+            close_err,
+            PackError::Codec(CodecError::UnknownId(CodecId(4)))
+        ));
+        assert!(close_err.to_string().contains("mycroft"));
+    }
+
+    #[test]
+    fn file_store_open_default_round_trips_zstd_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::open_default(dir.path()).unwrap();
+        let payload = b"embedded default file store zstd round-trip payload ".repeat(16);
+        assert!(payload.len() >= ZSTD_MIN_BYTES);
+
+        let saved = store.put_bytes(&payload, MediaHint::Auto).unwrap();
+        let loc = store.lookup_location(&saved.hash).unwrap().unwrap();
+        assert_eq!(loc.codec, ZSTD_CODEC);
+        assert_eq!(
+            store.get_bytes(&saved.hash).unwrap().unwrap().bytes,
+            payload
+        );
+
+        let _ = store.seal_active_pack().unwrap().unwrap();
+        drop(store);
+
+        let reopened = FileStore::open_default(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get_bytes(&saved.hash).unwrap().unwrap().bytes,
+            payload
+        );
+    }
+
+    #[test]
+    fn lazy_shard_tmp_cleanup_removes_orphans_only_on_first_shard_touch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::open_default(dir.path()).unwrap();
+
+        let payload_a = b"lazy-shard-cleanup-blob-alpha".to_vec();
+        let saved_a = store.put_bytes(&payload_a, MediaHint::Raw).unwrap();
+        let shard_a = usize::from(saved_a.hash.as_bytes()[0]);
+
+        let mut payload_b = Vec::new();
+        let mut saved_b = None;
+        for attempt in 0..256u32 {
+            let candidate = format!("lazy-shard-cleanup-blob-beta-{attempt}").into_bytes();
+            let hash = FileHash::of(&candidate);
+            if usize::from(hash.as_bytes()[0]) != shard_a {
+                payload_b = candidate;
+                saved_b = Some(store.put_bytes(&payload_b, MediaHint::Raw).unwrap());
+                break;
+            }
+        }
+        let saved_b = saved_b.unwrap();
+        let shard_b = usize::from(saved_b.hash.as_bytes()[0]);
+        assert_ne!(shard_a, shard_b);
+
+        let _ = store.seal_active_pack().unwrap().unwrap();
+        drop(store);
+
+        let tmp_a = dir
+            .path()
+            .join(format!("files/index/s{shard_a:02x}/00000099.idx.tmp"));
+        let tmp_b = dir
+            .path()
+            .join(format!("files/index/s{shard_b:02x}/00000099.idx.TMP"));
+        fs::write(&tmp_a, b"orphan-tmp-a").unwrap();
+        fs::write(&tmp_b, b"orphan-tmp-b").unwrap();
+
+        let reopened = FileStore::open_default(dir.path()).unwrap();
+        assert!(tmp_a.exists());
+        assert!(tmp_b.exists());
+
+        let got_a = reopened.get_bytes(&saved_a.hash).unwrap().unwrap();
+        assert_eq!(got_a.bytes, payload_a);
+        assert!(!tmp_a.exists());
+        assert!(tmp_b.exists());
+
+        let got_b = reopened.get_bytes(&saved_b.hash).unwrap().unwrap();
+        assert_eq!(got_b.bytes, payload_b);
+        assert!(!tmp_b.exists());
     }
 }

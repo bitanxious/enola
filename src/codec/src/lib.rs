@@ -7,66 +7,84 @@
     clippy::needless_range_loop
 )]
 
+#[cfg(feature = "chat-codecs")]
 mod chat;
+#[cfg(feature = "chat-codecs")]
 mod chat2;
+#[cfg(feature = "chat-codecs")]
 mod decode;
+#[cfg(feature = "chat-codecs")]
 mod dict;
+#[cfg(feature = "chat-codecs")]
 mod encode;
 mod general;
+#[cfg(feature = "chat-codecs")]
 mod model;
-mod photo;
+#[cfg(feature = "chat-codecs")]
 mod table;
+#[cfg(feature = "chat-codecs")]
 mod train;
 
+#[cfg(feature = "chat-codecs")]
 use std::sync::Arc;
 
 use kernel::{CodecError, CodecId, Codecs};
 
+#[cfg(feature = "chat-codecs")]
 pub use chat::Chat;
+#[cfg(feature = "chat-codecs")]
 pub use chat2::Chat2;
+#[cfg(feature = "chat-codecs")]
 pub use dict::{DictFetcher, DictId, DictStore, DictStoreError};
 pub use general::Zstd;
-pub use photo::Photo;
-pub use photo::v2::{DEFAULT_STRIP_MCU_ROWS, Photo2, configure_max_threads};
+#[cfg(feature = "chat-codecs")]
 pub use table::TableError;
+#[cfg(feature = "chat-codecs")]
 pub use train::{TrainConfig, train_chat_dict};
 
 pub const ZSTD: CodecId = CodecId(1);
+#[cfg(feature = "chat-codecs")]
 pub const CHAT_1: CodecId = CodecId(2);
-pub const PHOTO_1: CodecId = CodecId(3);
+#[cfg(feature = "chat-codecs")]
 pub const CHAT_2: CodecId = CodecId(5);
-pub const PHOTO_2: CodecId = CodecId(6);
 
-pub fn register(codecs: &mut Codecs) -> Result<(), RegisterError> {
-    let dicts = Arc::new(DictStore::default());
-    #[cfg(feature = "builtin-chat-1")]
-    let active = Some(dicts.register_bytes(include_bytes!("../tables/chat-1.bin"))?);
-    #[cfg(not(feature = "builtin-chat-1"))]
-    let active = None;
-    register_with_dicts(codecs, dicts, active, Photo2::new())
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RegisterError {
+    #[cfg(feature = "chat-codecs")]
+    #[error("failed to load a built-in table")]
+    Table(#[from] TableError),
+    #[error("failed to register a codec")]
+    Codec(#[from] CodecError),
 }
 
+pub fn register(codecs: &mut Codecs) -> Result<(), RegisterError> {
+    #[cfg(feature = "chat-codecs")]
+    {
+        let dicts = Arc::new(DictStore::default());
+        #[cfg(feature = "builtin-chat-1")]
+        let active = Some(dicts.register_bytes(include_bytes!("../tables/chat-1.bin"))?);
+        #[cfg(not(feature = "builtin-chat-1"))]
+        let active = None;
+        register_with_dicts(codecs, dicts, active)
+    }
+    #[cfg(not(feature = "chat-codecs"))]
+    {
+        codecs.add(Zstd::default())?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "chat-codecs")]
 pub fn register_with_dicts(
     codecs: &mut Codecs,
     dicts: Arc<DictStore>,
     active_chat2_dict: Option<DictId>,
-    photo2: Photo2,
 ) -> Result<(), RegisterError> {
     codecs.add(Zstd::default())?;
     if let Ok(chat1) = dicts.load_chat_1() {
         codecs.add(chat1)?;
     }
-    codecs.add(Photo::default())?;
     codecs.add(Chat2::new(dicts, active_chat2_dict))?;
-    codecs.add(photo2)?;
     Ok(())
-}
-
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum RegisterError {
-    #[error("failed to load a built-in table")]
-    Table(#[from] TableError),
-    #[error("failed to register a codec")]
-    Codec(#[from] CodecError),
 }

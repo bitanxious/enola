@@ -98,3 +98,9 @@ Every file, module, type, trait, function, and test written in Rust in this work
 ## Configuration
 - Load config from environment or files, validate at startup, fail fast
 - Use a typed config struct
+
+## Documentation Style
+- Use unnumbered, proper title-case headings with clean hierarchy (`#`, `##`, `###`).
+- Prefer compact, scannable Markdown tables over walls of `- **Label:** description` bullet lists.
+- Keep paragraphs short and direct under `###` subheadings; avoid filler prose, em dashes (`—`), and ASCII arrows (`->`) in prose.
+- Keep benchmark tables strictly numerical with title-cased headers and separate **Warm** and **Cold** columns.

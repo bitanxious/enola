@@ -315,7 +315,7 @@ fn compile_dict(bytes: &[u8]) -> Result<(DictId, CompiledDict), TableError> {
     ))
 }
 
-pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -341,7 +341,7 @@ pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Resu
     Ok(out)
 }
 
-pub(crate) fn write_file_atomic(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_file_atomic(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let pid = std::process::id();

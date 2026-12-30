@@ -15,7 +15,7 @@ pub enum CodecError {
     DuplicateId { id: CodecId, name: &'static str },
     #[error("codec name {0} is already registered")]
     DuplicateName(&'static str),
-    #[error("no codec has id {0}")]
+    #[error("{}", UnknownCodecMessage(*.0))]
     UnknownId(CodecId),
     #[error("block of {0} bytes is too large")]
     TooLarge(usize),
@@ -29,6 +29,8 @@ pub enum CodecError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CodecId(pub u16);
+
+struct UnknownCodecMessage(CodecId);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Raw;
@@ -94,6 +96,23 @@ impl Extracted {
 impl fmt::Display for CodecId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
+    }
+}
+
+impl fmt::Display for UnknownCodecMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.0 {
+            2 => formatter.write_str(
+                "no codec has id 2 (chat-1); enable --features chat-codecs (or codec/chat-codecs)",
+            ),
+            5 => formatter.write_str(
+                "no codec has id 5 (chat-2); enable --features chat-codecs (or codec/chat-codecs)",
+            ),
+            3 => formatter.write_str("no codec has id 3 (photo-1); register mycroft codecs"),
+            4 => formatter.write_str("no codec has id 4 (still-1); register mycroft codecs"),
+            6 => formatter.write_str("no codec has id 6 (photo-2); register mycroft codecs"),
+            other => write!(formatter, "no codec has id {other}"),
+        }
     }
 }
 
@@ -244,6 +263,28 @@ mod tests {
         assert_eq!(
             codecs.decode(CodecId(9), b"", 0),
             Err(CodecError::UnknownId(CodecId(9)))
+        );
+    }
+
+    #[test]
+    fn unknown_codec_id_display_gives_actionable_hints() {
+        let chat1 = CodecError::UnknownId(CodecId(2)).to_string();
+        assert!(chat1.contains("chat-1"));
+        assert!(chat1.contains("chat-codecs"));
+
+        let chat2 = CodecError::UnknownId(CodecId(5)).to_string();
+        assert!(chat2.contains("chat-2"));
+        assert!(chat2.contains("chat-codecs"));
+
+        for (id, name) in [(3, "photo-1"), (4, "still-1"), (6, "photo-2")] {
+            let msg = CodecError::UnknownId(CodecId(id)).to_string();
+            assert!(msg.contains(name), "{msg}");
+            assert!(msg.contains("mycroft"), "{msg}");
+        }
+
+        assert_eq!(
+            CodecError::UnknownId(CodecId(99)).to_string(),
+            "no codec has id 99"
         );
     }
 }
