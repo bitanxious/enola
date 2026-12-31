@@ -28,7 +28,7 @@ Every event records source time (`at`), node ingest time (`ingested_at`), origin
 
 ## Quickstart
 
-### Binary (30 Seconds)
+### Binary
 
 Start a local server (binds `127.0.0.1:8080` in loopback dev mode, writing segments to `./data`):
 
