@@ -38,6 +38,7 @@ pub(super) const FLAG_UNIT_STRIDE_SEQ: u16 = 1 << 3;
 pub(super) const FLAG_TIMES_UNSIGNED_DELTA: u16 = 1 << 4;
 pub(super) const FLAG_TIMES_GCD1000: u16 = 1 << 5;
 pub(super) const FLAG_CUTS_SINGLE_SPAN_TRANSPOSED: u16 = 1 << 6;
+pub(super) const FLAG_ZSTD_SEG_DICT: u16 = 1 << 7;
 pub(super) const META_FLAG_HAS_PARENTS: u8 = 1 << 0;
 pub(super) const META_FLAG_SEQ_SORTED: u8 = 1 << 1;
 pub(super) const META_FLAG_HAS_DEDUPS: u8 = 1 << 2;
@@ -100,6 +101,9 @@ pub(super) const TRAILER_FLAG_COMPRESSED_META: u32 = 1 << 3;
 pub(super) const TRAILER_FLAG_ADAPTIVE_KEY_FILTERS: u32 = 1 << 4;
 pub(super) const TRAILER_FLAG_DETACHED_FILTER: u32 = 1 << 5;
 pub(super) const TRAILER_FLAG_BLOCKED_BLOOM2: u32 = 1 << 6;
+pub(super) const TRAILER_FLAG_AGG_SUMMARY: u32 = 1 << 7;
+pub(super) const TRAILER_FLAG_REST_DICT: u32 = 1 << 8;
+pub(super) const MAX_AGG_HOUR_BUCKETS: usize = 4_096;
 pub(super) const TRAILER_INDEX_FLAGS_MASK: u32 =
     (1 << 0) | (1 << 1) | TRAILER_FLAG_SHORT_TEXT | TRAILER_FLAG_BLOCKED_BLOOM2;
 pub(super) const HOT_INDEX_DIR_SLOTS: usize = 5;
@@ -331,6 +335,9 @@ pub(super) struct Directory {
     pub(super) seq_map: SectionRef,
     pub(super) ingested_index: SectionRef,
     pub(super) index_dirs: SectionRef,
+    pub(super) rest_dict: SectionRef,
+    pub(super) kind_counts: Box<[u64]>,
+    pub(super) hour_counts: Box<[(i64, u64)]>,
 }
 
 #[derive(Debug)]
@@ -1662,6 +1669,22 @@ pub(super) fn encode_directory(dir: &Directory, filter_bytes: &[u8]) -> Vec<u8> 
     if detached {
         encode_section_ref(dir.index_dirs, &mut out);
     }
+    if (dir.trailer_flags & TRAILER_FLAG_AGG_SUMMARY) != 0 {
+        let kc = u32::try_from(dir.kind_counts.len()).unwrap_or(0);
+        out.extend_from_slice(&kc.to_be_bytes());
+        for &c in dir.kind_counts.iter().take(kc as usize) {
+            out.extend_from_slice(&c.to_be_bytes());
+        }
+        let hc = u32::try_from(dir.hour_counts.len()).unwrap_or(0);
+        out.extend_from_slice(&hc.to_be_bytes());
+        for &(bucket_ms, c) in dir.hour_counts.iter().take(hc as usize) {
+            out.extend_from_slice(&bucket_ms.to_be_bytes());
+            out.extend_from_slice(&c.to_be_bytes());
+        }
+    }
+    if (dir.trailer_flags & TRAILER_FLAG_REST_DICT) != 0 {
+        encode_section_ref(dir.rest_dict, &mut out);
+    }
     let pcount = u32::try_from(dir.pages.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&pcount.to_be_bytes());
     for page in &dir.pages {
@@ -1919,6 +1942,7 @@ fn is_valid_label_bytes(raw: &[u8]) -> bool {
     (1..=256).contains(&raw.len()) && std::str::from_utf8(raw).is_ok()
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn decode_directory(
     bytes: &[u8],
     dir_file_offset: u64,
@@ -1985,6 +2009,38 @@ pub(super) fn decode_directory(
             crc32c: 0,
         }
     };
+    let (kind_counts, hour_counts) = if (trailer_flags & TRAILER_FLAG_AGG_SUMMARY) != 0 {
+        let kc = read_u32(bytes, &mut at)? as usize;
+        if kc > 65_536 {
+            return None;
+        }
+        let mut kinds = Vec::with_capacity(kc);
+        for _ in 0..kc {
+            kinds.push(read_u64(bytes, &mut at)?);
+        }
+        let hc = read_u32(bytes, &mut at)? as usize;
+        if hc > MAX_AGG_HOUR_BUCKETS {
+            return None;
+        }
+        let mut hours = Vec::with_capacity(hc);
+        for _ in 0..hc {
+            let bucket_ms = read_i64(bytes, &mut at)?;
+            let count = read_u64(bytes, &mut at)?;
+            hours.push((bucket_ms, count));
+        }
+        (kinds.into_boxed_slice(), hours.into_boxed_slice())
+    } else {
+        (Box::default(), Box::default())
+    };
+    let rest_dict = if (trailer_flags & TRAILER_FLAG_REST_DICT) != 0 {
+        decode_section_ref(bytes, &mut at)?
+    } else {
+        SectionRef {
+            offset: 0,
+            len: 0,
+            crc32c: 0,
+        }
+    };
     let pages = decode_directory_pages(bytes, &mut at)?;
     (at == bytes.len()).then_some(Directory {
         event_count,
@@ -2010,6 +2066,9 @@ pub(super) fn decode_directory(
         seq_map,
         ingested_index,
         index_dirs,
+        rest_dict,
+        kind_counts,
+        hour_counts,
     })
 }
 

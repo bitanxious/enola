@@ -17,9 +17,9 @@ pub(crate) use format::{
 };
 pub use reader::SegmentReader;
 pub(crate) use reader::{
-    BitemporalKeyRow, BlockMetadataRow, BlockReadHint, CachedBlock, CachedLookup, KeyFilterPage,
-    LazyBlock, LazyScratch, partition_point_times_seqs_le, partition_point_times_seqs_lt,
-    plan_coalesced_spans,
+    BitemporalKeyRow, BlockMetadataRow, BlockReadHint, CachedBlock, CachedLookup,
+    DEFAULT_OPEN_SEGMENT_FILES, KeyFilterPage, LazyBlock, LazyScratch, SegmentFilePool,
+    partition_point_times_seqs_le, partition_point_times_seqs_lt, plan_coalesced_spans,
 };
 pub(crate) use writer::{
     OwnedWriteOptions, StagedSegment, write_segment_from_wal_chunks,

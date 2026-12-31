@@ -441,6 +441,13 @@ impl LeaseTable {
         *self.on_unlink.lock() = Some(hook);
     }
 
+    pub(crate) fn is_retired(&self, seg_id: SegmentId) -> bool {
+        self.slots
+            .lock()
+            .get(&seg_id)
+            .is_some_and(|slot| slot.retired_path.is_some())
+    }
+
     pub fn acquire(self: &Arc<Self>, seg_id: SegmentId) -> SegmentLease {
         let mut slots = self.slots.lock();
         let slot = slots.entry(seg_id).or_insert(LeaseSlot {

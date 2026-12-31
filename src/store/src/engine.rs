@@ -23,10 +23,9 @@ use std::io;
 use std::io::Write;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(feature = "mesh")]
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use kernel::{
@@ -34,7 +33,7 @@ use kernel::{
     FilterQuery, JournalReader, JournalWriter, Key, LineageGraph, LineageQuery, NodeId,
     PartialAggregate, Query, Sequence, Shape, StorageError, StoredEvent, StreamId,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::cache::ShardedArcCache;
 #[cfg(feature = "files")]
@@ -54,8 +53,9 @@ use crate::pool::{PoolHandle, segment_pool};
 use crate::postings::{DecodedIngestedPage, DecodedPostingPage};
 use crate::retention::RetentionPolicy;
 use crate::segment::{
-    BlockMeta, BlockReadHint, CachedBlock, IndexConfig, KeyFilterPage, LazyBlock,
-    OwnedWriteOptions, PostingSectionKind, SegmentError, SegmentFilter, SegmentReader,
+    BlockMeta, BlockReadHint, CachedBlock, DEFAULT_OPEN_SEGMENT_FILES, IndexConfig, KeyFilterPage,
+    LazyBlock, OwnedWriteOptions, PostingSectionKind, SegmentError, SegmentFilePool, SegmentFilter,
+    SegmentReader,
 };
 use crate::snapshot::{BranchOptions, BranchReport, SnapshotError, branch_from_manifest};
 #[cfg(feature = "mesh")]
@@ -72,6 +72,11 @@ use write::{GroupCommitQueue, HotState, StandbyState};
 pub(crate) use write::{WalChunk, WalFrozen};
 
 const DEFAULT_WAL_ROTATE_BYTES: u64 = 16 << 20;
+/// Default soft/hard hot-WAL memory budget (`128 MiB`) before background sealing and write backpressure engage.
+pub const DEFAULT_MAX_HOT_BYTES: u64 = 128 << 20;
+const MAX_CONSECUTIVE_SEAL_FAILURES: usize = 10;
+const SEAL_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const HOT_COMPACT_YIELD_INTERVAL: Duration = Duration::from_millis(2);
 const DEFAULT_BLOCK_EVENTS: usize = 512;
 const DEFAULT_COMPACTION_TRIGGER: usize = 4;
 const DEFAULT_L3_TARGET_BYTES: u64 = 256 << 20;
@@ -80,12 +85,12 @@ const DEFAULT_BLOCK_CACHE: usize = 8_192;
 const DEFAULT_POSTING_PAGE_CACHE: usize = 8_192;
 const DEFAULT_INGESTED_PAGE_CACHE: usize = 4_096;
 const DEFAULT_KEY_FILTER_CACHE: usize = 4_096;
-/// Default byte budget for cached segment readers (`128 MiB`).
-pub const DEFAULT_READER_CACHE_MAX_BYTES: usize = 128 << 20;
+/// Default byte budget for cached segment readers (`512 MiB`).
+pub const DEFAULT_READER_CACHE_MAX_BYTES: usize = 512 << 20;
 /// Default byte budget for cached decoded columnar blocks (`256 MiB`).
 pub const DEFAULT_BLOCK_CACHE_MAX_BYTES: usize = 256 << 20;
-/// Default byte budget for cached decoded posting pages (`64 MiB`).
-pub const DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES: usize = 64 << 20;
+/// Default byte budget for cached decoded posting pages (`256 MiB`).
+pub const DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES: usize = 256 << 20;
 /// Default byte budget for cached decoded ingested-time pages (`32 MiB`).
 pub const DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES: usize = 32 << 20;
 /// Default byte budget for cached per-block key filter pages (`32 MiB`).
@@ -204,6 +209,8 @@ pub struct StoreConfig {
     pub data_dir: PathBuf,
     pub partition: PartitionSpec,
     pub wal_rotate_bytes: u64,
+    /// Approximate unsealed hot-WAL byte ceiling (`0` disables automatic sealing/backpressure).
+    pub max_hot_bytes: u64,
     pub block_events: usize,
     pub l0_compaction_trigger: usize,
     pub l1_compaction_trigger: usize,
@@ -214,6 +221,8 @@ pub struct StoreConfig {
     pub index: IndexConfig,
     pub retention: RetentionPolicy,
     pub reader_cache_entries: usize,
+    /// Maximum number of open segment file descriptors held simultaneously by cached readers.
+    pub max_open_segment_files: usize,
     pub block_cache_entries: usize,
     pub posting_page_cache_entries: usize,
     pub ingested_page_cache_entries: usize,
@@ -264,10 +273,120 @@ struct HydratedSegmentCache {
     tmp_seq: AtomicU64,
 }
 
+#[derive(Default)]
+struct HotMaintState {
+    seal_pending: bool,
+    compact_pending: bool,
+    shutdown: bool,
+}
+
+pub(crate) struct HotMaintenanceControl {
+    state: Mutex<HotMaintState>,
+    seal_notified: AtomicBool,
+    seal_worker_alive: AtomicBool,
+    consecutive_seal_failures: AtomicUsize,
+    seal_cv: Condvar,
+    compact_cv: Condvar,
+    space_cv: Condvar,
+    seal_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    compact_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl HotMaintenanceControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HotMaintState::default()),
+            seal_notified: AtomicBool::new(false),
+            seal_worker_alive: AtomicBool::new(true),
+            consecutive_seal_failures: AtomicUsize::new(0),
+            seal_cv: Condvar::new(),
+            compact_cv: Condvar::new(),
+            space_cv: Condvar::new(),
+            seal_worker: Mutex::new(None),
+            compact_worker: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn notify_work(&self) {
+        if self.seal_notified.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut st = self.state.lock();
+        if !st.shutdown {
+            st.seal_pending = true;
+            self.seal_cv.notify_one();
+        }
+    }
+
+    pub(crate) fn notify_space(&self) {
+        self.consecutive_seal_failures.store(0, Ordering::Release);
+        let _st = self.state.lock();
+        self.space_cv.notify_all();
+    }
+
+    fn notify_compact(&self) {
+        let mut st = self.state.lock();
+        if !st.shutdown {
+            st.compact_pending = true;
+            self.compact_cv.notify_one();
+        }
+    }
+
+    fn mark_seal_worker_dead(&self) {
+        self.seal_worker_alive.store(false, Ordering::Release);
+        let _st = self.state.lock();
+        self.space_cv.notify_all();
+    }
+
+    pub(crate) fn wait_for_hot_space(&self, hot_bytes: &AtomicU64, max_hot_bytes: u64) {
+        if max_hot_bytes == 0
+            || !self.seal_worker_alive.load(Ordering::Acquire)
+            || hot_bytes.load(Ordering::Acquire) < max_hot_bytes
+        {
+            return;
+        }
+        let mut st = self.state.lock();
+        while !st.shutdown
+            && self.seal_worker_alive.load(Ordering::Acquire)
+            && self.consecutive_seal_failures.load(Ordering::Acquire)
+                < MAX_CONSECUTIVE_SEAL_FAILURES
+            && hot_bytes.load(Ordering::Acquire) >= max_hot_bytes
+        {
+            st.seal_pending = true;
+            self.seal_notified.store(true, Ordering::Release);
+            self.seal_cv.notify_one();
+            let _ = self.space_cv.wait_for(&mut st, Duration::from_millis(25));
+        }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.state.lock().shutdown
+    }
+
+    fn shutdown_and_join(&self) {
+        {
+            let mut st = self.state.lock();
+            st.shutdown = true;
+            self.seal_cv.notify_all();
+            self.compact_cv.notify_all();
+            self.space_cv.notify_all();
+        }
+        let seal_handle = self.seal_worker.lock().take();
+        if let Some(h) = seal_handle {
+            let _ = h.join();
+        }
+        let compact_handle = self.compact_worker.lock().take();
+        if let Some(h) = compact_handle {
+            let _ = h.join();
+        }
+    }
+}
+
 #[repr(align(128))]
 struct WriteHot {
     writer_epoch: AtomicU64,
     hot_events: AtomicUsize,
+    hot_bytes: AtomicU64,
     wal: Mutex<ActiveWal>,
     standby_slot: Arc<Mutex<StandbyState>>,
     group_commit: Mutex<GroupCommitQueue>,
@@ -314,6 +433,7 @@ pub(crate) struct ReadHot {
     pub(crate) active_queries: AtomicUsize,
     empty_hot: Arc<HotState>,
     catalog: ArcSwap<LiveCatalog>,
+    open_files: Arc<SegmentFilePool>,
     readers: ShardedArcCache<SegmentId, SegmentReader>,
     blocks: ShardedArcCache<(SegmentId, u32), CachedBlockEntry>,
     posting_pages: ShardedArcCache<(SegmentId, u8, u32), DecodedPostingPage>,
@@ -339,6 +459,7 @@ pub(crate) struct LocalWriteHandle {
     seal_mu: Mutex<()>,
     pub(crate) compact_mu: Mutex<()>,
     pub(crate) catalog_mu: Mutex<()>,
+    pub(crate) hot_maint: Arc<HotMaintenanceControl>,
     pack_ref_resolver: RwLock<Option<PackRefResolver>>,
     #[cfg(feature = "mesh")]
     distributed: RwLock<Option<DistributedStoreBridge>>,
@@ -386,6 +507,7 @@ impl StoreConfig {
             data_dir: data_dir.into(),
             partition: PartitionSpec::default(),
             wal_rotate_bytes: DEFAULT_WAL_ROTATE_BYTES,
+            max_hot_bytes: DEFAULT_MAX_HOT_BYTES,
             block_events: DEFAULT_BLOCK_EVENTS,
             l0_compaction_trigger: DEFAULT_COMPACTION_TRIGGER,
             l1_compaction_trigger: DEFAULT_COMPACTION_TRIGGER,
@@ -396,6 +518,7 @@ impl StoreConfig {
             index: IndexConfig::default(),
             retention: RetentionPolicy::default(),
             reader_cache_entries: DEFAULT_READER_CACHE,
+            max_open_segment_files: DEFAULT_OPEN_SEGMENT_FILES,
             block_cache_entries: DEFAULT_BLOCK_CACHE,
             posting_page_cache_entries: DEFAULT_POSTING_PAGE_CACHE,
             ingested_page_cache_entries: DEFAULT_INGESTED_PAGE_CACHE,
@@ -427,6 +550,7 @@ impl Drop for Store {
     fn drop(&mut self) {
         match &self.inner.mode {
             StoreMode::Local(local) => {
+                local.hot_maint.shutdown_and_join();
                 let worker = local.write.standby_slot.lock().worker.take();
                 if let Some(handle) = worker {
                     let _ = handle.join();
@@ -684,10 +808,13 @@ impl Store {
             let _ = manifest.purge_retired(&purged);
         }
 
+        let open_files = Arc::new(SegmentFilePool::new(config.max_open_segment_files));
         let leases = LeaseTable::new();
         {
             let manifest_for_hook = Arc::clone(&manifest);
+            let open_files_for_hook = Arc::clone(&open_files);
             leases.set_unlink_hook(Arc::new(move |seg_id| {
+                open_files_for_hook.remove(seg_id.0);
                 manifest_for_hook.enqueue_retired_purge(seg_id);
             }));
         }
@@ -754,6 +881,7 @@ impl Store {
         }
         let hot_state = HotState::from_recovered_wal_chunks(recovered_unsealed);
         let hot_count = hot_state.total_events;
+        let hot_bytes = hot_state.total_bytes;
         if removed_sealed {
             let _ = sync_dir(&wal_dir);
         }
@@ -785,6 +913,8 @@ impl Store {
                 sweep_orphan_segment_files_bg(&data_dir, &live_ids, floor, boot_gen, cancel)
             })
         });
+        let max_hot_bytes = config.max_hot_bytes;
+        let hot_maint = Arc::new(HotMaintenanceControl::new());
         let local = Box::new(LocalWriteHandle {
             config,
             manifest,
@@ -797,12 +927,14 @@ impl Store {
             seal_mu: Mutex::new(()),
             compact_mu: Mutex::new(()),
             catalog_mu: Mutex::new(()),
+            hot_maint: Arc::clone(&hot_maint),
             pack_ref_resolver: RwLock::new(None),
             #[cfg(feature = "mesh")]
             distributed: RwLock::new(None),
             write: WriteHot {
                 writer_epoch: AtomicU64::new(epoch),
                 hot_events: AtomicUsize::new(hot_count),
+                hot_bytes: AtomicU64::new(hot_bytes),
                 wal: Mutex::new(active_wal),
                 standby_slot: Arc::new(Mutex::new(StandbyState::default())),
                 group_commit: Mutex::default(),
@@ -813,38 +945,41 @@ impl Store {
                 l3_dirs_ready: std::array::from_fn(|_| AtomicBool::new(false)),
             },
         });
-        Ok(Self {
-            inner: Arc::new(StoreInner {
-                codecs,
-                shapes: Arc::from(shapes),
-                mode: StoreMode::Local(local),
-                read: ReadHot {
-                    last_seq: AtomicU64::new(last_seq.map_or(0, Sequence::get)),
-                    retention_floor_seq: AtomicU64::new(retention_floor),
-                    active_queries: AtomicUsize::new(0),
-                    empty_hot: Arc::new(HotState::default()),
-                    catalog: ArcSwap::from_pointee(catalog),
-                    readers: ShardedArcCache::with_capacity_and_bytes(reader_cap, reader_max_bytes),
-                    blocks: ShardedArcCache::with_capacity_and_bytes(block_cap, block_max_bytes),
-                    posting_pages: ShardedArcCache::with_capacity_and_bytes(
-                        posting_cap,
-                        posting_max_bytes,
-                    ),
-                    ingested_pages: ShardedArcCache::with_capacity_and_bytes(
-                        ingested_cap,
-                        ingested_max_bytes,
-                    ),
-                    key_filters: ShardedArcCache::with_capacity_and_bytes(
-                        key_filter_cap,
-                        key_filter_max_bytes,
-                    ),
-                },
-                health_errors: Mutex::new(HealthErrors {
-                    last_seal: None,
-                    last_merge: None,
-                }),
+        let inner = Arc::new(StoreInner {
+            codecs,
+            shapes: Arc::from(shapes),
+            mode: StoreMode::Local(local),
+            read: ReadHot {
+                last_seq: AtomicU64::new(last_seq.map_or(0, Sequence::get)),
+                retention_floor_seq: AtomicU64::new(retention_floor),
+                active_queries: AtomicUsize::new(0),
+                empty_hot: Arc::new(HotState::default()),
+                catalog: ArcSwap::from_pointee(catalog),
+                open_files,
+                readers: ShardedArcCache::with_capacity_and_bytes(reader_cap, reader_max_bytes),
+                blocks: ShardedArcCache::with_capacity_and_bytes(block_cap, block_max_bytes),
+                posting_pages: ShardedArcCache::with_capacity_and_bytes(
+                    posting_cap,
+                    posting_max_bytes,
+                ),
+                ingested_pages: ShardedArcCache::with_capacity_and_bytes(
+                    ingested_cap,
+                    ingested_max_bytes,
+                ),
+                key_filters: ShardedArcCache::with_capacity_and_bytes(
+                    key_filter_cap,
+                    key_filter_max_bytes,
+                ),
+            },
+            health_errors: Mutex::new(HealthErrors {
+                last_seal: None,
+                last_merge: None,
             }),
-        })
+        });
+        if max_hot_bytes > 0 {
+            spawn_hot_maintenance_worker(Arc::downgrade(&inner), &hot_maint, max_hot_bytes);
+        }
+        Ok(Self { inner })
     }
 
     /// Opens a stateless remote-only [`Store`] directly from a versioned object-store snapshot
@@ -1303,7 +1438,13 @@ impl StoreInner {
         if !abs_path.exists() {
             return false;
         }
-        local.leases.retire(seg_id, abs_path)
+        let unlinked = local.leases.retire(seg_id, abs_path.clone());
+        if unlinked {
+            return true;
+        }
+        self.read.readers.remove(seg_id, hash_seg_id(seg_id));
+        self.read.open_files.remove(seg_id.0);
+        !abs_path.exists()
     }
 
     fn evict_local_segments(&self, segments: &[(SegmentId, String)]) -> usize {
@@ -1323,8 +1464,16 @@ impl StoreInner {
         let mut retired = 0usize;
         for (seg_id, rel_path) in segments {
             let abs_path = local.config.data_dir.join(rel_path);
-            if abs_path.exists() && local.leases.retire(*seg_id, abs_path) {
-                retired += 1;
+            if abs_path.exists() {
+                if local.leases.retire(*seg_id, abs_path.clone()) {
+                    retired += 1;
+                } else {
+                    self.read.readers.remove(*seg_id, hash_seg_id(*seg_id));
+                    self.read.open_files.remove(seg_id.0);
+                    if !abs_path.exists() {
+                        retired += 1;
+                    }
+                }
             }
         }
         retired
@@ -1380,6 +1529,7 @@ impl StoreInner {
     }
 
     fn retire_catalog_entries(
+        &self,
         local: &LocalWriteHandle,
         retired: &[SegmentMeta],
         prev: Arc<LiveCatalog>,
@@ -1388,6 +1538,10 @@ impl StoreInner {
             let _ = local
                 .leases
                 .retire(seg.seg_id, local.config.data_dir.join(&seg.rel_path));
+            self.read
+                .readers
+                .remove(seg.seg_id, hash_seg_id(seg.seg_id));
+            self.read.open_files.remove(seg.seg_id.0);
             #[cfg(feature = "mesh")]
             local.hydrated_cache.remove(seg.seg_id);
         }
@@ -1417,8 +1571,8 @@ impl StoreInner {
             (expired, old_floor, new_floor, queued, prev)
         };
         let dropped = expired.len();
-        Self::retire_catalog_entries(local, &expired, prev);
         self.evict_segment_caches(&expired);
+        self.retire_catalog_entries(local, &expired, prev);
         Ok((dropped, old_floor, new_floor, queued))
     }
 
@@ -1434,6 +1588,7 @@ impl StoreInner {
 
     fn evict_segment_id_caches(&self, seg_id: SegmentId) {
         self.read.readers.remove(seg_id, hash_seg_id(seg_id));
+        self.read.open_files.remove(seg_id.0);
         self.read.blocks.remove_where(|(id, _)| id == seg_id);
         self.read
             .posting_pages
@@ -1447,6 +1602,7 @@ impl StoreInner {
     fn evict_segment_id_set(&self, set: &HashSet<SegmentId, FastBuildHasher>) {
         for &seg_id in set {
             self.read.readers.remove(seg_id, hash_seg_id(seg_id));
+            self.read.open_files.remove(seg_id.0);
         }
         self.read.blocks.remove_where(|(id, _)| set.contains(&id));
         self.read
@@ -1476,12 +1632,15 @@ impl StoreInner {
         }
         let reader = match &self.mode {
             StoreMode::Local(local) => {
-                let _lease = local.leases.acquire(meta.seg_id);
+                let lease = local.leases.acquire(meta.seg_id);
                 let abs_path = local.config.data_dir.join(&meta.rel_path);
-                match SegmentReader::open_with_size(
+                match SegmentReader::open_pooled_with_size(
                     &abs_path,
                     meta.size_bytes,
                     Arc::clone(&self.codecs),
+                    Arc::clone(&self.read.open_files),
+                    meta.seg_id.0,
+                    lease,
                 ) {
                     Ok(reader) => reader,
                     Err(SegmentError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {
@@ -1540,7 +1699,18 @@ impl StoreInner {
         self.read
             .readers
             .insert_sized(meta.seg_id, hash, Arc::clone(&reader), bytes);
+        if self
+            .local()
+            .is_some_and(|local| local.leases.is_retired(meta.seg_id))
+        {
+            self.read.readers.remove(meta.seg_id, hash);
+            self.read.open_files.remove(meta.seg_id.0);
+        }
         Ok(reader)
+    }
+
+    fn record_seal_error(&self, err: &StoreError) {
+        self.health_errors.lock().last_seal = Some(err.to_string());
     }
 
     pub(crate) fn open_segment_for_compaction(
@@ -1968,6 +2138,7 @@ fn build_remote_read_hot(
         active_queries: AtomicUsize::new(0),
         empty_hot: Arc::new(HotState::default()),
         catalog: ArcSwap::from_pointee(catalog),
+        open_files: Arc::new(SegmentFilePool::new(DEFAULT_OPEN_SEGMENT_FILES)),
         readers: ShardedArcCache::with_capacity_and_bytes(
             cfg.reader_cache_entries,
             cfg.reader_cache_max_bytes,
@@ -1988,6 +2159,163 @@ fn build_remote_read_hot(
             cfg.key_filter_cache_entries,
             cfg.key_filter_cache_max_bytes,
         ),
+    }
+}
+
+struct SealWorkerExitGuard<'a>(&'a HotMaintenanceControl);
+
+impl Drop for SealWorkerExitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.mark_seal_worker_dead();
+    }
+}
+
+fn spawn_hot_maintenance_worker(
+    weak: Weak<StoreInner>,
+    maint: &Arc<HotMaintenanceControl>,
+    max_hot_bytes: u64,
+) {
+    let seal_maint = Arc::clone(maint);
+    let seal_weak = weak.clone();
+    let trigger_bytes = (max_hot_bytes / 2).max(1);
+    match std::thread::Builder::new()
+        .name("enola-hot-seal".to_owned())
+        .spawn(move || run_hot_seal_loop(&seal_weak, &seal_maint, trigger_bytes))
+    {
+        Ok(handle) => {
+            *maint.seal_worker.lock() = Some(handle);
+        }
+        Err(_) => {
+            maint.mark_seal_worker_dead();
+        }
+    }
+
+    let compact_maint = Arc::clone(maint);
+    if let Ok(handle) = std::thread::Builder::new()
+        .name("enola-hot-compact".to_owned())
+        .spawn(move || run_hot_compact_loop(&weak, &compact_maint, trigger_bytes))
+    {
+        *maint.compact_worker.lock() = Some(handle);
+    }
+}
+
+fn run_hot_seal_loop(weak: &Weak<StoreInner>, maint: &HotMaintenanceControl, trigger_bytes: u64) {
+    let _exit_guard = SealWorkerExitGuard(maint);
+    loop {
+        {
+            let mut st = maint.state.lock();
+            while !st.seal_pending && !st.shutdown {
+                let hot_over = weak.upgrade().is_some_and(|s| {
+                    s.local()
+                        .is_some_and(|l| l.write.hot_bytes.load(Ordering::Acquire) >= trigger_bytes)
+                });
+                if hot_over {
+                    break;
+                }
+                maint.seal_cv.wait(&mut st);
+            }
+            if st.shutdown {
+                break;
+            }
+            st.seal_pending = false;
+        }
+        let Some(strong) = weak.upgrade() else {
+            break;
+        };
+        maint.seal_notified.store(false, Ordering::Release);
+        match strong.seal_wal() {
+            Ok(sealed) => {
+                maint.consecutive_seal_failures.store(0, Ordering::Release);
+                maint.notify_space();
+                if !sealed.is_empty() {
+                    maint.notify_compact();
+                }
+            }
+            Err(err) => handle_hot_seal_failure(&strong, maint, trigger_bytes, &err),
+        }
+    }
+}
+
+fn handle_hot_seal_failure(
+    store: &StoreInner,
+    maint: &HotMaintenanceControl,
+    trigger_bytes: u64,
+    err: &StoreError,
+) {
+    store.record_seal_error(err);
+    let failures = maint
+        .consecutive_seal_failures
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            Some(n.saturating_add(1))
+        })
+        .map_or(MAX_CONSECUTIVE_SEAL_FAILURES, |prev| prev.saturating_add(1));
+    let mut st = maint.state.lock();
+    if failures >= MAX_CONSECUTIVE_SEAL_FAILURES {
+        maint.space_cv.notify_all();
+    }
+    let retry_at = Instant::now() + SEAL_RETRY_BACKOFF;
+    while !st.shutdown {
+        let remaining = retry_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = maint.seal_cv.wait_for(&mut st, remaining);
+    }
+    if !st.shutdown
+        && store
+            .local()
+            .is_some_and(|l| l.write.hot_bytes.load(Ordering::Acquire) >= trigger_bytes)
+    {
+        st.seal_pending = true;
+    }
+}
+
+fn run_hot_compact_loop(
+    weak: &Weak<StoreInner>,
+    maint: &HotMaintenanceControl,
+    trigger_bytes: u64,
+) {
+    loop {
+        {
+            let mut st = maint.state.lock();
+            while !st.compact_pending && !st.shutdown {
+                maint.compact_cv.wait(&mut st);
+            }
+            if st.shutdown {
+                break;
+            }
+            st.compact_pending = false;
+        }
+        let Some(strong) = weak.upgrade() else {
+            break;
+        };
+        while !maint.is_shutdown() {
+            let hot_busy = strong
+                .local()
+                .is_some_and(|l| l.write.hot_bytes.load(Ordering::Acquire) >= trigger_bytes);
+            if hot_busy {
+                let mut st = maint.state.lock();
+                let until = Instant::now() + HOT_COMPACT_YIELD_INTERVAL;
+                while !st.shutdown
+                    && strong
+                        .local()
+                        .is_some_and(|l| l.write.hot_bytes.load(Ordering::Acquire) >= trigger_bytes)
+                {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let _ = maint.compact_cv.wait_for(&mut st, remaining);
+                }
+                if st.shutdown {
+                    break;
+                }
+            }
+            match strong.compact_step_background() {
+                Ok(true) => {}
+                Ok(false) | Err(_) => break,
+            }
+        }
     }
 }
 

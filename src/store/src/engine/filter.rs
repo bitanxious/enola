@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kernel::{
@@ -139,6 +140,8 @@ pub(super) enum PostingPlan {
 /// Tracks scanned rows and wall-clock deadline for [`QueryBudget`] enforcement.
 pub(super) struct BudgetTracker {
     scanned_rows: u64,
+    shared_scanned: Option<Arc<AtomicU64>>,
+    aborted: Option<Arc<AtomicBool>>,
     max_scan_rows: u64,
     timeout_ms: u64,
     deadline: Option<Instant>,
@@ -181,6 +184,8 @@ impl BudgetTracker {
             .flatten();
         Self {
             scanned_rows: 0,
+            shared_scanned: None,
+            aborted: None,
             max_scan_rows: budget.max_scan_rows,
             timeout_ms: budget.timeout_ms,
             deadline,
@@ -188,11 +193,64 @@ impl BudgetTracker {
         }
     }
 
+    pub(super) fn with_shared_counter(
+        budget: QueryBudget,
+        deadline: Option<Instant>,
+        shared: Arc<AtomicU64>,
+        aborted: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            scanned_rows: 0,
+            shared_scanned: Some(shared),
+            aborted: Some(aborted),
+            max_scan_rows: budget.max_scan_rows,
+            timeout_ms: budget.timeout_ms,
+            deadline,
+            next_time_check: HOT_BUDGET_CHECK_STRIDE,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    #[inline]
+    pub(super) fn is_aborted(&self) -> bool {
+        self.aborted
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn mark_aborted(&self) {
+        if let Some(flag) = &self.aborted {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) const fn scanned_rows(&self) -> u64 {
+        self.scanned_rows
+    }
+
+    #[inline]
+    pub(super) fn sync_from_shared(&mut self, shared: &AtomicU64) {
+        self.scanned_rows = shared.load(Ordering::Relaxed);
+    }
+
     pub(super) fn charge_block(&mut self, rows: u64) -> Result<(), FilterError> {
         self.scanned_rows = self.scanned_rows.saturating_add(rows);
-        if self.max_scan_rows > 0 && self.scanned_rows > self.max_scan_rows {
+        let total = match &self.shared_scanned {
+            Some(counter) => counter
+                .fetch_add(rows, Ordering::Relaxed)
+                .saturating_add(rows),
+            None => self.scanned_rows,
+        };
+        if self.max_scan_rows > 0 && total > self.max_scan_rows {
+            self.mark_aborted();
             return Err(FilterError::BudgetExceeded {
-                scanned_rows: self.scanned_rows,
+                scanned_rows: total,
                 max_scan_rows: self.max_scan_rows,
             });
         }
@@ -202,9 +260,14 @@ impl BudgetTracker {
     #[inline]
     pub(super) fn charge_hot_row(&mut self) -> Result<(), FilterError> {
         self.scanned_rows = self.scanned_rows.saturating_add(1);
-        if self.max_scan_rows > 0 && self.scanned_rows > self.max_scan_rows {
+        let total = match &self.shared_scanned {
+            Some(counter) => counter.fetch_add(1, Ordering::Relaxed).saturating_add(1),
+            None => self.scanned_rows,
+        };
+        if self.max_scan_rows > 0 && total > self.max_scan_rows {
+            self.mark_aborted();
             return Err(FilterError::BudgetExceeded {
-                scanned_rows: self.scanned_rows,
+                scanned_rows: total,
                 max_scan_rows: self.max_scan_rows,
             });
         }
@@ -220,6 +283,7 @@ impl BudgetTracker {
         if let Some(limit_at) = self.deadline
             && Instant::now() > limit_at
         {
+            self.mark_aborted();
             return Err(FilterError::TimedOut {
                 timeout_ms: self.timeout_ms,
             });

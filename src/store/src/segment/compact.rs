@@ -8,9 +8,11 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use kernel::{CodecId, Key, NodeId, Sequence, StoredEvent, StreamId, Timestamp};
+use kernel::{CodecId, Key, NodeId, Sequence, StoredEvent, StreamId, Timestamp, time_bucket_start};
 
-use crate::index::{BlockBloomProbe, Bloom2048, Bloom4096, FastBuildHasher, Fuse8, decode_uvarint};
+use crate::index::{
+    BlockBloomProbe, Bloom2048, Bloom4096, FastBuildHasher, Fuse8, decode_uvarint, zigzag_decode,
+};
 use crate::pool::segment_pool;
 use crate::postings::{
     DecodedIngestedPage, DecodedPostingPage, DeltaIds, FTS_PROMOTE_ROW_MAX, INGESTED_PAGE_ROWS,
@@ -19,7 +21,7 @@ use crate::postings::{
     PostingGranularity, PostingPageMeta, RawCompactPostingPage, RawPostingPageBuilder,
     UNIVERSAL_DF_DEN, UNIVERSAL_DF_NUM, build_raw_ingested_page, compress_raw_ingested_pages_batch,
     compress_raw_posting_pages_batch, decode_ingested_page, decode_posting_page,
-    delta_uvarint_byte_len, ordered_i64_to_u64, ordered_u64_to_i64,
+    delta_uvarint_byte_len, ordered_i64_to_u64, ordered_u64_to_i64, zstd_train_dict,
 };
 use crate::retention::RetentionTimeBasis;
 
@@ -27,12 +29,13 @@ use crate::retention::RetentionTimeBasis;
 use super::format::SegmentSummary;
 use super::format::{
     BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COLUMN_COUNT, ColumnDesc, ColumnKind,
-    FLAG_CONSTANT_KIND, FLAG_DELTA_ORIGINS, FLAG_SPARSE_EMPTY, FTS_ROW_LEVEL_MAX,
-    FUSE8_FTS_MIN_KEYS, FUSE8_PARENT_MIN_KEYS, FUSE8_SENDER_MIN_KEYS, L1_L2_PREUNION_MAX_NODES,
-    PARALLEL_BLOCK_WAVE, PASSTHROUGH_CHUNK_BLOCKS, PostingSectionKind, RAW_CODEC,
-    ReaderOverlaysMap, SCRATCH_TRIM_BYTES, SEGMENT_MAGIC, STREAM_MERGE_PAGE_BATCH, SectionRef,
-    SegmentError, TRAILER_INDEX_FLAGS_MASK, WAVE_RAW_BYTES_CAP, ZSTD_CODEC, decode_sparse_parents,
-    encode_sparse_parents, expected_trailer_flags, temp_path_for_boot,
+    FLAG_CONSTANT_KIND, FLAG_DELTA_ORIGINS, FLAG_SPARSE_EMPTY, FLAG_TIMES_GCD1000,
+    FLAG_TIMES_UNSIGNED_DELTA, FLAG_ZSTD_SEG_DICT, FTS_ROW_LEVEL_MAX, FUSE8_FTS_MIN_KEYS,
+    FUSE8_PARENT_MIN_KEYS, FUSE8_SENDER_MIN_KEYS, L1_L2_PREUNION_MAX_NODES, PARALLEL_BLOCK_WAVE,
+    PASSTHROUGH_CHUNK_BLOCKS, PostingSectionKind, RAW_CODEC, ReaderOverlaysMap, SCRATCH_TRIM_BYTES,
+    SEGMENT_MAGIC, STREAM_MERGE_PAGE_BATCH, SectionRef, SegmentError, TRAILER_INDEX_FLAGS_MASK,
+    WAVE_RAW_BYTES_CAP, ZSTD_CODEC, ZSTD_MIN_BYTES, decode_sparse_parents, encode_sparse_parents,
+    expected_trailer_flags, temp_path_for_boot,
 };
 use super::reader::{KeyFilterPageCache, SegmentReader};
 use super::writer::{
@@ -127,6 +130,8 @@ struct PassthroughBlockOutput {
     key_filter: BlockKeyFilter,
     raw_bytes: Vec<u8>,
     remapped_kinds: Option<(u64, Vec<u16>)>,
+    kind_counts: Option<Vec<(u16, u32)>>,
+    hour_counts: Option<Vec<(i64, u32)>>,
 }
 
 enum WaveBlockOutput {
@@ -1452,6 +1457,144 @@ struct RewrittenPassthroughBlock {
     meta: BlockMeta,
     raw_bytes: Vec<u8>,
     remapped_kinds: Option<(u64, Vec<u16>)>,
+    kind_counts: Option<Vec<(u16, u32)>>,
+    hour_counts: Option<Vec<(i64, u32)>>,
+}
+
+type PassthroughAggCounts = (Option<Vec<(u16, u32)>>, Option<Vec<(i64, u32)>>);
+
+pub(super) fn decode_passthrough_kind_counts(
+    col_buf: &[u8],
+    event_count: u32,
+    flags: u16,
+    kind_map: &[u16],
+) -> Option<Vec<(u16, u32)>> {
+    if flags & FLAG_CONSTANT_KIND != 0 {
+        if col_buf.len() != 4 {
+            return None;
+        }
+        let old_kid = u16::from_be_bytes([col_buf[0], col_buf[1]]) as usize;
+        return kind_map
+            .get(old_kid)
+            .copied()
+            .map(|mapped| vec![(mapped, event_count)]);
+    }
+    let expected_len = usize::try_from(event_count).ok()?.checked_mul(4)?;
+    if col_buf.len() != expected_len {
+        return None;
+    }
+    let mut counts: Vec<(u16, u32)> = Vec::new();
+    for chunk in col_buf.chunks_exact(4) {
+        let old_kid = u16::from_be_bytes([chunk[0], chunk[1]]) as usize;
+        let &mapped = kind_map.get(old_kid)?;
+        if let Some((_, c)) = counts.iter_mut().find(|(k, _)| *k == mapped) {
+            *c = c.saturating_add(1);
+        } else {
+            counts.push((mapped, 1));
+        }
+    }
+    Some(counts)
+}
+
+pub(super) fn decode_passthrough_hour_counts(
+    col_buf: &[u8],
+    event_count: u32,
+    earliest_at: Timestamp,
+    flags: u16,
+) -> Option<Vec<(i64, u32)>> {
+    let is_const = (flags & FLAG_SPARSE_EMPTY) != 0;
+    let unsigned = (flags & FLAG_TIMES_UNSIGNED_DELTA) != 0;
+    let gcd1000 = (flags & FLAG_TIMES_GCD1000) != 0;
+    if is_const || (!unsigned && gcd1000) {
+        return None;
+    }
+    let n = usize::try_from(event_count).ok()?;
+    let mut counts: Vec<(i64, u32)> = Vec::new();
+    let mut prev = earliest_at.as_millis();
+    let mut at = 0usize;
+    for _ in 0..n {
+        let raw_v = decode_uvarint(col_buf, &mut at)?;
+        let ts = if unsigned {
+            let scaled = if gcd1000 {
+                raw_v.checked_mul(1_000)?
+            } else {
+                raw_v
+            };
+            let delta = i64::try_from(scaled).ok()?;
+            prev.checked_add(delta)?
+        } else {
+            prev.wrapping_add(zigzag_decode(raw_v))
+        };
+        prev = ts;
+        let h = time_bucket_start(Timestamp::from_millis(ts), 3_600_000);
+        if let Some((_, c)) = counts.iter_mut().find(|(b, _)| *b == h) {
+            *c = c.saturating_add(1);
+        } else {
+            counts.push((h, 1));
+        }
+    }
+    (at == col_buf.len()).then_some(counts)
+}
+
+fn extract_passthrough_agg_counts(
+    orig_meta: &BlockMeta,
+    descs: &[ColumnDesc; COLUMN_COUNT],
+    body: &[u8],
+    reader: &SegmentReader,
+    remap: &ReaderDictRemap,
+    col_buf: &mut Vec<u8>,
+) -> PassthroughAggCounts {
+    let kind_counts = if orig_meta.kind_mask.is_power_of_two() && reader.kinds().len() <= 64 {
+        let old_kid = orig_meta.kind_mask.trailing_zeros() as usize;
+        remap
+            .kind_map
+            .get(old_kid)
+            .copied()
+            .map(|mapped| vec![(mapped, orig_meta.event_count)])
+    } else {
+        let desc = descs[ColumnKind::Kinds as usize];
+        if reader
+            .unpack_single_column_from_body(desc, body, col_buf)
+            .is_ok()
+        {
+            decode_passthrough_kind_counts(
+                col_buf,
+                orig_meta.event_count,
+                desc.flags,
+                &remap.kind_map,
+            )
+        } else {
+            None
+        }
+    };
+
+    let lo_h = time_bucket_start(orig_meta.earliest_at, 3_600_000);
+    let hi_h = time_bucket_start(orig_meta.latest_at, 3_600_000);
+    let hour_counts = if lo_h == hi_h {
+        Some(vec![(lo_h, orig_meta.event_count)])
+    } else {
+        let desc = descs[ColumnKind::Times as usize];
+        let is_const = (desc.flags & FLAG_SPARSE_EMPTY) != 0;
+        let unsigned = (desc.flags & FLAG_TIMES_UNSIGNED_DELTA) != 0;
+        let gcd1000 = (desc.flags & FLAG_TIMES_GCD1000) != 0;
+        if is_const || (!unsigned && gcd1000) {
+            None
+        } else if reader
+            .unpack_single_column_from_body(desc, body, col_buf)
+            .is_ok()
+        {
+            decode_passthrough_hour_counts(
+                col_buf,
+                orig_meta.event_count,
+                orig_meta.earliest_at,
+                desc.flags,
+            )
+        } else {
+            None
+        }
+    };
+
+    (kind_counts, hour_counts)
 }
 
 type ScannedKeyBlock = (usize, BlockMeta, Vec<(usize, Key)>);
@@ -1468,10 +1611,15 @@ fn rewrite_passthrough_block(
     remap: &ReaderDictRemap,
     mode: PassthroughMode,
     opts: &OwnedWriteOptions,
+    seg_dict: Option<&zstd::dict::EncoderDictionary<'static>>,
     col_buf: &mut Vec<u8>,
     zstd_scratch: &mut Vec<u8>,
     frame_buf: &mut Vec<u8>,
 ) -> Result<RewrittenPassthroughBlock, SegmentError> {
+    let body = &raw_buf[BLOCK_HEADER_BYTES..];
+    let (kind_counts, hour_counts) =
+        extract_passthrough_agg_counts(orig_meta, descs, body, reader, remap, col_buf);
+
     let rewrite_kinds = !remap.kind_identity;
     let orig_desc = descs[ColumnKind::Origins as usize];
     let origins_empty = orig_desc.flags & FLAG_SPARSE_EMPTY != 0 && orig_desc.raw_len == 0;
@@ -1480,9 +1628,20 @@ fn rewrite_passthrough_block(
     let parents_empty = parents_desc.flags & FLAG_SPARSE_EMPTY != 0 && parents_desc.raw_len == 0;
     let rewrite_parents = !remap.node_identity && orig_meta.has_parents && !parents_empty;
     let text_desc = descs[ColumnKind::Text as usize];
-    let rewrite_text = mode == PassthroughMode::TextUpgrade && text_desc.raw_len > 0;
+    let rest_desc = descs[ColumnKind::Rest as usize];
+    let min_dict_len = u32::try_from(ZSTD_MIN_BYTES).unwrap_or(64);
+    let rewrite_text = (mode == PassthroughMode::TextUpgrade && text_desc.raw_len > 0)
+        || (text_desc.flags & FLAG_ZSTD_SEG_DICT != 0)
+        || (seg_dict.is_some()
+            && text_desc.raw_len >= min_dict_len
+            && text_desc.raw_len <= (64 << 10)
+            && (text_desc.codec == ZSTD_CODEC || text_desc.codec == RAW_CODEC));
+    let rewrite_rest = (rest_desc.flags & FLAG_ZSTD_SEG_DICT != 0)
+        || (seg_dict.is_some()
+            && rest_desc.raw_len >= min_dict_len
+            && rest_desc.raw_len <= (64 << 10));
 
-    if !rewrite_kinds && !rewrite_origins && !rewrite_parents && !rewrite_text {
+    if !rewrite_kinds && !rewrite_origins && !rewrite_parents && !rewrite_text && !rewrite_rest {
         let updated_meta = BlockMeta {
             block_id: new_bid,
             stream_idx,
@@ -1493,10 +1652,11 @@ fn rewrite_passthrough_block(
             meta: updated_meta,
             raw_bytes: raw_buf.to_vec(),
             remapped_kinds: None,
+            kind_counts,
+            hour_counts,
         });
     }
 
-    let body = &raw_buf[BLOCK_HEADER_BYTES..];
     frame_buf.clear();
     frame_buf.resize(BLOCK_HEADER_BYTES, 0);
 
@@ -1550,7 +1710,7 @@ fn rewrite_passthrough_block(
                 frame_buf.extend_from_slice(col_buf);
                 RAW_CODEC
             } else {
-                pack_column_into(col_buf, false, opts, zstd_scratch, frame_buf)
+                pack_column_into(col_buf, false, None, opts, zstd_scratch, frame_buf).0
             };
             let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
             let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
@@ -1574,7 +1734,7 @@ fn rewrite_passthrough_block(
             )?;
             if changed {
                 let raw_len = u32::try_from(col_buf.len()).unwrap_or(u32::MAX);
-                let codec = pack_column_into(col_buf, false, opts, zstd_scratch, frame_buf);
+                let codec = pack_column_into(col_buf, false, None, opts, zstd_scratch, frame_buf).0;
                 let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
                 let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
                 ColumnDesc {
@@ -1613,7 +1773,8 @@ fn rewrite_passthrough_block(
             if changed {
                 let reencoded = encode_sparse_parents(&items);
                 let raw_len = u32::try_from(reencoded.len()).unwrap_or(u32::MAX);
-                let codec = pack_column_into(&reencoded, false, opts, zstd_scratch, frame_buf);
+                let codec =
+                    pack_column_into(&reencoded, false, None, opts, zstd_scratch, frame_buf).0;
                 let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
                 let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
                 ColumnDesc {
@@ -1630,15 +1791,39 @@ fn rewrite_passthrough_block(
         } else if idx == ColumnKind::Text as usize && rewrite_text {
             reader.unpack_single_column_from_body(desc, body, col_buf)?;
             let raw_len = u32::try_from(col_buf.len()).unwrap_or(u32::MAX);
-            let codec = pack_column_into(col_buf, true, opts, zstd_scratch, frame_buf);
+            let (codec, used_dict) =
+                pack_column_into(col_buf, true, seg_dict, opts, zstd_scratch, frame_buf);
             let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
             let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
+            let mut flags = desc.flags & !FLAG_ZSTD_SEG_DICT;
+            if used_dict {
+                flags |= FLAG_ZSTD_SEG_DICT;
+            }
             ColumnDesc {
                 rel_offset,
                 packed_len,
                 raw_len,
                 codec,
-                flags: desc.flags,
+                flags,
+                crc32c,
+            }
+        } else if idx == ColumnKind::Rest as usize && rewrite_rest {
+            reader.unpack_single_column_from_body(desc, body, col_buf)?;
+            let raw_len = u32::try_from(col_buf.len()).unwrap_or(u32::MAX);
+            let (codec, used_dict) =
+                pack_column_into(col_buf, false, seg_dict, opts, zstd_scratch, frame_buf);
+            let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
+            let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
+            let mut flags = desc.flags & !FLAG_ZSTD_SEG_DICT;
+            if used_dict {
+                flags |= FLAG_ZSTD_SEG_DICT;
+            }
+            ColumnDesc {
+                rel_offset,
+                packed_len,
+                raw_len,
+                codec,
+                flags,
                 crc32c,
             }
         } else {
@@ -1660,6 +1845,8 @@ fn rewrite_passthrough_block(
         meta: updated_meta,
         raw_bytes: frame_buf.as_slice().to_vec(),
         remapped_kinds,
+        kind_counts,
+        hour_counts,
     })
 }
 
@@ -1687,6 +1874,8 @@ fn apply_wave_results(
                         key_filter,
                         raw_bytes,
                         remapped_kinds,
+                        kind_counts,
+                        hour_counts,
                     } = *pt;
                     let file_offset = out.cursor;
                     out.write_all(&raw_bytes)?;
@@ -1713,6 +1902,8 @@ fn apply_wave_results(
                         bounds,
                         inputs[reader_idx].reader.ascii_chars(),
                         kind_info,
+                        kind_counts.as_deref(),
+                        hour_counts.as_deref(),
                     );
                     #[cfg(test)]
                     {
@@ -1905,6 +2096,7 @@ fn execute_wave_task(
     row_bits: u8,
     snap: &DictSnapshot,
     opts: &OwnedWriteOptions,
+    seg_dict: Option<&zstd::dict::EncoderDictionary<'static>>,
     target_text_codec_id: Option<CodecId>,
 ) -> Result<WaveTaskResult, SegmentError> {
     COMPACT_DEC_SCRATCH.with(|cell| {
@@ -1930,6 +2122,7 @@ fn execute_wave_task(
                 row_bits,
                 snap,
                 opts,
+                seg_dict,
                 target_text_codec_id,
                 &mut dec,
             ),
@@ -1951,6 +2144,7 @@ fn execute_wave_task(
                 row_bits,
                 snap,
                 opts,
+                seg_dict,
                 target_text_codec_id,
                 &mut dec,
             ),
@@ -1983,6 +2177,7 @@ fn execute_pure_passthrough_chunk(
     row_bits: u8,
     snap: &DictSnapshot,
     opts: &OwnedWriteOptions,
+    seg_dict: Option<&zstd::dict::EncoderDictionary<'static>>,
     target_text_codec_id: Option<CodecId>,
     dec: &mut CompactDecodeScratch,
 ) -> Result<WaveTaskResult, SegmentError> {
@@ -2008,6 +2203,7 @@ fn execute_pure_passthrough_chunk(
                 &dict_remaps[reader_idx],
                 mode,
                 opts,
+                seg_dict,
                 &mut dec.col_buf,
                 &mut dec.zstd_scratch,
                 &mut dec.frame_buf,
@@ -2020,6 +2216,8 @@ fn execute_pure_passthrough_chunk(
                     key_filter,
                     raw_bytes: rewritten.raw_bytes,
                     remapped_kinds: rewritten.remapped_kinds,
+                    kind_counts: rewritten.kind_counts,
+                    hour_counts: rewritten.hour_counts,
                 },
             )));
         } else {
@@ -2040,6 +2238,7 @@ fn execute_pure_passthrough_chunk(
                 row_bits,
                 snap,
                 opts,
+                seg_dict,
             )?;
             outputs.push(WaveBlockOutput::Built(Box::new(built)));
         }
@@ -2066,6 +2265,7 @@ fn execute_compact_stream_task(
     row_bits: u8,
     snap: &DictSnapshot,
     opts: &OwnedWriteOptions,
+    seg_dict: Option<&zstd::dict::EncoderDictionary<'static>>,
     target_text_codec_id: Option<CodecId>,
     dec: &mut CompactDecodeScratch,
 ) -> Result<WaveTaskResult, SegmentError> {
@@ -2099,6 +2299,7 @@ fn execute_compact_stream_task(
                             &dict_remaps[r_idx],
                             mode,
                             opts,
+                            seg_dict,
                             &mut dec.col_buf,
                             &mut dec.zstd_scratch,
                             &mut dec.frame_buf,
@@ -2111,6 +2312,8 @@ fn execute_compact_stream_task(
                                 key_filter,
                                 raw_bytes: rewritten.raw_bytes,
                                 remapped_kinds: rewritten.remapped_kinds,
+                                kind_counts: rewritten.kind_counts,
+                                hour_counts: rewritten.hour_counts,
                             },
                         )));
                         any_passthrough = true;
@@ -2134,6 +2337,7 @@ fn execute_compact_stream_task(
                             row_bits,
                             snap,
                             opts,
+                            seg_dict,
                         )?;
                         outputs.push(WaveBlockOutput::Built(Box::new(built)));
                     }
@@ -2171,6 +2375,7 @@ fn execute_compact_stream_task(
                             row_bits,
                             snap,
                             opts,
+                            seg_dict,
                         )?;
                         outputs.push(WaveBlockOutput::Built(Box::new(built)));
                     }
@@ -2200,6 +2405,7 @@ fn execute_compact_stream_task(
                             row_bits,
                             snap,
                             opts,
+                            seg_dict,
                         )?;
                         outputs.push(WaveBlockOutput::Built(Box::new(built)));
                     }
@@ -2233,6 +2439,7 @@ fn flush_compact_wave(
     row_bits: u8,
     snap: &Arc<DictSnapshot>,
     opts: &Arc<OwnedWriteOptions>,
+    seg_dict: Option<&Arc<zstd::dict::EncoderDictionary<'static>>>,
     inner_workers: usize,
     #[cfg(test)] stats: &mut CompactionStats,
 ) -> Result<(), SegmentError> {
@@ -2253,6 +2460,7 @@ fn flush_compact_wave(
                 row_bits,
                 snap,
                 opts,
+                seg_dict.map(Arc::as_ref),
                 target_text_codec_id,
             )?);
         }
@@ -2265,6 +2473,7 @@ fn flush_compact_wave(
         let kf_ref = Arc::clone(kf_caches);
         let snap_ref = Arc::clone(snap);
         let opts_ref = Arc::clone(opts);
+        let dict_ref = seg_dict.cloned();
         let task_count = tasks.len();
         let raw_results = segment_pool()
             .run_collect(task_count, inner_workers, move |idx| {
@@ -2278,6 +2487,7 @@ fn flush_compact_wave(
                     row_bits,
                     &snap_ref,
                     &opts_ref,
+                    dict_ref.as_deref(),
                     target_text_codec_id,
                 )
             })
@@ -2319,6 +2529,7 @@ fn encode_decoded_stream_immediate(
     max_blocks: usize,
     snap: &Arc<DictSnapshot>,
     opts: &Arc<OwnedWriteOptions>,
+    seg_dict: Option<&Arc<zstd::dict::EncoderDictionary<'static>>>,
     inner_workers: usize,
     #[cfg(test)] stats: &mut CompactionStats,
 ) -> Result<(), SegmentError> {
@@ -2347,8 +2558,16 @@ fn encode_decoded_stream_immediate(
     }
     let source = Arc::new(OwnedBlockSource::Slice(Arc::from(events)));
     for wave in specs.chunks(PARALLEL_BLOCK_WAVE) {
-        let built_wave =
-            build_block_wave(path, &source, wave, row_bits, snap, opts, inner_workers)?;
+        let built_wave = build_block_wave(
+            path,
+            &source,
+            wave,
+            row_bits,
+            snap,
+            opts,
+            seg_dict,
+            inner_workers,
+        )?;
         for built in built_wave {
             let file_offset = out.cursor;
             out.write_all(&built.bytes)?;
@@ -2360,6 +2579,159 @@ fn encode_decoded_stream_immediate(
         }
     }
     Ok(())
+}
+
+#[inline]
+fn block_matches_epoch_filter(
+    meta: &BlockMeta,
+    epoch_filter: Option<(RetentionTimeBasis, i64, i64)>,
+) -> bool {
+    let Some((basis, target_epoch, epoch_ms)) = epoch_filter else {
+        return true;
+    };
+    let (b_lo, b_hi) = basis.block_time_bounds(meta);
+    b_hi.div_euclid(epoch_ms) >= target_epoch && b_lo.div_euclid(epoch_ms) <= target_epoch
+}
+
+fn for_each_input_block(
+    input: &CompactInput,
+    mut visit: impl FnMut(&BlockMeta) -> Result<bool, SegmentError>,
+) -> Result<(), SegmentError> {
+    let reader = &input.reader;
+    let epoch_filter = input.time_epoch_filter;
+    match &input.stream_indices {
+        None => reader.for_each_all_blocks::<SegmentError>(|meta| {
+            if !block_matches_epoch_filter(meta, epoch_filter) {
+                return Ok(true);
+            }
+            visit(meta)
+        }),
+        Some(indices) => {
+            for &sidx in indices.iter() {
+                let Some(sid) = reader.stream_at(sidx) else {
+                    continue;
+                };
+                let mut keep_going = true;
+                reader.for_each_stream_block::<SegmentError>(sid, |meta| {
+                    if !block_matches_epoch_filter(meta, epoch_filter) {
+                        return Ok(true);
+                    }
+                    keep_going = visit(meta)?;
+                    Ok(keep_going)
+                })?;
+                if !keep_going {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn count_compaction_input_blocks(inputs: &[CompactInput]) -> Option<(u64, u64, Vec<usize>)> {
+    let mut total_blocks = 0u64;
+    let mut total_events = 0u64;
+    let mut input_block_counts = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if input.stream_indices.is_none() && input.time_epoch_filter.is_none() {
+            let b = u64::from(input.reader.block_count());
+            total_blocks = total_blocks.saturating_add(b);
+            total_events = total_events.saturating_add(input.reader.event_count());
+            input_block_counts.push(usize::try_from(b).unwrap_or(usize::MAX));
+        } else {
+            let mut b = 0u64;
+            let mut e = 0u64;
+            for_each_input_block(input, |meta| {
+                b = b.saturating_add(1);
+                e = e.saturating_add(u64::from(meta.event_count));
+                Ok(true)
+            })
+            .ok()?;
+            total_blocks = total_blocks.saturating_add(b);
+            total_events = total_events.saturating_add(e);
+            input_block_counts.push(usize::try_from(b).unwrap_or(usize::MAX));
+        }
+    }
+    Some((total_blocks, total_events, input_block_counts))
+}
+
+fn maybe_train_compaction_dict(
+    inputs: &[CompactInput],
+    opts: &OwnedWriteOptions,
+) -> Option<(Vec<u8>, Arc<zstd::dict::EncoderDictionary<'static>>)> {
+    const MAX_SAMPLE_BYTES: usize = 256 << 10;
+    const MAX_SINGLE_SAMPLE: usize = 4 << 10;
+    const MAX_SAMPLES: usize = 256;
+
+    // Only train per-segment dictionaries on L3 resting segments with high-cardinality small blocks.
+    if opts.zstd_level < 3 || opts.fast_text_codec {
+        return None;
+    }
+    let (total_blocks, total_events, input_block_counts) = count_compaction_input_blocks(inputs)?;
+    if total_blocks < 32 || total_events / total_blocks.max(1) >= 128 {
+        return None;
+    }
+
+    let mut sample_buf = Vec::with_capacity(MAX_SAMPLE_BYTES);
+    let mut sample_sizes = Vec::with_capacity(MAX_SAMPLES);
+    let mut raw_buf = Vec::new();
+    let mut col_buf = Vec::new();
+
+    let active_inputs = input_block_counts.iter().filter(|&&b| b > 0).count().max(1);
+    let per_input_budget = (MAX_SAMPLES / active_inputs).max(8);
+    for (input, &bcount) in inputs.iter().zip(&input_block_counts) {
+        if bcount == 0 {
+            continue;
+        }
+        let reader = &input.reader;
+        let step = (bcount / per_input_budget).max(1);
+        let mut seen = 0usize;
+        let _ = for_each_input_block(input, |meta| {
+            let take_this = seen.is_multiple_of(step);
+            seen += 1;
+            if !take_this {
+                return Ok(true);
+            }
+            if sample_sizes.len() >= MAX_SAMPLES || sample_buf.len() >= MAX_SAMPLE_BYTES {
+                return Ok(false);
+            }
+            if let Ok(descs) = reader.read_raw_block_uncached_into(meta, &mut raw_buf)
+                && let Some(body) = raw_buf.get(BLOCK_HEADER_BYTES..)
+            {
+                let rest_desc = descs[ColumnKind::Rest as usize];
+                let pick = if rest_desc.raw_len >= 64 {
+                    rest_desc
+                } else {
+                    descs[ColumnKind::Text as usize]
+                };
+                if pick.raw_len >= 64
+                    && reader
+                        .unpack_single_column_from_body(pick, body, &mut col_buf)
+                        .is_ok()
+                {
+                    let len = col_buf
+                        .len()
+                        .min(MAX_SINGLE_SAMPLE)
+                        .min(MAX_SAMPLE_BYTES.saturating_sub(sample_buf.len()));
+                    if len >= 32 {
+                        sample_buf.extend_from_slice(&col_buf[..len]);
+                        sample_sizes.push(len);
+                    }
+                }
+            }
+            Ok(sample_sizes.len() < MAX_SAMPLES && sample_buf.len() < MAX_SAMPLE_BYTES)
+        });
+        if sample_sizes.len() >= MAX_SAMPLES || sample_buf.len() >= MAX_SAMPLE_BYTES {
+            break;
+        }
+    }
+
+    let raw_dict = zstd_train_dict(&sample_buf, &sample_sizes, 32 << 10)?;
+    let enc = Arc::new(zstd::dict::EncoderDictionary::copy(
+        &raw_dict,
+        opts.zstd_level,
+    ));
+    Some((raw_dict, enc))
 }
 
 pub(crate) fn compact_segments_streaming_staged(
@@ -2424,6 +2796,12 @@ fn compact_segments_inner_staged(
     let row_bits = compute_row_bits(block_cap);
     let max_blocks = 1usize << (32 - usize::from(row_bits));
     let mut acc = SegmentIndexAcc::new(row_bits);
+    let seg_dict = if let Some((raw_dict, enc_dict)) = maybe_train_compaction_dict(inputs, opts) {
+        acc.rest_dict_raw = Some(raw_dict);
+        Some(enc_dict)
+    } else {
+        None
+    };
     let (nodes_preunioned, dict_remaps_vec) = preunion_compaction_dicts(path, inputs, &mut acc)?;
     let dict_remaps: Arc<[ReaderDictRemap]> = Arc::from(dict_remaps_vec);
     let expected_flags = expected_trailer_flags(opts.index);
@@ -2532,6 +2910,7 @@ fn compact_segments_inner_staged(
                 row_bits,
                 &snap,
                 opts,
+                seg_dict.as_ref(),
                 inner_workers,
                 #[cfg(test)]
                 &mut stats,
@@ -2592,6 +2971,7 @@ fn compact_segments_inner_staged(
                 max_blocks,
                 &snap,
                 opts,
+                seg_dict.as_ref(),
                 inner_workers,
                 #[cfg(test)]
                 &mut stats,
@@ -2670,6 +3050,7 @@ fn compact_segments_inner_staged(
                         row_bits,
                         &snap,
                         opts,
+                        seg_dict.as_ref(),
                         inner_workers,
                         #[cfg(test)]
                         &mut stats,
@@ -2718,6 +3099,7 @@ fn compact_segments_inner_staged(
                     row_bits,
                     &snap,
                     opts,
+                    seg_dict.as_ref(),
                     inner_workers,
                     #[cfg(test)]
                     &mut stats,
@@ -2745,6 +3127,7 @@ fn compact_segments_inner_staged(
             row_bits,
             &snap,
             opts,
+            seg_dict.as_ref(),
             inner_workers,
             #[cfg(test)]
             &mut stats,

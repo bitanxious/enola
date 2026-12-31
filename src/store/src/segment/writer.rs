@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::num::NonZeroU64;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use kernel::{
     CodecId, Codecs, Event, Extracted, FileHash, Key, Kind, NodeId, Sequence, Shape, StoredEvent,
-    StreamId, Timestamp,
+    StreamId, Timestamp, time_bucket_start,
 };
 #[cfg(not(feature = "mesh"))]
 use sha2::{Digest, Sha256};
@@ -31,7 +31,7 @@ use crate::postings::{
     MULTIGRAN_BUDGET_NUM, MULTIGRAN_MIN_BLOCKS, PostingGranularity, UNIVERSAL_DF_DEN,
     UNIVERSAL_DF_NUM, delta_uvarint_byte_len, ordered_i64_to_u64, ordered_u64_to_i64,
     stream_ingested_buckets, stream_posting_buckets, stream_single_ingested_bucket,
-    stream_single_posting_bucket, zstd_compress_tl_scratch,
+    stream_single_posting_bucket, zstd_compress_dict_scratch, zstd_compress_tl_scratch,
 };
 #[cfg(test)]
 use crate::postings::{
@@ -43,21 +43,22 @@ use crate::wal::sync_dir;
 use super::format::{
     BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COLUMN_COUNT, ColumnKind, Directory,
     FLAG_CONSTANT_KIND, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, FLAG_DELTA_ORIGINS, FLAG_SPARSE_EMPTY,
-    FLAG_TIMES_GCD1000, FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ, FTS_ROW_LEVEL_MAX,
-    FUSE8_FTS_MIN_KEYS, FUSE8_PARENT_MIN_KEYS, FUSE8_SENDER_MIN_KEYS, IndexConfig, IndexPageRef,
-    KEY_RANGE_MAX_BYTES, OverlayEntry, PAGE_BLOCKS, PARALLEL_BLOCK_WAVE, RADIX_PARALLEL_MIN_LEN,
-    RAW_CODEC, RAW_FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, RAW_FLAG_HAS_DEDUPS, RAW_FLAG_HAS_PARENTS,
+    FLAG_TIMES_GCD1000, FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ, FLAG_ZSTD_SEG_DICT,
+    FTS_ROW_LEVEL_MAX, FUSE8_FTS_MIN_KEYS, FUSE8_PARENT_MIN_KEYS, FUSE8_SENDER_MIN_KEYS,
+    IndexConfig, IndexPageRef, KEY_RANGE_MAX_BYTES, MAX_AGG_HOUR_BUCKETS, OverlayEntry,
+    PAGE_BLOCKS, PARALLEL_BLOCK_WAVE, RADIX_PARALLEL_MIN_LEN, RAW_CODEC,
+    RAW_FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, RAW_FLAG_HAS_DEDUPS, RAW_FLAG_HAS_PARENTS,
     RAW_FLAG_INGESTED_GCD1000, RAW_FLAG_INGESTED_UNSIGNED_DELTA, RAW_FLAG_KIND_CONSTANT,
     RAW_FLAG_ORIGINS_DELTA, RAW_FLAG_TIMES_GCD1000, RAW_FLAG_TIMES_UNSIGNED_DELTA,
     RAW_FLAG_UNIT_STRIDE_SEQ, SCRATCH_TRIM_BYTES, SEGMENT_MAGIC, SEQUENCE_STRIDE,
     SHORT_TERM_EPOCH_MAX_UNIQUE, SHORT_TERM_EPOCH_SLOTS, SectionRef, SegmentError, SegmentFilter,
     SegmentKeyRange, SegmentSummary, TRAILER_BYTES, TRAILER_FLAG_ADAPTIVE_KEY_FILTERS,
-    TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER, TermFilter2048, TermFilter4096,
-    WRITE_BUF_BYTES, ZSTD_CODEC, ZSTD_MIN_BYTES, build_kinds_label_filter,
-    build_sources_label_filter, build_streams_label_filter, compress_section,
-    encode_adaptive_key_filter_page, encode_block_page, encode_dicts, encode_directory,
-    encode_hot_index_dirs, encode_overlays, encode_sparse_dedups, encode_sparse_parents,
-    expected_trailer_flags, temp_path_for_boot,
+    TRAILER_FLAG_AGG_SUMMARY, TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER,
+    TRAILER_FLAG_REST_DICT, TermFilter2048, TermFilter4096, WRITE_BUF_BYTES, ZSTD_CODEC,
+    ZSTD_MIN_BYTES, build_kinds_label_filter, build_sources_label_filter,
+    build_streams_label_filter, compress_section, encode_adaptive_key_filter_page,
+    encode_block_page, encode_dicts, encode_directory, encode_hot_index_dirs, encode_overlays,
+    encode_sparse_dedups, encode_sparse_parents, expected_trailer_flags, temp_path_for_boot,
 };
 
 const RADIX_PARTITION_SINGLE_MIN_LEN: usize = 65_536;
@@ -164,6 +165,11 @@ pub(super) struct SegmentIndexAcc {
     pub(super) file_hashes: HashSet<FileHash, FastBuildHasher>,
     pub(super) ascii_chars: [u64; 2],
     pub(super) row_bits: u8,
+    pub(super) kind_counts: Vec<u64>,
+    pub(super) kind_counts_valid: bool,
+    pub(super) hour_counts: BTreeMap<i64, u64>,
+    pub(super) hour_counts_valid: bool,
+    pub(super) rest_dict_raw: Option<Vec<u8>>,
 }
 
 pub(super) struct SegmentBounds {
@@ -193,6 +199,8 @@ pub(super) struct BuiltBlock {
     pub(super) overlays: Vec<(Key, u32, OverlayEntry)>,
     pub(super) low_kind_mask: u64,
     pub(super) high_kind_ids: Vec<u16>,
+    pub(super) kind_counts: Vec<(u16, u32)>,
+    pub(super) hour_counts: Vec<(i64, u32)>,
     pub(super) file_hashes: Vec<FileHash>,
     pub(super) ascii_chars: [u64; 2],
 }
@@ -1258,6 +1266,46 @@ impl SegmentIndexAcc {
             file_hashes: HashSet::with_hasher(FastBuildHasher),
             ascii_chars: [0, 0],
             row_bits,
+            kind_counts: Vec::new(),
+            kind_counts_valid: true,
+            hour_counts: BTreeMap::new(),
+            hour_counts_valid: true,
+            rest_dict_raw: None,
+        }
+    }
+
+    fn absorb_agg_counts(
+        &mut self,
+        kind_counts: Option<&[(u16, u32)]>,
+        hour_counts: Option<&[(i64, u32)]>,
+    ) {
+        if self.kind_counts_valid {
+            if let Some(kc) = kind_counts {
+                for &(kid, cnt) in kc {
+                    let idx = usize::from(kid);
+                    if idx >= self.kind_counts.len() {
+                        self.kind_counts.resize(idx + 1, 0);
+                    }
+                    self.kind_counts[idx] = self.kind_counts[idx].saturating_add(u64::from(cnt));
+                }
+            } else {
+                self.kind_counts_valid = false;
+                self.kind_counts.clear();
+            }
+        }
+        if self.hour_counts_valid {
+            if let Some(hc) = hour_counts {
+                for &(hour_ms, cnt) in hc {
+                    *self.hour_counts.entry(hour_ms).or_insert(0) += u64::from(cnt);
+                }
+                if self.hour_counts.len() > MAX_AGG_HOUR_BUCKETS {
+                    self.hour_counts_valid = false;
+                    self.hour_counts.clear();
+                }
+            } else {
+                self.hour_counts_valid = false;
+                self.hour_counts.clear();
+            }
         }
     }
 
@@ -1282,6 +1330,7 @@ impl SegmentIndexAcc {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_passthrough(
         &mut self,
         mut meta: BlockMeta,
@@ -1290,7 +1339,10 @@ impl SegmentIndexAcc {
         bounds: &mut SegmentBounds,
         input_ascii_chars: [u64; 2],
         kind_info: PassthroughKindInfo,
+        kind_counts: Option<&[(u16, u32)]>,
+        hour_counts: Option<&[(i64, u32)]>,
     ) {
+        self.absorb_agg_counts(kind_counts, hour_counts);
         meta.file_offset = file_offset;
         bounds.event_count += u64::from(meta.event_count);
         bounds.min_seq = bounds.min_seq.min(meta.min_seq);
@@ -1413,6 +1465,7 @@ impl SegmentIndexAcc {
         if built.meta.has_parents {
             self.has_parents = true;
         }
+        self.absorb_agg_counts(Some(&built.kind_counts), Some(&built.hour_counts));
         self.used_low_kinds |= built.low_kind_mask;
         for kid in built.high_kind_ids {
             self.used_high_kinds.insert(kid);
@@ -2209,8 +2262,16 @@ fn write_segment_from_source_staged(
     let mut bounds = empty_bounds();
 
     for wave in specs.chunks(PARALLEL_BLOCK_WAVE) {
-        let built_wave =
-            build_block_wave(path, source, wave, row_bits, &snap, opts, inner_workers)?;
+        let built_wave = build_block_wave(
+            path,
+            source,
+            wave,
+            row_bits,
+            &snap,
+            opts,
+            None,
+            inner_workers,
+        )?;
         for built in built_wave {
             let file_offset = out.cursor;
             out.write_all(&built.bytes)?;
@@ -2252,6 +2313,7 @@ pub(super) fn compute_row_bits(block_cap: usize) -> u8 {
     u8::try_from(bits).unwrap_or(16)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_block_wave(
     path: &Path,
     source: &Arc<OwnedBlockSource>,
@@ -2259,6 +2321,7 @@ pub(super) fn build_block_wave(
     row_bits: u8,
     snap: &Arc<DictSnapshot>,
     opts: &Arc<OwnedWriteOptions>,
+    seg_dict: Option<&Arc<zstd::dict::EncoderDictionary<'static>>>,
     inner_workers: usize,
 ) -> Result<Vec<BuiltBlock>, SegmentError> {
     let workers = inner_workers.clamp(1, 128).min(wave.len().max(1));
@@ -2274,6 +2337,7 @@ pub(super) fn build_block_wave(
                 row_bits,
                 snap,
                 opts,
+                seg_dict.map(Arc::as_ref),
             )?);
         }
         return Ok(out);
@@ -2283,6 +2347,7 @@ pub(super) fn build_block_wave(
     let source_ref = Arc::clone(source);
     let snap_ref = Arc::clone(snap);
     let opts_ref = Arc::clone(opts);
+    let dict_ref = seg_dict.cloned();
     let path_arc: Arc<Path> = Arc::from(path);
     let results = segment_pool()
         .run_collect(wave.len(), workers, move |idx| {
@@ -2296,6 +2361,7 @@ pub(super) fn build_block_wave(
                 row_bits,
                 &snap_ref,
                 &opts_ref,
+                dict_ref.as_deref(),
             )
         })
         .map_err(|_| SegmentError::Corrupt {
@@ -2319,6 +2385,7 @@ pub(super) fn build_single_block_tl(
     row_bits: u8,
     snap: &DictSnapshot,
     opts: &OwnedWriteOptions,
+    seg_dict: Option<&zstd::dict::EncoderDictionary<'static>>,
 ) -> Result<BuiltBlock, SegmentError> {
     let Some((first_seq, first_ev)) = rows.get(0) else {
         return Err(SegmentError::Corrupt {
@@ -2433,8 +2500,19 @@ pub(super) fn build_single_block_tl(
                 scratch.cols.col_flags |= RAW_FLAG_INGESTED_GCD1000;
             }
         }
+        let mut block_kind_counts: Vec<(u16, u32)> = Vec::new();
+        let mut block_hour_counts: Vec<(i64, u32)> = Vec::new();
+        let single_hour =
+            time_bucket_start(earliest_at, 3_600_000) == time_bucket_start(latest_at, 3_600_000);
+        if single_hour {
+            block_hour_counts.push((
+                time_bucket_start(earliest_at, 3_600_000),
+                u32::try_from(rows.len()).unwrap_or(u32::MAX),
+            ));
+        }
         if uniform_kind {
             let first_kind = snap.kind_ids.get(&first_ev.kind).copied().unwrap_or(0);
+            block_kind_counts.push((first_kind, u32::try_from(rows.len()).unwrap_or(u32::MAX)));
             scratch.cols.col_flags |= RAW_FLAG_KIND_CONSTANT;
             scratch
                 .cols
@@ -2495,6 +2573,11 @@ pub(super) fn build_single_block_tl(
 
             if !uniform_kind {
                 let kind_id = snap.kind_ids.get(&event.kind).copied().unwrap_or(0);
+                if let Some((_, c)) = block_kind_counts.iter_mut().find(|(k, _)| *k == kind_id) {
+                    *c = c.saturating_add(1);
+                } else {
+                    block_kind_counts.push((kind_id, 1));
+                }
                 scratch.cols.kind_mask |= 1u64 << (kind_id % 64);
                 if kind_id < 64 {
                     scratch.cols.low_kind_mask |= 1u64 << kind_id;
@@ -2506,6 +2589,14 @@ pub(super) fn build_single_block_tl(
                     .cols
                     .kinds
                     .extend_from_slice(&event.version.to_be_bytes());
+            }
+            if !single_hour {
+                let h = time_bucket_start(event.at, 3_600_000);
+                if let Some((_, c)) = block_hour_counts.iter_mut().find(|(b, _)| *b == h) {
+                    *c = c.saturating_add(1);
+                } else {
+                    block_hour_counts.push((h, 1));
+                }
             }
 
             if !times_const {
@@ -2650,6 +2741,7 @@ pub(super) fn build_single_block_tl(
         frame_block_columns_into(
             &scratch.cols,
             opts,
+            seg_dict,
             &mut scratch.zstd_scratch,
             &mut scratch.frame_buf,
         );
@@ -2690,6 +2782,8 @@ pub(super) fn build_single_block_tl(
             overlays,
             low_kind_mask,
             high_kind_ids,
+            kind_counts: block_kind_counts,
+            hour_counts: block_hour_counts,
             file_hashes,
             ascii_chars,
         })
@@ -3444,6 +3538,7 @@ fn normalize_spans_with_ascii(
 pub(super) fn frame_block_columns_into(
     cols: &RawBlockColumns,
     opts: &OwnedWriteOptions,
+    seg_dict: Option<&zstd::dict::EncoderDictionary<'static>>,
     zstd_scratch: &mut Vec<u8>,
     frame_buf: &mut Vec<u8>,
 ) {
@@ -3467,20 +3562,31 @@ pub(super) fn frame_block_columns_into(
     let origins_delta = cols.col_flags & RAW_FLAG_ORIGINS_DELTA != 0;
     for (idx, &raw) in raw_columns.iter().enumerate() {
         let is_text = idx == ColumnKind::Text as usize;
+        let allow_seg_dict = idx == ColumnKind::Rest as usize || is_text;
         let skip_compress = (idx == ColumnKind::Kinds as usize && kind_constant) || raw.is_empty();
         let rel_offset = frame_buf.len() - BLOCK_HEADER_BYTES;
         let packed_start = frame_buf.len();
-        let codec_id = if skip_compress {
+        let (codec_id, used_seg_dict) = if skip_compress {
             frame_buf.extend_from_slice(raw);
-            RAW_CODEC
+            (RAW_CODEC, false)
         } else {
-            pack_column_into(raw, is_text, opts, zstd_scratch, frame_buf)
+            pack_column_into(
+                raw,
+                is_text,
+                if allow_seg_dict { seg_dict } else { None },
+                opts,
+                zstd_scratch,
+                frame_buf,
+            )
         };
         let packed_end = frame_buf.len();
         let packed_len = packed_end - packed_start;
         let crc = crc32c::crc32c(&frame_buf[packed_start..packed_end]);
 
         let mut flags = if raw.is_empty() { FLAG_SPARSE_EMPTY } else { 0 };
+        if used_seg_dict {
+            flags |= FLAG_ZSTD_SEG_DICT;
+        }
         if idx == ColumnKind::Sequences as usize && (cols.col_flags & RAW_FLAG_UNIT_STRIDE_SEQ != 0)
         {
             flags |= FLAG_UNIT_STRIDE_SEQ;
@@ -3528,10 +3634,11 @@ pub(super) fn frame_block_columns_into(
 pub(super) fn pack_column_into(
     raw: &[u8],
     is_text: bool,
+    seg_dict: Option<&zstd::dict::EncoderDictionary<'static>>,
     opts: &OwnedWriteOptions,
     zstd_scratch: &mut Vec<u8>,
     frame_buf: &mut Vec<u8>,
-) -> CodecId {
+) -> (CodecId, bool) {
     if is_text
         && let Some(name) = opts.text_codec.as_deref()
         && let Some(codec) = opts.codecs.named(name)
@@ -3546,17 +3653,25 @@ pub(super) fn pack_column_into(
             && packed.len() < raw.len()
         {
             frame_buf.extend_from_slice(&packed);
-            return codec.id();
+            return (codec.id(), false);
         }
+    }
+    if raw.len() >= ZSTD_MIN_BYTES
+        && raw.len() <= (64 << 10)
+        && let Some(dict) = seg_dict
+        && let Some(len) = zstd_compress_dict_scratch(raw, dict, zstd_scratch)
+    {
+        frame_buf.extend_from_slice(&zstd_scratch[..len]);
+        return (ZSTD_CODEC, true);
     }
     if raw.len() >= ZSTD_MIN_BYTES
         && let Some(len) = zstd_compress_tl_scratch(raw, opts.zstd_level, zstd_scratch)
     {
         frame_buf.extend_from_slice(&zstd_scratch[..len]);
-        return ZSTD_CODEC;
+        return (ZSTD_CODEC, false);
     }
     frame_buf.extend_from_slice(raw);
-    RAW_CODEC
+    (RAW_CODEC, false)
 }
 
 pub(super) fn trim_vec<T>(v: &mut Vec<T>) {
@@ -5364,6 +5479,16 @@ pub(super) fn finish_segment_file_staged(
     };
     let filter_blob = filter.encode();
     let filter_ref = out.write_section(&filter_blob)?;
+    let rest_dict_ref = if let Some(raw_dict) = &acc.rest_dict_raw {
+        let comp_dict = compress_section(raw_dict, opts.zstd_level);
+        out.write_section(&comp_dict)?
+    } else {
+        SectionRef {
+            offset: 0,
+            len: 0,
+            crc32c: 0,
+        }
+    };
 
     let tail_start = out.cursor;
     let index_dirs_ref = out.write_section(if compress_meta {
@@ -5382,6 +5507,25 @@ pub(super) fn finish_segment_file_staged(
         | TRAILER_FLAG_DETACHED_FILTER;
     if compress_meta {
         trailer_flags |= TRAILER_FLAG_COMPRESSED_META;
+    }
+    let kind_counts_out: Box<[u64]> = if acc.kind_counts_valid && !acc.dicts.kinds.is_empty() {
+        let mut kc = acc.kind_counts.clone();
+        kc.resize(acc.dicts.kinds.len(), 0);
+        kc.into_boxed_slice()
+    } else {
+        Box::default()
+    };
+    let hour_counts_out: Box<[(i64, u64)]> = if acc.hour_counts_valid && !acc.hour_counts.is_empty()
+    {
+        acc.hour_counts.iter().map(|(&h, &c)| (h, c)).collect()
+    } else {
+        Box::default()
+    };
+    if !kind_counts_out.is_empty() || !hour_counts_out.is_empty() {
+        trailer_flags |= TRAILER_FLAG_AGG_SUMMARY;
+    }
+    if rest_dict_ref.len > 0 {
+        trailer_flags |= TRAILER_FLAG_REST_DICT;
     }
 
     let dir = Directory {
@@ -5408,6 +5552,9 @@ pub(super) fn finish_segment_file_staged(
         seq_map: indexes.seq_map,
         ingested_index: indexes.ingested_index,
         index_dirs: index_dirs_ref,
+        rest_dict: rest_dict_ref,
+        kind_counts: kind_counts_out,
+        hour_counts: hour_counts_out,
     };
     let dir_ref = out.write_section(&encode_directory(&dir, &[]))?;
     let tail_len = u32::try_from(out.cursor.saturating_sub(tail_start) + TRAILER_BYTES as u64)
@@ -5566,14 +5713,14 @@ mod tests {
 
         // Compressible text >= ZSTD_MIN_BYTES uses ZSTD_CODEC directly.
         let repeated = b"enola streaming text payload repeated phrase ".repeat(20);
-        let id = pack_column_into(&repeated, true, &opts, &mut scratch, &mut frame);
+        let (id, _) = pack_column_into(&repeated, true, None, &opts, &mut scratch, &mut frame);
         assert_eq!(id, ZSTD_CODEC);
         assert!(frame.len() < repeated.len());
 
         // Tiny text < ZSTD_MIN_BYTES falls back to RAW_CODEC.
         frame.clear();
         let tiny = b"tiny text";
-        let tiny_id = pack_column_into(tiny, true, &opts, &mut scratch, &mut frame);
+        let (tiny_id, _) = pack_column_into(tiny, true, None, &opts, &mut scratch, &mut frame);
         assert_eq!(tiny_id, RAW_CODEC);
         assert_eq!(frame.as_slice(), tiny);
 
@@ -5843,7 +5990,7 @@ mod tests {
         let mut bounds = empty_bounds();
         for wave in specs.chunks(PARALLEL_BLOCK_WAVE) {
             let built_wave =
-                build_block_wave(file_path, &source, wave, row_bits, &snap, opts, 2).unwrap();
+                build_block_wave(file_path, &source, wave, row_bits, &snap, opts, None, 2).unwrap();
             for built in built_wave {
                 let file_offset = out.cursor;
                 out.write_all(&built.bytes).unwrap();

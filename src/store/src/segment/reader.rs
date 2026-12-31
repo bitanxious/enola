@@ -16,11 +16,13 @@ use kernel::{
     CodecError, CodecId, Codecs, Cursor, DedupKey, Event, InstanceName, Key, Kind, NodeId, Origin,
     Payload, Sequence, StoredEvent, StoredEventRef, StreamId, Timestamp,
 };
+use parking_lot::Mutex;
 
 use crate::index::{
     BlockBloomProbe, Bloom4096, FastBuildHasher, TextMatcher, decode_uvarint, encode_uvarint,
-    hash_bytes_u64, shortlex_cmp, shortlex_contains, zigzag_decode,
+    hash_bytes_u64, shortlex_cmp, shortlex_contains, splitmix64, zigzag_decode,
 };
+use crate::manifest::SegmentLease;
 #[cfg(feature = "mesh")]
 use crate::object::{ObjectBackendError, ObjectKey};
 #[cfg(feature = "mesh")]
@@ -28,33 +30,202 @@ use crate::placement::{DistributedStorage, run_sync_bridge};
 use crate::postings::{
     ColdPostingLookup, DecodedIngestedPage, DecodedPostingPage, IngestedDir, IngestedPageMeta,
     PACKED_LEN_MASK, PostingDir, PostingPageMeta, decode_ingested_dir, decode_ingested_page,
-    decode_posting_dir, decode_posting_page, lookup_cold_posting_entry,
-    zstd_decompress_prefix_tl_into, zstd_decompress_tl_into,
+    decode_posting_dir, decode_posting_page, lookup_cold_posting_entry, zstd_decompress_dict_into,
+    zstd_decompress_dict_prefix_into, zstd_decompress_prefix_tl_into, zstd_decompress_tl_into,
 };
 
 use super::format::{
     BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COALESCE_GAP_BYTES, COALESCE_MAX_SPAN_BYTES,
     COLUMN_COUNT, ColumnDesc, ColumnKind, Dictionaries, Directory, FLAG_CONSTANT_KIND,
     FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, FLAG_DELTA_ORIGINS, FLAG_SPARSE_EMPTY, FLAG_TIMES_GCD1000,
-    FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ, HOT_INDEX_DIR_INGESTED, HotIndexDirs,
-    IndexPageRef, KEY_FILTER_TAG_BLOOM, KEY_FILTER_TAG_EMPTY, KEY_FILTER_TAG_RANGE,
+    FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ, FLAG_ZSTD_SEG_DICT, HOT_INDEX_DIR_INGESTED,
+    HotIndexDirs, IndexPageRef, KEY_FILTER_TAG_BLOOM, KEY_FILTER_TAG_EMPTY, KEY_FILTER_TAG_RANGE,
     KEY_RANGE_MAX_BYTES, LAZY_METADATA_PREFIX_BYTES, LAZY_SINGLE_READ_MAX_BYTES,
     MAX_COLUMN_RAW_BYTES, MAX_POSTING_PAGE_BYTES, OverlayEntry, PAGE_BLOCKS, PostingSectionKind,
     RAW_CODEC, ReaderOverlaysMap, SEGMENT_MAGIC, SEQUENCE_STRIDE, SLAB_PAYLOAD_MAX,
     SPECULATIVE_DIR_READ_BYTES, SectionRef, SegmentError, SegmentFilter, TAIL_READ_BYTES,
     TRAILER_BYTES, TRAILER_FLAG_ADAPTIVE_KEY_FILTERS, TRAILER_FLAG_BLOCKED_BLOOM2,
-    TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER, TRAILER_FLAG_SHORT_TEXT,
-    ZSTD_CODEC, decode_block_page, decode_dicts, decode_directory, decode_hot_index_dirs,
-    decode_overlays_grouped, decode_sparse_dedups, decode_sparse_parents, decompress_section,
-    find_overlay_in_raw, parse_block_header, slice_in_tail, take,
+    TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER, TRAILER_FLAG_REST_DICT,
+    TRAILER_FLAG_SHORT_TEXT, ZSTD_CODEC, decode_block_page, decode_dicts, decode_directory,
+    decode_hot_index_dirs, decode_overlays_grouped, decode_sparse_dedups, decode_sparse_parents,
+    decompress_section, find_overlay_in_raw, parse_block_header, slice_in_tail, take,
 };
 
 #[cfg(feature = "mesh")]
 const REMOTE_RANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const PREFETCH_CHUNK_BYTES: usize = 2 << 20;
+#[cfg(target_os = "linux")]
+pub(crate) const DEFAULT_OPEN_SEGMENT_FILES: usize = 256;
+#[cfg(not(target_os = "linux"))]
+pub(crate) const DEFAULT_OPEN_SEGMENT_FILES: usize = 48;
+const MIN_OPEN_SEGMENT_FILES: usize = 8;
+const FILE_POOL_SHARDS: usize = 8;
+const REST_DECODER_DICT_APPROX_BYTES: usize = 128 << 10;
+const UNLOADED_BLOCK_META_APPROX_BYTES: usize = 96;
+const UNLOADED_BLOCK_HEADER_APPROX_BYTES: usize = 144;
+
+struct FdSlot {
+    key: u64,
+    file: Arc<File>,
+    referenced: bool,
+}
+
+struct FdShard {
+    slots: Vec<FdSlot>,
+    cap: usize,
+    clock_hand: usize,
+}
+
+impl FdShard {
+    fn evict_one(&mut self) -> Option<Arc<File>> {
+        let len = self.slots.len();
+        if len == 0 {
+            return None;
+        }
+        let mut hand = self.clock_hand % len;
+        for _ in 0..=len {
+            if self.slots[hand].referenced {
+                self.slots[hand].referenced = false;
+                hand = (hand + 1) % len;
+            } else {
+                let removed = self.slots.swap_remove(hand);
+                self.clock_hand = if self.slots.is_empty() {
+                    0
+                } else {
+                    hand % self.slots.len()
+                };
+                return Some(removed.file);
+            }
+        }
+        let removed = self.slots.swap_remove(hand);
+        self.clock_hand = if self.slots.is_empty() {
+            0
+        } else {
+            hand % self.slots.len()
+        };
+        Some(removed.file)
+    }
+}
+
+#[repr(align(128))]
+struct FdShardBucket {
+    mu: Mutex<FdShard>,
+}
+
+/// Strictly bounded sharded CLOCK pool of open segment [`File`] descriptors shared across cached
+/// [`SegmentReader`]s.
+pub(crate) struct SegmentFilePool {
+    shards: Box<[FdShardBucket]>,
+}
+
+impl SegmentFilePool {
+    pub(crate) fn new(max_open_files: usize) -> Self {
+        let cap = max_open_files.max(MIN_OPEN_SEGMENT_FILES);
+        let num_shards = FILE_POOL_SHARDS.min(max_open_files.max(1));
+        let base = cap / num_shards;
+        let rem = cap % num_shards;
+        let mut shards = Vec::with_capacity(num_shards);
+        for i in 0..num_shards {
+            let shard_cap = base + usize::from(i < rem);
+            shards.push(FdShardBucket {
+                mu: Mutex::new(FdShard {
+                    slots: Vec::with_capacity(shard_cap),
+                    cap: shard_cap,
+                    clock_hand: 0,
+                }),
+            });
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn shard_for(&self, key: u64) -> &FdShardBucket {
+        let shard_count = u64::try_from(self.shards.len()).unwrap_or(1);
+        let idx = usize::try_from(splitmix64(key) % shard_count).unwrap_or(0);
+        &self.shards[idx]
+    }
+
+    pub(crate) fn get_or_open(&self, key: u64, path: &Path) -> io::Result<Arc<File>> {
+        let shard_bucket = self.shard_for(key);
+        let pre_evicted = {
+            let mut shard = shard_bucket.mu.lock();
+            if let Some(slot) = shard.slots.iter_mut().find(|s| s.key == key) {
+                slot.referenced = true;
+                return Ok(Arc::clone(&slot.file));
+            }
+            if shard.slots.len() >= shard.cap {
+                shard.evict_one()
+            } else {
+                None
+            }
+        };
+        drop(pre_evicted);
+
+        let file = Arc::new(File::open(path)?);
+
+        let mut drop_after_unlock: Option<Arc<File>> = None;
+        let result = {
+            let mut shard = shard_bucket.mu.lock();
+            if let Some(slot) = shard.slots.iter_mut().find(|s| s.key == key) {
+                slot.referenced = true;
+                let existing = Arc::clone(&slot.file);
+                drop_after_unlock = Some(file);
+                existing
+            } else {
+                if shard.slots.len() >= shard.cap {
+                    drop_after_unlock = shard.evict_one();
+                }
+                shard.slots.push(FdSlot {
+                    key,
+                    file: Arc::clone(&file),
+                    referenced: true,
+                });
+                file
+            }
+        };
+        drop(drop_after_unlock);
+        Ok(result)
+    }
+
+    pub(crate) fn remove(&self, key: u64) {
+        let removed = {
+            let mut shard = self.shard_for(key).mu.lock();
+            if let Some(pos) = shard.slots.iter().position(|s| s.key == key) {
+                let slot = shard.slots.swap_remove(pos);
+                if shard.slots.is_empty() {
+                    shard.clock_hand = 0;
+                } else if shard.clock_hand >= shard.slots.len() {
+                    shard.clock_hand %= shard.slots.len();
+                }
+                Some(slot.file)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_count(&self) -> usize {
+        self.shards.iter().map(|s| s.mu.lock().slots.len()).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.shards.iter().map(|s| s.mu.lock().cap).sum()
+    }
+}
 
 pub(super) enum SegmentSource {
     Local(File),
+    PooledLocal {
+        pool: Arc<SegmentFilePool>,
+        pool_key: u64,
+        path: PathBuf,
+        _lease: Option<SegmentLease>,
+    },
     #[cfg(feature = "mesh")]
     Remote {
         key: ObjectKey,
@@ -271,6 +442,7 @@ pub struct SegmentReader {
     parents_dir: OnceLock<CachedPostingDir>,
     seq_map_dir: OnceLock<CachedPostingDir>,
     ingested_dir: OnceLock<CachedIngestedDir>,
+    rest_dict: OnceLock<Option<Arc<zstd::dict::DecoderDictionary<'static>>>>,
 }
 
 /// Decoded page of per-block adaptive key filters in word-major `SoA` layout.
@@ -310,6 +482,16 @@ impl SegmentSource {
             Self::Local(file) => {
                 let _ = check;
                 super::format::read_exact_at(file, offset, buf)
+            }
+            Self::PooledLocal {
+                pool,
+                pool_key,
+                path,
+                ..
+            } => {
+                let _ = check;
+                let file = pool.get_or_open(*pool_key, path)?;
+                super::format::read_exact_at(&file, offset, buf)
             }
             #[cfg(feature = "mesh")]
             Self::Remote {
@@ -396,7 +578,7 @@ impl SegmentSource {
 
     fn invalidate_range_cache(&self, offset: u64, len: u32) {
         match self {
-            Self::Local(_) => {
+            Self::Local(_) | Self::PooledLocal { .. } => {
                 let _ = (offset, len);
             }
             #[cfg(feature = "mesh")]
@@ -1724,12 +1906,19 @@ impl<'a, 's> LazyBlock<'a, 's> {
                 reason: "column checksum mismatch",
             });
         }
+        let dict = if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 {
+            self.reader.rest_decoder_dict()?
+        } else {
+            None
+        };
         unpack_column_prefix_into(
             desc.codec,
+            desc.flags,
             packed,
             desc.raw_len as usize,
             prefix_len,
             &self.reader.codecs,
+            dict,
             col_out,
         )?;
         Ok(true)
@@ -3236,8 +3425,7 @@ impl LazyBlock<'_, '_> {
                 let scratch = self.scratch.as_mut();
                 let body = &scratch.raw_block[BLOCK_HEADER_BYTES..len];
                 unpack_remaining_cols_from_body(
-                    &self.reader.path,
-                    &self.reader.codecs,
+                    self.reader,
                     &self.descs,
                     body,
                     &mut scratch.cols,
@@ -3248,8 +3436,7 @@ impl LazyBlock<'_, '_> {
                 let scratch = self.scratch.as_mut();
                 let body = &buf[range.start + BLOCK_HEADER_BYTES..range.end];
                 unpack_remaining_cols_from_body(
-                    &self.reader.path,
-                    &self.reader.codecs,
+                    self.reader,
                     &self.descs,
                     body,
                     &mut scratch.cols,
@@ -3284,11 +3471,18 @@ impl LazyBlock<'_, '_> {
                                 reason: "column checksum mismatch",
                             });
                         }
+                        let dict = if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 {
+                            self.reader.rest_decoder_dict()?
+                        } else {
+                            None
+                        };
                         unpack_column_into(
                             desc.codec,
+                            desc.flags,
                             packed,
                             desc.raw_len as usize,
                             &self.reader.codecs,
+                            dict,
                             &mut scratch.cols[idx],
                         )?;
                         scratch.loaded_mask |= bit;
@@ -3455,11 +3649,18 @@ impl LazyBlock<'_, '_> {
                     reason: "column checksum mismatch",
                 });
             }
+            let dict = if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 {
+                self.reader.rest_decoder_dict()?
+            } else {
+                None
+            };
             unpack_column_into(
                 desc.codec,
+                desc.flags,
                 packed,
                 desc.raw_len as usize,
                 &self.reader.codecs,
+                dict,
                 &mut scratch.cols[idx],
             )?;
             scratch.loaded_mask |= 1u16 << idx;
@@ -3533,19 +3734,25 @@ fn read_col_prefix_from_disk_into(
             reason: "column checksum mismatch",
         });
     }
+    let dict = if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 {
+        reader.rest_decoder_dict()?
+    } else {
+        None
+    };
     unpack_column_prefix_into(
         desc.codec,
+        desc.flags,
         &packed,
         desc.raw_len as usize,
         prefix_len,
         &reader.codecs,
+        dict,
         out,
     )
 }
 
 fn unpack_remaining_cols_from_body(
-    path: &Path,
-    codecs: &Codecs,
+    reader: &SegmentReader,
     descs: &[ColumnDesc; COLUMN_COUNT],
     body: &[u8],
     cols: &mut [Vec<u8>; COLUMN_COUNT],
@@ -3567,24 +3774,31 @@ fn unpack_remaining_cols_from_body(
             start
                 .checked_add(desc.packed_len as usize)
                 .ok_or_else(|| SegmentError::Corrupt {
-                    path: path.to_path_buf(),
+                    path: reader.path.clone(),
                     reason: "column slice out of bounds",
                 })?;
         let packed = body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
-            path: path.to_path_buf(),
+            path: reader.path.clone(),
             reason: "column slice out of bounds",
         })?;
         if crc32c::crc32c(packed) != desc.crc32c {
             return Err(SegmentError::Corrupt {
-                path: path.to_path_buf(),
+                path: reader.path.clone(),
                 reason: "column checksum mismatch",
             });
         }
+        let dict = if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 {
+            reader.rest_decoder_dict()?
+        } else {
+            None
+        };
         unpack_column_into(
             desc.codec,
+            desc.flags,
             packed,
             desc.raw_len as usize,
-            codecs,
+            &reader.codecs,
+            dict,
             &mut cols[idx],
         )?;
         *loaded_mask |= bit;
@@ -3606,6 +3820,28 @@ impl SegmentReader {
     ) -> Result<Self, SegmentError> {
         let file = File::open(path)?;
         Self::open_source_with_size(path, SegmentSource::Local(file), size_bytes, codecs, true)
+    }
+
+    pub(crate) fn open_pooled_with_size(
+        path: &Path,
+        size_bytes: u64,
+        codecs: Arc<Codecs>,
+        pool: Arc<SegmentFilePool>,
+        pool_key: u64,
+        lease: SegmentLease,
+    ) -> Result<Self, SegmentError> {
+        let pool_clone = Arc::clone(&pool);
+        let source = SegmentSource::PooledLocal {
+            pool,
+            pool_key,
+            path: path.to_path_buf(),
+            _lease: Some(lease),
+        };
+        let result = Self::open_source_with_size(path, source, size_bytes, codecs, true);
+        if result.is_err() {
+            pool_clone.remove(pool_key);
+        }
+        result
     }
 
     /// Opens a local segment for compaction without allocating per-block header caches.
@@ -3640,7 +3876,10 @@ impl SegmentReader {
     }
 
     pub(crate) const fn is_local(&self) -> bool {
-        matches!(self.source, SegmentSource::Local(_))
+        matches!(
+            self.source,
+            SegmentSource::Local(_) | SegmentSource::PooledLocal { .. }
+        )
     }
 
     fn open_source_with_size(
@@ -3732,6 +3971,7 @@ impl SegmentReader {
             parents_dir: OnceLock::new(),
             seq_map_dir: OnceLock::new(),
             ingested_dir: OnceLock::new(),
+            rest_dict: OnceLock::new(),
         };
         reader.populate_hot_index_dirs_from_tail(tail_start, &tail_buf)?;
         Ok(reader)
@@ -3739,6 +3979,47 @@ impl SegmentReader {
 
     pub const fn event_count(&self) -> u64 {
         self.dir.event_count
+    }
+
+    pub(crate) fn kind_counts(&self) -> Option<&[u64]> {
+        if !self.dir.kind_counts.is_empty() && self.dir.kind_counts.len() == self.dicts.kinds.len()
+        {
+            Some(&self.dir.kind_counts)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn hour_counts(&self) -> Option<&[(i64, u64)]> {
+        if self.dir.hour_counts.is_empty() {
+            None
+        } else {
+            Some(&self.dir.hour_counts)
+        }
+    }
+
+    #[inline]
+    pub(super) const fn has_rest_dict(&self) -> bool {
+        (self.dir.trailer_flags & TRAILER_FLAG_REST_DICT) != 0 && self.dir.rest_dict.len > 0
+    }
+
+    fn rest_decoder_dict(
+        &self,
+    ) -> Result<Option<&zstd::dict::DecoderDictionary<'static>>, SegmentError> {
+        if !self.has_rest_dict() {
+            return Ok(None);
+        }
+        if let Some(cached) = self.rest_dict.get() {
+            return Ok(cached.as_deref());
+        }
+        let packed = self.source.read_section(&self.path, self.dir.rest_dict)?;
+        let raw = decompress_section(&packed).ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "corrupt segment dictionary",
+        })?;
+        let dict = Arc::new(zstd::dict::DecoderDictionary::copy(&raw));
+        let _ = self.rest_dict.set(Some(dict));
+        Ok(self.rest_dict.get().and_then(|opt| opt.as_deref()))
     }
 
     pub const fn block_count(&self) -> u32 {
@@ -3752,6 +4033,13 @@ impl SegmentReader {
     /// Returns a conservative in-memory footprint estimate for this reader, including lazy metadata.
     pub(crate) fn approx_bytes(&self) -> usize {
         let dir_pages = self.dir.pages.len() * std::mem::size_of::<IndexPageRef>();
+        let kind_counts_bytes = self.dir.kind_counts.len() * std::mem::size_of::<u64>();
+        let hour_counts_bytes = self.dir.hour_counts.len() * std::mem::size_of::<(i64, u64)>();
+        let rest_dict_bytes = if self.has_rest_dict() {
+            REST_DECODER_DICT_APPROX_BYTES
+        } else {
+            0
+        };
         let filter_bytes = self.filter.get().map_or(0, |filter| {
             filter.fts.encoded_len()
                 + filter.senders.encoded_len()
@@ -3762,40 +4050,48 @@ impl SegmentReader {
                     0
                 }
         });
-        let initialized_block_metas = self
-            .pages_cache
-            .iter()
-            .filter_map(OnceLock::get)
-            .map(|page| page.len() * std::mem::size_of::<BlockMeta>())
-            .sum::<usize>();
-        let estimated_block_metas =
-            (self.dir.block_count as usize).saturating_mul(std::mem::size_of::<BlockMeta>());
+        let total_blocks = self.dir.block_count as usize;
+        let mut loaded_meta_blocks = 0usize;
+        let mut initialized_block_metas = 0usize;
+        for page in self.pages_cache.iter().filter_map(OnceLock::get) {
+            loaded_meta_blocks = loaded_meta_blocks.saturating_add(page.len());
+            initialized_block_metas = initialized_block_metas
+                .saturating_add(page.len().saturating_mul(std::mem::size_of::<BlockMeta>()));
+        }
+        let unloaded_meta_blocks = total_blocks.saturating_sub(loaded_meta_blocks);
         let pages_cache_bytes = self
             .pages_cache
             .len()
             .saturating_mul(std::mem::size_of::<OnceLock<Box<[BlockMeta]>>>())
-            .saturating_add(initialized_block_metas.max(estimated_block_metas));
+            .saturating_add(initialized_block_metas)
+            .saturating_add(unloaded_meta_blocks.saturating_mul(UNLOADED_BLOCK_META_APPROX_BYTES));
         let block_headers_bytes = if self.block_headers.is_empty() {
             0
         } else {
-            let initialized_block_headers = self
-                .block_headers
-                .iter()
-                .filter_map(OnceLock::get)
-                .map(|page| {
-                    page.len() * std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>()
-                })
-                .sum::<usize>();
-            let estimated_block_headers = (self.dir.block_count as usize)
-                .saturating_mul(std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>());
+            let mut loaded_header_blocks = 0usize;
+            let mut initialized_block_headers = 0usize;
+            for page in self.block_headers.iter().filter_map(OnceLock::get) {
+                loaded_header_blocks = loaded_header_blocks.saturating_add(page.len());
+                initialized_block_headers =
+                    initialized_block_headers.saturating_add(page.len().saturating_mul(
+                        std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>(),
+                    ));
+            }
+            let unloaded_header_blocks = total_blocks.saturating_sub(loaded_header_blocks);
             self.block_headers
                 .len()
                 .saturating_mul(std::mem::size_of::<OnceLock<BlockHeaderPage>>())
-                .saturating_add(initialized_block_headers.max(estimated_block_headers))
+                .saturating_add(initialized_block_headers)
+                .saturating_add(
+                    unloaded_header_blocks.saturating_mul(UNLOADED_BLOCK_HEADER_APPROX_BYTES),
+                )
         };
         std::mem::size_of::<Self>()
             .saturating_add(self.path.capacity())
             .saturating_add(dir_pages)
+            .saturating_add(kind_counts_bytes)
+            .saturating_add(hour_counts_bytes)
+            .saturating_add(rest_dict_bytes)
             .saturating_add(filter_bytes)
             .saturating_add(
                 self.hot_index_dirs
@@ -4748,7 +5044,7 @@ impl SegmentReader {
             });
         }
         let keep_inline = if dir_bytes_len > spec_len {
-            let prefix_for_check = if matches!(self.source, SegmentSource::Local(_)) {
+            let prefix_for_check = if self.is_local() {
                 Vec::new()
             } else {
                 spec_buf.clone()
@@ -5086,7 +5382,7 @@ impl SegmentReader {
             });
         }
         let keep_inline = if dir_bytes_len > spec_len {
-            let prefix_for_check = if matches!(self.source, SegmentSource::Local(_)) {
+            let prefix_for_check = if self.is_local() {
                 Vec::new()
             } else {
                 spec_buf.clone()
@@ -5854,11 +6150,18 @@ impl SegmentReader {
             });
         }
         let mut out = Vec::new();
+        let dict = if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 {
+            self.rest_decoder_dict()?
+        } else {
+            None
+        };
         unpack_column_into(
             desc.codec,
+            desc.flags,
             &packed,
             desc.raw_len as usize,
             &self.codecs,
+            dict,
             &mut out,
         )?;
         Ok(out)
@@ -6101,7 +6404,20 @@ impl SegmentReader {
             path: self.path.clone(),
             reason: "column slice out of bounds",
         })?;
-        unpack_column_into(desc.codec, packed, desc.raw_len as usize, &self.codecs, out)
+        let dict = if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 {
+            self.rest_decoder_dict()?
+        } else {
+            None
+        };
+        unpack_column_into(
+            desc.codec,
+            desc.flags,
+            packed,
+            desc.raw_len as usize,
+            &self.codecs,
+            dict,
+            out,
+        )
     }
 
     fn unpack_columns_from_body(
@@ -6126,11 +6442,18 @@ impl SegmentReader {
                 path: self.path.clone(),
                 reason: "column slice out of bounds",
             })?;
+            let dict = if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 {
+                self.rest_decoder_dict()?
+            } else {
+                None
+            };
             unpack_column_into(
                 desc.codec,
+                desc.flags,
                 packed,
                 desc.raw_len as usize,
                 &self.codecs,
+                dict,
                 &mut cols[idx],
             )?;
         }
@@ -6449,6 +6772,7 @@ fn validate_directory_sections(dir: &Directory, file_len: u64) -> bool {
         && valid(dir.seq_map)
         && valid(dir.ingested_index)
         && valid(dir.index_dirs)
+        && valid(dir.rest_dict)
         && dir
             .pages
             .iter()
@@ -6613,10 +6937,14 @@ fn validate_block_header_bytes(header: &[u8], body_len: u64) -> bool {
         | FLAG_UNIT_STRIDE_SEQ
         | FLAG_TIMES_UNSIGNED_DELTA
         | FLAG_TIMES_GCD1000
-        | FLAG_CUTS_SINGLE_SPAN_TRANSPOSED;
+        | FLAG_CUTS_SINGLE_SPAN_TRANSPOSED
+        | FLAG_ZSTD_SEG_DICT;
     let mut cursor = 0u64;
     for desc in &descs {
         if (desc.flags & !known_flags) != 0 {
+            return false;
+        }
+        if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 && desc.codec != ZSTD_CODEC {
             return false;
         }
         if (desc.raw_len as usize) > MAX_COLUMN_RAW_BYTES {
@@ -6990,11 +7318,14 @@ fn extract_single_origin_at(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unpack_column_into(
     codec_id: CodecId,
+    col_flags: u16,
     packed: &[u8],
     raw_len: usize,
     codecs: &Codecs,
+    seg_dict: Option<&zstd::dict::DecoderDictionary<'static>>,
     out: &mut Vec<u8>,
 ) -> Result<(), SegmentError> {
     if raw_len > MAX_COLUMN_RAW_BYTES {
@@ -7011,6 +7342,19 @@ fn unpack_column_into(
         return Ok(());
     }
     if codec_id == ZSTD_CODEC {
+        if (col_flags & FLAG_ZSTD_SEG_DICT) != 0 {
+            let Some(dict) = seg_dict else {
+                return Err(SegmentError::Codec(CodecError::Damaged(
+                    "missing segment dictionary",
+                )));
+            };
+            if zstd_decompress_dict_into(packed, raw_len, dict, out) {
+                return Ok(());
+            }
+            return Err(SegmentError::Codec(CodecError::Damaged(
+                "zstd dict column body",
+            )));
+        }
         if zstd_decompress_tl_into(packed, raw_len, out) {
             return Ok(());
         }
@@ -7020,12 +7364,15 @@ fn unpack_column_into(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unpack_column_prefix_into(
     codec_id: CodecId,
+    col_flags: u16,
     packed: &[u8],
     raw_len: usize,
     prefix_len: usize,
     codecs: &Codecs,
+    seg_dict: Option<&zstd::dict::DecoderDictionary<'static>>,
     out: &mut Vec<u8>,
 ) -> Result<(), SegmentError> {
     if raw_len > MAX_COLUMN_RAW_BYTES {
@@ -7033,7 +7380,7 @@ fn unpack_column_prefix_into(
     }
     let want = prefix_len.min(raw_len);
     if want >= raw_len {
-        return unpack_column_into(codec_id, packed, raw_len, codecs, out);
+        return unpack_column_into(codec_id, col_flags, packed, raw_len, codecs, seg_dict, out);
     }
     if codec_id == RAW_CODEC {
         if packed.len() != raw_len {
@@ -7046,6 +7393,19 @@ fn unpack_column_prefix_into(
         return Ok(());
     }
     if codec_id == ZSTD_CODEC {
+        if (col_flags & FLAG_ZSTD_SEG_DICT) != 0 {
+            let Some(dict) = seg_dict else {
+                return Err(SegmentError::Codec(CodecError::Damaged(
+                    "missing segment dictionary",
+                )));
+            };
+            if zstd_decompress_dict_prefix_into(packed, raw_len, want, dict, out) {
+                return Ok(());
+            }
+            return Err(SegmentError::Codec(CodecError::Damaged(
+                "zstd dict column body",
+            )));
+        }
         if zstd_decompress_prefix_tl_into(packed, raw_len, want, out) {
             return Ok(());
         }
@@ -8263,5 +8623,117 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn segment_file_pool_enforces_exact_non_power_of_two_cap_and_reuses_hot_handles() {
+        for req_cap in [0usize, 1, 4, 7, 8, 9, 16, 24, 25, 48, 256] {
+            let pool = SegmentFilePool::new(req_cap);
+            assert_eq!(pool.capacity(), req_cap.max(MIN_OPEN_SEGMENT_FILES));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SegmentFilePool::new(24);
+        assert_eq!(pool.capacity(), 24);
+        let paths: Vec<PathBuf> = (0..60u64)
+            .map(|i| {
+                let p = dir.path().join(format!("seg_{i:03}.eblk"));
+                std::fs::write(&p, b"data").unwrap();
+                p
+            })
+            .collect();
+
+        for (idx, path) in paths.iter().enumerate() {
+            let key = idx as u64 + 1;
+            let first = pool.get_or_open(key, path).unwrap();
+            let second = pool.get_or_open(key, path).unwrap();
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "newly opened handle must be admitted immediately without ghost rejection"
+            );
+            assert!(pool.open_count() <= 24);
+        }
+        assert_eq!(pool.open_count(), 24);
+
+        for idx in 0..60u64 {
+            pool.remove(idx + 1);
+        }
+        assert_eq!(pool.open_count(), 0);
+    }
+
+    #[test]
+    fn approx_bytes_accounts_for_lazy_metadata_counts_and_rest_dict() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("approx_meta.eblk");
+        let codecs = Arc::new(Codecs::default());
+        let events = make_reader_test_events(256);
+        let opts = SegmentWriteOptions {
+            codecs: &codecs,
+            text_codec: None,
+            fast_text_codec: false,
+            zstd_level: 1,
+            shapes: &[],
+            block_events: 16,
+            index: IndexConfig::default(),
+            sync_file: false,
+            sync_parent_dir: false,
+        };
+        let summary = write_segment(&seg_path, events, &opts).unwrap();
+
+        let normal = SegmentReader::open(&seg_path, Arc::clone(&codecs)).unwrap();
+        let compact =
+            SegmentReader::open_for_compaction(&seg_path, summary.size_bytes, codecs).unwrap();
+        let blocks = normal.block_count() as usize;
+        assert_eq!(blocks, 16);
+        assert!(
+            normal.approx_bytes()
+                >= blocks * (UNLOADED_BLOCK_META_APPROX_BYTES + UNLOADED_BLOCK_HEADER_APPROX_BYTES)
+        );
+        assert!(normal.approx_bytes() > compact.approx_bytes());
+        assert!(compact.approx_bytes() >= blocks * UNLOADED_BLOCK_META_APPROX_BYTES);
+    }
+
+    #[test]
+    fn open_pooled_with_size_removes_fd_from_pool_on_corrupt_segment() {
+        use crate::manifest::{LeaseTable, SegmentId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_path = dir.path().join("corrupt.eblk");
+        std::fs::write(&bad_path, vec![0xABu8; 256]).unwrap();
+
+        let pool = Arc::new(SegmentFilePool::new(16));
+        let leases = LeaseTable::new();
+        let seg_id = SegmentId(42);
+        let lease = leases.acquire(seg_id);
+        let err = SegmentReader::open_pooled_with_size(
+            &bad_path,
+            256,
+            Arc::new(Codecs::default()),
+            Arc::clone(&pool),
+            seg_id.0,
+            lease,
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            pool.open_count(),
+            0,
+            "failed pooled open must evict the corrupt segment handle from the FD pool"
+        );
+    }
+
+    #[test]
+    fn validate_directory_sections_rejects_out_of_bounds_rest_dict() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = write_chunk_test_segment(dir.path());
+        let file_len = std::fs::metadata(&reader.path).unwrap().len();
+        assert!(validate_directory_sections(&reader.dir, file_len));
+
+        let mut bad_dir = reader.dir;
+        bad_dir.rest_dict = SectionRef {
+            offset: file_len,
+            len: 64,
+            crc32c: 0,
+        };
+        assert!(!validate_directory_sections(&bad_dir, file_len));
     }
 }

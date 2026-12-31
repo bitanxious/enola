@@ -545,8 +545,8 @@ impl Default for MaintenanceSection {
     fn default() -> Self {
         Self {
             enabled: true,
-            seal_interval_secs: 30,
-            compact_interval_secs: 60,
+            seal_interval_secs: 5,
+            compact_interval_secs: 10,
             retention_interval_secs: 3_600,
             #[cfg(feature = "files")]
             pack_seal_interval_secs: 300,

@@ -30,7 +30,12 @@ const URGENT_L2_BUCKET_SEGMENTS: usize = 32;
 const L3_TIER_COMPACTION_TRIGGER: usize = 4;
 const L3_TIER_BOUNDS: [u64; 3] = [4 << 20, 16 << 20, 64 << 20];
 pub(super) const COMPACTION_MEM_BUDGET_BYTES: u64 = 2 << 30;
-pub(super) const MAX_COMPACTION_OPEN_FDS: usize = 128;
+pub(super) const BACKGROUND_COMPACTION_MEM_BUDGET_BYTES: u64 = COMPACTION_MEM_BUDGET_BYTES / 4;
+pub(super) const BACKGROUND_COMPACTION_MAX_WORKERS: usize = 4;
+#[cfg(target_os = "linux")]
+pub(super) const MAX_COMPACTION_OPEN_FDS: usize = 64;
+#[cfg(not(target_os = "linux"))]
+pub(super) const MAX_COMPACTION_OPEN_FDS: usize = 48;
 const MIN_ESTIMATED_JOB_WORKING_SET_BYTES: u64 = 32 << 20;
 const PUBLISH_PIPELINE_CAPACITY: usize = 2;
 pub(super) const MAX_FANOUT_INPUT_SEGMENTS: usize = 96;
@@ -75,6 +80,12 @@ struct PublishOutcome {
     first_err: Option<StoreError>,
 }
 
+#[derive(Clone, Copy)]
+struct CompactionBudget {
+    workers: usize,
+    mem_budget_bytes: u64,
+}
+
 struct BucketRunCtx<'a> {
     store: &'a Arc<StoreInner>,
     level: SegmentLevel,
@@ -87,9 +98,29 @@ struct BucketRunCtx<'a> {
 impl StoreInner {
     /// Executes a single compaction step across L0, L1, L2, and L3, returning `true` if work was done.
     pub(super) fn compact_step(self: &Arc<Self>) -> Result<bool, StoreError> {
+        self.compact_step_with_budget(|local| CompactionBudget {
+            workers: resolve_compaction_workers(local.config.compaction_workers),
+            mem_budget_bytes: COMPACTION_MEM_BUDGET_BYTES,
+        })
+    }
+
+    /// Executes a single throttled background compaction step so WAL sealing and readers keep
+    /// priority on the shared worker pool and memory budget.
+    pub(super) fn compact_step_background(self: &Arc<Self>) -> Result<bool, StoreError> {
+        self.compact_step_with_budget(|local| CompactionBudget {
+            workers: background_compaction_workers(local.config.compaction_workers),
+            mem_budget_bytes: BACKGROUND_COMPACTION_MEM_BUDGET_BYTES,
+        })
+    }
+
+    fn compact_step_with_budget(
+        self: &Arc<Self>,
+        resolve_budget: impl FnOnce(&LocalWriteHandle) -> CompactionBudget,
+    ) -> Result<bool, StoreError> {
         let local = self.require_local()?;
         let _compact_guard = local.compact_mu.lock();
-        let outcome = self.run_compaction_once(local);
+        let budget = resolve_budget(local);
+        let outcome = self.run_compaction_once(local, budget);
         match &outcome {
             Ok(false) => {
                 self.health_errors.lock().last_merge = None;
@@ -108,7 +139,11 @@ impl StoreInner {
         Ok(())
     }
 
-    fn run_compaction_once(self: &Arc<Self>, local: &LocalWriteHandle) -> Result<bool, StoreError> {
+    fn run_compaction_once(
+        self: &Arc<Self>,
+        local: &LocalWriteHandle,
+        budget: CompactionBudget,
+    ) -> Result<bool, StoreError> {
         let epoch_cfg = local
             .config
             .retention
@@ -140,32 +175,32 @@ impl StoreInner {
             && !has_urgent_l2_backlog(&l2_by_group, l2_trigger, l3_cap)
         {
             let window = select_direct_l3_window(&mut l0, &mut l1, l0_direct_l3_threshold);
-            self.compact_fanout_to_buckets(local, &window, SegmentLevel::L3)?;
+            self.compact_fanout_to_buckets(local, &window, SegmentLevel::L3, budget)?;
             return Ok(true);
         }
 
         let l2_groups = select_l2_to_l3_groups(l2_by_group, &l3_by_group, l2_trigger, l3_cap);
         if !l2_groups.is_empty() {
-            self.compact_l2_buckets_to_l3(local, l2_groups)?;
+            self.compact_l2_buckets_to_l3(local, l2_groups, budget)?;
             return Ok(true);
         }
 
         let l3_groups = select_l3_tier_groups(l3_by_group, l3_cap);
         if !l3_groups.is_empty() {
-            self.compact_l2_buckets_to_l3(local, l3_groups)?;
+            self.compact_l2_buckets_to_l3(local, l3_groups, budget)?;
             return Ok(true);
         }
 
         if l1.len() >= l1_trigger {
             l1.sort_by_key(|seg| seg.seg_id);
             l1.truncate(l1_trigger.min(MAX_FANOUT_INPUT_SEGMENTS));
-            self.compact_fanout_to_buckets(local, &l1, SegmentLevel::L2)?;
+            self.compact_fanout_to_buckets(local, &l1, SegmentLevel::L2, budget)?;
             return Ok(true);
         }
 
         if l0.len() >= l0_direct_l3_threshold {
             let window = select_direct_l3_window(&mut l0, &mut l1, l0_direct_l3_threshold);
-            self.compact_fanout_to_buckets(local, &window, SegmentLevel::L3)?;
+            self.compact_fanout_to_buckets(local, &window, SegmentLevel::L3, budget)?;
             return Ok(true);
         }
 
@@ -178,14 +213,14 @@ impl StoreInner {
                     .clamp(8, MAX_FANOUT_INPUT_SEGMENTS),
             );
             l0.truncate(batch_len);
-            self.compact_fanout_to_buckets(local, &l0, SegmentLevel::L2)?;
+            self.compact_fanout_to_buckets(local, &l0, SegmentLevel::L2, budget)?;
             return Ok(true);
         }
 
         if l0.len() >= l0_trigger {
             l0.sort_by_key(|seg| seg.seg_id);
             l0.truncate(l0_trigger.saturating_mul(2));
-            self.compact_into_single(local, &l0, SegmentLevel::L1, None)?;
+            self.compact_into_single(local, &l0, SegmentLevel::L1, None, budget)?;
             return Ok(true);
         }
 
@@ -234,6 +269,7 @@ impl StoreInner {
         inputs: &[SegmentMeta],
         target_level: SegmentLevel,
         target_bucket: Option<u8>,
+        budget: CompactionBudget,
     ) -> Result<(), StoreError> {
         let _guard = self.read.catalog.load();
         let mut compact_inputs = Vec::with_capacity(inputs.len());
@@ -262,7 +298,7 @@ impl StoreInner {
             _ => {}
         }
         let opts = self.owned_write_options_for(local, target_level, true, true);
-        let workers = resolve_compaction_workers(local.config.compaction_workers);
+        let workers = budget.workers;
         let staged_opt = {
             let compact_inputs: Arc<[CompactInput]> = Arc::from(compact_inputs);
             compact_segments_streaming_staged(
@@ -330,8 +366,8 @@ impl StoreInner {
                 swapped
             }
         };
-        Self::retire_catalog_entries(local, inputs, prev);
         self.evict_segment_caches(inputs);
+        self.retire_catalog_entries(local, inputs, prev);
         Ok(())
     }
 
@@ -339,6 +375,7 @@ impl StoreInner {
         self: &Arc<Self>,
         local: &LocalWriteHandle,
         groups: Vec<(u8, Vec<SegmentMeta>)>,
+        budget: CompactionBudget,
     ) -> Result<(), StoreError> {
         let _guard = self.read.catalog.load();
         let upgrade_fast_l2 = matches!(local.config.text_codec.as_str(), "chat-1" | "chat-2");
@@ -386,13 +423,12 @@ impl StoreInner {
 
         let opts = self.owned_write_options_for(local, SegmentLevel::L3, true, true);
         let epoch = self.writer_epoch();
-        let budget = resolve_compaction_workers(local.config.compaction_workers);
         let (outer_workers, inner_workers) = split_compaction_worker_budget(
-            budget,
+            budget.workers,
             jobs.len(),
             max_job_bytes,
             max_inputs_per_job,
-            COMPACTION_MEM_BUDGET_BYTES,
+            budget.mem_budget_bytes,
         );
         let ctx = BucketRunCtx {
             store: self,
@@ -411,6 +447,7 @@ impl StoreInner {
         local: &LocalWriteHandle,
         inputs: &[SegmentMeta],
         target_level: SegmentLevel,
+        budget: CompactionBudget,
     ) -> Result<(), StoreError> {
         let _guard = self.read.catalog.load();
         let mut readers = Vec::with_capacity(inputs.len());
@@ -450,21 +487,20 @@ impl StoreInner {
         let sync_parent_dir = target_level == SegmentLevel::L3;
         let opts = self.owned_write_options_for(local, target_level, true, sync_parent_dir);
         let epoch = self.writer_epoch();
-        let budget = resolve_compaction_workers(local.config.compaction_workers);
         let estimated_job_bytes = total_input_bytes / (jobs.len().max(1) as u64);
         let (mut outer_workers, mut inner_workers) = split_compaction_worker_budget(
-            budget,
+            budget.workers,
             jobs.len(),
             estimated_job_bytes,
             0,
-            COMPACTION_MEM_BUDGET_BYTES,
+            budget.mem_budget_bytes,
         );
         let max_outer_for_shared_fds = MAX_COMPACTION_OPEN_FDS
             .saturating_sub(readers.len().saturating_add(PUBLISH_PIPELINE_CAPACITY))
             .max(1);
         if outer_workers > max_outer_for_shared_fds {
             outer_workers = max_outer_for_shared_fds;
-            inner_workers = (budget.max(1) / outer_workers).max(1);
+            inner_workers = (budget.workers.max(1) / outer_workers).max(1);
         }
         drop(readers);
 
@@ -540,8 +576,8 @@ impl StoreInner {
             drop(catalog_guard);
             swapped
         };
-        Self::retire_catalog_entries(local, retired, prev);
         self.evict_segment_caches(retired);
+        self.retire_catalog_entries(local, retired, prev);
         Ok(())
     }
 }
@@ -904,6 +940,10 @@ pub(super) fn resolve_compaction_workers(configured: usize) -> usize {
         return crate::pool::configured_max_threads().map_or(workers, |cap| workers.min(cap));
     }
     crate::pool::max_threads()
+}
+
+pub(super) fn background_compaction_workers(configured: usize) -> usize {
+    (resolve_compaction_workers(configured) / 4).clamp(1, BACKGROUND_COMPACTION_MAX_WORKERS)
 }
 
 pub(super) fn split_worker_budget(budget: usize, jobs: usize) -> (usize, usize) {

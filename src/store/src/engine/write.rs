@@ -101,6 +101,7 @@ pub(super) struct HotPage {
     pub(super) key_bloom: Bloom256,
     pub(super) has_keys: bool,
     pub(super) has_parents: bool,
+    pub(super) approx_bytes: u64,
     pub(super) rows: HotPageRows,
     text_index: OnceLock<Option<HotTextIndex>>,
 }
@@ -127,6 +128,7 @@ pub(super) struct HotState {
     pub(crate) min_seq: Option<Sequence>,
     pub(super) max_seq: Option<Sequence>,
     pub(super) total_events: usize,
+    pub(super) total_bytes: u64,
 }
 
 pub(super) type HotSnapshot = Arc<HotState>;
@@ -329,6 +331,7 @@ impl HotPage {
         let mut key_bloom = Bloom256::default();
         let mut has_keys = false;
         let mut has_parents = false;
+        let mut approx_bytes = 0u64;
 
         for ev in slice {
             min_at = min_at.min(ev.at);
@@ -338,6 +341,9 @@ impl HotPage {
             source_bloom.insert_bytes(ev.source.as_bytes());
             stream_bloom.insert_bytes(ev.stream.as_bytes());
             kind_bloom.insert_bytes(ev.kind.as_bytes());
+            approx_bytes = approx_bytes
+                .saturating_add(ev.payload.as_slice().len() as u64)
+                .saturating_add(160);
             if let Some(key) = &ev.key {
                 has_keys = true;
                 key_bloom.insert_bytes(key.as_bytes());
@@ -361,6 +367,7 @@ impl HotPage {
             key_bloom,
             has_keys,
             has_parents,
+            approx_bytes,
             rows,
             text_index: OnceLock::new(),
         }))
@@ -500,8 +507,10 @@ impl HotState {
         let mut min_seq: Option<Sequence> = None;
         let mut max_seq: Option<Sequence> = None;
         let mut total_events = 0usize;
+        let mut total_bytes = 0u64;
         for page in &pages {
             total_events = total_events.saturating_add(page.len());
+            total_bytes = total_bytes.saturating_add(page.approx_bytes);
             min_seq = Some(min_seq.map_or(page.first_seq, |m| m.min(page.first_seq)));
             max_seq = Some(max_seq.map_or(page.last_seq, |m| m.max(page.last_seq)));
         }
@@ -512,6 +521,11 @@ impl HotState {
             let first = chunk.first_seq;
             let last = first.plus(last_off as u64);
             total_events = total_events.saturating_add(chunk.events().len());
+            for ev in chunk.events() {
+                total_bytes = total_bytes
+                    .saturating_add(ev.payload.as_slice().len() as u64)
+                    .saturating_add(160);
+            }
             min_seq = Some(min_seq.map_or(first, |m| m.min(first)));
             max_seq = Some(max_seq.map_or(last, |m| m.max(last)));
         }
@@ -522,6 +536,7 @@ impl HotState {
             min_seq,
             max_seq,
             total_events,
+            total_bytes,
         }
     }
 
@@ -1148,6 +1163,10 @@ impl StoreInner {
         if let Some((wal_dir, next_id)) = arm_standby {
             maybe_prepare_standby(local, &wal_dir, next_id);
         }
+        let max_hot = local.config.max_hot_bytes;
+        if max_hot > 0 && local.write.hot_bytes.load(Ordering::Acquire) >= max_hot / 2 {
+            local.hot_maint.notify_work();
+        }
         Ok(first)
     }
 
@@ -1201,6 +1220,12 @@ impl StoreInner {
         let local = self
             .local()
             .ok_or_else(|| to_storage_err("append events", StoreError::ReadOnly))?;
+        let max_hot = local.config.max_hot_bytes;
+        if max_hot > 0 {
+            local
+                .hot_maint
+                .wait_for_hot_space(&local.write.hot_bytes, max_hot);
+        }
         let full_partition = local.config.partition.bucket_start == 0
             && local.config.partition.bucket_end == u8::MAX;
         if !full_partition {
@@ -1319,8 +1344,14 @@ fn drop_hot_wals(local: &LocalWriteHandle, remove_ids: &HashSet<u64>) {
     };
     let next = HotState::build(pages, tail, wals);
     let remaining = next.total_events;
+    let remaining_bytes = next.total_bytes;
     local.write.hot.store(Arc::new(next));
     local.write.hot_events.store(remaining, Ordering::Release);
+    local
+        .write
+        .hot_bytes
+        .store(remaining_bytes, Ordering::Release);
+    local.hot_maint.notify_space();
 }
 
 fn roll_active_tail_locked(local: &LocalWriteHandle, max_wal_id: u64) -> Arc<HotState> {
@@ -1478,8 +1509,10 @@ fn append_batches_to_hot_state(
     };
     let next = HotState::build(pages, tail, wals);
     let total = next.total_events;
+    let total_bytes = next.total_bytes;
     local.write.hot.store(Arc::new(next));
     local.write.hot_events.store(total, Ordering::Release);
+    local.write.hot_bytes.store(total_bytes, Ordering::Release);
 }
 
 impl JournalWriter for Store {

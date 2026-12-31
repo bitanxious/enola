@@ -16,10 +16,12 @@ use crate::index::{
     hash_origin,
 };
 use crate::postings::{DeltaIds, PostingGranularity, zstd_compress_tl, zstd_decompress_tl};
+use crate::retention::RetentionTimeBasis;
 
 use super::compact::{
     CompactInput, CompactionStats, PassthroughMode, compact_segments_inner,
-    compact_segments_streaming_staged,
+    compact_segments_streaming_staged, decode_passthrough_hour_counts,
+    decode_passthrough_kind_counts,
 };
 use super::format::{
     BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COALESCE_GAP_BYTES, COALESCE_MAX_SPAN_BYTES,
@@ -698,7 +700,7 @@ fn inplace_block_framing_matches_two_buffer_reference_bit_for_bit() {
     let expected = legacy_frame_block_columns(&cols, &opts);
     let mut zstd_scratch = Vec::new();
     let mut frame_buf = Vec::new();
-    frame_block_columns_into(&cols, &opts, &mut zstd_scratch, &mut frame_buf);
+    frame_block_columns_into(&cols, &opts, None, &mut zstd_scratch, &mut frame_buf);
     assert_eq!(frame_buf, expected);
 }
 
@@ -6468,4 +6470,428 @@ fn parallel_key_range_passthrough_merge_matches_single_worker_across_all_indexes
     let reader_1 = SegmentReader::open(&out_seq, Arc::clone(&codecs)).unwrap();
     let reader_4 = SegmentReader::open(&out_par, Arc::clone(&codecs)).unwrap();
     assert_parallel_merge_outputs_match(&reader_1, &reader_4, &sum_1, &sum_4);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn compacted_segment_trains_rest_dictionary_and_round_trips_lazy_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let l1_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::from([]),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let l3_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: Some(Arc::from("zstd")),
+        fast_text_codec: false,
+        zstd_level: 3,
+        shapes: Arc::from([]),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    // Build 48 distinct small streams with repetitive JSON-like payloads across 2 hours and 2 kinds.
+    let base_hour = 1_736_899_200_000i64;
+    let mut events_a = Vec::new();
+    let mut events_b = Vec::new();
+    let mut seq = 1u64;
+    for stream_idx in 0..48usize {
+        let stream_name = format!("org-{:02}:repo-{:02}", stream_idx / 4, stream_idx);
+        let dst = if stream_idx < 24 {
+            &mut events_a
+        } else {
+            &mut events_b
+        };
+        for row in 0..4usize {
+            let kind = if (stream_idx + row).is_multiple_of(2) {
+                "push"
+            } else {
+                "issue"
+            };
+            let hour = if row < 2 {
+                base_hour
+            } else {
+                base_hour + 3_600_000
+            };
+            let body = format!(
+                r#"{{"type":"{kind}","actor":{{"id":{},"login":"user_{stream_idx}","url":"https://api.github.com/users/user_{stream_idx}","avatar_url":"https://avatars.githubusercontent.com/u/{}?"}},"repo":{{"name":"{stream_name}","url":"https://api.github.com/repos/{stream_name}"}},"payload":{{"ref":"refs/heads/main","size":1,"distinct":true,"message":"fix regression in module {row}"}}}}"#,
+                1000 + stream_idx,
+                1000 + stream_idx
+            );
+            dst.push(make_stored(
+                seq,
+                EventSpec {
+                    source: "gh",
+                    stream: &stream_name,
+                    kind,
+                    key: Some(&format!("ev-{seq}")),
+                    at_ms: hour + i64::try_from(row * 10_000).unwrap(),
+                    node_tag: b"dict-node",
+                    origin_seq: seq,
+                    parent: None,
+                    body: &body,
+                },
+            ));
+            seq += 1;
+        }
+    }
+
+    let path_a = dir.path().join("dict_in_a.eblk");
+    let path_b = dir.path().join("dict_in_b.eblk");
+    write_segment_from_arc_slice(&path_a, Arc::from(events_a.clone()), &l1_opts, 2).unwrap();
+    write_segment_from_arc_slice(&path_b, Arc::from(events_b.clone()), &l1_opts, 2).unwrap();
+    let reader_a = Arc::new(SegmentReader::open(&path_a, Arc::clone(&codecs)).unwrap());
+    let reader_b = Arc::new(SegmentReader::open(&path_b, Arc::clone(&codecs)).unwrap());
+
+    let inputs: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: reader_a,
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+            time_epoch_filter: None,
+        },
+        CompactInput {
+            reader: reader_b,
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+            time_epoch_filter: None,
+        },
+    ]);
+
+    let l3_path = dir.path().join("dict_l3.eblk");
+    let _ = compact_segments_inner(&l3_path, &inputs, &l3_opts, 2, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    let l3_reader = Arc::new(SegmentReader::open(&l3_path, Arc::clone(&codecs)).unwrap());
+    assert!(
+        l3_reader.has_rest_dict(),
+        "expected L3 compaction to train and persist a per-segment Zstd dictionary"
+    );
+
+    // Verify segment-level kind and hour summary pushdowns match exact totals.
+    let kind_counts = l3_reader.kind_counts().expect("expected kind_counts");
+    assert_eq!(kind_counts.iter().sum::<u64>(), 48 * 4);
+    let hour_counts = l3_reader.hour_counts().expect("expected hour_counts");
+    assert_eq!(hour_counts, &[(base_hour, 96), (base_hour + 3_600_000, 96)]);
+
+    // Verify both full block reads and lazy prefix/full reads match original events exactly.
+    let mut expected_all = events_a;
+    expected_all.extend(events_b);
+    expected_all.sort_by_key(|ev| ev.sequence);
+
+    let mut read_full = Vec::new();
+    let mut read_lazy = Vec::new();
+    for meta in l3_reader.all_blocks().unwrap() {
+        read_full.extend(l3_reader.read_block(&meta).unwrap());
+        let mut lazy =
+            LazyBlock::open_with_hint(&l3_reader, &meta, BlockReadHint::MetadataPrefix).unwrap();
+        lazy.decode_row_range(0, meta.event_count as usize, &mut read_lazy)
+            .unwrap();
+    }
+    read_full.sort_by_key(|ev| ev.sequence);
+    read_lazy.sort_by_key(|ev| ev.sequence);
+    assert_eq!(read_full, expected_all);
+    assert_eq!(read_lazy, expected_all);
+
+    // Re-compact the dict-compressed L3 segment into a second L3 segment and verify round-trip.
+    let re_inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: l3_reader,
+        stream_indices: None,
+        passthrough: PassthroughMode::Full,
+        time_epoch_filter: None,
+    }]);
+    let l3_re_path = dir.path().join("dict_l3_recompact.eblk");
+    let _ = compact_segments_inner(&l3_re_path, &re_inputs, &l3_opts, 2, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    let re_reader = SegmentReader::open(&l3_re_path, codecs).unwrap();
+    assert!(re_reader.has_rest_dict());
+    let mut re_read = Vec::new();
+    for meta in re_reader.all_blocks().unwrap() {
+        re_read.extend(re_reader.read_block(&meta).unwrap());
+    }
+    re_read.sort_by_key(|ev| ev.sequence);
+    assert_eq!(re_read, expected_all);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn compaction_dict_training_respects_stream_indices_and_time_epoch_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let l1_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::from([]),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let l3_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: Some(Arc::from("zstd")),
+        fast_text_codec: false,
+        zstd_level: 3,
+        shapes: Arc::from([]),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    // Build a single parent segment with 80 small 1-block streams (> 64 blocks total):
+    // streams 0..70 live in day epoch A; streams 70..80 (10 blocks) live in day epoch B.
+    let epoch_ms = 86_400_000i64;
+    let day_a = 1_736_899_200_000i64; // exact UTC midnight
+    let epoch_a = day_a.div_euclid(epoch_ms);
+    let day_b = day_a + epoch_ms;
+    let epoch_b = day_b.div_euclid(epoch_ms);
+    let mut all_events = Vec::new();
+    let mut seq = 1u64;
+    for stream_idx in 0..80usize {
+        let stream_name = format!("bucket-{stream_idx:03}");
+        let base_ts = if stream_idx < 70 { day_a } else { day_b };
+        for row in 0..4usize {
+            let kind = if row.is_multiple_of(2) {
+                "push"
+            } else {
+                "issue"
+            };
+            let body = format!(
+                r#"{{"type":"{kind}","actor":{{"id":{},"login":"user_{stream_idx}","url":"https://api.github.com/users/user_{stream_idx}"}},"repo":{{"name":"org/{stream_name}","url":"https://api.github.com/repos/org/{stream_name}"}},"payload":{{"ref":"refs/heads/main","size":1,"distinct":true,"message":"consistent json payload for stream {stream_idx} row {row}"}}}}"#,
+                2000 + stream_idx,
+            );
+            all_events.push(make_stored(
+                seq,
+                EventSpec {
+                    source: "gh",
+                    stream: &stream_name,
+                    kind,
+                    key: Some(&format!("ev-{seq}")),
+                    at_ms: base_ts + i64::try_from(row * 1_000).unwrap(),
+                    node_tag: b"dict-subset-node",
+                    origin_seq: seq,
+                    parent: None,
+                    body: &body,
+                },
+            ));
+            seq += 1;
+        }
+    }
+
+    let parent_path = dir.path().join("parent_80_blocks.eblk");
+    write_segment_from_arc_slice(&parent_path, Arc::from(all_events.clone()), &l1_opts, 2).unwrap();
+    let parent_reader = Arc::new(SegmentReader::open(&parent_path, Arc::clone(&codecs)).unwrap());
+    assert_eq!(parent_reader.block_count(), 80);
+
+    // 1. Subset of < 32 blocks from the 80-block parent must NOT train or embed a rest_dict
+    //    and stays on the zero-copy passthrough path.
+    let small_indices: Arc<[u32]> = Arc::from((0..16u32).collect::<Vec<_>>());
+    let small_inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: Arc::clone(&parent_reader),
+        stream_indices: Some(small_indices),
+        passthrough: PassthroughMode::Full,
+        time_epoch_filter: None,
+    }]);
+    let small_out_path = dir.path().join("subset_16_blocks.eblk");
+    let (_, small_stats) =
+        compact_segments_inner(&small_out_path, &small_inputs, &l3_opts, 2, fold_dedup_test)
+            .unwrap()
+            .unwrap();
+    let small_reader = SegmentReader::open(&small_out_path, Arc::clone(&codecs)).unwrap();
+    assert!(
+        !small_reader.has_rest_dict(),
+        "subset compaction with < 32 blocks must not train or embed rest_dict"
+    );
+    assert_eq!(small_stats.passthrough_blocks, 16);
+    assert_eq!(small_stats.decoded_blocks, 0);
+    let mut small_actual = Vec::new();
+    for meta in small_reader.all_blocks().unwrap() {
+        small_actual.extend(small_reader.read_block(&meta).unwrap());
+    }
+    small_actual.sort_by_key(|ev| ev.sequence);
+    let mut small_expected: Vec<StoredEvent> = all_events[..16 * 4].to_vec();
+    small_expected.sort_by_key(|ev| ev.sequence);
+    assert_eq!(small_actual, small_expected);
+
+    // 2. Subset of >= 32 small blocks from the same parent DOES train rest_dict and round-trips.
+    let large_indices: Arc<[u32]> = Arc::from((0..40u32).collect::<Vec<_>>());
+    let large_inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: Arc::clone(&parent_reader),
+        stream_indices: Some(large_indices),
+        passthrough: PassthroughMode::Full,
+        time_epoch_filter: None,
+    }]);
+    let large_out_path = dir.path().join("subset_40_blocks.eblk");
+    let _ = compact_segments_inner(&large_out_path, &large_inputs, &l3_opts, 2, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    let large_reader = SegmentReader::open(&large_out_path, Arc::clone(&codecs)).unwrap();
+    assert!(
+        large_reader.has_rest_dict(),
+        "subset compaction with >= 32 small blocks should train and embed rest_dict"
+    );
+    let mut large_actual = Vec::new();
+    let mut large_lazy = Vec::new();
+    for meta in large_reader.all_blocks().unwrap() {
+        large_actual.extend(large_reader.read_block(&meta).unwrap());
+        let mut lazy =
+            LazyBlock::open_with_hint(&large_reader, &meta, BlockReadHint::MetadataPrefix).unwrap();
+        lazy.decode_row_range(0, meta.event_count as usize, &mut large_lazy)
+            .unwrap();
+    }
+    large_actual.sort_by_key(|ev| ev.sequence);
+    large_lazy.sort_by_key(|ev| ev.sequence);
+    let mut large_expected: Vec<StoredEvent> = all_events[..40 * 4].to_vec();
+    large_expected.sort_by_key(|ev| ev.sequence);
+    assert_eq!(large_actual, large_expected);
+    assert_eq!(large_lazy, large_expected);
+
+    // 3. Time-epoch filter matching only 10 blocks (< 32) skips dict training;
+    //    time-epoch filter matching 70 blocks (>= 32) trains rest_dict.
+    let epoch_small_inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: Arc::clone(&parent_reader),
+        stream_indices: None,
+        passthrough: PassthroughMode::Full,
+        time_epoch_filter: Some((RetentionTimeBasis::EventAt, epoch_b, epoch_ms)),
+    }]);
+    let epoch_small_path = dir.path().join("epoch_10_blocks.eblk");
+    let _ = compact_segments_inner(
+        &epoch_small_path,
+        &epoch_small_inputs,
+        &l3_opts,
+        2,
+        fold_dedup_test,
+    )
+    .unwrap()
+    .unwrap();
+    let epoch_small_reader = SegmentReader::open(&epoch_small_path, Arc::clone(&codecs)).unwrap();
+    assert!(!epoch_small_reader.has_rest_dict());
+    let mut epoch_small_actual = Vec::new();
+    for meta in epoch_small_reader.all_blocks().unwrap() {
+        epoch_small_actual.extend(epoch_small_reader.read_block(&meta).unwrap());
+    }
+    epoch_small_actual.sort_by_key(|ev| ev.sequence);
+    let mut epoch_small_expected: Vec<StoredEvent> = all_events[70 * 4..].to_vec();
+    epoch_small_expected.sort_by_key(|ev| ev.sequence);
+    assert_eq!(epoch_small_actual, epoch_small_expected);
+
+    let epoch_large_inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: parent_reader,
+        stream_indices: None,
+        passthrough: PassthroughMode::Full,
+        time_epoch_filter: Some((RetentionTimeBasis::EventAt, epoch_a, epoch_ms)),
+    }]);
+    let epoch_large_path = dir.path().join("epoch_70_blocks.eblk");
+    let _ = compact_segments_inner(
+        &epoch_large_path,
+        &epoch_large_inputs,
+        &l3_opts,
+        2,
+        fold_dedup_test,
+    )
+    .unwrap()
+    .unwrap();
+    let epoch_large_reader = SegmentReader::open(&epoch_large_path, codecs).unwrap();
+    assert!(epoch_large_reader.has_rest_dict());
+}
+
+#[test]
+fn passthrough_agg_count_decoders_reject_corrupt_columns() {
+    let kind_map = [10u16, 20u16];
+
+    // Non-constant kinds: exact length succeeds, truncated or trailing bytes rejected.
+    let valid_kinds = [0u8, 0, 0, 1, 0, 1, 0, 1];
+    assert_eq!(
+        decode_passthrough_kind_counts(&valid_kinds, 2, 0, &kind_map),
+        Some(vec![(10, 1), (20, 1)])
+    );
+    assert_eq!(
+        decode_passthrough_kind_counts(&valid_kinds[..4], 2, 0, &kind_map),
+        None
+    );
+    assert_eq!(
+        decode_passthrough_kind_counts(&[0, 0, 0, 1, 0, 1, 0, 1, 0], 2, 0, &kind_map),
+        None
+    );
+    // Constant kinds: exact 4-byte entry succeeds, 2-byte or 5-byte rejected.
+    assert_eq!(
+        decode_passthrough_kind_counts(&[0, 1, 0, 1], 5, FLAG_CONSTANT_KIND, &kind_map),
+        Some(vec![(20, 5)])
+    );
+    assert_eq!(
+        decode_passthrough_kind_counts(&[0, 1], 5, FLAG_CONSTANT_KIND, &kind_map),
+        None
+    );
+    assert_eq!(
+        decode_passthrough_kind_counts(&[0, 1, 0, 1, 0], 5, FLAG_CONSTANT_KIND, &kind_map),
+        None
+    );
+
+    // Times: valid unsigned gcd1000 delta succeeds across 2 hours.
+    let base_hour = 1_736_899_200_000i64;
+    let earliest = Timestamp::from_millis(base_hour);
+    let mut times_buf = Vec::new();
+    encode_uvarint(0, &mut times_buf);
+    encode_uvarint(3_600, &mut times_buf);
+    assert_eq!(
+        decode_passthrough_hour_counts(
+            &times_buf,
+            2,
+            earliest,
+            FLAG_TIMES_UNSIGNED_DELTA | FLAG_TIMES_GCD1000,
+        ),
+        Some(vec![(base_hour, 1), (base_hour + 3_600_000, 1)])
+    );
+    // Invalid flag combination: gcd1000 without unsigned delta must be rejected.
+    assert_eq!(
+        decode_passthrough_hour_counts(&times_buf, 2, earliest, FLAG_TIMES_GCD1000),
+        None
+    );
+    // Trailing garbage bytes after decoding event_count rows must be rejected.
+    let mut trailing_buf = times_buf.clone();
+    trailing_buf.push(0);
+    assert_eq!(
+        decode_passthrough_hour_counts(
+            &trailing_buf,
+            2,
+            earliest,
+            FLAG_TIMES_UNSIGNED_DELTA | FLAG_TIMES_GCD1000,
+        ),
+        None
+    );
+    // FLAG_SPARSE_EMPTY on multi-hour decode must be rejected.
+    assert_eq!(
+        decode_passthrough_hour_counts(&[], 2, earliest, FLAG_SPARSE_EMPTY),
+        None
+    );
+    // Unsigned gcd1000 overflow must be rejected cleanly.
+    let mut overflow_buf = Vec::new();
+    encode_uvarint(u64::MAX, &mut overflow_buf);
+    assert_eq!(
+        decode_passthrough_hour_counts(
+            &overflow_buf,
+            1,
+            earliest,
+            FLAG_TIMES_UNSIGNED_DELTA | FLAG_TIMES_GCD1000,
+        ),
+        None
+    );
 }

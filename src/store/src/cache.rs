@@ -49,6 +49,37 @@ struct WriteShard {
     mu: Mutex<ShardWriteState>,
 }
 
+/// Stack-backed collector for replaced/evicted entries dropped after releasing a shard mutex.
+struct DeferredDrops<K, V> {
+    entries: [Option<Arc<SlotEntry<K, V>>>; WAYS],
+    len: usize,
+    overflow: Vec<Arc<SlotEntry<K, V>>>,
+}
+
+impl<K, V> DeferredDrops<K, V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            entries: [const { None }; WAYS],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, entry: Option<Arc<SlotEntry<K, V>>>) {
+        let Some(entry) = entry else {
+            return;
+        };
+        if let Some(slot) = self.entries.get_mut(self.len) {
+            *slot = Some(entry);
+            self.len += 1;
+        } else {
+            self.overflow.push(entry);
+        }
+    }
+}
+
 /// Sharded 8-way set-associative cache with lock-free SWAR reads and O(1) byte-budget eviction.
 pub(crate) struct ShardedArcCache<K, V> {
     enabled: bool,
@@ -251,12 +282,14 @@ where
         }
         let bytes_u32 = u32::try_from(bytes).unwrap_or(u32::MAX);
         let idx = self.shard_index(hash);
+        let mut evicted = DeferredDrops::new();
         let need_neighbor_shed = {
             let read = &self.read_shards[idx];
             let mut state = self.write_shards[idx].mu.lock();
             let mut tags = read.tags.load(Ordering::Relaxed);
             let Some((slot, initial_ref)) = select_insert_slot(read, &mut state, tags, key, hash)
             else {
+                drop(state);
                 return;
             };
             let old_bytes = state.slot_bytes[slot];
@@ -274,10 +307,11 @@ where
                         Some(slot),
                         old_bytes,
                         bytes_u32,
+                        &mut evicted,
                     );
                 }
             }
-            self.store_slot(
+            let replaced = self.store_slot(
                 read,
                 &mut state,
                 tags,
@@ -288,8 +322,10 @@ where
                 bytes_u32,
                 initial_ref,
             );
+            evicted.push(replaced);
             self.max_bytes < usize::MAX && self.total_bytes.load(Ordering::Relaxed) > self.max_bytes
         };
+        drop(evicted);
         if need_neighbor_shed {
             self.shed_neighbors(idx);
         }
@@ -301,23 +337,29 @@ where
             return;
         }
         let idx = self.shard_index(hash);
-        let read = &self.read_shards[idx];
-        let mut state = self.write_shards[idx].mu.lock();
-        let _ = state.ghost.take(hash);
-        let tags = read.tags.load(Ordering::Relaxed);
-        let mut matches = swar_match_byte(tags, h2_tag(hash));
-        while matches != 0 {
-            let slot = (matches.trailing_zeros() as usize) >> 3;
-            matches &= matches - 1;
-            if read.slots[slot]
-                .load()
-                .as_ref()
-                .is_some_and(|entry| entry.hash == hash && entry.key == key)
-            {
-                let _ = self.clear_slot(read, &mut state, tags, slot);
-                return;
+        let evicted = {
+            let read = &self.read_shards[idx];
+            let mut state = self.write_shards[idx].mu.lock();
+            let _ = state.ghost.take(hash);
+            let tags = read.tags.load(Ordering::Relaxed);
+            let mut matches = swar_match_byte(tags, h2_tag(hash));
+            let mut removed = None;
+            while matches != 0 {
+                let slot = (matches.trailing_zeros() as usize) >> 3;
+                matches &= matches - 1;
+                if read.slots[slot]
+                    .load()
+                    .as_ref()
+                    .is_some_and(|entry| entry.hash == hash && entry.key == key)
+                {
+                    let (_, prev) = self.clear_slot(read, &mut state, tags, slot);
+                    removed = prev;
+                    break;
+                }
             }
-        }
+            removed
+        };
+        drop(evicted);
     }
 
     /// Removes all entries matching `pred` across every shard and clears ghost rings.
@@ -336,44 +378,48 @@ where
             return;
         }
         for idx in 0..self.read_shards.len() {
-            let read = &self.read_shards[idx];
-            let mut state = self.write_shards[idx].mu.lock();
-            state.ghost = GhostRing::default();
-            let mut tags = read.tags.load(Ordering::Relaxed);
-            if tags == 0 {
-                continue;
-            }
-            let mut clear_mask = 0u8;
-            let mut removed_slots = [false; WAYS];
-            let mut removed_count = 0usize;
-            for (slot, removed) in removed_slots.iter_mut().enumerate() {
-                if tag_byte(tags, slot) != 0
-                    && let Some(entry) = read.slots[slot].load().as_ref()
-                    && pred(entry.key, entry.value.as_ref())
-                {
-                    tags = set_tag_byte(tags, slot, 0);
-                    clear_mask |= 1u8 << slot;
-                    *removed = true;
-                    removed_count += 1;
+            let mut evicted = DeferredDrops::new();
+            {
+                let read = &self.read_shards[idx];
+                let mut state = self.write_shards[idx].mu.lock();
+                state.ghost = GhostRing::default();
+                let mut tags = read.tags.load(Ordering::Relaxed);
+                if tags == 0 {
+                    continue;
                 }
-            }
-            if clear_mask == 0 {
-                continue;
-            }
-            read.tags.store(tags, Ordering::Release);
-            let mut freed_bytes = 0usize;
-            for (slot, removed) in removed_slots.into_iter().enumerate() {
-                if removed {
-                    read.slots[slot].store(None);
-                    freed_bytes += state.slot_bytes[slot] as usize;
-                    state.slot_bytes[slot] = 0;
+                let mut clear_mask = 0u8;
+                let mut removed_slots = [false; WAYS];
+                let mut removed_count = 0usize;
+                for (slot, removed) in removed_slots.iter_mut().enumerate() {
+                    if tag_byte(tags, slot) != 0
+                        && let Some(entry) = read.slots[slot].load().as_ref()
+                        && pred(entry.key, entry.value.as_ref())
+                    {
+                        tags = set_tag_byte(tags, slot, 0);
+                        clear_mask |= 1u8 << slot;
+                        *removed = true;
+                        removed_count += 1;
+                    }
                 }
+                if clear_mask == 0 {
+                    continue;
+                }
+                read.tags.store(tags, Ordering::Release);
+                let mut freed_bytes = 0usize;
+                for (slot, removed) in removed_slots.into_iter().enumerate() {
+                    if removed {
+                        evicted.push(read.slots[slot].swap(None));
+                        freed_bytes += state.slot_bytes[slot] as usize;
+                        state.slot_bytes[slot] = 0;
+                    }
+                }
+                read.referenced.fetch_and(!clear_mask, Ordering::Relaxed);
+                if freed_bytes > 0 {
+                    self.total_bytes.fetch_sub(freed_bytes, Ordering::Relaxed);
+                }
+                self.entry_count.fetch_sub(removed_count, Ordering::Release);
             }
-            read.referenced.fetch_and(!clear_mask, Ordering::Relaxed);
-            if freed_bytes > 0 {
-                self.total_bytes.fetch_sub(freed_bytes, Ordering::Relaxed);
-            }
-            self.entry_count.fetch_sub(removed_count, Ordering::Release);
+            drop(evicted);
         }
     }
 
@@ -392,7 +438,9 @@ where
         }
     }
 
-    /// Publishes an entry into `slot`: store slot -> update ref bit -> publish tag (`Release`).
+    /// Publishes an entry into `slot`: swap slot -> update ref bit -> publish tag (`Release`).
+    ///
+    /// Returns any displaced slot entry so the caller drops it outside the shard mutex.
     #[allow(clippy::too_many_arguments)]
     fn store_slot(
         &self,
@@ -405,9 +453,9 @@ where
         value: Arc<V>,
         bytes_u32: u32,
         initial_ref: bool,
-    ) {
+    ) -> Option<Arc<SlotEntry<K, V>>> {
         let was_empty = tag_byte(tags, slot) == 0;
-        read.slots[slot].store(Some(Arc::new(SlotEntry { key, hash, value })));
+        let displaced = read.slots[slot].swap(Some(Arc::new(SlotEntry { key, hash, value })));
         let bit = 1u8 << slot;
         if initial_ref {
             read.referenced.fetch_or(bit, Ordering::Relaxed);
@@ -422,20 +470,23 @@ where
         let old_bytes = state.slot_bytes[slot];
         state.slot_bytes[slot] = bytes_u32;
         self.adjust_total_bytes(old_bytes, bytes_u32);
+        displaced
     }
 
-    /// Clears `slot`: zero tag (`Release`) -> store `None` -> clear ref bit -> subtract bytes.
+    /// Clears `slot`: zero tag (`Release`) -> swap `None` -> clear ref bit -> subtract bytes.
+    ///
+    /// Returns the updated tags and cleared entry so the caller drops it outside the shard mutex.
     fn clear_slot(
         &self,
         read: &ReadShard<K, V>,
         state: &mut ShardWriteState,
         tags: u64,
         slot: usize,
-    ) -> u64 {
+    ) -> (u64, Option<Arc<SlotEntry<K, V>>>) {
         let was_occupied = tag_byte(tags, slot) != 0;
         let next_tags = set_tag_byte(tags, slot, 0);
         read.tags.store(next_tags, Ordering::Release);
-        read.slots[slot].store(None);
+        let removed = read.slots[slot].swap(None);
         read.referenced.fetch_and(!(1u8 << slot), Ordering::Relaxed);
         let old_bytes = state.slot_bytes[slot];
         state.slot_bytes[slot] = 0;
@@ -443,9 +494,10 @@ where
         if was_occupied {
             self.entry_count.fetch_sub(1, Ordering::Release);
         }
-        next_tags
+        (next_tags, removed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn shed_shard_for_budget(
         &self,
         read: &ReadShard<K, V>,
@@ -454,6 +506,7 @@ where
         exclude_slot: Option<usize>,
         pending_old_bytes: u32,
         pending_new_bytes: u32,
+        evicted: &mut DeferredDrops<K, V>,
     ) -> u64 {
         while self
             .total_bytes
@@ -469,7 +522,9 @@ where
             if let Some(prev) = read.slots[victim].load().as_ref() {
                 state.ghost.record(prev.hash);
             }
-            tags = self.clear_slot(read, state, tags, victim);
+            let (next_tags, removed) = self.clear_slot(read, state, tags, victim);
+            tags = next_tags;
+            evicted.push(removed);
             state.hand = u8::try_from((victim + 1) & 7).unwrap_or(0);
         }
         tags
@@ -494,16 +549,22 @@ where
                 continue;
             }
             lock_attempts += 1;
-            let Some(mut state) = self.write_shards[probe].mu.try_lock() else {
-                continue;
+            let mut evicted = DeferredDrops::new();
+            let changed = {
+                let Some(mut state) = self.write_shards[probe].mu.try_lock() else {
+                    continue;
+                };
+                let read = &self.read_shards[probe];
+                let tags = read.tags.load(Ordering::Relaxed);
+                if tags == 0 {
+                    continue;
+                }
+                let next_tags =
+                    self.shed_shard_for_budget(read, &mut state, tags, None, 0, 0, &mut evicted);
+                next_tags != tags
             };
-            let read = &self.read_shards[probe];
-            let tags = read.tags.load(Ordering::Relaxed);
-            if tags == 0 {
-                continue;
-            }
-            let next_tags = self.shed_shard_for_budget(read, &mut state, tags, None, 0, 0);
-            if next_tags != tags {
+            drop(evicted);
+            if changed {
                 evicted_shards += 1;
             }
         }
@@ -1019,5 +1080,72 @@ mod tests {
             true
         });
         assert_eq!(after_clear_calls, 0);
+    }
+
+    #[test]
+    fn replaced_and_evicted_values_drop_outside_shard_lock() {
+        use std::sync::Weak;
+
+        struct LockProbe {
+            cache: Weak<ShardedArcCache<u64, Self>>,
+            shard_idx: usize,
+            total_drops: Arc<AtomicUsize>,
+            unlocked_drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for LockProbe {
+            fn drop(&mut self) {
+                self.total_drops.fetch_add(1, Ordering::AcqRel);
+                if let Some(cache) = self.cache.upgrade()
+                    && cache.write_shards[self.shard_idx].mu.try_lock().is_some()
+                {
+                    self.unlocked_drops.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        let cache: Arc<ShardedArcCache<u64, LockProbe>> =
+            Arc::new(ShardedArcCache::with_capacity_and_bytes(16, 1_024));
+        let total_drops = Arc::new(AtomicUsize::new(0));
+        let unlocked_drops = Arc::new(AtomicUsize::new(0));
+
+        let mk_probe = |hash: u64| {
+            let shard_idx = cache.shard_index(hash);
+            Arc::new(LockProbe {
+                cache: Arc::downgrade(&cache),
+                shard_idx,
+                total_drops: Arc::clone(&total_drops),
+                unlocked_drops: Arc::clone(&unlocked_drops),
+            })
+        };
+
+        // Fill shard 0 (8 entries), then overwrite key 1 and CLOCK-evict a cold entry.
+        for key in 1..=8u64 {
+            let hash = splitmix64(key) & !1;
+            cache.insert_sized(key, hash, mk_probe(hash), 64);
+        }
+        let h1 = splitmix64(1) & !1;
+        cache.insert_sized(1, h1, mk_probe(h1), 64);
+        let h9 = splitmix64(9) & !1;
+        cache.insert_sized(9, h9, mk_probe(h9), 64);
+        cache.remove(1, h1);
+
+        // Trigger same-shard and cross-shard neighbor budget shedding on shard 1.
+        for key in 100..120u64 {
+            let hash = (splitmix64(key) & !1) | 1;
+            cache.insert_sized(key, hash, mk_probe(hash), 128);
+        }
+
+        // Trigger remove_where and remove_where_value.
+        cache.remove_where(|k| k % 2 == 0);
+        cache.remove_where_value(|_| true);
+
+        let dropped = total_drops.load(Ordering::Acquire);
+        assert!(dropped > 0);
+        assert_eq!(
+            unlocked_drops.load(Ordering::Acquire),
+            dropped,
+            "every evicted or replaced cache value must drop after releasing the shard mutex"
+        );
     }
 }

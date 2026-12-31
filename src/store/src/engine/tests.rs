@@ -5868,7 +5868,9 @@ fn compaction_does_not_pollute_read_caches_or_block_headers() {
 #[test]
 fn compaction_worker_budget_adapts_outer_and_inner_to_memory_and_fd_caps() {
     use super::compact::{
-        COMPACTION_MEM_BUDGET_BYTES, MAX_COMPACTION_OPEN_FDS, split_compaction_worker_budget,
+        BACKGROUND_COMPACTION_MAX_WORKERS, BACKGROUND_COMPACTION_MEM_BUDGET_BYTES,
+        COMPACTION_MEM_BUDGET_BYTES, MAX_COMPACTION_OPEN_FDS, background_compaction_workers,
+        split_compaction_worker_budget,
     };
 
     for budget in [0usize, 1, 2, 4, 8, 16, 32] {
@@ -5899,13 +5901,13 @@ fn compaction_worker_budget_adapts_outer_and_inner_to_memory_and_fd_caps() {
 
     // As estimated job size grows under a 2 GiB budget, outer concurrency drops and inner grows.
     let (o_small, i_small) =
-        split_compaction_worker_budget(16, 16, 1 << 20, 2, COMPACTION_MEM_BUDGET_BYTES);
+        split_compaction_worker_budget(16, 16, 1 << 20, 1, COMPACTION_MEM_BUDGET_BYTES);
     let (o_med, i_med) =
-        split_compaction_worker_budget(16, 16, 256 << 20, 2, COMPACTION_MEM_BUDGET_BYTES);
+        split_compaction_worker_budget(16, 16, 256 << 20, 1, COMPACTION_MEM_BUDGET_BYTES);
     let (o_large, i_large) =
-        split_compaction_worker_budget(16, 16, 512 << 20, 2, COMPACTION_MEM_BUDGET_BYTES);
+        split_compaction_worker_budget(16, 16, 512 << 20, 1, COMPACTION_MEM_BUDGET_BYTES);
     let (o_huge, i_huge) =
-        split_compaction_worker_budget(16, 16, 2 << 30, 2, COMPACTION_MEM_BUDGET_BYTES);
+        split_compaction_worker_budget(16, 16, 2 << 30, 1, COMPACTION_MEM_BUDGET_BYTES);
     assert_eq!((o_small, i_small), (16, 1));
     assert_eq!((o_med, i_med), (4, 4));
     assert_eq!((o_large, i_large), (2, 8));
@@ -5913,12 +5915,650 @@ fn compaction_worker_budget_adapts_outer_and_inner_to_memory_and_fd_caps() {
 
     // As per-job input count grows, FD cap reduces outer concurrency and reallocates threads to inner.
     let (o_low_fd, i_low_fd) =
-        split_compaction_worker_budget(16, 16, 1 << 20, 2, COMPACTION_MEM_BUDGET_BYTES);
+        split_compaction_worker_budget(16, 16, 1 << 20, 1, COMPACTION_MEM_BUDGET_BYTES);
     let (o_mid_fd, i_mid_fd) =
-        split_compaction_worker_budget(16, 16, 1 << 20, 32, COMPACTION_MEM_BUDGET_BYTES);
+        split_compaction_worker_budget(16, 16, 1 << 20, 14, COMPACTION_MEM_BUDGET_BYTES);
     let (o_high_fd, i_high_fd) =
         split_compaction_worker_budget(16, 16, 1 << 20, 64, COMPACTION_MEM_BUDGET_BYTES);
+    let expected_mid_outer = ((MAX_COMPACTION_OPEN_FDS - 2) / 15).clamp(1, 16);
+    let expected_mid_inner = (16 / expected_mid_outer).max(1);
     assert_eq!((o_low_fd, i_low_fd), (16, 1));
-    assert_eq!((o_mid_fd, i_mid_fd), (3, 5));
+    assert_eq!(
+        (o_mid_fd, i_mid_fd),
+        (expected_mid_outer, expected_mid_inner)
+    );
     assert_eq!((o_high_fd, i_high_fd), (1, 16));
+    assert!(o_low_fd > o_mid_fd && o_mid_fd > o_high_fd);
+    assert!(i_low_fd < i_mid_fd && i_mid_fd < i_high_fd);
+
+    // Background compaction stays strictly throttled to <= 4 workers and 512 MiB RAM.
+    assert_eq!(BACKGROUND_COMPACTION_MEM_BUDGET_BYTES, 512 << 20);
+    for configured in [0usize, 1, 2, 4, 8, 16, 64] {
+        let bg_workers = background_compaction_workers(configured);
+        assert!(
+            (1..=BACKGROUND_COMPACTION_MAX_WORKERS).contains(&bg_workers),
+            "background workers out of bounds for configured={configured}: {bg_workers}"
+        );
+    }
+}
+
+#[test]
+fn hot_wal_auto_seals_and_bounds_memory_under_sustained_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_rotate_bytes = 64 << 10;
+    cfg.max_hot_bytes = 256 << 10;
+    let codecs = Arc::new(Codecs::default());
+    let store = Store::open(cfg, codecs, Vec::new()).unwrap();
+
+    let payload = "x".repeat(2_048);
+    let mut total_appended = 0usize;
+    for batch_idx in 0..48usize {
+        let mut batch = Vec::with_capacity(32);
+        for row in 0..32usize {
+            let seq = i64::try_from(batch_idx * 32 + row).unwrap();
+            batch.push(mk_store_event(
+                "src",
+                &format!("stream-{}", seq % 16),
+                "post",
+                Some(&format!("k-{seq}")),
+                1_700_000_000_000 + seq * 1_000,
+                None,
+                &payload,
+            ));
+        }
+        store.append(&batch).unwrap();
+        total_appended += batch.len();
+    }
+
+    // Background sealing must have already created live segments without an explicit seal_wal call.
+    let mut live = store.manifest().unwrap().live_segments().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while live.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        live = store.manifest().unwrap().live_segments().unwrap();
+    }
+    assert!(
+        !live.is_empty(),
+        "background hot maintenance should auto-seal WAL segments once max_hot_bytes is exceeded"
+    );
+
+    let got = store.query(&Query::default()).unwrap();
+    assert_eq!(got.len(), total_appended);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn parallel_segment_aggregate_matches_exact_kind_hour_stream_and_sender_counts() {
+    use kernel::{
+        AggregateQuery, AggregateResult, AggregateSpec, BiTemporalView, Extracted, GroupField,
+        GroupKey, KindVersion, QueryBudget, Shape,
+    };
+
+    struct AggSenderShape(&'static str);
+    impl Shape for AggSenderShape {
+        fn kind(&self) -> KindVersion {
+            KindVersion::static_new(self.0, 1)
+        }
+        fn extract(&self, payload: &[u8], out: &mut Extracted) {
+            if let Ok(s) = std::str::from_utf8(payload)
+                && let Some(rest) = s.strip_prefix("s=")
+                && let Some(sep) = rest.find('|')
+                && let Ok(sender) = rest[..sep].parse::<i64>()
+            {
+                out.sender = Some(sender);
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Vec<Arc<dyn Shape>> = vec![
+        Arc::new(AggSenderShape("push")),
+        Arc::new(AggSenderShape("issue")),
+        Arc::new(AggSenderShape("pr")),
+    ];
+    let store = Store::open(StoreConfig::new(dir.path()), codecs, shapes).unwrap();
+
+    let kinds = ["push", "issue", "pr"];
+    let base_hour_ms = 1_736_899_200_000i64; // exact UTC hour boundary
+    let mut expected_total = 0u64;
+    let mut expected_kinds: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    let mut expected_hours: std::collections::BTreeMap<i64, u64> =
+        std::collections::BTreeMap::new();
+    let mut expected_streams: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    let mut expected_senders: std::collections::BTreeMap<i64, u64> =
+        std::collections::BTreeMap::new();
+
+    // Write 6 separate segments so parallel aggregate fan-out (>= 4 segments) engages.
+    for seg_idx in 0..6i64 {
+        let mut batch = Vec::new();
+        for row in 0..40i64 {
+            let global = seg_idx * 40 + row;
+            let kind = kinds[usize::try_from(global).unwrap() % kinds.len()];
+            let hour_offset = global % 4;
+            let at_ms = base_hour_ms + hour_offset * 3_600_000 + row * 1_000;
+            let stream = format!("repo-{}", global % 10);
+            let sender = 100 + (global % 7);
+            batch.push(mk_store_event(
+                "gh",
+                &stream,
+                kind,
+                None,
+                at_ms,
+                None,
+                &format!("s={sender}|payload-{global}"),
+            ));
+            expected_total += 1;
+            *expected_kinds.entry(kind.to_owned()).or_insert(0) += 1;
+            *expected_hours
+                .entry(base_hour_ms + hour_offset * 3_600_000)
+                .or_insert(0) += 1;
+            *expected_streams.entry(stream).or_insert(0) += 1;
+            *expected_senders.entry(sender).or_insert(0) += 1;
+        }
+        store.append(&batch).unwrap();
+        store.seal_wal().unwrap();
+    }
+
+    assert!(
+        store.manifest().unwrap().live_segments().unwrap().len() >= 6,
+        "expected >= 6 live segments to exercise parallel aggregate"
+    );
+
+    let run_agg = |spec: AggregateSpec| {
+        store
+            .aggregate(&AggregateQuery {
+                filter: None,
+                view: BiTemporalView::default(),
+                spec,
+                budget: QueryBudget::default(),
+                allowed_sources: None,
+            })
+            .unwrap()
+    };
+
+    assert_eq!(
+        run_agg(AggregateSpec::Count),
+        AggregateResult::Count {
+            count: expected_total
+        }
+    );
+
+    let AggregateResult::GroupBy { groups, .. } = run_agg(AggregateSpec::GroupBy {
+        field: GroupField::Kind,
+    }) else {
+        panic!("expected GroupBy Kind");
+    };
+    let got_kinds: std::collections::BTreeMap<String, u64> = groups
+        .into_iter()
+        .map(|g| match g.key {
+            GroupKey::Kind(k) => (k.to_string(), g.count),
+            other => panic!("unexpected key {other:?}"),
+        })
+        .collect();
+    assert_eq!(got_kinds, expected_kinds);
+
+    let AggregateResult::TimeHistogram { buckets, .. } = run_agg(AggregateSpec::TimeHistogram {
+        bucket_ms: 3_600_000,
+    }) else {
+        panic!("expected TimeHistogram");
+    };
+    let got_hours: std::collections::BTreeMap<i64, u64> = buckets
+        .into_iter()
+        .map(|b| (b.bucket_start.as_millis(), b.count))
+        .collect();
+    assert_eq!(got_hours, expected_hours);
+
+    let AggregateResult::TopK { items, .. } = run_agg(AggregateSpec::TopK {
+        field: GroupField::Stream,
+        k: 20,
+    }) else {
+        panic!("expected TopK Stream");
+    };
+    let got_streams: std::collections::BTreeMap<String, u64> = items
+        .into_iter()
+        .map(|g| match g.key {
+            GroupKey::Stream(s) => (s.stream.to_string(), g.count),
+            other => panic!("unexpected key {other:?}"),
+        })
+        .collect();
+    assert_eq!(got_streams, expected_streams);
+
+    let AggregateResult::TopK { items, .. } = run_agg(AggregateSpec::TopK {
+        field: GroupField::Sender,
+        k: 20,
+    }) else {
+        panic!("expected TopK Sender");
+    };
+    let got_senders: std::collections::BTreeMap<i64, u64> = items
+        .into_iter()
+        .map(|g| match g.key {
+            GroupKey::Sender(s) => (s, g.count),
+            other => panic!("unexpected key {other:?}"),
+        })
+        .collect();
+    assert_eq!(got_senders, expected_senders);
+}
+
+fn collect_eblk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_eblk_files(&path, out);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("eblk"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn spawn_bounded_fd_readers(
+    store: &Arc<Store>,
+    done: &Arc<AtomicBool>,
+    completed_queries: &Arc<AtomicUsize>,
+    total_events: usize,
+    max_open_fds: usize,
+) -> Vec<std::thread::JoinHandle<()>> {
+    (0..4usize)
+        .map(|t| {
+            let store_ref = Arc::clone(store);
+            let done_ref = Arc::clone(done);
+            let count_ref = Arc::clone(completed_queries);
+            std::thread::spawn(move || {
+                let sid = StreamId {
+                    source: InstanceName::try_from("src").unwrap(),
+                    stream: Stream::try_from(format!("stream-{}", t % 8)).unwrap(),
+                };
+                while !done_ref.load(Ordering::Acquire) {
+                    let got = store_ref.query(&Query::default()).unwrap();
+                    assert_eq!(got.len(), total_events);
+                    let _ = store_ref
+                        .latest(&sid, None, NonZeroUsize::new(16).unwrap())
+                        .unwrap();
+                    assert!(store_ref.inner.read.open_files.open_count() <= max_open_fds);
+                    count_ref.fetch_add(1, Ordering::Release);
+                }
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn pooled_segment_file_cache_bounds_open_fds_across_compaction_and_reads() {
+    const SEGMENT_COUNT: usize = 48;
+    const EVENTS_PER_SEGMENT: usize = 8;
+    const MAX_OPEN_FDS: usize = 16;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.max_open_segment_files = MAX_OPEN_FDS;
+    cfg.max_hot_bytes = 0;
+    let store = Arc::new(Store::open_with_config(cfg).unwrap());
+
+    let mut total_events = 0usize;
+    for seg_idx in 0..SEGMENT_COUNT {
+        let mut batch = Vec::with_capacity(EVENTS_PER_SEGMENT);
+        for row in 0..EVENTS_PER_SEGMENT {
+            let global = seg_idx * EVENTS_PER_SEGMENT + row;
+            batch.push(mk_store_event(
+                "src",
+                &format!("stream-{}", global % 8),
+                "post",
+                Some(&format!("k-{global}")),
+                1_700_000_000_000 + i64::try_from(global).unwrap() * 1_000,
+                None,
+                &format!("payload-{seg_idx}-{row}"),
+            ));
+        }
+        store.append(&batch).unwrap();
+        store.seal_wal().unwrap();
+        total_events += batch.len();
+    }
+
+    let initial_live = store.manifest().unwrap().live_segments().unwrap();
+    assert_eq!(initial_live.len(), SEGMENT_COUNT);
+    let initial_paths: HashSet<PathBuf> = initial_live
+        .iter()
+        .map(|seg| dir.path().join(&seg.rel_path))
+        .collect();
+
+    // Query across all 48 live segments concurrently from multiple threads before compaction.
+    let pre_readers: Vec<_> = (0..4usize)
+        .map(|_| {
+            let store_ref = Arc::clone(&store);
+            std::thread::spawn(move || {
+                for _ in 0..3usize {
+                    assert_eq!(
+                        store_ref.query(&Query::default()).unwrap().len(),
+                        total_events
+                    );
+                    assert!(store_ref.inner.read.open_files.open_count() <= MAX_OPEN_FDS);
+                }
+            })
+        })
+        .collect();
+    for handle in pre_readers {
+        handle.join().unwrap();
+    }
+
+    assert!(store.inner.read.readers.entry_count() >= SEGMENT_COUNT);
+    let open_before_compact = store.inner.read.open_files.open_count();
+    assert!(open_before_compact > 0 && open_before_compact <= MAX_OPEN_FDS);
+
+    // Run full compaction while concurrent reader threads query continuously.
+    let done = Arc::new(AtomicBool::new(false));
+    let completed_queries = Arc::new(AtomicUsize::new(0));
+    let concurrent_readers = spawn_bounded_fd_readers(
+        &store,
+        &done,
+        &completed_queries,
+        total_events,
+        MAX_OPEN_FDS,
+    );
+
+    let spin_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while completed_queries.load(Ordering::Acquire) < 4 && std::time::Instant::now() < spin_deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    store.compact_all().unwrap();
+    done.store(true, Ordering::Release);
+    for handle in concurrent_readers {
+        handle.join().unwrap();
+    }
+
+    assert!(completed_queries.load(Ordering::Acquire) >= 4);
+    assert_eq!(store.query(&Query::default()).unwrap().len(), total_events);
+    assert!(store.inner.read.open_files.open_count() <= MAX_OPEN_FDS);
+
+    let live_after = store.manifest().unwrap().live_segments().unwrap();
+    assert!(live_after.len() < SEGMENT_COUNT);
+    let live_paths: HashSet<PathBuf> = live_after
+        .iter()
+        .map(|seg| dir.path().join(&seg.rel_path))
+        .collect();
+    let mut disk_paths = Vec::new();
+    collect_eblk_files(&dir.path().join("blocks"), &mut disk_paths);
+    let disk_set: HashSet<PathBuf> = disk_paths.into_iter().collect();
+
+    assert_eq!(disk_set, live_paths);
+    for orig in &initial_paths {
+        assert!(
+            !orig.exists(),
+            "retired L0 file still exists: {}",
+            orig.display()
+        );
+    }
+}
+
+#[test]
+fn hot_maintenance_backpressure_persists_across_transient_seal_failures() {
+    let maint = Arc::new(HotMaintenanceControl::new());
+    let hot_bytes = Arc::new(AtomicU64::new(1_024));
+
+    // Single transient failure must NOT disable writer backpressure.
+    maint.consecutive_seal_failures.store(1, Ordering::Release);
+    let maint_ref = Arc::clone(&maint);
+    let hot_ref = Arc::clone(&hot_bytes);
+    let waiter = std::thread::spawn(move || {
+        maint_ref.wait_for_hot_space(&hot_ref, 512);
+    });
+
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        !waiter.is_finished(),
+        "writer backpressure must remain active after a single transient seal failure"
+    );
+
+    // Clearing hot bytes + notifying space resets failure count and unblocks the writer.
+    hot_bytes.store(0, Ordering::Release);
+    maint.notify_space();
+    waiter.join().unwrap();
+    assert_eq!(maint.consecutive_seal_failures.load(Ordering::Acquire), 0);
+
+    // Reaching the consecutive failure limit releases writers so permanent ENOSPC/ROFS cannot hang.
+    hot_bytes.store(1_024, Ordering::Release);
+    maint
+        .consecutive_seal_failures
+        .store(MAX_CONSECUTIVE_SEAL_FAILURES, Ordering::Release);
+    let start = std::time::Instant::now();
+    maint.wait_for_hot_space(&hot_bytes, 512);
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "writer backpressure should release once consecutive seal failures reach limit"
+    );
+}
+
+#[test]
+fn wait_for_hot_space_returns_immediately_when_seal_worker_not_alive() {
+    let maint = Arc::new(HotMaintenanceControl::new());
+    let hot_bytes = Arc::new(AtomicU64::new(2_048));
+
+    // When seal worker thread failed to spawn, wait_for_hot_space must never hang.
+    maint.seal_worker_alive.store(false, Ordering::Release);
+    let start = std::time::Instant::now();
+    maint.wait_for_hot_space(&hot_bytes, 512);
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "wait_for_hot_space must return immediately when seal_worker_alive is false"
+    );
+
+    // A writer already blocked on hot space must wake promptly if the seal worker exits.
+    maint.seal_worker_alive.store(true, Ordering::Release);
+    let maint_ref = Arc::clone(&maint);
+    let hot_ref = Arc::clone(&hot_bytes);
+    let waiter = std::thread::spawn(move || {
+        maint_ref.wait_for_hot_space(&hot_ref, 512);
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!waiter.is_finished());
+
+    maint.mark_seal_worker_dead();
+    waiter.join().unwrap();
+
+    // Repeated notify_work calls coalesce via seal_notified without hanging.
+    maint.notify_work();
+    maint.notify_work();
+    assert!(maint.seal_notified.load(Ordering::Acquire));
+    assert!(maint.state.lock().seal_pending);
+}
+
+fn seed_pooled_fd_segments(
+    store: &Store,
+    segment_count: usize,
+    events_per_segment: usize,
+) -> usize {
+    let mut total_events = 0usize;
+    for seg_idx in 0..segment_count {
+        let mut batch = Vec::with_capacity(events_per_segment);
+        for row in 0..events_per_segment {
+            let global = seg_idx * events_per_segment + row;
+            batch.push(mk_store_event(
+                "src",
+                &format!("stream-{}", global % 12),
+                "post",
+                Some(&format!("k-{global}")),
+                1_700_000_000_000 + i64::try_from(global).unwrap() * 1_000,
+                None,
+                &format!("payload-{seg_idx}-{row}"),
+            ));
+        }
+        store.append(&batch).unwrap();
+        store.seal_wal().unwrap();
+        total_events += batch.len();
+    }
+    total_events
+}
+
+fn assert_disk_matches_live_segments(
+    store: &Store,
+    data_dir: &Path,
+    retired_paths: &HashSet<PathBuf>,
+) {
+    let live_after = store.manifest().unwrap().live_segments().unwrap();
+    let live_paths: HashSet<PathBuf> = live_after
+        .iter()
+        .map(|seg| data_dir.join(&seg.rel_path))
+        .collect();
+    let mut disk_paths = Vec::new();
+    collect_eblk_files(&data_dir.join("blocks"), &mut disk_paths);
+    let disk_set: HashSet<PathBuf> = disk_paths.into_iter().collect();
+    assert_eq!(disk_set, live_paths);
+    for orig in retired_paths {
+        assert!(
+            !orig.exists(),
+            "retired L0 file still exists: {}",
+            orig.display()
+        );
+    }
+}
+
+#[test]
+fn pooled_segment_file_cache_enforces_exact_non_power_of_two_cap() {
+    const SEGMENT_COUNT: usize = 60;
+    const EVENTS_PER_SEGMENT: usize = 6;
+    const MAX_OPEN_FDS: usize = 24;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.max_open_segment_files = MAX_OPEN_FDS;
+    cfg.max_hot_bytes = 0;
+    let store = Arc::new(Store::open_with_config(cfg).unwrap());
+    assert_eq!(store.inner.read.open_files.capacity(), MAX_OPEN_FDS);
+
+    let total_events = seed_pooled_fd_segments(&store, SEGMENT_COUNT, EVENTS_PER_SEGMENT);
+    let initial_live = store.manifest().unwrap().live_segments().unwrap();
+    assert_eq!(initial_live.len(), SEGMENT_COUNT);
+    let initial_paths: HashSet<PathBuf> = initial_live
+        .iter()
+        .map(|seg| dir.path().join(&seg.rel_path))
+        .collect();
+
+    // Concurrent reads across all 60 segments never overshoot exact cap 24.
+    let pre_readers: Vec<_> = (0..4usize)
+        .map(|_| {
+            let store_ref = Arc::clone(&store);
+            std::thread::spawn(move || {
+                for _ in 0..3usize {
+                    assert_eq!(
+                        store_ref.query(&Query::default()).unwrap().len(),
+                        total_events
+                    );
+                    assert!(store_ref.inner.read.open_files.open_count() <= MAX_OPEN_FDS);
+                }
+            })
+        })
+        .collect();
+    for handle in pre_readers {
+        handle.join().unwrap();
+    }
+    assert_eq!(store.inner.read.open_files.open_count(), MAX_OPEN_FDS);
+
+    // Zero ghost thrash: reopening any segment immediately caches and reuses the same Arc<File>.
+    let probe = &initial_live[0];
+    let probe_path = dir.path().join(&probe.rel_path);
+    let h1 = store
+        .inner
+        .read
+        .open_files
+        .get_or_open(probe.seg_id.0, &probe_path)
+        .unwrap();
+    let h2 = store
+        .inner
+        .read
+        .open_files
+        .get_or_open(probe.seg_id.0, &probe_path)
+        .unwrap();
+    assert!(Arc::ptr_eq(&h1, &h2));
+    assert!(store.inner.read.open_files.open_count() <= MAX_OPEN_FDS);
+    drop(h1);
+    drop(h2);
+
+    // Full compaction under concurrent readers keeps FDs <= 24 and leaves zero retired files.
+    let done = Arc::new(AtomicBool::new(false));
+    let completed_queries = Arc::new(AtomicUsize::new(0));
+    let concurrent_readers = spawn_bounded_fd_readers(
+        &store,
+        &done,
+        &completed_queries,
+        total_events,
+        MAX_OPEN_FDS,
+    );
+    let spin_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while completed_queries.load(Ordering::Acquire) < 4 && std::time::Instant::now() < spin_deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    store.compact_all().unwrap();
+    done.store(true, Ordering::Release);
+    for handle in concurrent_readers {
+        handle.join().unwrap();
+    }
+
+    assert!(store.inner.read.open_files.open_count() <= MAX_OPEN_FDS);
+    assert_eq!(store.query(&Query::default()).unwrap().len(), total_events);
+    assert_disk_matches_live_segments(&store, dir.path(), &initial_paths);
+}
+
+#[test]
+fn evict_local_segments_reports_accurate_unlink_status_with_and_without_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.max_hot_bytes = 0;
+    let store = Store::open_with_config(cfg).unwrap();
+
+    for i in 0..2i64 {
+        store
+            .append(&[mk_store_event(
+                "src",
+                "room",
+                "post",
+                None,
+                1_000 + i,
+                None,
+                "payload",
+            )])
+            .unwrap();
+        store.seal_wal().unwrap();
+    }
+    let segs = store.manifest().unwrap().live_segments().unwrap();
+    assert_eq!(segs.len(), 2);
+    let seg_a = &segs[0];
+    let seg_b = &segs[1];
+
+    // Populate reader + FD caches for both segments.
+    assert_eq!(store.query(&Query::default()).unwrap().len(), 2);
+
+    let manifest = store.manifest().unwrap();
+    manifest
+        .update_segment_replicas_fenced(1, seg_a.seg_id, 0)
+        .unwrap();
+    manifest
+        .update_segment_replicas_fenced(1, seg_b.seg_id, 0)
+        .unwrap();
+
+    // Hold an active lease on seg_a so it cannot be unlinked immediately; seg_b has no external lease.
+    let held_lease = store.acquire_lease(seg_a.seg_id).unwrap();
+    let unlinked_count = store.evict_local_segments(&[
+        (seg_a.seg_id, seg_a.rel_path.clone()),
+        (seg_b.seg_id, seg_b.rel_path.clone()),
+    ]);
+    assert_eq!(unlinked_count, 1);
+    assert!(dir.path().join(&seg_a.rel_path).exists());
+    assert!(!dir.path().join(&seg_b.rel_path).exists());
+
+    // Dropping the external lease unlinks seg_a; a subsequent eviction reports false (already absent).
+    drop(held_lease);
+    assert!(!dir.path().join(&seg_a.rel_path).exists());
+    assert!(!store.evict_local_segment(seg_a.seg_id, &seg_a.rel_path));
 }

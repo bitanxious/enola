@@ -5,6 +5,7 @@ use std::sync::Arc;
 use kernel::Timestamp;
 use zstd::bulk::{Compressor, Decompressor};
 use zstd::stream::raw::{Decoder as StreamDecoder, InBuffer, Operation as _, OutBuffer};
+use zstd::zstd_safe::{CCtx, DCtx, ResetDirective};
 
 use crate::index::{decode_uvarint, encode_uvarint};
 use crate::pool::{PoolError, segment_pool};
@@ -40,9 +41,13 @@ thread_local! {
     static ZSTD_DECOMP: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
     static ZSTD_STREAM_DECOMP: RefCell<Option<StreamDecoder<'static>>> =
         const { RefCell::new(None) };
+    static ZSTD_DICT_COMP: RefCell<Option<CCtx<'static>>> = const { RefCell::new(None) };
+    static ZSTD_DICT_DECOMP: RefCell<Option<DCtx<'static>>> = const { RefCell::new(None) };
     static ZSTD_COLD_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static PAGE_SCRATCH: RefCell<PageEncodeScratch> = const { RefCell::new(PageEncodeScratch::new()) };
 }
+
+struct DictDctxGuard<'a>(&'a mut DCtx<'static>);
 
 struct PageEncodeScratch {
     raw_page: Vec<u8>,
@@ -227,6 +232,13 @@ pub(crate) struct PostingDirBuilder {
 pub(crate) struct IngestedDirBuilder {
     entries: Vec<IngestedPageMeta>,
     cursor: u32,
+}
+
+impl Drop for DictDctxGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.reset(ResetDirective::SessionOnly);
+        let _ = self.0.disable_dictionary();
+    }
 }
 
 impl PostingGranularity {
@@ -1574,6 +1586,208 @@ pub(crate) fn zstd_compress_tl_scratch(
         comp.compress_to_buffer(raw, &mut scratch[..raw.len()]).ok()
     })?;
     (written < raw.len()).then_some(written)
+}
+
+/// Trains a bounded Zstd dictionary from concatenated payload samples.
+pub(crate) fn zstd_train_dict(
+    samples_buf: &[u8],
+    sample_sizes: &[usize],
+    max_dict_bytes: usize,
+) -> Option<Vec<u8>> {
+    if sample_sizes.len() < 8 || samples_buf.len() < 4_096 || max_dict_bytes < 1_024 {
+        return None;
+    }
+    let dict = zstd::dict::from_continuous(samples_buf, sample_sizes, max_dict_bytes).ok()?;
+    (dict.len() >= 256).then_some(dict)
+}
+
+/// Compresses `raw` using a pre-prepared segment Zstd dictionary into `scratch`.
+pub(crate) fn zstd_compress_dict_scratch(
+    raw: &[u8],
+    dict: &zstd::dict::EncoderDictionary<'static>,
+    scratch: &mut Vec<u8>,
+) -> Option<usize> {
+    if raw.len() <= 1 {
+        return None;
+    }
+    if scratch.len() < raw.len() {
+        scratch.resize(raw.len(), 0);
+    }
+    let written = ZSTD_DICT_COMP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let cctx = match slot.as_mut() {
+            Some(cctx) => cctx,
+            None => slot.insert(CCtx::try_create()?),
+        };
+        cctx.compress_using_cdict(&mut scratch[..raw.len()], raw, dict.as_cdict())
+            .ok()
+    })?;
+    (written < raw.len()).then_some(written)
+}
+
+fn with_zstd_dict_stream_dctx<T>(
+    dict: &zstd::dict::DecoderDictionary<'static>,
+    f: impl FnOnce(&mut DCtx<'static>) -> Option<T>,
+) -> Option<T> {
+    ZSTD_DICT_DECOMP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let dctx = match slot.as_mut() {
+            Some(dctx) => dctx,
+            None => slot.insert(DCtx::try_create()?),
+        };
+        dctx.reset(ResetDirective::SessionOnly).ok()?;
+        dctx.ref_ddict(dict.as_ddict()).ok()?;
+        let guard = DictDctxGuard(dctx);
+        f(guard.0)
+    })
+}
+
+fn dctx_read_exact_append(
+    dctx: &mut DCtx<'static>,
+    input: &mut InBuffer<'_>,
+    buf: &mut Vec<u8>,
+    target_len: usize,
+) -> Option<()> {
+    if buf.len() >= target_len {
+        return Some(());
+    }
+    let old_len = buf.len();
+    buf.resize(target_len, 0);
+    let mut written = old_len;
+    while written < target_len {
+        let prev_in = input.pos();
+        let mut ob = OutBuffer::around(&mut buf[written..target_len]);
+        let Ok(hint) = dctx.decompress_stream(&mut ob, input) else {
+            buf.truncate(old_len);
+            return None;
+        };
+        let made = ob.pos();
+        written += made;
+        if written == target_len {
+            return Some(());
+        }
+        if (made == 0 && input.pos() == prev_in) || (hint == 0 && input.pos() >= input.src.len()) {
+            buf.truncate(old_len);
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn zstd_decompress_dict_stream_exact(
+    packed: &[u8],
+    raw_len: usize,
+    dict: &zstd::dict::DecoderDictionary<'static>,
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
+    if packed.is_empty() {
+        return false;
+    }
+    let ok = with_zstd_dict_stream_dctx(dict, |dctx| {
+        out.reserve(raw_len.min(ZSTD_STREAM_INIT_CAP));
+        let mut input = InBuffer::around(packed);
+        let mut chunk = [0u8; 16 << 10];
+        loop {
+            let prev_in = input.pos();
+            let mut ob = OutBuffer::around(&mut chunk);
+            let hint = dctx.decompress_stream(&mut ob, &mut input).ok()?;
+            let produced = ob.as_slice();
+            if out.len().saturating_add(produced.len()) > raw_len {
+                return None;
+            }
+            out.extend_from_slice(produced);
+            if hint == 0 {
+                if input.pos() >= input.src.len() {
+                    return (out.len() == raw_len).then_some(());
+                }
+            } else if produced.is_empty() && input.pos() == prev_in {
+                return None;
+            }
+        }
+    });
+    if ok.is_some() {
+        true
+    } else {
+        out.clear();
+        false
+    }
+}
+
+/// Decompresses a dictionary-compressed Zstd column frame into `out`.
+pub(crate) fn zstd_decompress_dict_into(
+    packed: &[u8],
+    raw_len: usize,
+    dict: &zstd::dict::DecoderDictionary<'static>,
+    out: &mut Vec<u8>,
+) -> bool {
+    if raw_len > MAX_ZSTD_DECOMPRESS_BYTES {
+        out.clear();
+        return false;
+    }
+    if raw_len > ZSTD_BULK_FAST_LIMIT {
+        return zstd_decompress_dict_stream_exact(packed, raw_len, dict, out);
+    }
+    out.resize(raw_len, 0);
+    let written = ZSTD_DICT_DECOMP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let dctx = match slot.as_mut() {
+            Some(dctx) => dctx,
+            None => slot.insert(DCtx::try_create()?),
+        };
+        dctx.decompress_using_ddict(&mut out[..raw_len], packed, dict.as_ddict())
+            .ok()
+    });
+    if written == Some(raw_len) {
+        true
+    } else {
+        out.clear();
+        false
+    }
+}
+
+/// Decompresses the first `want` bytes of a dictionary-compressed Zstd column into `out`.
+pub(crate) fn zstd_decompress_dict_prefix_into(
+    packed: &[u8],
+    raw_len: usize,
+    prefix_len: usize,
+    dict: &zstd::dict::DecoderDictionary<'static>,
+    out: &mut Vec<u8>,
+) -> bool {
+    if raw_len > MAX_ZSTD_DECOMPRESS_BYTES {
+        out.clear();
+        return false;
+    }
+    let want = prefix_len.min(raw_len);
+    if want == 0 {
+        out.clear();
+        return true;
+    }
+    if want >= raw_len
+        || raw_len <= ZSTD_PREFIX_BULK_LIMIT
+        || want.saturating_mul(4) >= raw_len.saturating_mul(3)
+    {
+        if zstd_decompress_dict_into(packed, raw_len, dict, out) {
+            out.truncate(want);
+            return true;
+        }
+        out.clear();
+        return false;
+    }
+    out.clear();
+    if packed.is_empty() {
+        return false;
+    }
+    let ok = with_zstd_dict_stream_dctx(dict, |dctx| {
+        let mut input = InBuffer::around(packed);
+        dctx_read_exact_append(dctx, &mut input, out, want)
+    });
+    if ok.is_some() && out.len() == want {
+        true
+    } else {
+        out.clear();
+        false
+    }
 }
 
 #[cfg(test)]
@@ -4958,5 +5172,101 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert_eq!(big_i_dir.cursor, 0);
         }
+    }
+
+    #[test]
+    fn zstd_dict_tl_reuses_contexts_across_dicts_prefixes_and_corrupt_inputs() {
+        let train_pair = |tag: &str| {
+            let mut samples = Vec::new();
+            let mut sizes = Vec::new();
+            for i in 0..64usize {
+                let s = format!(
+                    r#"{{"tag":"{tag}","repo":"org/service-{i:02}","actor":"user_{i}","payload":{{"ref":"refs/heads/main","seq":{i},"msg":"common repetitive dictionary training sample {tag} {i}"}}}}"#
+                );
+                sizes.push(s.len());
+                samples.extend_from_slice(s.as_bytes());
+            }
+            let raw = zstd_train_dict(&samples, &sizes, 8 << 10).unwrap();
+            let enc = zstd::dict::EncoderDictionary::copy(&raw, 3);
+            let dec = zstd::dict::DecoderDictionary::copy(&raw);
+            (enc, dec)
+        };
+
+        let (enc_a, dec_a) = train_pair("alpha");
+        let (enc_b, dec_b) = train_pair("beta");
+
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+
+        // Exercise bulk (<= 32 KiB), streaming-prefix (> 32 KiB), and streaming-exact (> 256 KiB).
+        for repeat in [4usize, 600, 4_500] {
+            let raw_a = br#"{"tag":"alpha","repo":"org/service-07","actor":"user_7","payload":{"ref":"refs/heads/main","msg":"common repetitive dictionary training sample alpha 7"}}"#
+                .repeat(repeat);
+            let packed_len = zstd_compress_dict_scratch(&raw_a, &enc_a, &mut scratch).unwrap();
+            let packed_a = scratch[..packed_len].to_vec();
+
+            assert!(zstd_decompress_dict_into(
+                &packed_a,
+                raw_a.len(),
+                &dec_a,
+                &mut out
+            ));
+            assert_eq!(out, raw_a);
+
+            for prefix in [0usize, 1, 64, 4_096, raw_a.len() / 2, raw_a.len() + 16] {
+                let want = prefix.min(raw_a.len());
+                assert!(
+                    zstd_decompress_dict_prefix_into(
+                        &packed_a,
+                        raw_a.len(),
+                        prefix,
+                        &dec_a,
+                        &mut out,
+                    ),
+                    "repeat={repeat} prefix={prefix} should succeed"
+                );
+                assert_eq!(out, &raw_a[..want]);
+            }
+
+            // Wrong dictionary and corrupt payloads must fail cleanly without poisoning TLS contexts.
+            assert!(!zstd_decompress_dict_into(
+                &packed_a,
+                raw_a.len(),
+                &dec_b,
+                &mut out
+            ));
+            assert!(out.is_empty());
+            assert!(!zstd_decompress_dict_prefix_into(
+                b"corrupt-zstd-frame",
+                raw_a.len(),
+                64,
+                &dec_a,
+                &mut out
+            ));
+            assert!(out.is_empty());
+        }
+
+        // Drop the first dictionary pair completely before using the second pair on the same
+        // thread-local contexts, ensuring no stale dictionary references remain.
+        drop((enc_a, dec_a));
+        let raw_b = br#"{"tag":"beta","repo":"org/service-12","actor":"user_12","payload":{"ref":"refs/heads/main","msg":"common repetitive dictionary training sample beta 12"}}"#
+            .repeat(600);
+        let packed_len_b = zstd_compress_dict_scratch(&raw_b, &enc_b, &mut scratch).unwrap();
+        let packed_b = scratch[..packed_len_b].to_vec();
+        assert!(zstd_decompress_dict_prefix_into(
+            &packed_b,
+            raw_b.len(),
+            128,
+            &dec_b,
+            &mut out
+        ));
+        assert_eq!(out, &raw_b[..128]);
+        assert!(zstd_decompress_dict_into(
+            &packed_b,
+            raw_b.len(),
+            &dec_b,
+            &mut out
+        ));
+        assert_eq!(out, raw_b);
     }
 }

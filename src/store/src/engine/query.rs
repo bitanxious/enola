@@ -52,7 +52,9 @@ const INGESTED_INDEX_SKIP_DOCS: usize = 64;
 const REPLAY_WINDOW_INITIAL_MAX: u64 = 65_536;
 const PARALLEL_COLD_SEG_THRESHOLD: usize = 2;
 const PARALLEL_COLD_MISS_THRESHOLD: usize = 2;
-const COLD_SEG_WAVE_SIZE: usize = 8;
+const COLD_SEG_WAVE_SIZE: usize = 32;
+const STREAMING_SEG_WAVE_CAP: usize = 8;
+const INITIAL_SEG_WAVE_CAP: usize = 8;
 const BLOCK_WAVE_MAX_SIZE: usize = 256;
 const LOCAL_WAVE_COALESCE_GAP_BYTES: u64 = 64 << 10;
 /// Cap simultaneous borrowed posting page guards below `arc-swap`'s 8 fast TLS debt slots
@@ -205,14 +207,14 @@ struct PayloadBufGuard {
     buf: Vec<u8>,
 }
 
-/// Lightweight RAII guard checking out a reusable cold lazy-block decode buffer pool.
-struct ActiveQueryGuard<'a> {
+/// RAII guard tracking an active read query for concurrency-aware worker budgeting.
+pub(super) struct ActiveQueryGuard<'a> {
     counter: &'a AtomicUsize,
 }
 
 impl<'a> ActiveQueryGuard<'a> {
     #[inline]
-    fn enter(counter: &'a AtomicUsize) -> Self {
+    pub(super) fn enter(counter: &'a AtomicUsize) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
         Self { counter }
     }
@@ -225,6 +227,7 @@ impl Drop for ActiveQueryGuard<'_> {
     }
 }
 
+/// Lightweight RAII guard checking out a reusable cold lazy-block decode buffer pool.
 struct LazyScratchGuard {
     scratch: LazyScratch,
 }
@@ -3676,9 +3679,18 @@ impl StoreInner {
         true
     }
 
-    fn has_cold_segment_wave(&self, entries: &[&SegmentEntry], workers: usize) -> bool {
+    fn should_parallel_segment_wave(
+        &self,
+        entries: &[&SegmentEntry],
+        query: &Query,
+        allow_warm_parallel: bool,
+        workers: usize,
+    ) -> bool {
         if workers <= 1 || entries.len() < PARALLEL_COLD_SEG_THRESHOLD {
             return false;
+        }
+        if allow_warm_parallel && query.stream.is_none() {
+            return true;
         }
         let probe_len = entries.len().min(COLD_SEG_WAVE_SIZE);
         let mut cold_misses = 0usize;
@@ -3704,6 +3716,7 @@ impl StoreInner {
         iter: &mut LazySegmentIter<'a, '_>,
         workers: usize,
         wave_cap: usize,
+        allow_warm_parallel: bool,
         local_wave: &mut Vec<&'a SegmentEntry>,
         remote_hits: &mut Vec<&'a SegmentEntry>,
     ) -> Result<bool, StorageError> {
@@ -3723,11 +3736,12 @@ impl StoreInner {
             local_wave.push(entry.as_ref());
             if local_wave.len() == 1
                 && (workers <= 1
-                    || self
-                        .read
-                        .readers
-                        .get_borrowed(seg_id, hash_seg_id(seg_id))
-                        .is_some())
+                    || (!allow_warm_parallel
+                        && self
+                            .read
+                            .readers
+                            .get_borrowed(seg_id, hash_seg_id(seg_id))
+                            .is_some()))
             {
                 break;
             }
@@ -3785,7 +3799,7 @@ impl StoreInner {
     }
 
     #[inline]
-    fn query_worker_budget(&self, max_cap: usize) -> usize {
+    pub(super) fn query_worker_budget(&self, max_cap: usize) -> usize {
         let base = crate::pool::effective_threads(max_cap);
         let active = self.read.active_queries.load(Ordering::Relaxed).max(1);
         if active <= 1 {
@@ -3802,6 +3816,8 @@ impl StoreInner {
         query: &Query,
         plan: &QueryPlan<'_>,
         limit: usize,
+        allow_warm_parallel: bool,
+        initial_wave_cap: usize,
         hot_min_seq: Option<Sequence>,
         dedup_against_overlap: bool,
         overlap_seen: &mut HashSet<Sequence, FastBuildHasher>,
@@ -3811,7 +3827,12 @@ impl StoreInner {
         visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         let workers = self.query_worker_budget(12);
-        let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+        let max_wave_cap = if query.limit == 0 {
+            workers.clamp(2, STREAMING_SEG_WAVE_CAP)
+        } else {
+            (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE)
+        };
+        let mut cur_wave_cap = initial_wave_cap.clamp(1, max_wave_cap);
         let mut query_arc: Option<Arc<Query>> = None;
         let mut idx = 0usize;
         while idx < entries.len() {
@@ -3819,8 +3840,10 @@ impl StoreInner {
                 return Ok(());
             }
             let rest = &entries[idx..];
-            if self.has_cold_segment_wave(rest, workers) {
-                let wave_len = rest.len().min(wave_cap);
+            let allow_warm = allow_warm_parallel || idx >= 2 || query.limit == 0;
+            if self.should_parallel_segment_wave(rest, query, allow_warm, workers) {
+                let wave_len = rest.len().min(cur_wave_cap);
+                cur_wave_cap = (cur_wave_cap * 2).min(max_wave_cap);
                 let q_arc = query_arc.get_or_insert_with(|| Arc::new(query.clone()));
                 let remaining = limit.saturating_sub(*emitted);
                 let wave_limit = if dedup_against_overlap && !overlap_seen.is_empty() {
@@ -3894,12 +3917,15 @@ impl StoreInner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn query_segment_slice(
         self: &Arc<Self>,
         hits: &[&SegmentEntry],
         query: &Query,
         plan: &QueryPlan<'_>,
         limit: usize,
+        allow_warm_parallel: bool,
+        initial_wave_cap: usize,
         scratch: &mut ScanScratch,
         out: &mut Vec<StoredEvent>,
     ) -> Result<(), StorageError> {
@@ -3907,7 +3933,8 @@ impl StoreInner {
             return Ok(());
         }
         let workers = self.query_worker_budget(12);
-        let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+        let max_wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+        let mut cur_wave_cap = initial_wave_cap.clamp(1, max_wave_cap);
         let mut query_arc: Option<Arc<Query>> = None;
         let mut idx = 0usize;
         while idx < hits.len() {
@@ -3915,8 +3942,10 @@ impl StoreInner {
                 break;
             }
             let rest = &hits[idx..];
-            if self.has_cold_segment_wave(rest, workers) {
-                let wave_len = rest.len().min(wave_cap);
+            let warm_ok = allow_warm_parallel || idx >= 2 || query.limit == 0;
+            if self.should_parallel_segment_wave(rest, query, warm_ok, workers) {
+                let wave_len = rest.len().min(cur_wave_cap);
+                cur_wave_cap = (cur_wave_cap * 2).min(max_wave_cap);
                 let q_arc = query_arc.get_or_insert_with(|| Arc::new(query.clone()));
                 let remaining = limit.saturating_sub(out.len());
                 let parts =
@@ -5324,23 +5353,34 @@ impl StoreInner {
                     query,
                     &plan,
                     limit,
+                    false,
+                    INITIAL_SEG_WAVE_CAP,
                     &mut scratch.scan,
                     &mut out,
                 )?;
                 fast_remote.as_slice()
             } else {
                 let workers = self.query_worker_budget(12);
-                let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+                let max_wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
                 let mut iter = catalog.iter_matching(query, &plan, self.manifest_opt());
-                let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(wave_cap);
-                let mut first_wave = query.limit > 0;
+                let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(max_wave_cap);
+                let mut inline_probes = if query.limit > 0 { 2usize } else { 0usize };
+                let mut cur_wave_cap = INITIAL_SEG_WAVE_CAP.min(max_wave_cap);
                 while out.len() < limit {
-                    let cap = if first_wave { 1 } else { wave_cap };
-                    first_wave = false;
+                    let allow_warm = inline_probes == 0 && query.stream.is_none() && workers > 1;
+                    let cap = if inline_probes > 0 {
+                        inline_probes -= 1;
+                        1
+                    } else {
+                        let c = cur_wave_cap;
+                        cur_wave_cap = (cur_wave_cap * 2).min(max_wave_cap);
+                        c
+                    };
                     if !self.pull_next_local_wave(
                         &mut iter,
                         workers,
                         cap,
+                        allow_warm,
                         &mut local_wave,
                         &mut remote_hits_vec,
                     )? {
@@ -5351,6 +5391,8 @@ impl StoreInner {
                         query,
                         &plan,
                         limit,
+                        allow_warm,
+                        local_wave.len().max(INITIAL_SEG_WAVE_CAP),
                         &mut scratch.scan,
                         &mut out,
                     )?;
@@ -5400,6 +5442,8 @@ impl StoreInner {
                 query,
                 &plan,
                 remote_limit,
+                false,
+                INITIAL_SEG_WAVE_CAP,
                 &mut scratch.scan,
                 &mut remote_out,
             )?;
@@ -5429,14 +5473,33 @@ impl StoreInner {
         visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         let workers = self.query_worker_budget(12);
-        let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+        let max_wave_cap = if query.limit == 0 {
+            workers.clamp(2, STREAMING_SEG_WAVE_CAP)
+        } else {
+            (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE)
+        };
         let mut iter = catalog.iter_matching(query, plan, self.manifest_opt());
-        let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(wave_cap);
-        let mut first_wave = query.limit > 0;
+        let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(max_wave_cap);
+        let mut inline_probes = if query.limit > 0 { 2usize } else { 0usize };
+        let mut cur_wave_cap = INITIAL_SEG_WAVE_CAP.min(max_wave_cap);
         while !*stopped && *emitted < limit {
-            let cap = if first_wave { 1 } else { wave_cap };
-            first_wave = false;
-            if !self.pull_next_local_wave(&mut iter, workers, cap, &mut local_wave, remote_hits)? {
+            let allow_warm = inline_probes == 0 && query.stream.is_none() && workers > 1;
+            let cap = if inline_probes > 0 {
+                inline_probes -= 1;
+                1
+            } else {
+                let c = cur_wave_cap;
+                cur_wave_cap = (cur_wave_cap * 2).min(max_wave_cap);
+                c
+            };
+            if !self.pull_next_local_wave(
+                &mut iter,
+                workers,
+                cap,
+                allow_warm,
+                &mut local_wave,
+                remote_hits,
+            )? {
                 break;
             }
             self.visit_query_entries(
@@ -5444,6 +5507,8 @@ impl StoreInner {
                 query,
                 plan,
                 limit,
+                allow_warm,
+                local_wave.len().max(INITIAL_SEG_WAVE_CAP),
                 hot_min_seq,
                 false,
                 &mut scratch.overlap_seen,
@@ -5490,6 +5555,8 @@ impl StoreInner {
                     query,
                     &plan,
                     limit,
+                    false,
+                    INITIAL_SEG_WAVE_CAP,
                     hot_snap.min_seq,
                     false,
                     &mut scratch.overlap_seen,
@@ -5547,6 +5614,8 @@ impl StoreInner {
             query,
             &plan,
             limit,
+            false,
+            INITIAL_SEG_WAVE_CAP,
             hot_snap.min_seq,
             true,
             &mut scratch.overlap_seen,
@@ -5571,7 +5640,7 @@ impl StoreInner {
         assert!(catalog.try_select_segments_fast(query, &plan, &mut fast_local, &mut fast_remote));
         let entries = fast_local.as_slice();
         let workers = crate::pool::effective_threads(12);
-        let used_cold_wave = self.has_cold_segment_wave(entries, workers);
+        let used_cold_wave = self.should_parallel_segment_wave(entries, query, false, workers);
         let mut scratch = ScanScratch::new();
         let mut emitted = 0usize;
         let mut stopped = false;
@@ -5581,6 +5650,8 @@ impl StoreInner {
             query,
             &plan,
             limit,
+            false,
+            INITIAL_SEG_WAVE_CAP,
             None,
             true,
             overlap_seen,
