@@ -183,36 +183,38 @@ Media pack ingest sustains 32,724 blobs/s across 10,000 objects (82.46 us cold b
 
 ### 1B Event Benchmark
 
-1,000,000,000 events across 4,096 streams and 4 kinds with all indexes enabled (8 producers, 8,192-event fsynced batches).
+1,000,000,000 events across 4,096 streams and 4 kinds with all indexes enabled (8 producers, 8,192-event fsynced batches), recorded on an AMD Ryzen 9 7950X3D (16 cores / 32 threads, 124 GiB RAM, Ubuntu 24.04, NVMe, `rustc 1.94.0`).
 
 | Metric | Value |
 | --- | ---: |
-| Ingest and WAL Seal Throughput (events/s) | 1,947,621 |
-| Ingest and WAL Seal Duration (s) | 513.45 |
-| End-to-End with Full 2D Compaction (s) | 1,482.53 |
-| Peak Memory RSS (GiB) | 27.14 |
+| Ingest and WAL Seal Throughput (events/s) | 1,350,789 |
+| Ingest and WAL Seal Duration (s) | 740.31 |
+| Final Compaction Drain Duration (s) | 21.93 |
+| End-to-End with Full 2D Compaction (s) | 762.26 |
+| End-to-End Sustained Rate (events/s) | 1,311,888 |
+| Peak Memory RSS (GiB) | 12.23 |
 | Raw Payload Size (GiB) | 86.72 |
-| On-Disk Footprint (GiB) | 26.74 |
-| Bytes per Indexed Event (B) | 28.38 |
-| Cold Boot Across 1,434 Segments (ms) | 8.08 |
-| Cryptographic `enola verify` Duration (s) | 11.04 |
-| Zero-Copy `Store::branch_to` (ms) | 213.01 |
+| On-Disk Footprint (GiB) | 26.61 |
+| Bytes per Indexed Event (B) | 28.44 |
+| Cold Boot Across 1,569 Segments (ms) | 8.93 |
+| Cryptographic `enola verify` Duration (s) | 12.29 |
+| Zero-Copy `Store::branch_to` (ms) | 529.22 |
 
 | Operation | Warm (ms) | Cold (ms) |
 | --- | ---: | ---: |
-| `latest` (50 rows) | 0.006 | 0.242 |
-| Pushdown `COUNT(*)` (1B rows) | 0.027 | 0.048 |
-| `find` (Stream and Key) | 0.055 | 0.330 |
-| Ingested Time Window (100 rows) | 0.059 | 0.194 |
-| Kind Filter (`peer_change`, 100 rows) | 0.233 | 4.224 |
-| Time Window (1 min, 100 rows) | 0.461 | 1.446 |
-| Provenance (`parent`, 25 hits) | 1.347 | 1.513 |
-| Full-Text Search (CJK, 50 hits) | 2.303 | 3.416 |
-| Full-Text Search (Cyrillic, 50 hits) | 2.990 | 2.987 |
-| Full-Text Search (English, 50 hits) | 3.086 | 26.824 |
-| Sender Index (250 hits) | 9.859 | 12.183 |
-| Pushdown `GROUP BY sender` (65,536 groups) | 3,807.561 | 3,780.314 |
-| Pushdown `GROUP BY kind` (4 groups) | 4,875.037 | 4,865.575 |
+| `latest` (50 rows) | 0.006 | 0.060 |
+| Pushdown `COUNT(*)` (1B rows) | 0.012 | 0.054 |
+| `find` (Stream and Key) | 0.053 | 0.576 |
+| Ingested Time Window (100 rows) | 0.349 | 1.305 |
+| Kind Filter (`peer_change`, 100 rows) | 0.669 | 0.928 |
+| Time Window (1 min, 100 rows) | 0.833 | 3.160 |
+| Full-Text Search (CJK, 50 hits) | 3.870 | 4.284 |
+| Provenance (`parent`, 25 hits) | 4.817 | 2.520 |
+| Full-Text Search (English, 50 hits) | 6.967 | 61.018 |
+| Full-Text Search (Cyrillic, 50 hits) | 7.049 | 4.476 |
+| Sender Index (250 hits) | 14.304 | 15.632 |
+| Pushdown `GROUP BY sender` (65,536 groups) | 4,921.704 | 4,911.975 |
+| Pushdown `GROUP BY kind` (4 groups) | 6,949.442 | 7,007.753 |
 
 ### Codecs
 
