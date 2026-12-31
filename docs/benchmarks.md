@@ -39,6 +39,66 @@ All benchmarks were built in `--release` (`rustc 1.94.0`) with `fsync`, `sync_di
 | Pushdown `GROUP BY sender` (65,536 groups) | 4,921.704 | 4,911.975 |
 | Pushdown `GROUP BY kind` (4 groups) | 6,949.442 | 7,007.753 |
 
+## Engine Comparison (10M Events)
+
+10,000,000 identical events across 1,000 streams, 4 kinds, 10,000 senders, and parent links with English, Cyrillic, CJK, and two-character search needles, recorded on an AMD EPYC 7502P (16 cores, 63 GiB RAM, Ubuntu 24.04, NVMe). All 14 queries passed exact hit-count parity across all four engines.
+
+| Engine | Configuration |
+| --- | --- |
+| Enola H. | Embedded Rust, default `zstd` codec, `fsync` and `sync_dir`, SQLite `FULL`, all indexes (40.2 MiB query RSS) |
+| ClickHouse 27.1 | `MergeTree ORDER BY (stream, at_ms, seq)`, `ZSTD(3)` and `Delta`, `ngrambf_v1(3, 65536, 3, 0)` on `lowerUTF8(body)`, bloom filters, `OPTIMIZE FINAL`, local HTTP keep-alive |
+| DuckDB 2.0.1 | Embedded persistent database sorted by `(stream, at_ms, seq)`, ART indexes on `(stream, key)`, `sender`, and `parent`, `CHECKPOINT` (no full-text index) |
+| SQLite FTS5 3.45 | Embedded WAL with `synchronous = FULL`, six B-tree indexes, external-content FTS5 trigram table (`LIKE` fallback for two-character search) |
+
+### Load, Disk Footprint, and Cold Boot
+
+| Engine | Load and Index (s) | Throughput (events/s) | Disk (MiB) | Bytes per Event (B) | Cold Boot (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Enola H. | 18.46 | 541,676 | 96.82 | 10.15 | 6.65 |
+| ClickHouse 27.1 | 18.89 | 529,490 | 196.42 | 20.60 | 527.43 |
+| DuckDB 2.0.1 | 5.27 | 1,899,190 | 784.01 | 82.21 | 23.54 |
+| SQLite FTS5 3.45 | 180.96 | 55,261 | 2,982.04 | 312.69 | 0.84 |
+
+### Warm Query Latency (p50, ms)
+
+| Operation | Enola H. | ClickHouse | DuckDB | SQLite FTS5 |
+| --- | ---: | ---: | ---: | ---: |
+| `latest` (50 rows) | 0.012 | 4.181 | 8.630 | 0.102 |
+| `find` (Stream and Key) | 0.001 | 3.099 | 2.896 | 0.010 |
+| Full-Text Search (English, 50 hits) | 0.168 | 4.591 | 99.748 | 0.458 |
+| Full-Text Search (Cyrillic, 50 hits) | 0.148 | 3.532 | 104.284 | 0.484 |
+| Full-Text Search (CJK, 50 hits) | 0.146 | 2.860 | 27.691 | 0.223 |
+| Full-Text Search (2-Char, 50 hits) | 0.136 | 2.942 | 101.406 | 782.612 |
+| Sender Index (200 hits) | 0.164 | 6.696 | 1.904 | 0.265 |
+| Provenance (`parent`, 25 hits) | 0.086 | 7.482 | 3.689 | 0.039 |
+| Time Window (100 rows) | 0.186 | 19.845 | 4.786 | 3.594 |
+| Kind Filter (100 rows) | 0.082 | 12.420 | 5.844 | 0.127 |
+| Pushdown `COUNT(*)` (10M rows) | 0.004 | 1.146 | 0.551 | 5.301 |
+| Pushdown `GROUP BY stream` (1,000 groups) | 1.558 | 6.812 | 6.780 | 967.164 |
+| Pushdown `GROUP BY kind` (4 groups) | 0.230 | 6.183 | 7.178 | 796.281 |
+| Pushdown `GROUP BY sender` (10,000 groups) | 27.181 | 9.777 | 12.831 | 708.271 |
+
+### Cold Query Latency (ms)
+
+| Operation | Enola H. | ClickHouse | DuckDB | SQLite FTS5 |
+| --- | ---: | ---: | ---: | ---: |
+| `latest` (50 rows) | 0.592 | 7.550 | 12.143 | 0.319 |
+| `find` (Stream and Key) | 0.400 | 3.982 | 4.834 | 0.064 |
+| Full-Text Search (English, 50 hits) | 15.075 | 54.477 | 146.452 | 2.054 |
+| Full-Text Search (Cyrillic, 50 hits) | 1.288 | 34.743 | 105.519 | 0.941 |
+| Full-Text Search (CJK, 50 hits) | 0.179 | 28.906 | 27.177 | 0.703 |
+| Full-Text Search (2-Char, 50 hits) | 1.281 | 32.016 | 92.099 | 930.640 |
+| Sender Index (200 hits) | 0.784 | 6.615 | 3.929 | 1.280 |
+| Provenance (`parent`, 25 hits) | 8.538 | 9.400 | 4.277 | 0.198 |
+| Time Window (100 rows) | 1.951 | 17.330 | 7.414 | 4.000 |
+| Kind Filter (100 rows) | 1.204 | 13.808 | 6.090 | 0.281 |
+| Pushdown `COUNT(*)` (10M rows) | 0.013 | 2.404 | 0.709 | 97.483 |
+| Pushdown `GROUP BY stream` (1,000 groups) | 94.877 | 7.907 | 8.322 | 975.747 |
+| Pushdown `GROUP BY kind` (4 groups) | 0.243 | 5.987 | 7.214 | 873.755 |
+| Pushdown `GROUP BY sender` (10,000 groups) | 34.474 | 37.072 | 14.319 | 801.008 |
+
+Cold timings reflect a fresh process and empty engine cache over a warm OS page cache because the benchmark container disallowed `/proc/sys/vm/drop_caches` identically across all four engines. ClickHouse ran over local HTTP keep-alive (adding roughly 1 to 2 ms on sub-millisecond point lookups), while Enola H., DuckDB, and SQLite ran embedded in-process.
+
 ## 100k Store and Capabilities
 
 Recorded on an AMD Ryzen 9 9950X (16 cores / 32 threads, 123 GiB RAM, Ubuntu 24.04, NVMe) across 100,000 events and 500 streams (99,012 deduplicated rows, 217 live L2/L3 segments, 8.88 MiB blocks, 10.40 MiB total on disk, 5.67 ms cold boot).
