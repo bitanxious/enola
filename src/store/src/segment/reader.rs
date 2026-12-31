@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::num::NonZeroU64;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 #[cfg(feature = "mesh")]
@@ -37,18 +37,21 @@ use crate::postings::{
 use super::format::{
     BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COALESCE_GAP_BYTES, COALESCE_MAX_SPAN_BYTES,
     COLUMN_COUNT, ColumnDesc, ColumnKind, Dictionaries, Directory, FLAG_CONSTANT_KIND,
-    FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, FLAG_DELTA_ORIGINS, FLAG_SPARSE_EMPTY, FLAG_TIMES_GCD1000,
-    FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ, FLAG_ZSTD_SEG_DICT, HOT_INDEX_DIR_INGESTED,
-    HotIndexDirs, IndexPageRef, KEY_FILTER_TAG_BLOOM, KEY_FILTER_TAG_EMPTY, KEY_FILTER_TAG_RANGE,
-    KEY_RANGE_MAX_BYTES, LAZY_METADATA_PREFIX_BYTES, LAZY_SINGLE_READ_MAX_BYTES,
-    MAX_COLUMN_RAW_BYTES, MAX_POSTING_PAGE_BYTES, OverlayEntry, PAGE_BLOCKS, PostingSectionKind,
-    RAW_CODEC, ReaderOverlaysMap, SEGMENT_MAGIC, SEQUENCE_STRIDE, SLAB_PAYLOAD_MAX,
-    SPECULATIVE_DIR_READ_BYTES, SectionRef, SegmentError, SegmentFilter, TAIL_READ_BYTES,
-    TRAILER_BYTES, TRAILER_FLAG_ADAPTIVE_KEY_FILTERS, TRAILER_FLAG_BLOCKED_BLOOM2,
-    TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER, TRAILER_FLAG_REST_DICT,
-    TRAILER_FLAG_SHORT_TEXT, ZSTD_CODEC, decode_block_page, decode_dicts, decode_directory,
+    FLAG_CUTS_NO_UNSHAPED_REST, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, FLAG_DELTA_ORIGINS,
+    FLAG_SPARSE_EMPTY, FLAG_TIMES_GCD1000, FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ,
+    FLAG_ZSTD_SEG_DICT, HOT_INDEX_DIR_INGESTED, HotIndexDirs, IndexPageRef, KEY_FILTER_TAG_BLOOM,
+    KEY_FILTER_TAG_EMPTY, KEY_FILTER_TAG_RANGE, KEY_FILTER_TAG_SINGLE, KEY_RANGE_MAX_BYTES,
+    LAZY_METADATA_PREFIX_BYTES, LAZY_SINGLE_READ_MAX_BYTES, MAX_COLUMN_RAW_BYTES,
+    MAX_COMPACT_BLOCK_HEADER_BYTES, MAX_POSTING_PAGE_BYTES, OverlayEntry, PAGE_BLOCKS,
+    ParsedBlockHeader, PostingSectionKind, RAW_CODEC, ReaderOverlaysMap, SEGMENT_MAGIC,
+    SEQUENCE_STRIDE, SLAB_PAYLOAD_MAX, SPECULATIVE_DIR_READ_BYTES, SectionRef, SegmentError,
+    SegmentFilter, StreamTable, TAIL_READ_BYTES, TRAILER_BYTES, TRAILER_FLAG_ADAPTIVE_KEY_FILTERS,
+    TRAILER_FLAG_BLOCKED_BLOOM2, TRAILER_FLAG_CANONICAL_POSTING_KEYS, TRAILER_FLAG_COLUMNAR_META,
+    TRAILER_FLAG_COMPACT_BLOCKS, TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER,
+    TRAILER_FLAG_REST_DICT, TRAILER_FLAG_SHORT_TEXT, ZSTD_CODEC, decode_block_page,
+    decode_block_page_columnar, decode_dicts, decode_dicts_compact, decode_directory,
     decode_hot_index_dirs, decode_overlays_grouped, decode_sparse_dedups, decode_sparse_parents,
-    decompress_section, find_overlay_in_raw, parse_block_header, slice_in_tail, take,
+    decompress_section, find_overlay_in_raw, parse_and_validate_block_header, slice_in_tail, take,
 };
 
 #[cfg(feature = "mesh")]
@@ -62,7 +65,6 @@ const MIN_OPEN_SEGMENT_FILES: usize = 8;
 const FILE_POOL_SHARDS: usize = 8;
 const REST_DECODER_DICT_APPROX_BYTES: usize = 128 << 10;
 const UNLOADED_BLOCK_META_APPROX_BYTES: usize = 96;
-const UNLOADED_BLOCK_HEADER_APPROX_BYTES: usize = 144;
 
 struct FdSlot {
     key: u64,
@@ -282,6 +284,8 @@ pub(crate) enum CachedLookup<T> {
 pub(crate) enum BlockReadHint {
     /// Prefetch full blocks up to 256 KiB (otherwise 16 KiB metadata prefix).
     FullOrText,
+    /// Prefetch metadata, `Cuts`, and `Text` (skipping `Rest` on blocks `> 16 KiB`).
+    TextOnly,
     /// Prefetch only the 16 KiB metadata prefix (or full block when `<= 16 KiB`).
     MetadataPrefix,
 }
@@ -366,12 +370,223 @@ enum PayloadCols {
 }
 
 #[derive(Debug)]
+pub(crate) enum SeqCol {
+    UnitStride { start: u64, len: u32 },
+    Explicit(Box<[u64]>),
+}
+
+pub(crate) enum SeqColIter<'a> {
+    UnitStride { cur: u64, rem: usize },
+    Explicit(std::slice::Iter<'a, u64>),
+}
+
+impl Iterator for SeqColIter<'_> {
+    type Item = u64;
+
+    #[inline]
+    fn next(&mut self) -> Option<u64> {
+        match self {
+            Self::UnitStride { cur, rem } => {
+                if *rem == 0 {
+                    return None;
+                }
+                let val = *cur;
+                *cur = cur.wrapping_add(1);
+                *rem -= 1;
+                Some(val)
+            }
+            Self::Explicit(iter) => iter.next().copied(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::UnitStride { rem, .. } => (*rem, Some(*rem)),
+            Self::Explicit(iter) => iter.size_hint(),
+        }
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<u64> {
+        match self {
+            Self::UnitStride { cur, rem } => {
+                if n >= *rem {
+                    *rem = 0;
+                    return None;
+                }
+                let val = cur.wrapping_add(n as u64);
+                *cur = val.wrapping_add(1);
+                *rem -= n + 1;
+                Some(val)
+            }
+            Self::Explicit(iter) => iter.nth(n).copied(),
+        }
+    }
+}
+
+impl ExactSizeIterator for SeqColIter<'_> {}
+
+impl SeqCol {
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        match self {
+            Self::UnitStride { len, .. } => *len as usize,
+            Self::Explicit(slice) => slice.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, row: usize) -> Option<u64> {
+        match self {
+            Self::UnitStride { start, len } => {
+                if row < *len as usize {
+                    start.checked_add(u64::try_from(row).ok()?)
+                } else {
+                    None
+                }
+            }
+            Self::Explicit(slice) => slice.get(row).copied(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn partition_point(&self, mut pred: impl FnMut(u64) -> bool) -> usize {
+        match self {
+            Self::UnitStride { start, len } => {
+                let mut lo = 0usize;
+                let mut hi = *len as usize;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if pred(start.wrapping_add(mid as u64)) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            }
+            Self::Explicit(slice) => slice.partition_point(|&v| pred(v)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_iter(&self) -> SeqColIter<'_> {
+        match self {
+            Self::UnitStride { start, len } => SeqColIter::UnitStride {
+                cur: *start,
+                rem: *len as usize,
+            },
+            Self::Explicit(slice) => SeqColIter::Explicit(slice.iter()),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn approx_bytes(&self) -> usize {
+        match self {
+            Self::UnitStride { .. } => 0,
+            Self::Explicit(slice) => slice.len() * std::mem::size_of::<u64>(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum TimeCol {
+    Const { value: i64, len: u32 },
+    Explicit(Box<[i64]>),
+}
+
+pub(crate) enum TimeColIter<'a> {
+    Const { value: i64, rem: usize },
+    Explicit(std::slice::Iter<'a, i64>),
+}
+
+impl Iterator for TimeColIter<'_> {
+    type Item = i64;
+
+    #[inline]
+    fn next(&mut self) -> Option<i64> {
+        match self {
+            Self::Const { value, rem } => {
+                if *rem == 0 {
+                    return None;
+                }
+                *rem -= 1;
+                Some(*value)
+            }
+            Self::Explicit(iter) => iter.next().copied(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Const { rem, .. } => (*rem, Some(*rem)),
+            Self::Explicit(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for TimeColIter<'_> {}
+
+impl TimeCol {
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        match self {
+            Self::Const { len, .. } => *len as usize,
+            Self::Explicit(slice) => slice.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, row: usize) -> Option<i64> {
+        match self {
+            Self::Const { value, len } => (row < *len as usize).then_some(*value),
+            Self::Explicit(slice) => slice.get(row).copied(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn partition_point(&self, mut pred: impl FnMut(i64) -> bool) -> usize {
+        match self {
+            Self::Const { value, len } => {
+                if *len > 0 && pred(*value) {
+                    *len as usize
+                } else {
+                    0
+                }
+            }
+            Self::Explicit(slice) => slice.partition_point(|&v| pred(v)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_iter(&self) -> TimeColIter<'_> {
+        match self {
+            Self::Const { value, len } => TimeColIter::Const {
+                value: *value,
+                rem: *len as usize,
+            },
+            Self::Explicit(slice) => TimeColIter::Explicit(slice.iter()),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Const { .. } => 0,
+            Self::Explicit(slice) => slice.len() * std::mem::size_of::<i64>(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct CachedBlock {
     stream: StreamId,
     len: u32,
-    sequences: Box<[u64]>,
-    times: Box<[i64]>,
-    ingested_times: Box<[i64]>,
+    sequences: SeqCol,
+    times: TimeCol,
+    ingested_times: TimeCol,
     kinds: KindCol,
     origins: OriginCol,
     parents: Box<[(u16, Origin)]>,
@@ -388,6 +603,8 @@ pub(crate) struct LazyBlock<'a, 's> {
     reader: &'a SegmentReader,
     meta: &'a BlockMeta,
     descs: [ColumnDesc; COLUMN_COUNT],
+    header_len: usize,
+    whole_block_crc: Option<u32>,
     prefetch: RawPrefetch,
     scratch: ScratchStorage<'s>,
 }
@@ -424,7 +641,22 @@ pub(crate) struct BitemporalKeyRow {
     pub deleted: bool,
 }
 
-type BlockHeaderPage = Box<[OnceLock<[ColumnDesc; COLUMN_COUNT]>]>;
+enum PageSlice<'a> {
+    Borrowed(&'a [BlockMeta]),
+    Shared(Arc<[BlockMeta]>),
+}
+
+impl Deref for PageSlice<'_> {
+    type Target = [BlockMeta];
+
+    #[inline]
+    fn deref(&self) -> &[BlockMeta] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(b) => b,
+        }
+    }
+}
 
 /// Thread-safe reader for immutable `ENOBLK` v2 segment files with lazy page and index caches.
 pub struct SegmentReader {
@@ -433,10 +665,11 @@ pub struct SegmentReader {
     pub(super) dir: Directory,
     dicts: Dictionaries,
     codecs: Arc<Codecs>,
+    cache_pages: bool,
     filter: OnceLock<SegmentFilter>,
     hot_index_dirs: OnceLock<HotIndexDirs>,
     pages_cache: Box<[OnceLock<Box<[BlockMeta]>>]>,
-    block_headers: Box<[OnceLock<BlockHeaderPage>]>,
+    stream_page_cache: Mutex<Option<(usize, Arc<[BlockMeta]>)>>,
     fts_dir: OnceLock<CachedPostingDir>,
     senders_dir: OnceLock<CachedPostingDir>,
     parents_dir: OnceLock<CachedPostingDir>,
@@ -816,7 +1049,7 @@ impl KeyFilterPage {
         for (slot, &tag) in tags_slice.iter().enumerate() {
             match tag {
                 KEY_FILTER_TAG_EMPTY => {}
-                KEY_FILTER_TAG_RANGE => {
+                KEY_FILTER_TAG_RANGE | KEY_FILTER_TAG_SINGLE => {
                     slot_to_sub[slot] = u8::try_from(range_count).ok()?;
                     range_count += 1;
                 }
@@ -839,26 +1072,43 @@ impl KeyFilterPage {
             Vec::new()
         };
         let mut range_arena = Vec::new();
-        for _ in 0..range_count {
-            let min_len = usize::from(*bytes.get(at)?);
-            at += 1;
-            if !(1..=KEY_RANGE_MAX_BYTES).contains(&min_len) {
-                return None;
+        for &tag in tags_slice {
+            match tag {
+                KEY_FILTER_TAG_RANGE => {
+                    let min_len = usize::from(*bytes.get(at)?);
+                    at += 1;
+                    if !(1..=KEY_RANGE_MAX_BYTES).contains(&min_len) {
+                        return None;
+                    }
+                    let min = take(bytes, &mut at, min_len)?;
+                    let max_len = usize::from(*bytes.get(at)?);
+                    at += 1;
+                    if !(1..=KEY_RANGE_MAX_BYTES).contains(&max_len) {
+                        return None;
+                    }
+                    let max = take(bytes, &mut at, max_len)?;
+                    if shortlex_cmp(min, max) == Ordering::Greater {
+                        return None;
+                    }
+                    range_arena.extend_from_slice(min);
+                    range_offsets.push(u32::try_from(range_arena.len()).ok()?);
+                    range_arena.extend_from_slice(max);
+                    range_offsets.push(u32::try_from(range_arena.len()).ok()?);
+                }
+                KEY_FILTER_TAG_SINGLE => {
+                    let key_len = usize::from(*bytes.get(at)?);
+                    at += 1;
+                    if !(1..=KEY_RANGE_MAX_BYTES).contains(&key_len) {
+                        return None;
+                    }
+                    let key = take(bytes, &mut at, key_len)?;
+                    range_arena.extend_from_slice(key);
+                    let end = u32::try_from(range_arena.len()).ok()?;
+                    range_offsets.push(end);
+                    range_offsets.push(end);
+                }
+                _ => {}
             }
-            let min = take(bytes, &mut at, min_len)?;
-            let max_len = usize::from(*bytes.get(at)?);
-            at += 1;
-            if !(1..=KEY_RANGE_MAX_BYTES).contains(&max_len) {
-                return None;
-            }
-            let max = take(bytes, &mut at, max_len)?;
-            if shortlex_cmp(min, max) == Ordering::Greater {
-                return None;
-            }
-            range_arena.extend_from_slice(min);
-            range_offsets.push(u32::try_from(range_arena.len()).ok()?);
-            range_arena.extend_from_slice(max);
-            range_offsets.push(u32::try_from(range_arena.len()).ok()?);
         }
 
         let word_count = bloom_count.checked_mul(64)?;
@@ -949,6 +1199,13 @@ impl KeyFilterPage {
                     max: max.into(),
                 })
             }
+            KEY_FILTER_TAG_SINGLE => {
+                let (key, _) = self.range_slice(sub)?;
+                Some(BlockKeyFilter::ShortlexRange {
+                    min: key.into(),
+                    max: key.into(),
+                })
+            }
             KEY_FILTER_TAG_BLOOM => {
                 let bc = usize::from(self.bloom_count);
                 if sub >= bc {
@@ -1031,6 +1288,10 @@ impl KeyFilterPage {
                     let r = usize::from(self.slot_to_sub[slot]);
                     self.range_slice(r)
                         .is_none_or(|(min, max)| shortlex_contains(key_bytes, min, max))
+                }
+                KEY_FILTER_TAG_SINGLE => {
+                    let r = usize::from(self.slot_to_sub[slot]);
+                    self.range_slice(r).is_none_or(|(key, _)| key_bytes == key)
                 }
                 KEY_FILTER_TAG_BLOOM => {
                     let mask =
@@ -1266,29 +1527,29 @@ impl CachedBlock {
     }
 
     #[inline]
-    pub(crate) fn sequences(&self) -> &[u64] {
+    pub(crate) const fn sequences(&self) -> &SeqCol {
         &self.sequences
     }
 
     #[inline]
-    pub(crate) fn times(&self) -> &[i64] {
+    pub(crate) const fn times(&self) -> &TimeCol {
         &self.times
     }
 
     #[inline]
-    pub(crate) fn ingested_times(&self) -> &[i64] {
+    pub(crate) const fn ingested_times(&self) -> &TimeCol {
         &self.ingested_times
     }
 
     #[inline]
     pub(crate) fn sequence_at(&self, row: usize) -> Option<Sequence> {
-        let raw = *self.sequences.get(row)?;
+        let raw = self.sequences.get(row)?;
         NonZeroU64::new(raw).map(Sequence::new)
     }
 
     #[inline]
     pub(crate) fn cursor_at(&self, row: usize) -> Option<Cursor> {
-        let at = Timestamp::from_millis(*self.times.get(row)?);
+        let at = Timestamp::from_millis(self.times.get(row)?);
         let sequence = self.sequence_at(row)?;
         Some(Cursor { at, sequence })
     }
@@ -1396,6 +1657,21 @@ impl CachedBlock {
         self.has_unshaped_rest_rows
     }
 
+    #[cfg(test)]
+    pub(super) const fn sequences_col(&self) -> &SeqCol {
+        &self.sequences
+    }
+
+    #[cfg(test)]
+    pub(super) const fn times_col(&self) -> &TimeCol {
+        &self.times
+    }
+
+    #[cfg(test)]
+    pub(super) const fn ingested_times_col(&self) -> &TimeCol {
+        &self.ingested_times
+    }
+
     #[inline]
     pub(crate) fn single_span_text_at(&self, row: usize) -> Option<&[u8]> {
         if !self.single_span_rows {
@@ -1429,8 +1705,8 @@ impl CachedBlock {
         payload_buf: &'a mut Vec<u8>,
     ) -> Option<StoredEventRef<'a>> {
         let sequence = self.sequence_at(row)?;
-        let at = Timestamp::from_millis(*self.times.get(row)?);
-        let ingested_at = Timestamp::from_millis(*self.ingested_times.get(row)?);
+        let at = Timestamp::from_millis(self.times.get(row)?);
+        let ingested_at = Timestamp::from_millis(self.ingested_times.get(row)?);
         let (kind, version) = self.kind_at(row)?;
         let payload = self.payload_ref_into(row, payload_buf)?;
         Some(StoredEventRef {
@@ -1455,8 +1731,8 @@ impl CachedBlock {
         payload_buf: &mut Vec<u8>,
     ) -> Option<StoredEvent> {
         let sequence = self.sequence_at(row)?;
-        let at = Timestamp::from_millis(*self.times.get(row)?);
-        let ingested_at = Timestamp::from_millis(*self.ingested_times.get(row)?);
+        let at = Timestamp::from_millis(self.times.get(row)?);
+        let ingested_at = Timestamp::from_millis(self.ingested_times.get(row)?);
         let (kind, version) = self.kind_at(row)?;
         let key = match self.key_str_at(row) {
             Some(text) => Some(Key::try_from(text).ok()?),
@@ -1483,8 +1759,8 @@ impl CachedBlock {
 
     pub(crate) fn materialize_row(&self, row: usize) -> Option<StoredEvent> {
         let sequence = self.sequence_at(row)?;
-        let at = Timestamp::from_millis(*self.times.get(row)?);
-        let ingested_at = Timestamp::from_millis(*self.ingested_times.get(row)?);
+        let at = Timestamp::from_millis(self.times.get(row)?);
+        let ingested_at = Timestamp::from_millis(self.ingested_times.get(row)?);
         let (kind, version) = self.kind_at(row)?;
         let key = match self.key_str_at(row) {
             Some(text) => Some(Key::try_from(text).ok()?),
@@ -1585,18 +1861,46 @@ impl CachedBlock {
     }
 
     pub(crate) fn partition_point_cursor_lt(&self, before: Cursor) -> usize {
-        partition_point_times_seqs_lt(&self.times, &self.sequences, before)
+        let target_at = before.at.as_millis();
+        let target_seq = before.sequence.get();
+        let mut lo = 0usize;
+        let mut hi = self.times.len().min(self.sequences.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = self.times.get(mid).unwrap_or(i64::MAX);
+            let seq = self.sequences.get(mid).unwrap_or(u64::MAX);
+            if at < target_at || (at == target_at && seq < target_seq) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     pub(crate) fn partition_point_cursor_le(&self, after: Cursor) -> usize {
-        partition_point_times_seqs_le(&self.times, &self.sequences, after)
+        let target_at = after.at.as_millis();
+        let target_seq = after.sequence.get();
+        let mut lo = 0usize;
+        let mut hi = self.times.len().min(self.sequences.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = self.times.get(mid).unwrap_or(i64::MAX);
+            let seq = self.sequences.get(mid).unwrap_or(u64::MAX);
+            if at < target_at || (at == target_at && seq <= target_seq) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     /// Returns the approximate heap bytes held by this cached columnar block.
     pub(crate) fn approx_heap_bytes(&self) -> usize {
-        let base = self.sequences.len() * std::mem::size_of::<u64>()
-            + self.times.len() * std::mem::size_of::<i64>()
-            + self.ingested_times.len() * std::mem::size_of::<i64>()
+        let base = self.sequences.approx_bytes()
+            + self.times.approx_bytes()
+            + self.ingested_times.approx_bytes()
             + self.parents.len() * std::mem::size_of::<(u16, Origin)>()
             + self.dedups.len() * std::mem::size_of::<(u16, DedupKey)>()
             + self.key_offsets.len() * std::mem::size_of::<u32>()
@@ -1698,52 +2002,59 @@ impl<'a, 's> LazyBlock<'a, 's> {
                 path: reader.path.clone(),
                 reason: "coalesced block slice out of bounds",
             })?;
-        if slice.len() < BLOCK_HEADER_BYTES {
+        let hdr =
+            parse_and_validate_block_header(slice, slice.len() as u64, reader.has_compact_blocks())
+                .ok_or_else(|| SegmentError::Corrupt {
+                    path: reader.path.clone(),
+                    reason: "malformed block header",
+                })?;
+        if let Some(expected_crc) = hdr.whole_block_crc
+            && crc32c::crc32c(&slice[hdr.header_len..]) != expected_crc
+        {
             return Err(SegmentError::Corrupt {
                 path: reader.path.clone(),
-                reason: "block shorter than header",
+                reason: "block checksum mismatch",
             });
-        }
-        let body_len = (slice.len() - BLOCK_HEADER_BYTES) as u64;
-        if !validate_block_header_bytes(&slice[..BLOCK_HEADER_BYTES], body_len) {
-            return Err(SegmentError::Corrupt {
-                path: reader.path.clone(),
-                reason: "malformed block header",
-            });
-        }
-        let parsed = parse_block_header(&slice[..BLOCK_HEADER_BYTES]);
-        if let Some(slot) = reader.block_header_slot(meta.block_id) {
-            let _ = slot.set(parsed);
         }
         scratch.reset();
         Ok(Self {
             reader,
             meta,
-            descs: parsed,
+            descs: hdr.descs,
+            header_len: hdr.header_len,
+            whole_block_crc: hdr.whole_block_crc,
             prefetch: RawPrefetch::SharedFull { buf, range },
             scratch: ScratchStorage::Borrowed(scratch),
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn open_into_storage(
         reader: &'a SegmentReader,
         meta: &'a BlockMeta,
         hint: BlockReadHint,
         mut storage: ScratchStorage<'s>,
     ) -> Result<Self, SegmentError> {
-        let body_len = u64::from(meta.block_len)
-            .checked_sub(BLOCK_HEADER_BYTES as u64)
-            .ok_or_else(|| SegmentError::Corrupt {
+        let compact = reader.has_compact_blocks();
+        let total_block_len = u64::from(meta.block_len);
+        let min_header = if compact {
+            2u64
+        } else {
+            BLOCK_HEADER_BYTES as u64
+        };
+        if total_block_len < min_header {
+            return Err(SegmentError::Corrupt {
                 path: reader.path.clone(),
                 reason: "block shorter than header",
-            })?;
+            });
+        }
         let full_threshold = match hint {
             BlockReadHint::FullOrText => LAZY_SINGLE_READ_MAX_BYTES,
-            BlockReadHint::MetadataPrefix => LAZY_METADATA_PREFIX_BYTES,
+            BlockReadHint::TextOnly | BlockReadHint::MetadataPrefix => LAZY_METADATA_PREFIX_BYTES,
         };
         let scratch = storage.as_mut();
         scratch.reset();
-        let (descs, prefetch) = if meta.block_len <= full_threshold {
+        let (hdr, prefetch) = if meta.block_len <= full_threshold {
             let need = meta.block_len as usize;
             if scratch.raw_block.len() < need {
                 scratch.raw_block.resize(need, 0);
@@ -1751,16 +2062,21 @@ impl<'a, 's> LazyBlock<'a, 's> {
             let raw = &mut scratch.raw_block[..need];
             reader
                 .source
-                .read_exact_at_checked(meta.file_offset, raw, validate_raw_block_bytes)?;
-            if !validate_block_header_bytes(&raw[..BLOCK_HEADER_BYTES], body_len) {
-                return Err(SegmentError::Corrupt {
+                .read_exact_at_checked(meta.file_offset, raw, move |bytes| {
+                    validate_raw_block_bytes_for(bytes, compact)
+                })?;
+            let parsed = parse_and_validate_block_header(raw, total_block_len, compact)
+                .ok_or_else(|| SegmentError::Corrupt {
                     path: reader.path.clone(),
                     reason: "malformed block header",
+                })?;
+            if let Some(expected_crc) = parsed.whole_block_crc
+                && crc32c::crc32c(&raw[parsed.header_len..]) != expected_crc
+            {
+                return Err(SegmentError::Corrupt {
+                    path: reader.path.clone(),
+                    reason: "block checksum mismatch",
                 });
-            }
-            let parsed = parse_block_header(&raw[..BLOCK_HEADER_BYTES]);
-            if let Some(slot) = reader.block_header_slot(meta.block_id) {
-                let _ = slot.set(parsed);
             }
             (parsed, RawPrefetch::Full(need))
         } else {
@@ -1772,24 +2088,91 @@ impl<'a, 's> LazyBlock<'a, 's> {
             reader
                 .source
                 .read_exact_at_checked(meta.file_offset, raw, move |bytes| {
-                    validate_block_prefix_bytes(bytes, body_len)
+                    validate_block_prefix_bytes_for(bytes, total_block_len, compact)
                 })?;
-            if !validate_block_header_bytes(&raw[..BLOCK_HEADER_BYTES], body_len) {
-                return Err(SegmentError::Corrupt {
+            let parsed = parse_and_validate_block_header(raw, total_block_len, compact)
+                .ok_or_else(|| SegmentError::Corrupt {
                     path: reader.path.clone(),
                     reason: "malformed block header",
-                });
-            }
-            let parsed = parse_block_header(&raw[..BLOCK_HEADER_BYTES]);
-            if let Some(slot) = reader.block_header_slot(meta.block_id) {
-                let _ = slot.set(parsed);
-            }
-            (parsed, RawPrefetch::Prefix(prefix_len))
+                })?;
+            let prefetch = if hint == BlockReadHint::TextOnly {
+                let rest_desc = parsed.descs[ColumnKind::Rest as usize];
+                let cuts_desc = parsed.descs[ColumnKind::Cuts as usize];
+                let text_desc = parsed.descs[ColumnKind::Text as usize];
+                let rest_abs_start = parsed
+                    .header_len
+                    .saturating_add(rest_desc.rel_offset as usize);
+                let cuts_end = parsed
+                    .header_len
+                    .saturating_add(cuts_desc.rel_offset as usize)
+                    .saturating_add(cuts_desc.packed_len as usize);
+                let text_end = parsed
+                    .header_len
+                    .saturating_add(text_desc.rel_offset as usize)
+                    .saturating_add(text_desc.packed_len as usize);
+                let block_len_usize = meta.block_len as usize;
+                let target_end = if rest_desc.packed_len == 0 {
+                    cuts_end.max(text_end)
+                } else if cuts_end <= rest_abs_start && text_end <= rest_abs_start {
+                    rest_abs_start
+                } else {
+                    0
+                };
+                if target_end > prefix_len
+                    && target_end <= block_len_usize
+                    && target_end <= LAZY_SINGLE_READ_MAX_BYTES as usize
+                {
+                    if scratch.raw_block.len() < target_end {
+                        scratch.raw_block.resize(target_end, 0);
+                    }
+                    let delta_offset =
+                        meta.file_offset
+                            .checked_add(prefix_len as u64)
+                            .ok_or_else(|| SegmentError::Corrupt {
+                                path: reader.path.clone(),
+                                reason: "block offset overflow",
+                            })?;
+                    let mut col_checks = Vec::new();
+                    for desc in &parsed.descs[..ColumnKind::Rest as usize] {
+                        if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+                            continue;
+                        }
+                        let col_s = parsed.header_len.saturating_add(desc.rel_offset as usize);
+                        let col_e = col_s.saturating_add(desc.packed_len as usize);
+                        if col_s >= prefix_len && col_e <= target_end {
+                            col_checks.push((col_s - prefix_len, col_e - prefix_len, desc.crc32c));
+                        }
+                    }
+                    reader.source.read_exact_at_checked(
+                        delta_offset,
+                        &mut scratch.raw_block[prefix_len..target_end],
+                        move |bytes| {
+                            col_checks.iter().all(|&(s, e, crc)| {
+                                bytes
+                                    .get(s..e)
+                                    .is_some_and(|slice| crc32c::crc32c(slice) == crc)
+                            })
+                        },
+                    )?;
+                    if target_end == block_len_usize {
+                        RawPrefetch::Full(target_end)
+                    } else {
+                        RawPrefetch::Prefix(target_end)
+                    }
+                } else {
+                    RawPrefetch::Prefix(prefix_len)
+                }
+            } else {
+                RawPrefetch::Prefix(prefix_len)
+            };
+            (parsed, prefetch)
         };
         Ok(Self {
             reader,
             meta,
-            descs,
+            descs: hdr.descs,
+            header_len: hdr.header_len,
+            whole_block_crc: hdr.whole_block_crc,
             prefetch,
             scratch: storage,
         })
@@ -1828,6 +2211,15 @@ impl<'a, 's> LazyBlock<'a, 's> {
         matches!(self.prefetch, RawPrefetch::Prefix(_))
     }
 
+    #[cfg(test)]
+    pub(crate) const fn prefetched_bytes(&self) -> usize {
+        match &self.prefetch {
+            RawPrefetch::None => 0,
+            RawPrefetch::Prefix(n) | RawPrefetch::Full(n) => *n,
+            RawPrefetch::SharedFull { range, .. } => range.end - range.start,
+        }
+    }
+
     pub(crate) fn ensure_col(&mut self, col: ColumnKind) -> Result<&[u8], SegmentError> {
         let idx = col as usize;
         let bit = 1u16 << idx;
@@ -1842,7 +2234,13 @@ impl<'a, 's> LazyBlock<'a, 's> {
                     self.unpack_col_from_prefetch(idx, desc, desc.raw_len as usize)?;
                 if !unpacked_from_prefetch {
                     let col_out = &mut self.scratch.as_mut().cols[idx];
-                    read_col_from_disk_into(self.reader, self.meta, desc, col_out)?;
+                    read_col_from_disk_into(
+                        self.reader,
+                        self.meta,
+                        self.header_len,
+                        desc,
+                        col_out,
+                    )?;
                 }
                 self.scratch.as_mut().loaded_mask |= bit;
             }
@@ -1856,12 +2254,13 @@ impl<'a, 's> LazyBlock<'a, 's> {
         desc: ColumnDesc,
         prefix_len: usize,
     ) -> Result<bool, SegmentError> {
+        let header_len = self.header_len;
         let scratch = self.scratch.as_mut();
         let raw_block = &scratch.raw_block;
         let col_out = &mut scratch.cols[idx];
         let prefetched_slice: Option<&[u8]> = match &self.prefetch {
             RawPrefetch::Full(len) => {
-                let body = &raw_block[BLOCK_HEADER_BYTES..*len];
+                let body = &raw_block[header_len..*len];
                 let start = desc.rel_offset as usize;
                 let end = start.checked_add(desc.packed_len as usize).ok_or_else(|| {
                     SegmentError::Corrupt {
@@ -1875,7 +2274,7 @@ impl<'a, 's> LazyBlock<'a, 's> {
                 })?)
             }
             RawPrefetch::SharedFull { buf, range } => {
-                let body = &buf[range.start + BLOCK_HEADER_BYTES..range.end];
+                let body = &buf[range.start + header_len..range.end];
                 let start = desc.rel_offset as usize;
                 let end = start.checked_add(desc.packed_len as usize).ok_or_else(|| {
                     SegmentError::Corrupt {
@@ -1889,7 +2288,7 @@ impl<'a, 's> LazyBlock<'a, 's> {
                 })?)
             }
             RawPrefetch::Prefix(len) => {
-                let body = &raw_block[BLOCK_HEADER_BYTES..*len];
+                let body = &raw_block[header_len..*len];
                 let start = desc.rel_offset as usize;
                 start
                     .checked_add(desc.packed_len as usize)
@@ -1900,7 +2299,7 @@ impl<'a, 's> LazyBlock<'a, 's> {
         let Some(packed) = prefetched_slice else {
             return Ok(false);
         };
-        if crc32c::crc32c(packed) != desc.crc32c {
+        if self.whole_block_crc.is_none() && crc32c::crc32c(packed) != desc.crc32c {
             return Err(SegmentError::Corrupt {
                 path: self.reader.path.clone(),
                 reason: "column checksum mismatch",
@@ -2079,7 +2478,14 @@ impl LazyBlock<'_, '_> {
         let unpacked_from_prefetch = self.unpack_col_from_prefetch(idx, desc, need_bytes)?;
         if !unpacked_from_prefetch {
             let col_out = &mut self.scratch.as_mut().cols[idx];
-            read_col_prefix_from_disk_into(self.reader, self.meta, desc, need_bytes, col_out)?;
+            read_col_prefix_from_disk_into(
+                self.reader,
+                self.meta,
+                self.header_len,
+                desc,
+                need_bytes,
+                col_out,
+            )?;
         }
         Ok(self.scratch.as_ref().cols[idx].as_slice())
     }
@@ -2312,12 +2718,11 @@ impl LazyBlock<'_, '_> {
             .reader
             .dicts
             .streams
-            .get(meta.stream_idx as usize)
+            .get_owned(meta.stream_idx as usize)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: path.clone(),
                 reason: "invalid stream index",
-            })?
-            .clone();
+            })?;
 
         let seq_flags = self.descs[ColumnKind::Sequences as usize].flags;
         let seq_raw = self.ensure_col(ColumnKind::Sequences)?;
@@ -2843,9 +3248,12 @@ impl LazyBlock<'_, '_> {
     /// Returns `true` when this block may contain unshaped binary rows (`spans == 0 && total > 0`)
     /// stored solely in `Rest`, using only cached column descriptors with zero extra I/O.
     #[inline]
-    pub(crate) const fn may_have_unshaped_rest_rows(&self) -> bool {
+    pub(crate) const fn may_have_unshaped_rest_rows(&self, shapes_empty: bool) -> bool {
         self.descs[ColumnKind::Rest as usize].raw_len > 0
-            && (self.descs[ColumnKind::Cuts as usize].flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED) == 0
+            && (shapes_empty
+                || (self.descs[ColumnKind::Cuts as usize].flags
+                    & (FLAG_CUTS_SINGLE_SPAN_TRANSPOSED | FLAG_CUTS_NO_UNSHAPED_REST))
+                    == 0)
     }
 
     pub(crate) fn text_column_matches(
@@ -2970,6 +3378,8 @@ impl LazyBlock<'_, '_> {
             return Ok(all_spans_verified);
         }
 
+        let cuts_no_unshaped =
+            self.descs[ColumnKind::Cuts as usize].flags & FLAG_CUTS_NO_UNSHAPED_REST != 0;
         let mut c_at = 0usize;
         let mut txt_at = 0usize;
         let mut r_cursor = 0usize;
@@ -3036,7 +3446,7 @@ impl LazyBlock<'_, '_> {
 
             r_cursor += 1;
             if spans == 0 {
-                if total > 0 && needle_is_ascii {
+                if total > 0 && needle_is_ascii && (shapes_empty || !cuts_no_unshaped) {
                     rows[write] = row;
                     write += 1;
                     all_spans_verified = false;
@@ -3331,7 +3741,7 @@ impl LazyBlock<'_, '_> {
             .reader
             .dicts
             .streams
-            .get(self.meta.stream_idx as usize)
+            .get_owned(self.meta.stream_idx as usize)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.reader.path.clone(),
                 reason: "invalid stream index",
@@ -3339,7 +3749,7 @@ impl LazyBlock<'_, '_> {
         decode_block_columns_into(
             self.meta,
             &self.descs,
-            stream,
+            &stream,
             &self.reader.dicts,
             &self.scratch.as_ref().cols,
             RowSelection::Sparse(wanted_rows),
@@ -3372,7 +3782,7 @@ impl LazyBlock<'_, '_> {
             .reader
             .dicts
             .streams
-            .get(self.meta.stream_idx as usize)
+            .get_owned(self.meta.stream_idx as usize)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.reader.path.clone(),
                 reason: "invalid stream index",
@@ -3380,7 +3790,7 @@ impl LazyBlock<'_, '_> {
         decode_block_columns_into(
             self.meta,
             &self.descs,
-            stream,
+            &stream,
             &self.reader.dicts,
             &self.scratch.as_ref().cols,
             RowSelection::Range {
@@ -3401,7 +3811,7 @@ impl LazyBlock<'_, '_> {
             .reader
             .dicts
             .streams
-            .get(self.meta.stream_idx as usize)
+            .get_owned(self.meta.stream_idx as usize)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.reader.path.clone(),
                 reason: "invalid stream index",
@@ -3409,7 +3819,7 @@ impl LazyBlock<'_, '_> {
         decode_columns_to_soa(
             self.meta,
             &self.descs,
-            stream,
+            &stream,
             &self.reader.dicts,
             &mut self.scratch.as_mut().cols,
         )
@@ -3420,25 +3830,29 @@ impl LazyBlock<'_, '_> {
     }
 
     fn load_remaining_cols(&mut self) -> Result<(), SegmentError> {
+        let header_len = self.header_len;
+        let verify_col_crcs = self.whole_block_crc.is_none();
         match std::mem::replace(&mut self.prefetch, RawPrefetch::None) {
             RawPrefetch::Full(len) => {
                 let scratch = self.scratch.as_mut();
-                let body = &scratch.raw_block[BLOCK_HEADER_BYTES..len];
+                let body = &scratch.raw_block[header_len..len];
                 unpack_remaining_cols_from_body(
                     self.reader,
                     &self.descs,
                     body,
+                    verify_col_crcs,
                     &mut scratch.cols,
                     &mut scratch.loaded_mask,
                 )?;
             }
             RawPrefetch::SharedFull { buf, range } => {
                 let scratch = self.scratch.as_mut();
-                let body = &buf[range.start + BLOCK_HEADER_BYTES..range.end];
+                let body = &buf[range.start + header_len..range.end];
                 unpack_remaining_cols_from_body(
                     self.reader,
                     &self.descs,
                     body,
+                    verify_col_crcs,
                     &mut scratch.cols,
                     &mut scratch.loaded_mask,
                 )?;
@@ -3446,7 +3860,7 @@ impl LazyBlock<'_, '_> {
             RawPrefetch::Prefix(len) => {
                 {
                     let scratch = self.scratch.as_mut();
-                    let body = &scratch.raw_block[BLOCK_HEADER_BYTES..len];
+                    let body = &scratch.raw_block[header_len..len];
                     for idx in 0..COLUMN_COUNT {
                         let bit = 1u16 << idx;
                         if (scratch.loaded_mask & bit) != 0 {
@@ -3465,7 +3879,7 @@ impl LazyBlock<'_, '_> {
                         let Some(packed) = body.get(start..end) else {
                             continue;
                         };
-                        if crc32c::crc32c(packed) != desc.crc32c {
+                        if verify_col_crcs && crc32c::crc32c(packed) != desc.crc32c {
                             return Err(SegmentError::Corrupt {
                                 path: self.reader.path.clone(),
                                 reason: "column checksum mismatch",
@@ -3505,7 +3919,7 @@ impl LazyBlock<'_, '_> {
         let body_base = self
             .meta
             .file_offset
-            .checked_add(BLOCK_HEADER_BYTES as u64)
+            .checked_add(self.header_len as u64)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.reader.path.clone(),
                 reason: "block offset overflow",
@@ -3571,7 +3985,7 @@ impl LazyBlock<'_, '_> {
                 if err.kind() == io::ErrorKind::InvalidData {
                     self.reader.source.invalidate_range_cache(
                         self.meta.file_offset,
-                        u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
+                        u32::try_from(self.header_len).unwrap_or(0),
                     );
                 }
                 return Err(SegmentError::Io(err));
@@ -3584,7 +3998,7 @@ impl LazyBlock<'_, '_> {
 
     fn collect_pending_cols(&mut self) -> Result<Vec<(usize, u64, u64)>, SegmentError> {
         let body_len = u64::from(self.meta.block_len)
-            .checked_sub(BLOCK_HEADER_BYTES as u64)
+            .checked_sub(self.header_len as u64)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.reader.path.clone(),
                 reason: "block shorter than header",
@@ -3672,21 +4086,23 @@ impl LazyBlock<'_, '_> {
 fn read_col_from_disk_into(
     reader: &SegmentReader,
     meta: &BlockMeta,
+    header_len: usize,
     desc: ColumnDesc,
     out: &mut Vec<u8>,
 ) -> Result<(), SegmentError> {
-    read_col_prefix_from_disk_into(reader, meta, desc, desc.raw_len as usize, out)
+    read_col_prefix_from_disk_into(reader, meta, header_len, desc, desc.raw_len as usize, out)
 }
 
 fn read_col_prefix_from_disk_into(
     reader: &SegmentReader,
     meta: &BlockMeta,
+    header_len: usize,
     desc: ColumnDesc,
     prefix_len: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), SegmentError> {
     let body_len = u64::from(meta.block_len)
-        .checked_sub(BLOCK_HEADER_BYTES as u64)
+        .checked_sub(header_len as u64)
         .ok_or_else(|| SegmentError::Corrupt {
             path: reader.path.clone(),
             reason: "block shorter than header",
@@ -3705,7 +4121,7 @@ fn read_col_prefix_from_disk_into(
     }
     let col_offset = meta
         .file_offset
-        .checked_add(BLOCK_HEADER_BYTES as u64)
+        .checked_add(header_len as u64)
         .and_then(|base| base.checked_add(u64::from(desc.rel_offset)))
         .ok_or_else(|| SegmentError::Corrupt {
             path: reader.path.clone(),
@@ -3717,18 +4133,16 @@ fn read_col_prefix_from_disk_into(
         .read_exact_at(col_offset, &mut packed, Some(desc.crc32c))
     {
         if err.kind() == io::ErrorKind::InvalidData {
-            reader.source.invalidate_range_cache(
-                meta.file_offset,
-                u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
-            );
+            reader
+                .source
+                .invalidate_range_cache(meta.file_offset, u32::try_from(header_len).unwrap_or(0));
         }
         return Err(SegmentError::Io(err));
     }
     if crc32c::crc32c(&packed) != desc.crc32c {
-        reader.source.invalidate_range_cache(
-            meta.file_offset,
-            u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
-        );
+        reader
+            .source
+            .invalidate_range_cache(meta.file_offset, u32::try_from(header_len).unwrap_or(0));
         return Err(SegmentError::Corrupt {
             path: reader.path.clone(),
             reason: "column checksum mismatch",
@@ -3755,6 +4169,7 @@ fn unpack_remaining_cols_from_body(
     reader: &SegmentReader,
     descs: &[ColumnDesc; COLUMN_COUNT],
     body: &[u8],
+    verify_col_crcs: bool,
     cols: &mut [Vec<u8>; COLUMN_COUNT],
     loaded_mask: &mut u16,
 ) -> Result<(), SegmentError> {
@@ -3781,7 +4196,7 @@ fn unpack_remaining_cols_from_body(
             path: reader.path.clone(),
             reason: "column slice out of bounds",
         })?;
-        if crc32c::crc32c(packed) != desc.crc32c {
+        if verify_col_crcs && crc32c::crc32c(packed) != desc.crc32c {
             return Err(SegmentError::Corrupt {
                 path: reader.path.clone(),
                 reason: "column checksum mismatch",
@@ -3844,7 +4259,7 @@ impl SegmentReader {
         result
     }
 
-    /// Opens a local segment for compaction without allocating per-block header caches.
+    /// Opens a local segment for compaction with streaming page reads (no retained block-meta page cache).
     pub(crate) fn open_for_compaction(
         path: &Path,
         size_bytes: u64,
@@ -3887,7 +4302,7 @@ impl SegmentReader {
         source: SegmentSource,
         len: u64,
         codecs: Arc<Codecs>,
-        cache_block_headers: bool,
+        cache_pages: bool,
     ) -> Result<Self, SegmentError> {
         if len < (SEGMENT_MAGIC.len() + TRAILER_BYTES) as u64 {
             return Err(SegmentError::Corrupt {
@@ -3933,7 +4348,12 @@ impl SegmentReader {
         } else {
             dicts_bytes
         };
-        let dicts = decode_dicts(&dicts_raw).ok_or_else(|| SegmentError::Corrupt {
+        let dicts = if (dir.trailer_flags & TRAILER_FLAG_COLUMNAR_META) != 0 {
+            decode_dicts_compact(&dicts_raw)
+        } else {
+            decode_dicts(&dicts_raw)
+        }
+        .ok_or_else(|| SegmentError::Corrupt {
             path: path.to_path_buf(),
             reason: "malformed segment dictionaries",
         })?;
@@ -3945,9 +4365,8 @@ impl SegmentReader {
                 reason: "block_count exceeds directory pages",
             });
         }
-        let pages_cache: Vec<OnceLock<Box<[BlockMeta]>>> =
-            (0..dir.pages.len()).map(|_| OnceLock::new()).collect();
-        let block_headers: Box<[OnceLock<BlockHeaderPage>]> = if cache_block_headers {
+        validate_directory_topk_against_dicts(path, &dir, &dicts)?;
+        let pages_cache: Box<[OnceLock<Box<[BlockMeta]>>]> = if cache_pages {
             (0..dir.pages.len())
                 .map(|_| OnceLock::new())
                 .collect::<Vec<_>>()
@@ -3962,10 +4381,11 @@ impl SegmentReader {
             dir,
             dicts,
             codecs,
+            cache_pages,
             filter: OnceLock::new(),
             hot_index_dirs: OnceLock::new(),
-            pages_cache: pages_cache.into_boxed_slice(),
-            block_headers,
+            pages_cache,
+            stream_page_cache: Mutex::new(None),
             fts_dir: OnceLock::new(),
             senders_dir: OnceLock::new(),
             parents_dir: OnceLock::new(),
@@ -3996,6 +4416,20 @@ impl SegmentReader {
         } else {
             Some(&self.dir.hour_counts)
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn top_streams(&self) -> Option<(&[(u32, u64)], u64)> {
+        self.dir
+            .has_stream_topk
+            .then_some((&self.dir.top_streams, self.dir.stream_tail_max))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn top_senders(&self) -> Option<(&[(i64, u64)], u64)> {
+        self.dir
+            .has_sender_topk
+            .then_some((&self.dir.top_senders, self.dir.sender_tail_max))
     }
 
     #[inline]
@@ -4035,6 +4469,8 @@ impl SegmentReader {
         let dir_pages = self.dir.pages.len() * std::mem::size_of::<IndexPageRef>();
         let kind_counts_bytes = self.dir.kind_counts.len() * std::mem::size_of::<u64>();
         let hour_counts_bytes = self.dir.hour_counts.len() * std::mem::size_of::<(i64, u64)>();
+        let top_streams_bytes = self.dir.top_streams.len() * std::mem::size_of::<(u32, u64)>();
+        let top_senders_bytes = self.dir.top_senders.len() * std::mem::size_of::<(i64, u64)>();
         let rest_dict_bytes = if self.has_rest_dict() {
             REST_DECODER_DICT_APPROX_BYTES
         } else {
@@ -4051,46 +4487,32 @@ impl SegmentReader {
                 }
         });
         let total_blocks = self.dir.block_count as usize;
-        let mut loaded_meta_blocks = 0usize;
-        let mut initialized_block_metas = 0usize;
-        for page in self.pages_cache.iter().filter_map(OnceLock::get) {
-            loaded_meta_blocks = loaded_meta_blocks.saturating_add(page.len());
-            initialized_block_metas = initialized_block_metas
-                .saturating_add(page.len().saturating_mul(std::mem::size_of::<BlockMeta>()));
-        }
-        let unloaded_meta_blocks = total_blocks.saturating_sub(loaded_meta_blocks);
-        let pages_cache_bytes = self
-            .pages_cache
-            .len()
-            .saturating_mul(std::mem::size_of::<OnceLock<Box<[BlockMeta]>>>())
-            .saturating_add(initialized_block_metas)
-            .saturating_add(unloaded_meta_blocks.saturating_mul(UNLOADED_BLOCK_META_APPROX_BYTES));
-        let block_headers_bytes = if self.block_headers.is_empty() {
-            0
-        } else {
-            let mut loaded_header_blocks = 0usize;
-            let mut initialized_block_headers = 0usize;
-            for page in self.block_headers.iter().filter_map(OnceLock::get) {
-                loaded_header_blocks = loaded_header_blocks.saturating_add(page.len());
-                initialized_block_headers =
-                    initialized_block_headers.saturating_add(page.len().saturating_mul(
-                        std::mem::size_of::<OnceLock<[ColumnDesc; COLUMN_COUNT]>>(),
-                    ));
+        let pages_cache_bytes = if self.cache_pages {
+            let mut loaded_meta_blocks = 0usize;
+            let mut initialized_block_metas = 0usize;
+            for page in self.pages_cache.iter().filter_map(OnceLock::get) {
+                loaded_meta_blocks = loaded_meta_blocks.saturating_add(page.len());
+                initialized_block_metas = initialized_block_metas
+                    .saturating_add(page.len().saturating_mul(std::mem::size_of::<BlockMeta>()));
             }
-            let unloaded_header_blocks = total_blocks.saturating_sub(loaded_header_blocks);
-            self.block_headers
+            let unloaded_meta_blocks = total_blocks.saturating_sub(loaded_meta_blocks);
+            self.pages_cache
                 .len()
-                .saturating_mul(std::mem::size_of::<OnceLock<BlockHeaderPage>>())
-                .saturating_add(initialized_block_headers)
+                .saturating_mul(std::mem::size_of::<OnceLock<Box<[BlockMeta]>>>())
+                .saturating_add(initialized_block_metas)
                 .saturating_add(
-                    unloaded_header_blocks.saturating_mul(UNLOADED_BLOCK_HEADER_APPROX_BYTES),
+                    unloaded_meta_blocks.saturating_mul(UNLOADED_BLOCK_META_APPROX_BYTES),
                 )
+        } else {
+            0
         };
         std::mem::size_of::<Self>()
             .saturating_add(self.path.capacity())
             .saturating_add(dir_pages)
             .saturating_add(kind_counts_bytes)
             .saturating_add(hour_counts_bytes)
+            .saturating_add(top_streams_bytes)
+            .saturating_add(top_senders_bytes)
             .saturating_add(rest_dict_bytes)
             .saturating_add(filter_bytes)
             .saturating_add(
@@ -4100,7 +4522,6 @@ impl SegmentReader {
             )
             .saturating_add(dicts_bytes(&self.dicts))
             .saturating_add(pages_cache_bytes)
-            .saturating_add(block_headers_bytes)
             .saturating_add(posting_dir_approx_bytes(self.dir.fts, &self.fts_dir))
             .saturating_add(posting_dir_approx_bytes(
                 self.dir.senders,
@@ -4123,18 +4544,6 @@ impl SegmentReader {
     #[cfg(test)]
     pub(super) fn read_raw_overlays_section(&self) -> Result<Vec<u8>, SegmentError> {
         self.source.read_section(&self.path, self.dir.overlays)
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn block_header_page_count(&self) -> usize {
-        self.block_headers.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_block_header_page_loaded(&self, page_idx: usize) -> bool {
-        self.block_headers
-            .get(page_idx)
-            .is_some_and(|cell| cell.get().is_some())
     }
 
     #[cfg(test)]
@@ -4196,6 +4605,21 @@ impl SegmentReader {
     #[inline]
     pub(crate) const fn has_blocked_bloom2(&self) -> bool {
         (self.dir.trailer_flags & TRAILER_FLAG_BLOCKED_BLOOM2) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_compact_blocks(&self) -> bool {
+        (self.dir.trailer_flags & TRAILER_FLAG_COMPACT_BLOCKS) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_columnar_meta(&self) -> bool {
+        (self.dir.trailer_flags & TRAILER_FLAG_COLUMNAR_META) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_canonical_posting_keys(&self) -> bool {
+        (self.dir.trailer_flags & TRAILER_FLAG_CANONICAL_POSTING_KEYS) != 0
     }
 
     fn populate_hot_index_dirs_from_tail(
@@ -4312,23 +4736,47 @@ impl SegmentReader {
         (doc_id >> self.dir.row_bits, (doc_id & mask) as usize)
     }
 
-    pub fn streams(&self) -> &[StreamId] {
+    pub fn streams(&self) -> Vec<StreamId> {
+        self.dicts.streams.to_vec()
+    }
+
+    pub fn stream_at(&self, stream_idx: u32) -> Option<StreamId> {
+        self.dicts.streams.get_owned(stream_idx as usize)
+    }
+
+    #[inline]
+    pub(crate) const fn stream_table(&self) -> &StreamTable {
         &self.dicts.streams
     }
 
-    pub fn stream_at(&self, stream_idx: u32) -> Option<&StreamId> {
-        self.dicts.streams.get(stream_idx as usize)
+    #[inline]
+    pub(crate) fn stream_count(&self) -> usize {
+        self.dicts.streams.len()
+    }
+
+    #[inline]
+    pub(crate) fn stream_parts(&self, stream_idx: u32) -> Option<(&InstanceName, &str)> {
+        self.dicts.streams.get_parts(stream_idx as usize)
+    }
+
+    #[inline]
+    pub(crate) fn sources(&self) -> &[InstanceName] {
+        self.dicts.streams.sources()
     }
 
     pub fn has_source(&self, source: &InstanceName) -> bool {
-        let idx = self
-            .dicts
-            .streams
-            .partition_point(|stream| &stream.source < source);
-        self.dicts
-            .streams
-            .get(idx)
-            .is_some_and(|stream| &stream.source == source)
+        self.dicts.streams.has_source(source)
+    }
+
+    /// Returns the inclusive stream-index range `(lo_idx, hi_idx)` for `source`, if present.
+    pub(crate) fn source_stream_idx_range(&self, source: &InstanceName) -> Option<(u32, u32)> {
+        let range = self.dicts.streams.source_stream_range(source);
+        if range.is_empty() {
+            return None;
+        }
+        let lo = u32::try_from(range.start).ok()?;
+        let hi = u32::try_from(range.end - 1).ok()?;
+        Some((lo, hi))
     }
 
     pub fn kind_index(&self, kind: &Kind) -> Option<u16> {
@@ -4397,18 +4845,7 @@ impl SegmentReader {
         source: &InstanceName,
         prefix: &str,
     ) -> Range<usize> {
-        let streams = &self.dicts.streams;
-        let start = streams.partition_point(|sid| {
-            sid.source < *source || (sid.source == *source && sid.stream.as_ref() < prefix)
-        });
-        let mut end = start;
-        while let Some(sid) = streams.get(end) {
-            if &sid.source != source || !sid.stream.as_ref().starts_with(prefix) {
-                break;
-            }
-            end += 1;
-        }
-        start..end
+        self.dicts.streams.prefix_range(source, prefix)
     }
 
     /// Returns the inclusive block-id range `[lo_bid, hi_bid]` covering `stream_idx`, if present.
@@ -4416,26 +4853,38 @@ impl SegmentReader {
         &self,
         idx: u32,
     ) -> Result<Option<(u32, u32)>, SegmentError> {
-        let page_range = self.stream_page_range(idx);
+        self.stream_idx_range_block_id_range(idx, idx)
+    }
+
+    /// Returns the inclusive block-id range `[lo_bid, hi_bid]` covering `lo_idx..=hi_idx`, if present.
+    pub(crate) fn stream_idx_range_block_id_range(
+        &self,
+        lo_idx: u32,
+        hi_idx: u32,
+    ) -> Result<Option<(u32, u32)>, SegmentError> {
+        if lo_idx > hi_idx {
+            return Ok(None);
+        }
+        let page_range = self.stream_range_page_range(lo_idx, hi_idx);
         if page_range.is_empty() {
             return Ok(None);
         }
         let first_p = page_range.start;
         let last_p = page_range.end - 1;
-        let first_page = self.read_page_cached(first_p)?;
-        let lo_pos = first_page.partition_point(|m| m.stream_idx < idx);
-        let Some(first_meta) = first_page.get(lo_pos).filter(|m| m.stream_idx == idx) else {
+        let first_page = self.read_page(first_p)?;
+        let lo_pos = first_page.partition_point(|m| m.stream_idx < lo_idx);
+        let Some(first_meta) = first_page.get(lo_pos).filter(|m| m.stream_idx <= hi_idx) else {
             return Ok(None);
         };
         let lo_bid = first_meta.block_id;
         if last_p == first_p {
-            let hi_end = lo_pos + first_page[lo_pos..].partition_point(|m| m.stream_idx == idx);
+            let hi_end = lo_pos + first_page[lo_pos..].partition_point(|m| m.stream_idx <= hi_idx);
             let hi_bid = first_page[hi_end - 1].block_id;
             return Ok(Some((lo_bid, hi_bid)));
         }
-        let last_page = self.read_page_cached(last_p)?;
-        let hi_start = last_page.partition_point(|m| m.stream_idx < idx);
-        let hi_end = hi_start + last_page[hi_start..].partition_point(|m| m.stream_idx == idx);
+        let last_page = self.read_page(last_p)?;
+        let hi_start = last_page.partition_point(|m| m.stream_idx < lo_idx);
+        let hi_end = hi_start + last_page[hi_start..].partition_point(|m| m.stream_idx <= hi_idx);
         if hi_end == hi_start {
             return Err(SegmentError::Corrupt {
                 path: self.path.clone(),
@@ -4451,7 +4900,7 @@ impl SegmentReader {
             (self.dir.block_count as usize).min(self.dir.pages.len().saturating_mul(PAGE_BLOCKS));
         let mut all = Vec::with_capacity(cap);
         for page_idx in 0..self.dir.pages.len() {
-            all.extend_from_slice(self.read_page_cached(page_idx)?);
+            all.extend_from_slice(&self.read_page(page_idx)?);
         }
         Ok(all)
     }
@@ -4493,7 +4942,7 @@ impl SegmentReader {
         if page_idx >= self.dir.pages.len() {
             return Ok(None);
         }
-        let page = self.read_page_cached(page_idx)?;
+        let page = self.read_page(page_idx)?;
         let Some(offset) =
             (block_id as usize).checked_sub(self.dir.pages[page_idx].first_block as usize)
         else {
@@ -4530,8 +4979,13 @@ impl SegmentReader {
 
     #[inline]
     fn stream_page_range(&self, idx: u32) -> Range<usize> {
-        let first_p = self.dir.pages.partition_point(|p| p.last_stream < idx);
-        let end_p = self.dir.pages.partition_point(|p| p.first_stream <= idx);
+        self.stream_range_page_range(idx, idx)
+    }
+
+    #[inline]
+    fn stream_range_page_range(&self, lo_idx: u32, hi_idx: u32) -> Range<usize> {
+        let first_p = self.dir.pages.partition_point(|p| p.last_stream < lo_idx);
+        let end_p = self.dir.pages.partition_point(|p| p.first_stream <= hi_idx);
         first_p..end_p
     }
 
@@ -4581,34 +5035,7 @@ impl SegmentReader {
         let Some(idx) = self.stream_index(stream) else {
             return Ok(None);
         };
-        let page_range = self.stream_page_range(idx);
-        if page_range.is_empty() {
-            return Ok(None);
-        }
-        let first_p = page_range.start;
-        let last_p = page_range.end - 1;
-        let first_page = self.read_page_cached(first_p)?;
-        let lo_pos = first_page.partition_point(|m| m.stream_idx < idx);
-        let Some(first_meta) = first_page.get(lo_pos).filter(|m| m.stream_idx == idx) else {
-            return Ok(None);
-        };
-        let lo_bid = first_meta.block_id;
-        if last_p == first_p {
-            let hi_end = lo_pos + first_page[lo_pos..].partition_point(|m| m.stream_idx == idx);
-            let hi_bid = first_page[hi_end - 1].block_id;
-            return Ok(Some((lo_bid, hi_bid)));
-        }
-        let last_page = self.read_page_cached(last_p)?;
-        let hi_start = last_page.partition_point(|m| m.stream_idx < idx);
-        let hi_end = hi_start + last_page[hi_start..].partition_point(|m| m.stream_idx == idx);
-        if hi_end == hi_start {
-            return Err(SegmentError::Corrupt {
-                path: self.path.clone(),
-                reason: "stream missing from directory tail page",
-            });
-        }
-        let hi_bid = last_page[hi_end - 1].block_id;
-        Ok(Some((lo_bid, hi_bid)))
+        self.stream_idx_block_id_range(idx)
     }
 
     /// Returns cached inclusive block-id bounds for `stream` without performing I/O.
@@ -4740,8 +5167,46 @@ impl SegmentReader {
         E: From<SegmentError>,
     {
         for page_idx in 0..self.page_count() {
-            let page_blocks = self.read_page_cached(page_idx)?;
-            for meta in page_blocks {
+            let page_blocks = self.read_page(page_idx)?;
+            for meta in &*page_blocks {
+                if !visit(meta)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_each_stream_idx_block<E>(
+        &self,
+        idx: u32,
+        visit: impl FnMut(&BlockMeta) -> Result<bool, E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        self.for_each_stream_idx_range_block(idx, idx, visit)
+    }
+
+    pub(crate) fn for_each_stream_idx_range_block<E>(
+        &self,
+        lo_idx: u32,
+        hi_idx: u32,
+        mut visit: impl FnMut(&BlockMeta) -> Result<bool, E>,
+    ) -> Result<(), E>
+    where
+        E: From<SegmentError>,
+    {
+        if lo_idx > hi_idx {
+            return Ok(());
+        }
+        for page_idx in self.stream_range_page_range(lo_idx, hi_idx) {
+            let page_blocks = self.read_page(page_idx)?;
+            let start = page_blocks.partition_point(|m| m.stream_idx < lo_idx);
+            for meta in &page_blocks[start..] {
+                if meta.stream_idx > hi_idx {
+                    break;
+                }
                 if !visit(meta)? {
                     return Ok(());
                 }
@@ -4753,7 +5218,7 @@ impl SegmentReader {
     pub fn for_each_stream_block<E>(
         &self,
         stream: &StreamId,
-        mut visit: impl FnMut(&BlockMeta) -> Result<bool, E>,
+        visit: impl FnMut(&BlockMeta) -> Result<bool, E>,
     ) -> Result<(), E>
     where
         E: From<SegmentError>,
@@ -4761,19 +5226,7 @@ impl SegmentReader {
         let Some(idx) = self.stream_index(stream) else {
             return Ok(());
         };
-        for page_idx in self.stream_page_range(idx) {
-            let page_blocks = self.read_page_cached(page_idx)?;
-            let start = page_blocks.partition_point(|m| m.stream_idx < idx);
-            for meta in &page_blocks[start..] {
-                if meta.stream_idx != idx {
-                    break;
-                }
-                if !visit(meta)? {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
+        self.for_each_stream_idx_block(idx, visit)
     }
 
     pub(crate) fn for_each_stream_page<E>(
@@ -4788,7 +5241,7 @@ impl SegmentReader {
             return Ok(());
         };
         for page_idx in self.stream_page_range(idx) {
-            let page_blocks = self.read_page_cached(page_idx)?;
+            let page_blocks = self.read_page(page_idx)?;
             let start = page_blocks.partition_point(|m| m.stream_idx < idx);
             let end = start + page_blocks[start..].partition_point(|m| m.stream_idx == idx);
             if start < end && !visit(page_idx, start, &page_blocks[start..end])? {
@@ -4810,7 +5263,7 @@ impl SegmentReader {
             return Ok(());
         };
         for page_idx in self.stream_page_range(idx).rev() {
-            let page_blocks = self.read_page_cached(page_idx)?;
+            let page_blocks = self.read_page(page_idx)?;
             let start = page_blocks.partition_point(|m| m.stream_idx < idx);
             let end = start + page_blocks[start..].partition_point(|m| m.stream_idx == idx);
             for meta in page_blocks[start..end].iter().rev() {
@@ -4834,7 +5287,7 @@ impl SegmentReader {
             return Ok(());
         };
         for page_idx in self.stream_page_range(idx).rev() {
-            let page_blocks = self.read_page_cached(page_idx)?;
+            let page_blocks = self.read_page(page_idx)?;
             let start = page_blocks.partition_point(|m| m.stream_idx < idx);
             let end = start + page_blocks[start..].partition_point(|m| m.stream_idx == idx);
             if start < end && !visit(page_idx, start, &page_blocks[start..end])? {
@@ -4852,8 +5305,8 @@ impl SegmentReader {
         E: From<SegmentError>,
     {
         for page_idx in 0..self.dir.pages.len() {
-            let page_blocks = self.read_page_cached(page_idx)?;
-            for meta in page_blocks {
+            let page_blocks = self.read_page(page_idx)?;
+            for meta in &*page_blocks {
                 if !visit(meta)? {
                     return Ok(());
                 }
@@ -4878,7 +5331,7 @@ impl SegmentReader {
             if lo >= wanted.len() || wanted[lo] > page.last_block {
                 continue;
             }
-            let page_blocks = self.read_page_cached(page_idx)?;
+            let page_blocks = self.read_page(page_idx)?;
             for &id in &wanted[lo..] {
                 if id > page.last_block {
                     break;
@@ -5699,12 +6152,13 @@ impl SegmentReader {
             block_slices.push((rel_start, rel_end));
         }
         let mut raw = vec![0u8; span_len];
+        let compact = self.has_compact_blocks();
         self.source
             .read_exact_at_checked(span_offset, &mut raw, move |bytes| {
                 block_slices.iter().all(|&(rel_start, rel_end)| {
                     bytes
                         .get(rel_start..rel_end)
-                        .is_some_and(validate_raw_block_bytes)
+                        .is_some_and(|slice| validate_raw_block_bytes_for(slice, compact))
                 })
             })?;
         Ok(Arc::from(raw))
@@ -6095,13 +6549,24 @@ impl SegmentReader {
     }
 
     pub fn read_column(&self, meta: &BlockMeta, col: ColumnKind) -> Result<Vec<u8>, SegmentError> {
-        let descs = self.read_block_header(meta)?;
-        let desc = descs[col as usize];
+        if self.has_compact_blocks() && meta.block_len <= LAZY_METADATA_PREFIX_BYTES {
+            let mut raw_buf = Vec::new();
+            let hdr = self.read_raw_block_parsed_into(meta, &mut raw_buf)?;
+            let mut out = Vec::new();
+            self.unpack_single_column_from_body(
+                hdr.descs[col as usize],
+                &raw_buf[hdr.header_len..],
+                &mut out,
+            )?;
+            return Ok(out);
+        }
+        let hdr = self.read_block_header_parsed(meta)?;
+        let desc = hdr.descs[col as usize];
         if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
             return Ok(Vec::new());
         }
         let body_len = u64::from(meta.block_len)
-            .checked_sub(BLOCK_HEADER_BYTES as u64)
+            .checked_sub(hdr.header_len as u64)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.path.clone(),
                 reason: "block shorter than header",
@@ -6120,7 +6585,7 @@ impl SegmentReader {
         }
         let col_offset = meta
             .file_offset
-            .checked_add(BLOCK_HEADER_BYTES as u64)
+            .checked_add(hdr.header_len as u64)
             .and_then(|base| base.checked_add(u64::from(desc.rel_offset)))
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.path.clone(),
@@ -6134,7 +6599,7 @@ impl SegmentReader {
             if err.kind() == io::ErrorKind::InvalidData {
                 self.source.invalidate_range_cache(
                     meta.file_offset,
-                    u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
+                    u32::try_from(hdr.header_len).unwrap_or(0),
                 );
             }
             return Err(SegmentError::Io(err));
@@ -6142,7 +6607,7 @@ impl SegmentReader {
         if crc32c::crc32c(&packed) != desc.crc32c {
             self.source.invalidate_range_cache(
                 meta.file_offset,
-                u32::try_from(BLOCK_HEADER_BYTES).unwrap_or(0),
+                u32::try_from(hdr.header_len).unwrap_or(0),
             );
             return Err(SegmentError::Corrupt {
                 path: self.path.clone(),
@@ -6182,12 +6647,12 @@ impl SegmentReader {
         let stream = self
             .dicts
             .streams
-            .get(meta.stream_idx as usize)
+            .get_owned(meta.stream_idx as usize)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.path.clone(),
                 reason: "invalid stream index",
             })?;
-        decode_columns_to_soa(meta, &descs, stream, &self.dicts, &mut cols).ok_or_else(|| {
+        decode_columns_to_soa(meta, &descs, &stream, &self.dicts, &mut cols).ok_or_else(|| {
             SegmentError::Corrupt {
                 path: self.path.clone(),
                 reason: "malformed column data",
@@ -6218,6 +6683,7 @@ impl SegmentReader {
                 reason: "coalesced block offset overflow",
             }
         })?;
+        let compact = self.has_compact_blocks();
         for span in spans {
             let mut block_slices = Vec::with_capacity(span.end_idx - span.start_idx);
             for meta in &blocks[span.start_idx..span.end_idx] {
@@ -6243,7 +6709,7 @@ impl SegmentReader {
                     block_slices.iter().all(|&(rel_start, rel_end)| {
                         bytes
                             .get(rel_start..rel_end)
-                            .is_some_and(validate_raw_block_bytes)
+                            .is_some_and(|slice| validate_raw_block_bytes_for(slice, compact))
                     })
                 })
                 .map_err(SegmentError::Io)?;
@@ -6269,9 +6735,9 @@ impl SegmentReader {
                             path: self.path.clone(),
                             reason: "coalesced block slice out of bounds",
                         })?;
-                let descs = self.validate_raw_block_slice(meta, block_slice, true)?;
+                let hdr = self.validate_raw_block_slice(block_slice)?;
                 tmp.clear();
-                self.decode_block_from_raw_buf(meta, &descs, block_slice, cols, tmp)?;
+                self.decode_block_from_raw_buf(meta, &hdr, block_slice, cols, tmp)?;
                 if !visit_block(meta, tmp)? {
                     return Ok(());
                 }
@@ -6291,7 +6757,7 @@ impl SegmentReader {
         let stream = self
             .dicts
             .streams
-            .get(meta.stream_idx as usize)
+            .get_owned(meta.stream_idx as usize)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.path.clone(),
                 reason: "invalid stream index",
@@ -6299,7 +6765,7 @@ impl SegmentReader {
         decode_block_columns_into(
             meta,
             &descs,
-            stream,
+            &stream,
             &self.dicts,
             cols,
             RowSelection::All,
@@ -6313,25 +6779,28 @@ impl SegmentReader {
 
     fn validate_raw_block_slice(
         &self,
-        meta: &BlockMeta,
         raw_slice: &[u8],
-        populate_header_cache: bool,
-    ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
-        if raw_slice.len() < BLOCK_HEADER_BYTES {
-            return Err(SegmentError::Corrupt {
-                path: self.path.clone(),
-                reason: "block shorter than header",
-            });
+    ) -> Result<ParsedBlockHeader, SegmentError> {
+        let hdr = parse_and_validate_block_header(
+            raw_slice,
+            raw_slice.len() as u64,
+            self.has_compact_blocks(),
+        )
+        .ok_or_else(|| SegmentError::Corrupt {
+            path: self.path.clone(),
+            reason: "malformed block header",
+        })?;
+        let body = &raw_slice[hdr.header_len..];
+        if let Some(expected_crc) = hdr.whole_block_crc {
+            if crc32c::crc32c(body) != expected_crc {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "column checksum mismatch",
+                });
+            }
+            return Ok(hdr);
         }
-        let body = &raw_slice[BLOCK_HEADER_BYTES..];
-        if !validate_block_header_bytes(&raw_slice[..BLOCK_HEADER_BYTES], body.len() as u64) {
-            return Err(SegmentError::Corrupt {
-                path: self.path.clone(),
-                reason: "malformed block header",
-            });
-        }
-        let descs = parse_block_header(&raw_slice[..BLOCK_HEADER_BYTES]);
-        for desc in &descs {
+        for desc in &hdr.descs {
             if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
                 continue;
             }
@@ -6353,33 +6822,21 @@ impl SegmentReader {
                 });
             }
         }
-        if populate_header_cache && let Some(slot) = self.block_header_slot(meta.block_id) {
-            let _ = slot.set(descs);
-        }
-        Ok(descs)
+        Ok(hdr)
     }
 
-    pub(super) fn read_raw_block_into(
+    pub(super) fn read_raw_block_parsed_into(
         &self,
         meta: &BlockMeta,
         raw_buf: &mut Vec<u8>,
-    ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
+    ) -> Result<ParsedBlockHeader, SegmentError> {
         raw_buf.resize(meta.block_len as usize, 0);
+        let compact = self.has_compact_blocks();
         self.source
-            .read_exact_at_checked(meta.file_offset, raw_buf, validate_raw_block_bytes)?;
-        self.validate_raw_block_slice(meta, raw_buf, true)
-    }
-
-    /// Reads and validates a raw block without populating `block_headers` on the reader.
-    pub(super) fn read_raw_block_uncached_into(
-        &self,
-        meta: &BlockMeta,
-        raw_buf: &mut Vec<u8>,
-    ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
-        raw_buf.resize(meta.block_len as usize, 0);
-        self.source
-            .read_exact_at_checked(meta.file_offset, raw_buf, validate_raw_block_bytes)?;
-        self.validate_raw_block_slice(meta, raw_buf, false)
+            .read_exact_at_checked(meta.file_offset, raw_buf, move |bytes| {
+                validate_raw_block_bytes_for(bytes, compact)
+            })?;
+        self.validate_raw_block_slice(raw_buf)
     }
 
     pub(super) fn unpack_single_column_from_body(
@@ -6463,24 +6920,24 @@ impl SegmentReader {
     pub(super) fn decode_block_from_raw_buf(
         &self,
         meta: &BlockMeta,
-        descs: &[ColumnDesc; COLUMN_COUNT],
+        hdr: &ParsedBlockHeader,
         raw_buf: &[u8],
         cols: &mut [Vec<u8>; COLUMN_COUNT],
         out: &mut Vec<StoredEvent>,
     ) -> Result<(), SegmentError> {
-        self.unpack_columns_from_body(descs, &raw_buf[BLOCK_HEADER_BYTES..], cols)?;
+        self.unpack_columns_from_body(&hdr.descs, &raw_buf[hdr.header_len..], cols)?;
         let stream = self
             .dicts
             .streams
-            .get(meta.stream_idx as usize)
+            .get_owned(meta.stream_idx as usize)
             .ok_or_else(|| SegmentError::Corrupt {
                 path: self.path.clone(),
                 reason: "invalid stream index",
             })?;
         decode_block_columns_into(
             meta,
-            descs,
-            stream,
+            &hdr.descs,
+            &stream,
             &self.dicts,
             cols,
             RowSelection::All,
@@ -6498,9 +6955,9 @@ impl SegmentReader {
         raw_buf: &mut Vec<u8>,
         cols: &mut [Vec<u8>; COLUMN_COUNT],
     ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
-        let descs = self.read_raw_block_into(meta, raw_buf)?;
-        self.unpack_columns_from_body(&descs, &raw_buf[BLOCK_HEADER_BYTES..], cols)?;
-        Ok(descs)
+        let hdr = self.read_raw_block_parsed_into(meta, raw_buf)?;
+        self.unpack_columns_from_body(&hdr.descs, &raw_buf[hdr.header_len..], cols)?;
+        Ok(hdr.descs)
     }
 
     pub(super) fn read_key_filter_cached(
@@ -6549,77 +7006,45 @@ impl SegmentReader {
             })
     }
 
-    pub(super) fn cached_block_header(&self, block_id: u32) -> Option<[ColumnDesc; COLUMN_COUNT]> {
-        let page_idx = (block_id as usize) / PAGE_BLOCKS;
-        let page_ref = self.dir.pages.get(page_idx)?;
-        if block_id < page_ref.first_block || block_id > page_ref.last_block {
-            return None;
-        }
-        let offset = (block_id - page_ref.first_block) as usize;
-        let slots = self.block_headers.get(page_idx)?.get()?;
-        slots.get(offset)?.get().copied()
-    }
-
-    pub(super) fn block_header_slot(
+    pub(super) fn read_block_header_parsed(
         &self,
-        block_id: u32,
-    ) -> Option<&OnceLock<[ColumnDesc; COLUMN_COUNT]>> {
-        let page_idx = (block_id as usize) / PAGE_BLOCKS;
-        let page_ref = self.dir.pages.get(page_idx)?;
-        if block_id < page_ref.first_block || block_id > page_ref.last_block {
-            return None;
-        }
-        let span = (page_ref.last_block - page_ref.first_block) as usize;
-        if span >= PAGE_BLOCKS {
-            return None;
-        }
-        let page_len = span + 1;
-        let offset = (block_id - page_ref.first_block) as usize;
-        let page_cell = self.block_headers.get(page_idx)?;
-        let slots = page_cell.get_or_init(|| {
-            (0..page_len)
-                .map(|_| OnceLock::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        });
-        slots.get(offset)
+        meta: &BlockMeta,
+    ) -> Result<ParsedBlockHeader, SegmentError> {
+        let compact = self.has_compact_blocks();
+        let total_block_len = u64::from(meta.block_len);
+        let read_len = if compact {
+            (meta.block_len as usize).min(MAX_COMPACT_BLOCK_HEADER_BYTES)
+        } else {
+            if (meta.block_len as usize) < BLOCK_HEADER_BYTES {
+                return Err(SegmentError::Corrupt {
+                    path: self.path.clone(),
+                    reason: "block shorter than header",
+                });
+            }
+            BLOCK_HEADER_BYTES
+        };
+        let mut header = [0u8; MAX_COMPACT_BLOCK_HEADER_BYTES];
+        let header_slice = &mut header[..read_len];
+        self.source
+            .read_exact_at_checked(meta.file_offset, header_slice, move |bytes| {
+                parse_and_validate_block_header(bytes, total_block_len, compact).is_some()
+            })?;
+        parse_and_validate_block_header(header_slice, total_block_len, compact).ok_or_else(|| {
+            SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "malformed block header",
+            }
+        })
     }
 
     pub(super) fn read_block_header(
         &self,
         meta: &BlockMeta,
     ) -> Result<[ColumnDesc; COLUMN_COUNT], SegmentError> {
-        if let Some(cached) = self.cached_block_header(meta.block_id) {
-            return Ok(cached);
-        }
-        let body_len = u64::from(meta.block_len)
-            .checked_sub(BLOCK_HEADER_BYTES as u64)
-            .ok_or_else(|| SegmentError::Corrupt {
-                path: self.path.clone(),
-                reason: "block shorter than header",
-            })?;
-        let mut header = [0u8; BLOCK_HEADER_BYTES];
-        self.source
-            .read_exact_at_checked(meta.file_offset, &mut header, move |bytes| {
-                validate_block_header_bytes(bytes, body_len)
-            })?;
-        if !validate_block_header_bytes(&header, body_len) {
-            return Err(SegmentError::Corrupt {
-                path: self.path.clone(),
-                reason: "malformed block header",
-            });
-        }
-        let parsed = parse_block_header(&header);
-        if let Some(slot) = self.block_header_slot(meta.block_id) {
-            let _ = slot.set(parsed);
-        }
-        Ok(parsed)
+        self.read_block_header_parsed(meta).map(|hdr| hdr.descs)
     }
 
-    fn read_page_cached(&self, page_idx: usize) -> Result<&[BlockMeta], SegmentError> {
-        if let Some(cached) = self.pages_cache[page_idx].get() {
-            return Ok(cached);
-        }
+    fn read_page_uncached(&self, page_idx: usize) -> Result<Vec<BlockMeta>, SegmentError> {
         let section = self.dir.pages[page_idx].section;
         let bytes = self.source.read_section(&self.path, section)?;
         let raw_bytes = if (self.dir.trailer_flags & TRAILER_FLAG_COMPRESSED_META) != 0 {
@@ -6630,7 +7055,12 @@ impl SegmentReader {
         } else {
             bytes
         };
-        let decoded = decode_block_page(&raw_bytes).ok_or_else(|| SegmentError::Corrupt {
+        let decoded = if self.has_columnar_meta() {
+            decode_block_page_columnar(&raw_bytes)
+        } else {
+            decode_block_page(&raw_bytes)
+        }
+        .ok_or_else(|| SegmentError::Corrupt {
             path: self.path.clone(),
             reason: "malformed block index page",
         })?;
@@ -6644,6 +7074,34 @@ impl SegmentReader {
                 reason: "block event count out of bounds",
             });
         }
+        Ok(decoded)
+    }
+
+    fn read_page(&self, page_idx: usize) -> Result<PageSlice<'_>, SegmentError> {
+        if self.cache_pages {
+            return self.read_page_cached(page_idx).map(PageSlice::Borrowed);
+        }
+        if let Some((cached_idx, ref page)) = *self.stream_page_cache.lock()
+            && cached_idx == page_idx
+        {
+            return Ok(PageSlice::Shared(Arc::clone(page)));
+        }
+        let decoded: Arc<[BlockMeta]> = Arc::from(self.read_page_uncached(page_idx)?);
+        *self.stream_page_cache.lock() = Some((page_idx, Arc::clone(&decoded)));
+        Ok(PageSlice::Shared(decoded))
+    }
+
+    fn read_page_cached(&self, page_idx: usize) -> Result<&[BlockMeta], SegmentError> {
+        if !self.cache_pages {
+            return Err(SegmentError::Corrupt {
+                path: self.path.clone(),
+                reason: "cached page lookup on streaming reader",
+            });
+        }
+        if let Some(cached) = self.pages_cache[page_idx].get() {
+            return Ok(cached);
+        }
+        let decoded = self.read_page_uncached(page_idx)?;
         let _ = self.pages_cache[page_idx].set(decoded.into_boxed_slice());
         Ok(self.pages_cache[page_idx]
             .get()
@@ -6747,6 +7205,41 @@ fn validate_trailer_bytes(bytes: &[u8], file_len: u64, tail_start: u64) -> bool 
         }
     }
     true
+}
+
+fn validate_directory_topk_against_dicts(
+    path: &Path,
+    dir: &Directory,
+    dicts: &Dictionaries,
+) -> Result<(), SegmentError> {
+    if dir
+        .top_streams
+        .iter()
+        .any(|&(sid, _)| (sid as usize) >= dicts.streams.len())
+    {
+        return Err(SegmentError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "top-k stream summary index out of range",
+        });
+    }
+    if dir.has_stream_topk {
+        let invalid_tail = dir.stream_tail_max > 0 && dicts.streams.len() <= dir.top_streams.len();
+        let invalid_exact =
+            dir.stream_tail_max == 0 && dir.top_streams.len() != dicts.streams.len();
+        if invalid_tail || invalid_exact {
+            return Err(SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "top-k stream summary inconsistent with stream dictionary",
+            });
+        }
+    }
+    if dir.has_sender_topk && !dir.top_senders.is_empty() && dir.senders.len == 0 {
+        return Err(SegmentError::Corrupt {
+            path: path.to_path_buf(),
+            reason: "top-k sender summary non-empty with empty sender index",
+        });
+    }
+    Ok(())
 }
 
 fn validate_directory_sections(dir: &Directory, file_len: u64) -> bool {
@@ -6926,59 +7419,15 @@ fn parse_detached_ingested_dir(
     Ok(parsed)
 }
 
-fn validate_block_header_bytes(header: &[u8], body_len: u64) -> bool {
-    if header.len() != BLOCK_HEADER_BYTES {
+fn validate_block_prefix_bytes_for(raw: &[u8], total_block_len: u64, compact: bool) -> bool {
+    let Some(hdr) = parse_and_validate_block_header(raw, total_block_len, compact) else {
         return false;
+    };
+    let body = &raw[hdr.header_len..];
+    if let Some(expected_crc) = hdr.whole_block_crc {
+        return (raw.len() as u64) == total_block_len && crc32c::crc32c(body) == expected_crc;
     }
-    let descs = parse_block_header(header);
-    let known_flags = FLAG_SPARSE_EMPTY
-        | FLAG_CONSTANT_KIND
-        | FLAG_DELTA_ORIGINS
-        | FLAG_UNIT_STRIDE_SEQ
-        | FLAG_TIMES_UNSIGNED_DELTA
-        | FLAG_TIMES_GCD1000
-        | FLAG_CUTS_SINGLE_SPAN_TRANSPOSED
-        | FLAG_ZSTD_SEG_DICT;
-    let mut cursor = 0u64;
-    for desc in &descs {
-        if (desc.flags & !known_flags) != 0 {
-            return false;
-        }
-        if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 && desc.codec != ZSTD_CODEC {
-            return false;
-        }
-        if (desc.raw_len as usize) > MAX_COLUMN_RAW_BYTES {
-            return false;
-        }
-        if u64::from(desc.rel_offset) != cursor {
-            return false;
-        }
-        if desc.flags & FLAG_SPARSE_EMPTY != 0
-            && (desc.raw_len != 0
-                || desc.packed_len != 0
-                || desc.crc32c != 0
-                || desc.codec != RAW_CODEC)
-        {
-            return false;
-        }
-        let Some(next) = cursor.checked_add(u64::from(desc.packed_len)) else {
-            return false;
-        };
-        cursor = next;
-    }
-    cursor == body_len
-}
-
-fn validate_block_prefix_bytes(raw: &[u8], body_len: u64) -> bool {
-    if raw.len() < BLOCK_HEADER_BYTES {
-        return false;
-    }
-    if !validate_block_header_bytes(&raw[..BLOCK_HEADER_BYTES], body_len) {
-        return false;
-    }
-    let body = &raw[BLOCK_HEADER_BYTES..];
-    let descs = parse_block_header(&raw[..BLOCK_HEADER_BYTES]);
-    for desc in &descs {
+    for desc in &hdr.descs {
         if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
             continue;
         }
@@ -6995,16 +7444,15 @@ fn validate_block_prefix_bytes(raw: &[u8], body_len: u64) -> bool {
     true
 }
 
-fn validate_raw_block_bytes(raw: &[u8]) -> bool {
-    if raw.len() < BLOCK_HEADER_BYTES {
+fn validate_raw_block_bytes_for(raw: &[u8], compact: bool) -> bool {
+    let Some(hdr) = parse_and_validate_block_header(raw, raw.len() as u64, compact) else {
         return false;
+    };
+    let body = &raw[hdr.header_len..];
+    if let Some(expected_crc) = hdr.whole_block_crc {
+        return crc32c::crc32c(body) == expected_crc;
     }
-    let body = &raw[BLOCK_HEADER_BYTES..];
-    if !validate_block_header_bytes(&raw[..BLOCK_HEADER_BYTES], body.len() as u64) {
-        return false;
-    }
-    let descs = parse_block_header(&raw[..BLOCK_HEADER_BYTES]);
-    for desc in &descs {
+    for desc in &hdr.descs {
         if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
             continue;
         }
@@ -7633,6 +8081,7 @@ fn decode_columns_to_soa(
     let constant_kind = descs[ColumnKind::Kinds as usize].flags & FLAG_CONSTANT_KIND != 0;
     let delta_origins = orig_flags & FLAG_DELTA_ORIGINS != 0;
     let cuts_transposed = cuts_flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED != 0;
+    let cuts_no_unshaped = cuts_flags & FLAG_CUTS_NO_UNSHAPED_REST != 0;
 
     let kinds_col = &cols[ColumnKind::Kinds as usize];
     let kinds = if constant_kind {
@@ -7696,21 +8145,69 @@ fn decode_columns_to_soa(
     let text_col = &cols[ColumnKind::Text as usize];
     let rest_col = &cols[ColumnKind::Rest as usize];
 
-    let sequences = decode_seq_col_bulk(seq_col, seq_flags, meta, count)?;
-    let times = decode_time_col_bulk(
-        times_col,
-        times_flags,
-        meta.earliest_at,
-        meta.latest_at,
-        count,
-    )?;
-    let ingested_times = decode_time_col_bulk(
-        ing_col,
-        ing_flags,
-        meta.earliest_ingested_at,
-        meta.latest_ingested_at,
-        count,
-    )?;
+    let sequences = if seq_flags & FLAG_UNIT_STRIDE_SEQ != 0 {
+        if !seq_col.is_empty()
+            || meta
+                .min_seq
+                .get()
+                .checked_add((count as u64).saturating_sub(1))
+                != Some(meta.max_seq.get())
+        {
+            return None;
+        }
+        SeqCol::UnitStride {
+            start: meta.min_seq.get(),
+            len: meta.event_count,
+        }
+    } else {
+        SeqCol::Explicit(decode_seq_col_bulk(seq_col, seq_flags, meta, count)?.into_boxed_slice())
+    };
+    let times = if times_flags & FLAG_SPARSE_EMPTY != 0 {
+        if !times_col.is_empty()
+            || meta.earliest_at != meta.latest_at
+            || (times_flags & (FLAG_TIMES_UNSIGNED_DELTA | FLAG_TIMES_GCD1000)) != 0
+        {
+            return None;
+        }
+        TimeCol::Const {
+            value: meta.earliest_at.as_millis(),
+            len: meta.event_count,
+        }
+    } else {
+        TimeCol::Explicit(
+            decode_time_col_bulk(
+                times_col,
+                times_flags,
+                meta.earliest_at,
+                meta.latest_at,
+                count,
+            )?
+            .into_boxed_slice(),
+        )
+    };
+    let ingested_times = if ing_flags & FLAG_SPARSE_EMPTY != 0 {
+        if !ing_col.is_empty()
+            || meta.earliest_ingested_at != meta.latest_ingested_at
+            || (ing_flags & (FLAG_TIMES_UNSIGNED_DELTA | FLAG_TIMES_GCD1000)) != 0
+        {
+            return None;
+        }
+        TimeCol::Const {
+            value: meta.earliest_ingested_at.as_millis(),
+            len: meta.event_count,
+        }
+    } else {
+        TimeCol::Explicit(
+            decode_time_col_bulk(
+                ing_col,
+                ing_flags,
+                meta.earliest_ingested_at,
+                meta.latest_ingested_at,
+                count,
+            )?
+            .into_boxed_slice(),
+        )
+    };
     let transposed_cuts = if cuts_transposed {
         Some(decode_transposed_cuts(cuts_col, count)?)
     } else {
@@ -7802,7 +8299,9 @@ fn decode_columns_to_soa(
                 single_span_rows = false;
                 can_split_single = false;
             } else if spans == 0 && total > 0 {
-                has_unshaped_rest_rows = true;
+                if !cuts_no_unshaped {
+                    has_unshaped_rest_rows = true;
+                }
                 single_span_rows = false;
             }
             let mut consumed = 0usize;
@@ -7898,9 +8397,9 @@ fn decode_columns_to_soa(
     Some(CachedBlock {
         stream: stream.clone(),
         len: meta.event_count,
-        sequences: sequences.into_boxed_slice(),
-        times: times.into_boxed_slice(),
-        ingested_times: ingested_times.into_boxed_slice(),
+        sequences,
+        times,
+        ingested_times,
         kinds,
         origins,
         parents: parents.into_boxed_slice(),
@@ -8369,12 +8868,7 @@ fn cached_ingested_dir_bytes(cell: &OnceLock<CachedIngestedDir>) -> usize {
 }
 
 fn dicts_bytes(dicts: &Dictionaries) -> usize {
-    let streams_bytes = dicts.streams.len() * std::mem::size_of::<StreamId>()
-        + dicts
-            .streams
-            .iter()
-            .map(|s| s.source.as_ref().len() + s.stream.as_ref().len())
-            .sum::<usize>();
+    let streams_bytes = dicts.streams.approx_bytes();
     let kinds_bytes = dicts.kinds.len() * std::mem::size_of::<Kind>()
         + dicts.kinds.iter().map(|k| k.as_ref().len()).sum::<usize>();
     let nodes_bytes = dicts.nodes.len() * std::mem::size_of::<NodeId>();
@@ -8424,7 +8918,7 @@ mod tests {
     }
 
     #[test]
-    fn open_for_compaction_and_uncached_block_read_never_populate_block_headers() {
+    fn open_for_compaction_streams_pages_without_retaining_page_cache() {
         let dir = tempfile::tempdir().unwrap();
         let seg_path = dir.path().join("compact_reader.eblk");
         let codecs = Arc::new(Codecs::default());
@@ -8445,33 +8939,27 @@ mod tests {
         let compact_reader =
             SegmentReader::open_for_compaction(&seg_path, summary.size_bytes, Arc::clone(&codecs))
                 .unwrap();
-        assert_eq!(compact_reader.block_header_page_count(), 0);
+        assert_eq!(compact_reader.loaded_page_count(), 0);
         let metas = compact_reader.all_blocks().unwrap();
         assert_eq!(metas.len(), 4);
+        assert_eq!(
+            compact_reader.loaded_page_count(),
+            0,
+            "compaction reader must stream BlockMeta pages without caching pages_cache"
+        );
 
         let mut raw_buf = Vec::new();
         for meta in &metas {
             let _ = compact_reader
-                .read_raw_block_into(meta, &mut raw_buf)
-                .unwrap();
-            let _ = compact_reader
-                .read_raw_block_uncached_into(meta, &mut raw_buf)
+                .read_raw_block_parsed_into(meta, &mut raw_buf)
                 .unwrap();
         }
-        assert!(!compact_reader.is_block_header_page_loaded(0));
+        assert_eq!(compact_reader.loaded_page_count(), 0);
 
-        // Shared reader with read_raw_block_uncached_into must also avoid populating block_headers.
         let normal_reader = SegmentReader::open(&seg_path, codecs).unwrap();
-        assert!(normal_reader.block_header_page_count() >= 1);
-        assert!(!normal_reader.is_block_header_page_loaded(0));
-        let _ = normal_reader
-            .read_raw_block_uncached_into(&metas[0], &mut raw_buf)
-            .unwrap();
-        assert!(!normal_reader.is_block_header_page_loaded(0));
-        let _ = normal_reader
-            .read_raw_block_into(&metas[0], &mut raw_buf)
-            .unwrap();
-        assert!(normal_reader.is_block_header_page_loaded(0));
+        assert_eq!(normal_reader.loaded_page_count(), 0);
+        let _ = normal_reader.all_blocks().unwrap();
+        assert_eq!(normal_reader.loaded_page_count(), 1);
     }
 
     fn write_chunk_test_segment(dir: &Path) -> SegmentReader {
@@ -8685,12 +9173,8 @@ mod tests {
             SegmentReader::open_for_compaction(&seg_path, summary.size_bytes, codecs).unwrap();
         let blocks = normal.block_count() as usize;
         assert_eq!(blocks, 16);
-        assert!(
-            normal.approx_bytes()
-                >= blocks * (UNLOADED_BLOCK_META_APPROX_BYTES + UNLOADED_BLOCK_HEADER_APPROX_BYTES)
-        );
+        assert!(normal.approx_bytes() >= blocks * UNLOADED_BLOCK_META_APPROX_BYTES);
         assert!(normal.approx_bytes() > compact.approx_bytes());
-        assert!(compact.approx_bytes() >= blocks * UNLOADED_BLOCK_META_APPROX_BYTES);
     }
 
     #[test]

@@ -16,8 +16,8 @@ use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{Class, Hir, HirKind};
 
 use crate::index::{
-    FastBuildHasher, QueryTerms, TextMatcher, ascii_query_mask, hash_i64_u64, hash_origin,
-    short_query_term,
+    FastBuildHasher, QueryTerms, TextMatcher, ascii_query_mask, fts_posting_key, hash_i64_u64,
+    hash_origin, sender_posting_key, short_query_term,
 };
 use crate::manifest::SegmentId;
 use crate::postings::{DeltaIds, LeapfrogDeltaIter, MINI_GROUP_BITS, PostingGranularity};
@@ -44,6 +44,8 @@ pub struct FilterEvalScratch {
     extracted: Extracted,
     matched_shape: bool,
     extracted_ready: bool,
+    fast_sender: Option<i64>,
+    sender_ready: bool,
     lower: String,
     pub(super) payload_buf: Vec<u8>,
 }
@@ -54,9 +56,17 @@ pub struct CompiledFilter {
     inner: Arc<CompiledFilterInner>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotSenderConstraint {
+    Unconstrained,
+    Unsatisfiable,
+    Exact(i64),
+}
+
 struct CompiledFilterInner {
     node: CompiledNode,
     prune: PruneNode,
+    hot_sender: HotSenderConstraint,
 }
 
 enum CompiledNode {
@@ -158,6 +168,44 @@ impl FilterEvalScratch {
     pub(super) fn reset_row(&mut self) {
         self.extracted_ready = false;
         self.matched_shape = false;
+        self.sender_ready = false;
+        self.fast_sender = None;
+    }
+
+    #[inline]
+    fn reset_row_with_known_sender(&mut self, sender: Option<i64>) {
+        self.extracted_ready = false;
+        self.matched_shape = false;
+        self.sender_ready = true;
+        self.fast_sender = sender;
+    }
+
+    #[inline]
+    fn ensure_sender(
+        &mut self,
+        event: StoredEventRef<'_>,
+        shapes: &[Arc<dyn Shape>],
+    ) -> Option<i64> {
+        if self.sender_ready {
+            return self.fast_sender;
+        }
+        if self.extracted_ready {
+            self.fast_sender = self.extracted.sender;
+            self.sender_ready = true;
+            return self.fast_sender;
+        }
+        let mut found = None;
+        for shape in shapes {
+            if shape.kind().matches(event.kind, event.version) {
+                if shape.has_sender_extractor() {
+                    found = shape.extract_sender(event.payload);
+                }
+                break;
+            }
+        }
+        self.fast_sender = found;
+        self.sender_ready = true;
+        found
     }
 
     fn ensure_extracted(&mut self, event: StoredEventRef<'_>, shapes: &[Arc<dyn Shape>]) {
@@ -174,6 +222,10 @@ impl FilterEvalScratch {
             }
         }
         self.extracted_ready = true;
+        if !self.sender_ready {
+            self.fast_sender = self.extracted.sender;
+            self.sender_ready = true;
+        }
     }
 }
 
@@ -297,8 +349,13 @@ impl CompiledFilter {
     pub fn compile(expr: &FilterExpr) -> Result<Self, FilterError> {
         expr.validate()?;
         let (node, prune) = compile_expr(expr)?;
+        let hot_sender = hot_sender_constraint(&node);
         Ok(Self {
-            inner: Arc::new(CompiledFilterInner { node, prune }),
+            inner: Arc::new(CompiledFilterInner {
+                node,
+                prune,
+                hot_sender,
+            }),
         })
     }
 
@@ -362,8 +419,13 @@ impl CompiledFilter {
             _ => CompiledNode::And(nodes),
         };
         let prune = PruneNode::and_nodes(prunes);
+        let hot_sender = hot_sender_constraint(&node);
         Ok(Some(Self {
-            inner: Arc::new(CompiledFilterInner { node, prune }),
+            inner: Arc::new(CompiledFilterInner {
+                node,
+                prune,
+                hot_sender,
+            }),
         }))
     }
 
@@ -378,8 +440,72 @@ impl CompiledFilter {
         eval_node(&self.inner.node, event, shapes, scratch)
     }
 
+    #[inline]
+    fn matches_event_prepared(
+        &self,
+        event: StoredEventRef<'_>,
+        shapes: &[Arc<dyn Shape>],
+        scratch: &mut FilterEvalScratch,
+    ) -> bool {
+        eval_node(&self.inner.node, event, shapes, scratch)
+    }
+
+    #[inline]
+    fn hot_sender_constraint(&self) -> HotSenderConstraint {
+        self.inner.hot_sender
+    }
+
     pub(super) fn prune_node(&self) -> &PruneNode {
         &self.inner.prune
+    }
+}
+
+fn hot_sender_constraint(node: &CompiledNode) -> HotSenderConstraint {
+    match node {
+        CompiledNode::Sender(target) => HotSenderConstraint::Exact(*target),
+        CompiledNode::And(items) => {
+            let mut acc = HotSenderConstraint::Unconstrained;
+            for item in items {
+                match (acc, hot_sender_constraint(item)) {
+                    (HotSenderConstraint::Unsatisfiable, _)
+                    | (_, HotSenderConstraint::Unsatisfiable) => {
+                        return HotSenderConstraint::Unsatisfiable;
+                    }
+                    (HotSenderConstraint::Unconstrained, next) => acc = next,
+                    (HotSenderConstraint::Exact(a), HotSenderConstraint::Exact(b)) => {
+                        if a != b {
+                            return HotSenderConstraint::Unsatisfiable;
+                        }
+                    }
+                    (HotSenderConstraint::Exact(_), HotSenderConstraint::Unconstrained) => {}
+                }
+            }
+            acc
+        }
+        CompiledNode::Or(items) => {
+            if items.is_empty() {
+                return HotSenderConstraint::Unsatisfiable;
+            }
+            let mut shared: Option<i64> = None;
+            for item in items {
+                match hot_sender_constraint(item) {
+                    HotSenderConstraint::Unconstrained => {
+                        return HotSenderConstraint::Unconstrained;
+                    }
+                    HotSenderConstraint::Unsatisfiable => {}
+                    HotSenderConstraint::Exact(target) => match shared {
+                        None => shared = Some(target),
+                        Some(prev) if prev == target => {}
+                        Some(_) => return HotSenderConstraint::Unconstrained,
+                    },
+                }
+            }
+            shared.map_or(
+                HotSenderConstraint::Unsatisfiable,
+                HotSenderConstraint::Exact,
+            )
+        }
+        _ => HotSenderConstraint::Unconstrained,
     }
 }
 
@@ -797,10 +923,7 @@ fn eval_node(
             event.source == source && event.stream.as_ref().starts_with(prefix.as_str())
         }
         CompiledNode::Kind(kind) => event.kind == kind,
-        CompiledNode::Sender(sender) => {
-            scratch.ensure_extracted(event, shapes);
-            scratch.extracted.sender == Some(*sender)
-        }
+        CompiledNode::Sender(sender) => scratch.ensure_sender(event, shapes) == Some(*sender),
         CompiledNode::Parent(parent) => event.parent == Some(*parent),
         CompiledNode::TimeRange { since, until } => {
             since.is_none_or(|s| event.at >= s) && until.is_none_or(|u| event.at <= u)
@@ -854,14 +977,14 @@ pub(super) fn block_matches_prune(
             .iter()
             .any(|item| block_matches_prune(reader, meta, item)),
         PruneNode::Source(source) => reader
-            .stream_at(meta.stream_idx)
-            .is_some_and(|sid| &sid.source == source),
+            .stream_parts(meta.stream_idx)
+            .is_some_and(|(src, _)| src == source),
         PruneNode::Stream(stream) => reader
-            .stream_at(meta.stream_idx)
-            .is_some_and(|sid| sid == stream),
+            .stream_parts(meta.stream_idx)
+            .is_some_and(|(src, st)| src == &stream.source && st == stream.stream.as_ref()),
         PruneNode::StreamPrefix { source, prefix } => reader
-            .stream_at(meta.stream_idx)
-            .is_some_and(|sid| &sid.source == source && sid.stream.as_ref().starts_with(prefix)),
+            .stream_parts(meta.stream_idx)
+            .is_some_and(|(src, st)| src == source && st.starts_with(prefix)),
         PruneNode::Kind(kind) => reader
             .kind_index(kind)
             .is_some_and(|kid| meta.may_contain_kind(kid)),
@@ -1015,6 +1138,16 @@ impl StoreInner {
         ctx: &mut FilterScanCtx<'_, '_>,
         mut overlap_seen: Option<&mut HashSet<Sequence, FastBuildHasher>>,
     ) -> Result<bool, StorageError> {
+        let hot_sender = ctx.compiled.map_or(
+            HotSenderConstraint::Unconstrained,
+            CompiledFilter::hot_sender_constraint,
+        );
+        match hot_sender {
+            HotSenderConstraint::Unsatisfiable => return Ok(true),
+            HotSenderConstraint::Exact(_) if !self.has_sender_shape() => return Ok(true),
+            HotSenderConstraint::Unconstrained | HotSenderConstraint::Exact(_) => {}
+        }
+
         // Active tail chunks are newer than sealed hot pages; visit tail first for newest-first order.
         for chunk in hot.tail.chunks.iter().rev() {
             for (idx, event) in chunk.events().iter().enumerate().rev() {
@@ -1037,6 +1170,34 @@ impl StoreInner {
         }
         for page in hot.pages.iter().rev() {
             if !page.may_match_prune(ctx.prune) {
+                continue;
+            }
+            if let HotSenderConstraint::Exact(target) = hot_sender {
+                let Some(matches) = self.hot_page_sender_rows(page, target) else {
+                    continue;
+                };
+                let events = page.events();
+                for &(_, row_u16) in matches.iter().rev() {
+                    let idx = usize::from(row_u16);
+                    let Some(event) = events.get(idx) else {
+                        continue;
+                    };
+                    ctx.tracker.charge_hot_row()?;
+                    let seq = page.first_seq.plus(idx as u64);
+                    let ev_ref = StoredEventRef::from_parts(seq, event);
+                    ctx.scratch.reset_row_with_known_sender(Some(target));
+                    if ctx.compiled.is_none_or(|cf| {
+                        cf.matches_event_prepared(ev_ref, &self.shapes, &mut ctx.scratch)
+                    }) {
+                        if let Some(seen) = overlap_seen.as_deref_mut() {
+                            seen.insert(seq);
+                        }
+                        ctx.emitted += 1;
+                        if !(ctx.visit)(ev_ref, ctx.tracker)? || ctx.emitted >= ctx.limit {
+                            return Ok(false);
+                        }
+                    }
+                }
                 continue;
             }
             for (idx, event) in page.events().iter().enumerate().rev() {
@@ -1368,8 +1529,8 @@ impl StoreInner {
                     return Ok(PostingPlan::Empty);
                 }
                 let mut blocks = Vec::new();
-                for (idx, sid) in reader.streams().iter().enumerate() {
-                    if &sid.source == source
+                for (idx, (src, _)) in reader.stream_table().iter_parts().enumerate() {
+                    if src == source
                         && let Ok(sidx) = u32::try_from(idx)
                         && let Some((lo, hi)) = reader.stream_idx_block_id_range(sidx)?
                     {
@@ -1426,7 +1587,8 @@ impl StoreInner {
                 if (reader.trailer_flags() & (1 << 1)) == 0 {
                     return Ok(PostingPlan::All);
                 }
-                self.plan_single_posting_term(seg_id, reader, PostingSectionKind::Senders, *hash)
+                let key = sender_posting_key(*hash, reader.has_canonical_posting_keys());
+                self.plan_single_posting_term(seg_id, reader, PostingSectionKind::Senders, key)
             }
             PruneNode::TextTerms {
                 fts_terms,
@@ -1576,8 +1738,10 @@ impl StoreInner {
         let mut mg_entries = Vec::new();
         let mut block_entries = Vec::new();
 
+        let canonical_keys = reader.has_canonical_posting_keys();
         for &term in terms {
-            let Some(page_idx) = dir.find_page(term) else {
+            let fts_key = fts_posting_key(term, canonical_keys);
+            let Some(page_idx) = dir.find_page(fts_key) else {
                 return Ok(PostingPlan::Empty);
             };
             let Some(page) =
@@ -1585,7 +1749,7 @@ impl StoreInner {
             else {
                 return Ok(PostingPlan::Empty);
             };
-            let Some(entry) = page.lookup_entry(term) else {
+            let Some(entry) = page.lookup_entry(fts_key) else {
                 return Ok(PostingPlan::Empty);
             };
             let slot = loaded_pages.len();
@@ -1875,5 +2039,303 @@ fn union_posting_plans(parts: Vec<PostingPlan>, row_bits: u8) -> PostingPlan {
         PostingPlan::Empty
     } else {
         PostingPlan::Docs(merged)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kernel::{
+        Codecs, Event, Extracted, FilterExpr, FilterQuery, InstanceName, Kind, KindVersion,
+        Payload, Sequence, Shape, Stream, Timestamp,
+    };
+
+    use super::*;
+    use crate::StoreConfig;
+    use crate::engine::Store;
+    use crate::engine::write::HOT_PAGE_EVENTS;
+
+    struct CountingFilterSenderShape {
+        kind: &'static str,
+        full_extracts: Arc<AtomicUsize>,
+        fast_sender_extracts: Arc<AtomicUsize>,
+    }
+
+    impl CountingFilterSenderShape {
+        fn parse_sender(payload: &[u8]) -> Option<i64> {
+            let text = std::str::from_utf8(payload).ok()?;
+            let rest = text.strip_prefix("s=")?;
+            let end = rest.find('|').unwrap_or(rest.len());
+            rest[..end].parse::<i64>().ok()
+        }
+    }
+
+    impl Shape for CountingFilterSenderShape {
+        fn kind(&self) -> KindVersion {
+            KindVersion::static_new(self.kind, 1)
+        }
+
+        fn extract(&self, payload: &[u8], out: &mut Extracted) {
+            self.full_extracts.fetch_add(1, Ordering::Relaxed);
+            out.sender = Self::parse_sender(payload);
+            if let Some(sep) = payload.iter().position(|&b| b == b'|') {
+                let start = sep + 1;
+                if start < payload.len() {
+                    out.text_spans.push(start..payload.len());
+                }
+            }
+        }
+
+        fn has_sender_extractor(&self) -> bool {
+            true
+        }
+
+        fn extract_sender(&self, payload: &[u8]) -> Option<i64> {
+            self.fast_sender_extracts.fetch_add(1, Ordering::Relaxed);
+            Self::parse_sender(payload)
+        }
+    }
+
+    struct NoSenderFilterShape {
+        kind: &'static str,
+        extracts: Arc<AtomicUsize>,
+    }
+
+    impl Shape for NoSenderFilterShape {
+        fn kind(&self) -> KindVersion {
+            KindVersion::static_new(self.kind, 1)
+        }
+
+        fn extract(&self, _payload: &[u8], _out: &mut Extracted) {
+            self.extracts.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn has_sender_extractor(&self) -> bool {
+            false
+        }
+    }
+
+    fn make_event(kind: &str, at_ms: i64, payload: Vec<u8>) -> Event {
+        Event {
+            source: InstanceName::try_from("src").unwrap(),
+            kind: Kind::try_from(kind).unwrap(),
+            version: 1,
+            stream: Stream::try_from("room").unwrap(),
+            key: None,
+            at: Timestamp::from_millis(at_ms),
+            ingested_at: Timestamp::from_millis(at_ms),
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(payload),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hot_filter_sender_index_and_fast_extract_parity_across_pages_and_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.wal_rotate_bytes = 64 << 20;
+        cfg.max_hot_bytes = 128 << 20;
+        let full_extracts = Arc::new(AtomicUsize::new(0));
+        let fast_sender_extracts = Arc::new(AtomicUsize::new(0));
+        let no_sender_extracts = Arc::new(AtomicUsize::new(0));
+        let shapes: Vec<Arc<dyn Shape>> = vec![
+            Arc::new(CountingFilterSenderShape {
+                kind: "msg",
+                full_extracts: Arc::clone(&full_extracts),
+                fast_sender_extracts: Arc::clone(&fast_sender_extracts),
+            }),
+            Arc::new(NoSenderFilterShape {
+                kind: "watch",
+                extracts: Arc::clone(&no_sender_extracts),
+            }),
+        ];
+        let store = Store::open(cfg, Arc::new(Codecs::default()), shapes.clone()).unwrap();
+
+        let tail_len = 29usize;
+        let total = 3 * HOT_PAGE_EVENTS + tail_len;
+        let mut events = Vec::with_capacity(total);
+        for i in 0..total {
+            let page_idx = i / HOT_PAGE_EVENTS;
+            let row = i % HOT_PAGE_EVENTS;
+            let (kind, sender, body) = if page_idx == 0 && matches!(row, 5 | 400) {
+                ("msg", Some(7002i64), format!("alpha_{i}"))
+            } else if page_idx == 1 && matches!(row, 11 | 222) {
+                ("msg", Some(7001), format!("alpha_{i}"))
+            } else if page_idx == 2 && matches!(row, 0 | 128 | 510) {
+                ("msg", Some(7001), format!("beta_{i}"))
+            } else if page_idx == 3 && matches!(row, 2 | 21) {
+                ("msg", Some(7001), format!("alpha_tail_{i}"))
+            } else if i % 4 == 0 {
+                ("watch", None, format!("watch_{i}"))
+            } else {
+                (
+                    "msg",
+                    Some(500 + i64::try_from(i % 32).unwrap()),
+                    format!("filler_{i}"),
+                )
+            };
+            let payload = match sender {
+                Some(s) => format!("s={s}|{body}").into_bytes(),
+                None => body.into_bytes(),
+            };
+            events.push(make_event(
+                kind,
+                10_000 + i64::try_from(i).unwrap() * 10,
+                payload,
+            ));
+        }
+
+        let first_seq = store.append(&events[..3 * HOT_PAGE_EVENTS]).unwrap();
+        let _ = store.append(&events[3 * HOT_PAGE_EVENTS..]).unwrap();
+        let snap = store.inner.capture_hot_snapshot();
+        assert_eq!(snap.pages.len(), 3);
+        assert_eq!(snap.tail.event_count, tail_len);
+
+        let exprs = [
+            FilterExpr::Sender { sender: 7001 },
+            FilterExpr::Sender { sender: 7002 },
+            FilterExpr::Sender { sender: 999_999 },
+            FilterExpr::And {
+                items: vec![
+                    FilterExpr::Sender { sender: 7001 },
+                    FilterExpr::TextContains {
+                        text: "alpha".to_owned(),
+                    },
+                ],
+            },
+            FilterExpr::And {
+                items: vec![
+                    FilterExpr::Sender { sender: 7001 },
+                    FilterExpr::Kind {
+                        kind: Kind::try_from("msg").unwrap(),
+                    },
+                    FilterExpr::TimeRange {
+                        since: Some(Timestamp::from_millis(10_000 + 600 * 10)),
+                        until: Some(Timestamp::from_millis(10_000 + 1_540 * 10)),
+                    },
+                ],
+            },
+            FilterExpr::And {
+                items: vec![
+                    FilterExpr::Sender { sender: 7001 },
+                    FilterExpr::Sender { sender: 7002 },
+                ],
+            },
+            FilterExpr::Or {
+                items: vec![
+                    FilterExpr::Sender { sender: 7001 },
+                    FilterExpr::Sender { sender: 7002 },
+                ],
+            },
+            FilterExpr::Not {
+                expr: Box::new(FilterExpr::Sender { sender: 7001 }),
+            },
+            FilterExpr::Or {
+                items: vec![
+                    FilterExpr::And {
+                        items: vec![
+                            FilterExpr::Sender { sender: 7001 },
+                            FilterExpr::TextContains {
+                                text: "alpha".to_owned(),
+                            },
+                        ],
+                    },
+                    FilterExpr::And {
+                        items: vec![
+                            FilterExpr::Sender { sender: 7001 },
+                            FilterExpr::TextContains {
+                                text: "beta".to_owned(),
+                            },
+                        ],
+                    },
+                ],
+            },
+        ];
+
+        for expr in &exprs {
+            let compiled = CompiledFilter::compile(expr).unwrap();
+            let mut eval_scratch = FilterEvalScratch::new();
+            // Filter hot scan visits newest-first (tail rev, then pages rev).
+            let expected: Vec<Sequence> = events
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(|(i, ev)| {
+                    let seq = first_seq.plus(i as u64);
+                    compiled
+                        .matches_event(
+                            StoredEventRef::from_parts(seq, ev),
+                            &shapes,
+                            &mut eval_scratch,
+                        )
+                        .then_some(seq)
+                })
+                .collect();
+
+            let got: Vec<Sequence> = store
+                .query_filter(&FilterQuery {
+                    filter: Some(expr.clone()),
+                    ..FilterQuery::default()
+                })
+                .unwrap()
+                .into_iter()
+                .map(|s| s.sequence)
+                .collect();
+            assert_eq!(got, expected, "hot filter mismatch for {expr:?}");
+        }
+
+        // Repeat sender-only filter: zero full Shape::extract calls, and only ActiveHotTail
+        // invokes Shape::extract_sender (HotPages use cached HotSenderIndex).
+        let full_before = full_extracts.load(Ordering::Relaxed);
+        let fast_before = fast_sender_extracts.load(Ordering::Relaxed);
+        let tail_msg_count = events[3 * HOT_PAGE_EVENTS..]
+            .iter()
+            .filter(|ev| ev.kind.as_ref() == "msg")
+            .count();
+        let repeated = store
+            .query_filter(&FilterQuery {
+                filter: Some(FilterExpr::Sender { sender: 7001 }),
+                ..FilterQuery::default()
+            })
+            .unwrap();
+        assert_eq!(repeated.len(), 7);
+        assert_eq!(full_extracts.load(Ordering::Relaxed), full_before);
+        assert_eq!(
+            fast_sender_extracts.load(Ordering::Relaxed) - fast_before,
+            tail_msg_count
+        );
+
+        // O(1) short-circuit when no registered shape extracts senders.
+        let dir_empty = tempfile::tempdir().unwrap();
+        let mut cfg_empty = StoreConfig::new(dir_empty.path());
+        cfg_empty.wal_rotate_bytes = 64 << 20;
+        cfg_empty.max_hot_bytes = 128 << 20;
+        let watch_calls = Arc::new(AtomicUsize::new(0));
+        let empty_store = Store::open(
+            cfg_empty,
+            Arc::new(Codecs::default()),
+            vec![Arc::new(NoSenderFilterShape {
+                kind: "watch",
+                extracts: Arc::clone(&watch_calls),
+            })],
+        )
+        .unwrap();
+        let watch_batch: Vec<Event> = (0..(2 * HOT_PAGE_EVENTS + 11))
+            .map(|i| make_event("watch", 1_000 + i64::try_from(i).unwrap(), b"{}".to_vec()))
+            .collect();
+        empty_store.append(&watch_batch).unwrap();
+        let got_empty = empty_store
+            .query_filter(&FilterQuery {
+                filter: Some(FilterExpr::Sender { sender: 42 }),
+                ..FilterQuery::default()
+            })
+            .unwrap();
+        assert!(got_empty.is_empty());
+        assert_eq!(watch_calls.load(Ordering::Relaxed), 0);
     }
 }

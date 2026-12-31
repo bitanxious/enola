@@ -493,15 +493,12 @@ fn strip_manifest_segment_filters(
     legacy_seg: SegmentId,
     nofilter_seg: SegmentId,
 ) {
+    let mut legacy_filter = {
+        let db = ManifestDb::open(manifest_path, PartitionSpec::default(), 1).unwrap();
+        let blobs = db.filter_blobs_for(&[legacy_seg]).unwrap();
+        SegmentFilter::decode(blobs.get(&legacy_seg).unwrap()).unwrap()
+    };
     let conn = rusqlite::Connection::open(manifest_path).unwrap();
-    let raw_legacy_blob: Vec<u8> = conn
-        .query_row(
-            "SELECT filter_blob FROM segment_filters WHERE seg_id = ?1",
-            rusqlite::params![legacy_seg.0.cast_signed()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let mut legacy_filter = SegmentFilter::decode(&raw_legacy_blob).unwrap();
     legacy_filter.kinds = LabelFilter::Unknown;
     legacy_filter.sources = LabelFilter::Unknown;
     legacy_filter.streams = LabelFilter::Unknown;
@@ -3903,14 +3900,19 @@ fn ascii_query_matches_unshaped_binary_rows_before_and_after_seal_cold_and_warm(
             .seg_id;
         let bhash0 = super::hash_seg_u32(seg_id, 0);
         assert!(
-            cold_store
-                .inner
-                .read
-                .blocks
-                .get((seg_id, 0), bhash0)
-                .is_none(),
+            !matches!(
+                cold_store
+                    .inner
+                    .read
+                    .blocks
+                    .get((seg_id, 0), bhash0)
+                    .as_deref(),
+                Some(super::CachedBlockEntry::TextOnly { .. })
+            ),
             "unshaped binary block must never be admitted as TextOnly"
         );
+        // Clear any full-block promotion from the repeated miss probes so the next query tests a fresh cold read.
+        cold_store.inner.read.blocks.remove((seg_id, 0), bhash0);
 
         // Cold query after seal_wal.
         let cold_hits = cold_store.query(&q_needle).unwrap();
@@ -5859,9 +5861,10 @@ fn compaction_does_not_pollute_read_caches_or_block_headers() {
         "compaction must leave all read caches empty"
     );
 
-    // Direct compaction reader open must allocate zero block_headers and leave readers cache empty.
+    // Direct compaction reader open streams BlockMeta pages without populating page or reader caches.
     let reader = store.inner.open_segment_for_compaction(l3).unwrap();
-    assert_eq!(reader.block_header_page_count(), 0);
+    let _ = reader.all_blocks().unwrap();
+    assert_eq!(reader.loaded_page_count(), 0);
     assert_eq!(store.cache_usage().readers_bytes, 0);
 }
 
@@ -5931,12 +5934,12 @@ fn compaction_worker_budget_adapts_outer_and_inner_to_memory_and_fd_caps() {
     assert!(o_low_fd > o_mid_fd && o_mid_fd > o_high_fd);
     assert!(i_low_fd < i_mid_fd && i_mid_fd < i_high_fd);
 
-    // Background compaction stays strictly throttled to <= 4 workers and 512 MiB RAM.
+    // Background compaction stays strictly throttled to 2..=6 workers and 512 MiB RAM.
     assert_eq!(BACKGROUND_COMPACTION_MEM_BUDGET_BYTES, 512 << 20);
     for configured in [0usize, 1, 2, 4, 8, 16, 64] {
         let bg_workers = background_compaction_workers(configured);
         assert!(
-            (1..=BACKGROUND_COMPACTION_MAX_WORKERS).contains(&bg_workers),
+            (2..=BACKGROUND_COMPACTION_MAX_WORKERS).contains(&bg_workers),
             "background workers out of bounds for configured={configured}: {bg_workers}"
         );
     }

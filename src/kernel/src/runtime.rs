@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -113,6 +113,7 @@ struct Instance {
 struct RingChunk {
     first: Sequence,
     last: Sequence,
+    approx_bytes: usize,
     events: Arc<Vec<Event>>,
     materialized: OnceLock<Arc<[StoredEvent]>>,
 }
@@ -120,11 +121,19 @@ struct RingChunk {
 struct LiveRingState {
     chunks: VecDeque<Arc<RingChunk>>,
     total: usize,
+    bytes: usize,
 }
 
 struct LiveRing {
     capacity: usize,
+    max_bytes: usize,
+    active_subscribers: Arc<AtomicUsize>,
+    has_chunks: AtomicBool,
     state: RwLock<LiveRingState>,
+}
+
+struct LiveSubscriberGuard {
+    shared: Arc<Shared>,
 }
 
 enum RingPage {
@@ -212,6 +221,7 @@ struct Runner {
     positions: StateArea,
     dlq: StateArea,
     head: watch::Receiver<Option<Sequence>>,
+    _live_guard: LiveSubscriberGuard,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -345,39 +355,116 @@ impl RingChunk {
     }
 }
 
+impl Drop for LiveSubscriberGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .shared
+            .ring
+            .active_subscribers
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && self.shared.head.receiver_count() == 0 {
+            self.shared.ring.clear();
+        }
+    }
+}
+
+impl Shared {
+    fn has_live_subscribers(&self) -> bool {
+        self.ring.active_subscribers() > 0 || self.head.receiver_count() > 0
+    }
+
+    fn register_live_subscriber(self: &Arc<Self>) -> LiveSubscriberGuard {
+        self.ring.active_subscribers.fetch_add(1, Ordering::AcqRel);
+        LiveSubscriberGuard {
+            shared: Arc::clone(self),
+        }
+    }
+}
+
 impl LiveRing {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity,
+            max_bytes,
+            active_subscribers: Arc::new(AtomicUsize::new(0)),
+            has_chunks: AtomicBool::new(false),
             state: RwLock::new(LiveRingState {
                 chunks: VecDeque::with_capacity(64),
                 total: 0,
+                bytes: 0,
             }),
         }
+    }
+
+    fn active_subscribers(&self) -> usize {
+        self.active_subscribers.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn approx_bytes(&self) -> usize {
+        self.state.read().bytes
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state.read().total
+    }
+
+    fn clear(&self) {
+        let mut state = self.state.write();
+        state.chunks.clear();
+        state.total = 0;
+        state.bytes = 0;
+        self.has_chunks.store(false, Ordering::Release);
     }
 
     fn push_chunk(&self, first: Sequence, events: Arc<Vec<Event>>) {
         let Some(last_off) = events.len().checked_sub(1) else {
             return;
         };
+        let approx_bytes = approx_chunk_bytes(&events);
+        if approx_bytes > self.max_bytes {
+            self.clear();
+            return;
+        }
         let len = events.len();
         let chunk = Arc::new(RingChunk {
             first,
             last: first.plus(last_off as u64),
+            approx_bytes,
             events,
             materialized: OnceLock::new(),
         });
         let mut state = self.state.write();
+        if state
+            .chunks
+            .back()
+            .is_some_and(|back| back.last.plus(1) != first)
+        {
+            state.chunks.clear();
+            state.total = 0;
+            state.bytes = 0;
+        }
         state.total = state.total.saturating_add(len);
+        state.bytes = state.bytes.saturating_add(approx_bytes);
         state.chunks.push_back(chunk);
-        while state.chunks.len() > 1 && state.total > self.capacity {
+        while !state.chunks.is_empty()
+            && (state.bytes > self.max_bytes
+                || (state.chunks.len() > 1 && state.total > self.capacity))
+        {
             if let Some(old) = state.chunks.pop_front() {
                 state.total = state.total.saturating_sub(old.len());
+                state.bytes = state.bytes.saturating_sub(old.approx_bytes);
             }
         }
+        self.has_chunks
+            .store(!state.chunks.is_empty(), Ordering::Release);
     }
 
     fn read_after_page(&self, position: Option<Sequence>, limit: usize) -> Option<RingPage> {
+        if !self.has_chunks.load(Ordering::Acquire) {
+            return None;
+        }
         let state = self.state.read();
         let oldest = state.chunks.front()?.first;
         let newest = state.chunks.back()?.last;
@@ -505,7 +592,10 @@ impl Kernel {
         let queue_size = config.kernel.queue.get();
         let (dynamic_live, dynamic_live_rx) = mpsc::channel(queue_size);
         let (dynamic_backfill, dynamic_backfill_rx) = mpsc::channel(queue_size);
-        let ring = LiveRing::new(config.kernel.ring_capacity.get());
+        let ring = LiveRing::new(
+            config.kernel.ring_capacity.get(),
+            config.kernel.ring_max_bytes,
+        );
         let replay_io = Arc::new(Semaphore::new(config.kernel.replay_io_limit.get()));
         let active_names: HashSet<InstanceName> = instances
             .iter()
@@ -1041,10 +1131,10 @@ impl Supervisor {
         let mut task = JoinSet::new();
         let first = self.first.take();
         let shared = Arc::clone(&self.shared);
+        let instance = self.instance.clone();
         let module = self.module.clone();
         let settings = self.settings.clone();
         let context = self.context();
-        let runner = self.runner(context.clone());
         task.spawn(async move {
             let built = if let Some(built) = first {
                 built
@@ -1057,7 +1147,17 @@ impl Supervisor {
             };
             match built {
                 Built::Actor(actor) => actor.run(context).await,
-                Built::Subscriber(subscriber) => runner.run(subscriber).await,
+                Built::Subscriber(subscriber) => {
+                    let runner = Runner {
+                        positions: StateArea::position(Arc::clone(&shared.state), &instance),
+                        dlq: StateArea::dlq(Arc::clone(&shared.state), &instance),
+                        head: shared.head.subscribe(),
+                        _live_guard: shared.register_live_subscriber(),
+                        shared,
+                        context,
+                    };
+                    runner.run(subscriber).await
+                }
             }
         });
         let finished = tokio::select! {
@@ -1088,16 +1188,6 @@ impl Supervisor {
             journal: Arc::clone(&self.shared.reader),
             files: Arc::clone(&self.shared.files),
             cancel: self.cancel.clone(),
-        }
-    }
-
-    fn runner(&self, context: ModuleContext) -> Runner {
-        Runner {
-            shared: Arc::clone(&self.shared),
-            context,
-            positions: StateArea::position(Arc::clone(&self.shared.state), &self.instance),
-            dlq: StateArea::dlq(Arc::clone(&self.shared.state), &self.instance),
-            head: self.shared.head.subscribe(),
         }
     }
 
@@ -1784,7 +1874,11 @@ impl Writer {
         let count = events.len() as u64;
         let last = first.plus(count.saturating_sub(1));
         let last_ingest_lag_ms = events.last().map(Event::ingest_lag_ms);
-        self.shared.ring.push_chunk(first, events);
+        if self.shared.has_live_subscribers() {
+            self.shared.ring.push_chunk(first, events);
+        } else if self.shared.ring.has_chunks.load(Ordering::Acquire) {
+            self.shared.ring.clear();
+        }
         self.shared
             .board
             .record_confirm(count, last, last_ingest_lag_ms);
@@ -1806,6 +1900,34 @@ impl Writer {
         }
         lost
     }
+}
+
+fn approx_event_bytes(event: &Event) -> usize {
+    const INLINE_STR_CAP: usize = 22;
+    let mut bytes = std::mem::size_of::<Event>().saturating_add(event.payload.as_ref().len());
+    if event.source.as_bytes().len() > INLINE_STR_CAP {
+        bytes = bytes.saturating_add(event.source.as_bytes().len());
+    }
+    if event.kind.as_bytes().len() > INLINE_STR_CAP {
+        bytes = bytes.saturating_add(event.kind.as_bytes().len());
+    }
+    if event.stream.as_bytes().len() > INLINE_STR_CAP {
+        bytes = bytes.saturating_add(event.stream.as_bytes().len());
+    }
+    if let Some(key) = &event.key
+        && key.as_bytes().len() > INLINE_STR_CAP
+    {
+        bytes = bytes.saturating_add(key.as_bytes().len());
+    }
+    bytes
+}
+
+fn approx_chunk_bytes(events: &[Event]) -> usize {
+    let mut bytes = std::mem::size_of::<RingChunk>();
+    for event in events {
+        bytes = bytes.saturating_add(approx_event_bytes(event));
+    }
+    bytes
 }
 
 fn open_desk(shared: &Shared, instance: &InstanceName, manifest: &Manifest) -> Requests {
@@ -1920,6 +2042,7 @@ fn release(barriers: Vec<oneshot::Sender<()>>) {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use crate::config::DEFAULT_RING_MAX_BYTES;
     use crate::{
         Draft, Event, IngressLane, InstanceName, JournalReader, JournalWriter, Kind, MemoryFiles,
         MemoryJournal, MemoryState, NodeId, Payload, ReplayOrder, Sequence, StorageError,
@@ -2036,7 +2159,7 @@ mod tests {
 
         // Capacity 20 events (5 chunks of 4); push 66 chunks into cap-64 VecDeque so head=61,
         // tail=2 and BOTH `as_slices().0` (3 chunks) and `as_slices().1` (2 chunks) are non-empty.
-        let ring = LiveRing::new(20);
+        let ring = LiveRing::new(20, DEFAULT_RING_MAX_BYTES);
         for c in 0..66u64 {
             let first = Sequence::new(NonZeroU64::new(c * 4 + 1).unwrap());
             let batch = Arc::new(
@@ -2167,6 +2290,7 @@ mod tests {
         .start();
 
         let client = handle.client();
+        let _head = client.newest();
         let manifest =
             Manifest::static_new("batch-emitter", "1.0.0", Capabilities::EMIT, EMITS, &[]);
         let cancel = CancellationToken::new();
@@ -2222,5 +2346,262 @@ mod tests {
 
         drop(session);
         handle.stop().await.unwrap();
+    }
+
+    #[test]
+    fn live_ring_enforces_byte_ceiling_and_evicts_oversized_chunks() {
+        let mk_ev = |payload_len: usize, fill: u8| Event {
+            source: InstanceName::try_from("ring-src").unwrap(),
+            kind: Kind::try_from("post").unwrap(),
+            version: 1,
+            stream: Stream::try_from("room").unwrap(),
+            key: None,
+            at: Timestamp::from_millis(100),
+            ingested_at: Timestamp::from_millis(105),
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(vec![fill; payload_len]),
+        };
+
+        let sample = vec![mk_ev(1_024, b'a')];
+        let single_chunk_bytes = approx_chunk_bytes(&sample);
+        let max_bytes = single_chunk_bytes * 3;
+        let ring = LiveRing::new(1_024, max_bytes);
+
+        for seq in 1..=10u64 {
+            let first = Sequence::new(NonZeroU64::new(seq).unwrap());
+            let batch = Arc::new(vec![mk_ev(1_024, u8::try_from(seq).unwrap())]);
+            ring.push_chunk(first, batch);
+            assert!(
+                ring.approx_bytes() <= max_bytes,
+                "ring bytes {} exceeded ceiling {} at seq {}",
+                ring.approx_bytes(),
+                max_bytes,
+                seq
+            );
+        }
+
+        // Only the 3 most recent chunks (sequences 8, 9, 10) fit inside `max_bytes`.
+        assert_eq!(ring.len(), 3);
+        assert!(ring.read_after(None, 10).is_none());
+        let p7 = Some(Sequence::new(NonZeroU64::new(7).unwrap()));
+        let retained = ring.read_after(p7, 10).unwrap();
+        assert_eq!(
+            retained
+                .iter()
+                .map(|s| s.sequence.get())
+                .collect::<Vec<_>>(),
+            vec![8, 9, 10]
+        );
+
+        // A single event exceeding `max_bytes` leaves the ring cleanly empty without gaps.
+        let oversized_seq = Sequence::new(NonZeroU64::new(11).unwrap());
+        let oversized = Arc::new(vec![mk_ev(max_bytes + 512, b'z')]);
+        ring.push_chunk(oversized_seq, oversized);
+        assert_eq!(ring.approx_bytes(), 0);
+        assert_eq!(ring.len(), 0);
+        assert!(ring.read_after(p7, 10).is_none());
+
+        // Subsequent in-budget chunks populate cleanly starting after the oversized event.
+        let seq12 = Sequence::new(NonZeroU64::new(12).unwrap());
+        ring.push_chunk(seq12, Arc::new(vec![mk_ev(1_024, b'w')]));
+        assert_eq!(ring.len(), 1);
+        assert!(ring.approx_bytes() <= max_bytes);
+        let p11 = Some(Sequence::new(NonZeroU64::new(11).unwrap()));
+        let after11 = ring.read_after(p11, 10).unwrap();
+        assert_eq!(after11.len(), 1);
+        assert_eq!(after11[0].sequence.get(), 12);
+
+        // Zero byte ceiling disables retention cleanly.
+        let zero_ring = LiveRing::new(100, 0);
+        zero_ring.push_chunk(Sequence::FIRST, Arc::new(vec![mk_ev(16, b'x')]));
+        assert_eq!(zero_ring.approx_bytes(), 0);
+        assert_eq!(zero_ring.len(), 0);
+        assert!(zero_ring.read_after(None, 10).is_none());
+    }
+
+    struct CollectingSubscriber {
+        received: Arc<Mutex<Vec<u64>>>,
+        target: usize,
+        done: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Subscriber for CollectingSubscriber {
+        async fn handle(
+            &mut self,
+            batch: BatchView<'_>,
+            _ctx: &ModuleContext,
+        ) -> Result<HandleOutcome, ModuleFailure> {
+            let mut guard = self.received.lock();
+            for stored in batch.events {
+                guard.push(stored.sequence.get());
+            }
+            if guard.len() >= self.target {
+                self.done.notify_one();
+            }
+            Ok(HandleOutcome::Ack)
+        }
+    }
+
+    fn test_draft(label: &str) -> Draft {
+        Draft {
+            kind: Kind::try_from("post").unwrap(),
+            version: 1,
+            stream: Stream::try_from("room").unwrap(),
+            key: None,
+            at: Timestamp::now(),
+            ingested_at: None,
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(label.as_bytes()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_ring_demand_gating_skips_when_idle_and_clears_on_drop() {
+        let journal = Arc::new(MemoryJournal::default());
+        let cfg: Config =
+            "[kernel]\nflushMs = 5\nrestartMinMs = 5\nrestartMaxMs = 20\nshutdownMs = 500\n"
+                .parse()
+                .unwrap();
+        let handle = Kernel::new(
+            NodeId::from_public_key(b"demand-gate-idle"),
+            Registry::default(),
+            cfg,
+            Arc::clone(&journal) as Arc<dyn JournalWriter>,
+            Arc::clone(&journal) as Arc<dyn JournalReader>,
+            Arc::new(MemoryState::default()),
+            Arc::new(MemoryFiles::default()),
+        )
+        .unwrap()
+        .start();
+
+        let client = handle.client();
+        let src = InstanceName::try_from("emitter").unwrap();
+        let idle_drafts: Vec<Draft> = (1..=4).map(|i| test_draft(&format!("idle-{i}"))).collect();
+        let first_idle = client
+            .ingest_drafts(src.clone(), idle_drafts, IngressLane::Live)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_idle.get(), 1);
+        assert_eq!(client.shared.ring.approx_bytes(), 0);
+        assert!(client.read_live_ring(None, 16).is_none());
+
+        let catchup = client
+            .read_after_bounded(None, 16, ReplayOrder::StrictSequence)
+            .await
+            .unwrap();
+        assert_eq!(catchup.len(), 4);
+
+        let head = client.newest();
+        let live_drafts: Vec<Draft> = (5..=8).map(|i| test_draft(&format!("live-{i}"))).collect();
+        client
+            .ingest_drafts(src.clone(), live_drafts, IngressLane::Live)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(client.shared.ring.approx_bytes() > 0);
+        let p4 = Some(Sequence::new(NonZeroU64::new(4).unwrap()));
+        let ring_rows = client.read_live_ring(p4, 16).unwrap();
+        assert_eq!(
+            ring_rows
+                .iter()
+                .map(|s| s.sequence.get())
+                .collect::<Vec<_>>(),
+            vec![5, 6, 7, 8]
+        );
+
+        drop(head);
+        client
+            .ingest_drafts(
+                src.clone(),
+                vec![test_draft("after-drop-9")],
+                IngressLane::Live,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.shared.ring.approx_bytes(), 0);
+        assert!(client.read_live_ring(p4, 16).is_none());
+
+        let guard = client.shared.register_live_subscriber();
+        assert_eq!(client.shared.ring.active_subscribers(), 1);
+        client
+            .ingest_drafts(src, vec![test_draft("guarded-10")], IngressLane::Live)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(client.shared.ring.approx_bytes() > 0);
+        let p9 = Some(Sequence::new(NonZeroU64::new(9).unwrap()));
+        let guarded_rows = client.read_live_ring(p9, 16).unwrap();
+        assert_eq!(guarded_rows.len(), 1);
+        assert_eq!(guarded_rows[0].sequence.get(), 10);
+        drop(guard);
+        assert_eq!(client.shared.ring.active_subscribers(), 0);
+        assert_eq!(client.shared.ring.approx_bytes(), 0);
+
+        handle.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_ring_subscriber_catches_up_from_journal_and_receives_live_events() {
+        let journal = Arc::new(MemoryJournal::default());
+        let src = InstanceName::try_from("emitter").unwrap();
+        let initial: Vec<Event> = (1..=4)
+            .map(|i| test_draft(&format!("replay-{i}")).into_event(src.clone(), Timestamp::now()))
+            .collect();
+        journal.append(&initial).unwrap();
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(Notify::new());
+        let (rec_c, done_c) = (Arc::clone(&received), Arc::clone(&done));
+        let mut registry = Registry::default();
+        registry
+            .subscriber(
+                Manifest::static_new("collector", "1.0.0", Capabilities::NONE, &[], &[]),
+                move |_| {
+                    Ok(Box::new(CollectingSubscriber {
+                        received: Arc::clone(&rec_c),
+                        target: 6,
+                        done: Arc::clone(&done_c),
+                    }))
+                },
+            )
+            .unwrap();
+        let sub_cfg: Config =
+            "[kernel]\nflushMs = 5\nrestartMinMs = 5\nrestartMaxMs = 20\nshutdownMs = 500\n\
+             [modules.collector]\n"
+                .parse()
+                .unwrap();
+        let sub_handle = Kernel::new(
+            NodeId::from_public_key(b"demand-gate-sub"),
+            registry,
+            sub_cfg,
+            Arc::clone(&journal) as Arc<dyn JournalWriter>,
+            Arc::clone(&journal) as Arc<dyn JournalReader>,
+            Arc::new(MemoryState::default()),
+            Arc::new(MemoryFiles::default()),
+        )
+        .unwrap()
+        .start();
+        let sub_client = sub_handle.client();
+        sub_client
+            .ingest_drafts(
+                src,
+                vec![test_draft("live-5"), test_draft("live-6")],
+                IngressLane::Live,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(3), done.notified())
+            .await
+            .expect("subscriber timed out receiving replay + live events");
+        assert_eq!(*received.lock(), (1..=6u64).collect::<Vec<_>>());
+        sub_handle.stop().await.unwrap();
     }
 }

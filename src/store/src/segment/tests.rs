@@ -12,35 +12,42 @@ use kernel::{
 
 use crate::engine::{WalChunk, WalFrozen};
 use crate::index::{
-    BlockBloomProbe, Bloom4096, Fuse8, TextMatcher, encode_uvarint, hash_bytes_u64, hash_i64_u64,
-    hash_origin,
+    BlockBloomProbe, Bloom4096, Fuse8, TextMatcher, canonical_fts_to_filter_hash,
+    canonical_sender_to_filter_hash, encode_uvarint, fts_posting_key, hash_bytes_u64, hash_i64_u64,
+    hash_origin, zigzag_encode,
 };
 use crate::postings::{DeltaIds, PostingGranularity, zstd_compress_tl, zstd_decompress_tl};
 use crate::retention::RetentionTimeBasis;
 
 use super::compact::{
     CompactInput, CompactionStats, PassthroughMode, compact_segments_inner,
-    compact_segments_streaming_staged, decode_passthrough_hour_counts,
-    decode_passthrough_kind_counts,
+    compact_segments_streaming_staged, compact_segments_streaming_staged_with_dict,
+    decode_passthrough_hour_counts, decode_passthrough_kind_counts, train_shared_compaction_dict,
 };
 use super::format::{
     BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COALESCE_GAP_BYTES, COALESCE_MAX_SPAN_BYTES,
-    COLUMN_COUNT, ColumnDesc, ColumnKind, FLAG_CONSTANT_KIND, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED,
-    FLAG_DELTA_ORIGINS, FLAG_FUSE8_EXT, FLAG_KIND_SOURCE_FILTER, FLAG_SPARSE_EMPTY,
-    FLAG_TIMES_GCD1000, FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ, FUSE8_SUB_KEY_RANGE,
-    IndexConfig, KEY_FILTER_TAG_BLOOM, KEY_FILTER_TAG_RANGE, KEY_RANGE_MODE_EMPTY,
-    KEY_RANGE_MODE_SHORTLEX, LAZY_SINGLE_READ_MAX_BYTES, LabelFilter, OverlayEntry, PAGE_BLOCKS,
-    PostingSectionKind, RAW_CODEC, RAW_FLAG_KIND_CONSTANT, RAW_FLAG_ORIGINS_DELTA,
-    SEGMENT_FILTER_V2_TAG, SEGMENT_MAGIC, SLAB_PAYLOAD_MAX, SectionRef, SegmentError,
-    SegmentFilter, SegmentKeyRange, SegmentSummary, TAIL_READ_BYTES, TRAILER_BYTES,
-    TRAILER_FLAG_ADAPTIVE_KEY_FILTERS, TRAILER_FLAG_BLOCKED_BLOOM2, TRAILER_FLAG_COMPRESSED_META,
-    TRAILER_FLAG_DETACHED_FILTER, TermFilter2048, TermFilter4096, ZSTD_CODEC, ZSTD_MIN_BYTES,
-    compress_section, encode_adaptive_key_filter_page, encode_block_page, encode_directory,
-    temp_path_for, write_str,
+    COLUMN_COUNT, ColumnDesc, ColumnKind, FLAG_CONSTANT_KIND, FLAG_CUTS_NO_UNSHAPED_REST,
+    FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, FLAG_DELTA_ORIGINS, FLAG_FUSE8_EXT, FLAG_KIND_SOURCE_FILTER,
+    FLAG_SPARSE_EMPTY, FLAG_TIMES_GCD1000, FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ,
+    FLAG_ZSTD_SEG_DICT, FUSE8_SUB_KEY_RANGE, IndexConfig, KEY_FILTER_TAG_BLOOM,
+    KEY_FILTER_TAG_RANGE, KEY_FILTER_TAG_SINGLE, KEY_RANGE_MODE_EMPTY, KEY_RANGE_MODE_SHORTLEX,
+    LAZY_METADATA_PREFIX_BYTES, LAZY_SINGLE_READ_MAX_BYTES, LabelFilter,
+    MAX_COMPACT_BLOCK_HEADER_BYTES, OverlayEntry, PAGE_BLOCKS, PostingSectionKind, RAW_CODEC,
+    RAW_FLAG_KIND_CONSTANT, RAW_FLAG_ORIGINS_DELTA, SEGMENT_FILTER_V2_TAG, SEGMENT_MAGIC,
+    SLAB_PAYLOAD_MAX, SectionRef, SegmentError, SegmentFilter, SegmentKeyRange, SegmentSummary,
+    StreamTable, TAIL_READ_BYTES, TOPK_SUMMARY_SENDERS, TOPK_SUMMARY_STREAMS, TRAILER_BYTES,
+    TRAILER_FLAG_ADAPTIVE_KEY_FILTERS, TRAILER_FLAG_BLOCKED_BLOOM2,
+    TRAILER_FLAG_CANONICAL_POSTING_KEYS, TRAILER_FLAG_COLUMNAR_META, TRAILER_FLAG_COMPACT_BLOCKS,
+    TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER, TRAILER_FLAG_TOPK_SUMMARY,
+    TermFilter2048, TermFilter4096, ZSTD_CODEC, ZSTD_MIN_BYTES, compress_section,
+    decode_block_page_columnar, decode_dicts, decode_dicts_compact, decode_directory,
+    encode_adaptive_key_filter_page, encode_block_page, encode_block_page_columnar, encode_dicts,
+    encode_dicts_compact, encode_directory, finalize_compact_block_in_place,
+    parse_and_validate_block_header, parse_block_header, temp_path_for, write_str,
 };
 use super::reader::{
     BlockReadHint, CachedBlock, CoalescedSpan, KeyFilterPage, LazyBlock, LazyScratch,
-    SegmentReader, plan_coalesced_spans,
+    SegmentReader, SeqCol, TimeCol, plan_coalesced_spans,
 };
 use super::writer::{
     BlockEncoderScratch, OwnedWriteOptions, RawBlockColumns, SegmentWriteOptions,
@@ -340,8 +347,8 @@ fn write_segment_from_wal_chunks_matches_write_segment_on_multi_kind_multi_node(
         for k in ["shared-k", "del-0", "del-1", "uniq-0-2"] {
             let key = Key::try_from(k).unwrap();
             assert_eq!(
-                r_chunks.overlay_for(sid, &key).unwrap(),
-                r_ref.overlay_for(sid, &key).unwrap()
+                r_chunks.overlay_for(&sid, &key).unwrap(),
+                r_ref.overlay_for(&sid, &key).unwrap()
             );
         }
     }
@@ -698,10 +705,31 @@ fn inplace_block_framing_matches_two_buffer_reference_bit_for_bit() {
     };
 
     let expected = legacy_frame_block_columns(&cols, &opts);
+    let expected_descs = parse_block_header(&expected[..BLOCK_HEADER_BYTES]);
+    let expected_body = &expected[BLOCK_HEADER_BYTES..];
+
     let mut zstd_scratch = Vec::new();
     let mut frame_buf = Vec::new();
-    frame_block_columns_into(&cols, &opts, None, &mut zstd_scratch, &mut frame_buf);
-    assert_eq!(frame_buf, expected);
+    let start = frame_block_columns_into(&cols, &opts, None, &mut zstd_scratch, &mut frame_buf);
+    let compact_slice = &frame_buf[start..];
+    let parsed =
+        parse_and_validate_block_header(compact_slice, compact_slice.len() as u64, true).unwrap();
+    assert_eq!(&compact_slice[parsed.header_len..], expected_body);
+    assert!(parsed.header_len < BLOCK_HEADER_BYTES);
+    for (got, exp) in parsed.descs.iter().zip(expected_descs.iter()) {
+        assert_eq!(got.rel_offset, exp.rel_offset);
+        assert_eq!(got.packed_len, exp.packed_len);
+        assert_eq!(got.raw_len, exp.raw_len);
+        assert_eq!(got.codec, exp.codec);
+        assert_eq!(got.flags, exp.flags);
+    }
+    if let Some(whole_crc) = parsed.whole_block_crc {
+        assert_eq!(crc32c::crc32c(expected_body), whole_crc);
+    } else {
+        for (got, exp) in parsed.descs.iter().zip(expected_descs.iter()) {
+            assert_eq!(got.crc32c, exp.crc32c);
+        }
+    }
 }
 
 fn all_posting_entries(
@@ -830,7 +858,7 @@ fn parallel_radix_postings_match_single_worker_bit_for_bit_across_heavy_terms_un
     let ing_dir = reader.ingested_dir().unwrap().unwrap();
     assert!(ing_dir.pages.len() >= 9);
     let stop_terms = crate::index::query_trigrams("the_common_stopword");
-    let stop_term = stop_terms[0];
+    let stop_term = fts_posting_key(stop_terms[0], reader.has_canonical_posting_keys());
     let p_idx = fts_dir.find_page(stop_term).unwrap();
     let page = reader
         .read_posting_page(PostingSectionKind::Fts, fts_dir.pages[p_idx])
@@ -843,7 +871,10 @@ fn parallel_radix_postings_match_single_worker_bit_for_bit_across_heavy_terms_un
     bids.dedup();
     assert_eq!(bids, vec![0, 2]);
 
-    let univ_term = crate::index::query_trigrams("uniq")[0];
+    let univ_term = fts_posting_key(
+        crate::index::query_trigrams("uniq")[0],
+        reader.has_canonical_posting_keys(),
+    );
     let up_idx = fts_dir.find_page(univ_term).unwrap();
     let upage = reader
         .read_posting_page(PostingSectionKind::Fts, fts_dir.pages[up_idx])
@@ -853,7 +884,7 @@ fn parallel_radix_postings_match_single_worker_bit_for_bit_across_heavy_terms_un
     assert_eq!(ulookup.byte_len(), 0);
 
     let rare_terms = crate::index::query_trigrams("350");
-    let rare_term = rare_terms[0];
+    let rare_term = fts_posting_key(rare_terms[0], reader.has_canonical_posting_keys());
     let rp_idx = fts_dir.find_page(rare_term).unwrap();
     let rpage = reader
         .read_posting_page(PostingSectionKind::Fts, fts_dir.pages[rp_idx])
@@ -1116,7 +1147,10 @@ fn assert_passthrough_postings_and_overlays_match(rpt: &SegmentReader, rdec: &Se
         .unwrap();
     assert_eq!(bf_ov.latest_seq.get(), 5_000);
 
-    let bridge_term = crate::index::query_trigrams("common_bridge")[0];
+    let bridge_term = fts_posting_key(
+        crate::index::query_trigrams("common_bridge")[0],
+        rpt.has_canonical_posting_keys(),
+    );
     let fts_dir = rpt.posting_dir(PostingSectionKind::Fts).unwrap().unwrap();
     let bp_idx = fts_dir.find_page(bridge_term).unwrap();
     let bpage = rpt
@@ -1137,9 +1171,10 @@ fn assert_passthrough_bitrot_rejected(
 ) {
     let mut corrupt_bytes = fs::read(p0).unwrap();
     let first_block = r0.all_blocks().unwrap()[0];
-    let text_desc = r0.read_block_header(&first_block).unwrap()[ColumnKind::Text as usize];
+    let hdr = r0.read_block_header_parsed(&first_block).unwrap();
+    let text_desc = hdr.descs[ColumnKind::Text as usize];
     let flip_pos = usize::try_from(
-        first_block.file_offset + BLOCK_HEADER_BYTES as u64 + u64::from(text_desc.rel_offset),
+        first_block.file_offset + hdr.header_len as u64 + u64::from(text_desc.rel_offset),
     )
     .unwrap();
     corrupt_bytes[flip_pos] ^= 0xff;
@@ -1161,7 +1196,6 @@ fn assert_passthrough_bitrot_rejected(
             ..
         }
     ));
-    assert!(corrupt_inputs[0].reader.cached_block_header(0).is_none());
     assert!(!out_corrupt.exists());
     assert!(!temp_path_for(&out_corrupt).exists());
 }
@@ -1522,14 +1556,7 @@ fn lazy_block_headers_cold_open_and_concurrent_reads() {
 
     let reader = Arc::new(SegmentReader::open(&path, codecs).unwrap());
     assert_eq!(reader.block_count(), 5_000);
-    assert_eq!(
-        reader.block_header_page_count(),
-        5_000usize.div_ceil(PAGE_BLOCKS)
-    );
-    assert!((0..reader.block_header_page_count()).all(|p| !reader.is_block_header_page_loaded(p)));
-    assert!(reader.cached_block_header(0).is_none());
-    assert!(reader.block_header_slot(5_000).is_none());
-    assert!(reader.block_header_slot(u32::MAX).is_none());
+    assert_eq!(reader.loaded_page_count(), 0);
 
     let targets = [0u32, 255, 4_999];
     let metas: Vec<BlockMeta> = targets
@@ -1542,9 +1569,7 @@ fn lazy_block_headers_cold_open_and_concurrent_reads() {
         .collect();
 
     let reader2 = Arc::new(SegmentReader::open(&path, Arc::new(Codecs::default())).unwrap());
-    assert!(
-        (0..reader2.block_header_page_count()).all(|p| !reader2.is_block_header_page_loaded(p))
-    );
+    assert_eq!(reader2.loaded_page_count(), 0);
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -1562,12 +1587,7 @@ fn lazy_block_headers_cold_open_and_concurrent_reads() {
             h.join().unwrap();
         }
     });
-    assert!(reader2.is_block_header_page_loaded(0));
-    assert!(reader2.is_block_header_page_loaded(1));
-    assert!(reader2.is_block_header_page_loaded(39));
-    for untouched in 2..39 {
-        assert!(!reader2.is_block_header_page_loaded(untouched));
-    }
+    assert_eq!(reader2.loaded_page_count(), 0);
 }
 
 #[test]
@@ -2405,27 +2425,32 @@ fn lazy_block_prunes_unneeded_columns_single_decodes_and_checks_crc() {
 
         let corrupt_path = dir.path().join(format!("lazy-block-{label}-corrupt.eblk"));
         let mut raw = fs::read(&path).unwrap();
-        let descs = reader.read_block_header(&meta).unwrap();
-        let text_desc = descs[ColumnKind::Text as usize];
+        let hdr = reader.read_block_header_parsed(&meta).unwrap();
+        let text_desc = hdr.descs[ColumnKind::Text as usize];
         let flip = usize::try_from(
-            meta.file_offset + BLOCK_HEADER_BYTES as u64 + u64::from(text_desc.rel_offset),
+            meta.file_offset + hdr.header_len as u64 + u64::from(text_desc.rel_offset),
         )
         .unwrap();
         raw[flip] ^= 0xff;
         fs::write(&corrupt_path, raw).unwrap();
 
         let corrupt_reader = SegmentReader::open(&corrupt_path, Arc::clone(&codecs)).unwrap();
-        let mut corrupt_lazy = LazyBlock::open(&corrupt_reader, &meta).unwrap();
-        let mut keys_out = Vec::new();
-        corrupt_lazy
-            .scan_key_rows(&Key::try_from("k-03").unwrap(), &mut keys_out)
-            .unwrap();
-        assert_eq!(keys_out, vec![3]);
-        let mut lower = String::new();
-        let err = corrupt_lazy
-            .text_column_matches(&TextMatcher::new("needle"), &mut lower)
-            .unwrap_err();
-        assert!(matches!(err, SegmentError::Corrupt { .. }));
+        if hdr.whole_block_crc.is_some() {
+            let err = LazyBlock::open(&corrupt_reader, &meta).err().unwrap();
+            assert!(matches!(err, SegmentError::Corrupt { .. }));
+        } else {
+            let mut corrupt_lazy = LazyBlock::open(&corrupt_reader, &meta).unwrap();
+            let mut keys_out = Vec::new();
+            corrupt_lazy
+                .scan_key_rows(&Key::try_from("k-03").unwrap(), &mut keys_out)
+                .unwrap();
+            assert_eq!(keys_out, vec![3]);
+            let mut lower = String::new();
+            let err = corrupt_lazy
+                .text_column_matches(&TextMatcher::new("needle"), &mut lower)
+                .unwrap_err();
+            assert!(matches!(err, SegmentError::Corrupt { .. }));
+        }
     }
 }
 
@@ -2629,9 +2654,10 @@ fn coalesced_spans_and_block_reads_respect_gaps_caps_parity_and_crc() {
     let corrupt_path = dir.path().join("coalesce-corrupt.eblk");
     let mut file_bytes = fs::read(&path).unwrap();
     let mid_meta = blocks[5];
-    let mid_desc = reader.read_block_header(&mid_meta).unwrap()[ColumnKind::Text as usize];
+    let mid_hdr = reader.read_block_header_parsed(&mid_meta).unwrap();
+    let mid_desc = mid_hdr.descs[ColumnKind::Text as usize];
     let flip = usize::try_from(
-        mid_meta.file_offset + BLOCK_HEADER_BYTES as u64 + u64::from(mid_desc.rel_offset),
+        mid_meta.file_offset + mid_hdr.header_len as u64 + u64::from(mid_desc.rel_offset),
     )
     .unwrap();
     file_bytes[flip] ^= 0xff;
@@ -2694,7 +2720,10 @@ fn tail_coalescence_corrupt_tail_len_and_speculative_dirs() {
         .unwrap()
         .unwrap();
     assert!(small_reader.has_inline_fts_dir());
-    let term = crate::index::query_trigrams("smallspeculative005")[0];
+    let term = fts_posting_key(
+        crate::index::query_trigrams("smallspeculative005")[0],
+        small_reader.has_canonical_posting_keys(),
+    );
     let pidx = fts_dir.find_page(term).unwrap();
     let page = small_reader
         .read_posting_page(PostingSectionKind::Fts, fts_dir.pages[pidx])
@@ -2759,7 +2788,10 @@ fn tail_coalescence_corrupt_tail_len_and_speculative_dirs() {
         .unwrap()
         .unwrap();
     assert!(!big_fts.pages.is_empty());
-    let big_term = crate::index::query_trigrams("bigtailaaat0000q")[0];
+    let big_term = fts_posting_key(
+        crate::index::query_trigrams("bigtailaaat0000q")[0],
+        big_reader.has_canonical_posting_keys(),
+    );
     let bp = big_fts.find_page(big_term).unwrap();
     let bpage = big_reader
         .read_posting_page(PostingSectionKind::Fts, big_fts.pages[bp])
@@ -2811,7 +2843,10 @@ fn block_header_slot_guards_corrupt_u32_max_span() {
     write_segment(&path, events, &opts).unwrap();
     let mut reader = SegmentReader::open(&path, codecs).unwrap();
     reader.corrupt_first_page_block_range(0, u32::MAX);
-    assert!(reader.block_header_slot(0).is_none());
+    assert!(matches!(
+        reader.read_key_filter_page(0),
+        Err(SegmentError::Corrupt { .. })
+    ));
 }
 
 #[test]
@@ -3896,7 +3931,7 @@ fn column_flags_adaptive_key_filters_compressed_meta_and_passthrough_round_trip(
     );
     assert_eq!(
         tiny_descs[ColumnKind::Cuts as usize].flags,
-        FLAG_CUTS_SINGLE_SPAN_TRANSPOSED
+        FLAG_CUTS_SINGLE_SPAN_TRANSPOSED | FLAG_CUTS_NO_UNSHAPED_REST
     );
     assert_eq!(tiny_reader.read_block(&tiny_meta).unwrap(), tiny_events);
 
@@ -4043,7 +4078,7 @@ fn column_flags_adaptive_key_filters_compressed_meta_and_passthrough_round_trip(
     assert_eq!(d0[ColumnKind::Origins as usize].flags, FLAG_SPARSE_EMPTY);
     assert_eq!(
         d0[ColumnKind::Cuts as usize].flags,
-        FLAG_CUTS_SINGLE_SPAN_TRANSPOSED
+        FLAG_CUTS_SINGLE_SPAN_TRANSPOSED | FLAG_CUTS_NO_UNSHAPED_REST
     );
 
     let b1 = blocks[1];
@@ -4060,7 +4095,7 @@ fn column_flags_adaptive_key_filters_compressed_meta_and_passthrough_round_trip(
     assert_eq!(d2[ColumnKind::IngestedTimes as usize].flags, 0);
     assert_eq!(
         d2[ColumnKind::Cuts as usize].flags,
-        FLAG_CUTS_SINGLE_SPAN_TRANSPOSED
+        FLAG_CUTS_SINGLE_SPAN_TRANSPOSED | FLAG_CUTS_NO_UNSHAPED_REST
     );
 
     // Check KeyFilterPage adaptive modes on page 0: slot 0 = Empty, slot 1 = ShortlexRange, slot 3 = Bloom.
@@ -4379,13 +4414,20 @@ fn corrupt_column_flags_transposed_cuts_and_adaptive_key_filters_fail_cleanly() 
     let clean_reader = SegmentReader::open(&path, Arc::clone(&codecs)).unwrap();
     let b0 = clean_reader.all_blocks().unwrap()[0];
     let b0_off = usize::try_from(b0.file_offset).unwrap();
-    let descs = clean_reader.read_block_header(&b0).unwrap();
 
     // 3a. FLAG_TIMES_GCD1000 without FLAG_TIMES_UNSIGNED_DELTA -> Corrupt.
     {
         let mut bad = clean.clone();
-        let hdr = b0_off + (ColumnKind::Times as usize) * 20;
-        bad[hdr + 14..hdr + 16].copy_from_slice(&FLAG_TIMES_GCD1000.to_be_bytes());
+        let hdr = clean_reader.read_block_header_parsed(&b0).unwrap();
+        let mut bad_descs = hdr.descs;
+        bad_descs[ColumnKind::Times as usize].flags = FLAG_TIMES_GCD1000;
+        let b0_end = b0_off + b0.block_len as usize;
+        let mut frame = vec![0u8; MAX_COMPACT_BLOCK_HEADER_BYTES];
+        frame.extend_from_slice(&bad[b0_off + hdr.header_len..b0_end]);
+        let start = finalize_compact_block_in_place(&mut bad_descs, 0, &mut frame);
+        let new_blk = &frame[start..];
+        assert_eq!(new_blk.len(), b0.block_len as usize);
+        bad[b0_off..b0_end].copy_from_slice(new_blk);
         let p = dir.path().join("bad-gcd-no-unsigned.eblk");
         fs::write(&p, &bad).unwrap();
         let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
@@ -4421,12 +4463,13 @@ fn corrupt_column_flags_transposed_cuts_and_adaptive_key_filters_fail_cleanly() 
         let mut big_bytes = fs::read(&big_t_path).unwrap();
         let br = SegmentReader::open(&big_t_path, Arc::clone(&codecs)).unwrap();
         let bb0 = br.all_blocks().unwrap()[0];
-        let bdescs = br.read_block_header(&bb0).unwrap();
-        let bt = bdescs[ColumnKind::Times as usize];
+        let bhdr = br.read_block_header_parsed(&bb0).unwrap();
+        let bt = bhdr.descs[ColumnKind::Times as usize];
         assert_eq!(bt.flags, FLAG_TIMES_UNSIGNED_DELTA | FLAG_TIMES_GCD1000);
         assert_eq!(bt.codec, RAW_CODEC);
         let boff = usize::try_from(bb0.file_offset).unwrap();
-        let t_start = boff + BLOCK_HEADER_BYTES + bt.rel_offset as usize;
+        let bend = boff + bb0.block_len as usize;
+        let t_start = boff + bhdr.header_len + bt.rel_offset as usize;
         let t_len = bt.packed_len as usize;
         let mut ov = Vec::new();
         encode_uvarint(0, &mut ov);
@@ -4436,9 +4479,12 @@ fn corrupt_column_flags_transposed_cuts_and_adaptive_key_filters_fail_cleanly() 
         }
         ov.truncate(t_len);
         big_bytes[t_start..t_start + t_len].copy_from_slice(&ov);
-        let new_crc = crc32c::crc32c(&big_bytes[t_start..t_start + t_len]);
-        let thdr = boff + (ColumnKind::Times as usize) * 20;
-        big_bytes[thdr + 16..thdr + 20].copy_from_slice(&new_crc.to_be_bytes());
+        let mut bdescs = bhdr.descs;
+        let mut frame = vec![0u8; MAX_COMPACT_BLOCK_HEADER_BYTES];
+        frame.extend_from_slice(&big_bytes[boff + bhdr.header_len..bend]);
+        let start = finalize_compact_block_in_place(&mut bdescs, 0, &mut frame);
+        assert_eq!(frame.len() - start, bb0.block_len as usize);
+        big_bytes[boff..bend].copy_from_slice(&frame[start..]);
         let ov_path = dir.path().join("bad-gcd-overflow.eblk");
         fs::write(&ov_path, &big_bytes).unwrap();
         let ov_reader = SegmentReader::open(&ov_path, Arc::clone(&codecs)).unwrap();
@@ -4449,16 +4495,20 @@ fn corrupt_column_flags_transposed_cuts_and_adaptive_key_filters_fail_cleanly() 
     // 3c. Truncated transposed Cuts (valid CRC, shorter raw_len) -> Corrupt.
     {
         let mut bad = clean.clone();
-        let c_desc = descs[ColumnKind::Cuts as usize];
-        assert_eq!(c_desc.flags, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED);
+        let hdr = clean_reader.read_block_header_parsed(&b0).unwrap();
+        let c_desc = hdr.descs[ColumnKind::Cuts as usize];
+        assert_ne!(c_desc.flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, 0);
         assert_eq!(c_desc.codec, RAW_CODEC);
-        let c_start = b0_off + BLOCK_HEADER_BYTES + c_desc.rel_offset as usize;
-        // Corrupt the last byte to have continuation bit set (0x80) so uvarint truncates cleanly!
+        let b0_end = b0_off + b0.block_len as usize;
+        let c_start = b0_off + hdr.header_len + c_desc.rel_offset as usize;
         let c_len = c_desc.packed_len as usize;
         bad[c_start + c_len - 1] = 0x80;
-        let new_crc = crc32c::crc32c(&bad[c_start..c_start + c_len]);
-        let chdr = b0_off + (ColumnKind::Cuts as usize) * 20;
-        bad[chdr + 16..chdr + 20].copy_from_slice(&new_crc.to_be_bytes());
+        let mut cdescs = hdr.descs;
+        let mut frame = vec![0u8; MAX_COMPACT_BLOCK_HEADER_BYTES];
+        frame.extend_from_slice(&bad[b0_off + hdr.header_len..b0_end]);
+        let start = finalize_compact_block_in_place(&mut cdescs, 0, &mut frame);
+        assert_eq!(frame.len() - start, b0.block_len as usize);
+        bad[b0_off..b0_end].copy_from_slice(&frame[start..]);
         let p = dir.path().join("bad-transposed-cuts.eblk");
         fs::write(&p, &bad).unwrap();
         let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
@@ -4466,16 +4516,37 @@ fn corrupt_column_flags_transposed_cuts_and_adaptive_key_filters_fail_cleanly() 
         assert!(r.decode_block_soa(&b0).is_err());
     }
 
-    // 3d. Unknown column flag bit 7 -> rejected by header validator!
+    // 3d. Unknown column flag bit 9 -> rejected by header validator!
     {
         let mut bad = clean;
-        let khdr = b0_off + (ColumnKind::Kinds as usize) * 20;
-        bad[khdr + 14..khdr + 16].copy_from_slice(&(1u16 << 7).to_be_bytes());
-        let p = dir.path().join("bad-unknown-flag.eblk");
-        fs::write(&p, &bad).unwrap();
-        let r = SegmentReader::open(&p, codecs).unwrap();
-        assert!(r.read_block(&b0).is_err());
-        assert!(r.decode_block_soa(&b0).is_err());
+        let hdr = clean_reader.read_block_header_parsed(&b0).unwrap();
+        let mut bad_descs = hdr.descs;
+        bad_descs[ColumnKind::Kinds as usize].flags = 1u16 << 9;
+        let b0_end = b0_off + b0.block_len as usize;
+        let mut frame = vec![0u8; MAX_COMPACT_BLOCK_HEADER_BYTES];
+        frame.extend_from_slice(&bad[b0_off + hdr.header_len..b0_end]);
+        let start = finalize_compact_block_in_place(&mut bad_descs, 0, &mut frame);
+        let new_blk = &frame[start..];
+        assert!(parse_and_validate_block_header(new_blk, new_blk.len() as u64, true).is_none());
+
+        let mut same_len_descs = hdr.descs;
+        same_len_descs[ColumnKind::Kinds as usize].flags = FLAG_ZSTD_SEG_DICT;
+        let mut frame2 = vec![0u8; MAX_COMPACT_BLOCK_HEADER_BYTES];
+        frame2.extend_from_slice(&bad[b0_off + hdr.header_len..b0_end]);
+        let start2 = finalize_compact_block_in_place(&mut same_len_descs, 0, &mut frame2);
+        let new_blk2 = &frame2[start2..];
+        if new_blk2.len() == b0.block_len as usize {
+            bad[b0_off..b0_end].copy_from_slice(new_blk2);
+            let p = dir.path().join("bad-unknown-flag.eblk");
+            fs::write(&p, &bad).unwrap();
+            let r = SegmentReader::open(&p, codecs).unwrap();
+            assert!(r.read_block(&b0).is_err());
+            assert!(r.decode_block_soa(&b0).is_err());
+        } else {
+            assert!(
+                parse_and_validate_block_header(new_blk2, new_blk2.len() as u64, true).is_none()
+            );
+        }
     }
 }
 
@@ -4483,6 +4554,7 @@ fn rewrite_first_block_page_crc_valid(
     clean: &[u8],
     reader: &SegmentReader,
     blocks: &[BlockMeta],
+    force_legacy_meta: bool,
 ) -> Vec<u8> {
     let mut dir = reader.dir.clone();
     let (filter_off, filter_len) = dir.filter_span;
@@ -4495,8 +4567,33 @@ fn rewrite_first_block_page_crc_valid(
         usize::try_from(u64::from_be_bytes(trailer[0..8].try_into().unwrap())).unwrap();
     let mut out = clean[..old_dir_off].to_vec();
 
-    let raw_page = encode_block_page(blocks);
-    let page_blob = if (reader.trailer_flags() & TRAILER_FLAG_COMPRESSED_META) != 0 {
+    let mut new_flags = reader.trailer_flags();
+    let raw_page = if force_legacy_meta {
+        new_flags &= !TRAILER_FLAG_COLUMNAR_META;
+        dir.trailer_flags = new_flags;
+        let raw_dicts =
+            super::format::encode_dicts(&reader.streams(), reader.kinds(), reader.nodes());
+        let dicts_blob = if (new_flags & TRAILER_FLAG_COMPRESSED_META) != 0 {
+            compress_section(&raw_dicts, 1)
+        } else {
+            raw_dicts
+        };
+        let d_off = u64::try_from(out.len()).unwrap();
+        let d_len = u32::try_from(dicts_blob.len()).unwrap();
+        let d_crc = crc32c::crc32c(&dicts_blob);
+        out.extend_from_slice(&dicts_blob);
+        dir.dicts = SectionRef {
+            offset: d_off,
+            len: d_len,
+            crc32c: d_crc,
+        };
+        encode_block_page(blocks)
+    } else if (new_flags & TRAILER_FLAG_COLUMNAR_META) != 0 {
+        encode_block_page_columnar(blocks)
+    } else {
+        encode_block_page(blocks)
+    };
+    let page_blob = if (new_flags & TRAILER_FLAG_COMPRESSED_META) != 0 {
         compress_section(&raw_page, 1)
     } else {
         raw_page
@@ -4523,7 +4620,7 @@ fn rewrite_first_block_page_crc_valid(
     new_trailer[8..12].copy_from_slice(&dir_len.to_be_bytes());
     new_trailer[12..16].copy_from_slice(&dir_crc.to_be_bytes());
     new_trailer[16..20].copy_from_slice(&tail_len.to_be_bytes());
-    new_trailer[20..24].copy_from_slice(&reader.trailer_flags().to_be_bytes());
+    new_trailer[20..24].copy_from_slice(&new_flags.to_be_bytes());
     new_trailer[24..32].copy_from_slice(SEGMENT_MAGIC);
     out.extend_from_slice(&new_trailer);
     out
@@ -4600,8 +4697,12 @@ fn corrupt_block_meta_event_count_and_cuts_total_fail_without_oom() {
             }
 
             // 1. On-disk CRC-valid block index page must reject in read_page_cached without OOM.
-            let mutated =
-                rewrite_first_block_page_crc_valid(&clean, &clean_reader, &[corrupt_meta]);
+            let mutated = rewrite_first_block_page_crc_valid(
+                &clean,
+                &clean_reader,
+                &[corrupt_meta],
+                bad_count == 0,
+            );
             let p = dir.path().join(format!("corrupt-meta-{bad_count}.eblk"));
             fs::write(&p, &mutated).unwrap();
             let r = SegmentReader::open(&p, Arc::clone(&codecs)).unwrap();
@@ -4663,11 +4764,12 @@ fn corrupt_block_meta_event_count_and_cuts_total_fail_without_oom() {
         let clean_reader = SegmentReader::open(&seed_path, Arc::clone(&codecs)).unwrap();
         let b0 = clean_reader.all_blocks().unwrap()[0];
         let b0_off = usize::try_from(b0.file_offset).unwrap();
-        let descs = clean_reader.read_block_header(&b0).unwrap();
-        let c_desc = descs[ColumnKind::Cuts as usize];
-        assert_eq!(c_desc.flags, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED);
+        let b0_end = b0_off + b0.block_len as usize;
+        let hdr = clean_reader.read_block_header_parsed(&b0).unwrap();
+        let c_desc = hdr.descs[ColumnKind::Cuts as usize];
+        assert_ne!(c_desc.flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, 0);
         assert_eq!(c_desc.codec, RAW_CODEC);
-        let c_start = b0_off + BLOCK_HEADER_BYTES + c_desc.rel_offset as usize;
+        let c_start = b0_off + hdr.header_len + c_desc.rel_offset as usize;
         let c_len = c_desc.packed_len as usize;
 
         let gib = 1u64 << 30;
@@ -4680,9 +4782,12 @@ fn corrupt_block_meta_event_count_and_cuts_total_fail_without_oom() {
         }
         assert_eq!(huge_cuts.len(), c_len);
         bad[c_start..c_start + c_len].copy_from_slice(&huge_cuts);
-        let new_crc = crc32c::crc32c(&bad[c_start..c_start + c_len]);
-        let chdr = b0_off + (ColumnKind::Cuts as usize) * 20;
-        bad[chdr + 16..chdr + 20].copy_from_slice(&new_crc.to_be_bytes());
+        let mut cdescs = hdr.descs;
+        let mut frame = vec![0u8; MAX_COMPACT_BLOCK_HEADER_BYTES];
+        frame.extend_from_slice(&bad[b0_off + hdr.header_len..b0_end]);
+        let start = finalize_compact_block_in_place(&mut cdescs, 0, &mut frame);
+        assert_eq!(frame.len() - start, b0.block_len as usize);
+        bad[b0_off..b0_end].copy_from_slice(&frame[start..]);
 
         let p = dir.path().join("corrupt-transposed-3gib.eblk");
         fs::write(&p, &bad).unwrap();
@@ -4730,11 +4835,12 @@ fn corrupt_block_meta_event_count_and_cuts_total_fail_without_oom() {
         let clean_reader = SegmentReader::open(&seed_path, Arc::clone(&codecs)).unwrap();
         let b0 = clean_reader.all_blocks().unwrap()[0];
         let b0_off = usize::try_from(b0.file_offset).unwrap();
-        let descs = clean_reader.read_block_header(&b0).unwrap();
-        let c_desc = descs[ColumnKind::Cuts as usize];
+        let b0_end = b0_off + b0.block_len as usize;
+        let hdr = clean_reader.read_block_header_parsed(&b0).unwrap();
+        let c_desc = hdr.descs[ColumnKind::Cuts as usize];
         assert_eq!(c_desc.flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, 0);
         assert_eq!(c_desc.codec, RAW_CODEC);
-        let c_start = b0_off + BLOCK_HEADER_BYTES + c_desc.rel_offset as usize;
+        let c_start = b0_off + hdr.header_len + c_desc.rel_offset as usize;
         let c_len = c_desc.packed_len as usize;
 
         let mut huge_legacy = Vec::with_capacity(c_len);
@@ -4746,9 +4852,12 @@ fn corrupt_block_meta_event_count_and_cuts_total_fail_without_oom() {
         }
         assert_eq!(huge_legacy.len(), c_len);
         bad[c_start..c_start + c_len].copy_from_slice(&huge_legacy);
-        let new_crc = crc32c::crc32c(&bad[c_start..c_start + c_len]);
-        let chdr = b0_off + (ColumnKind::Cuts as usize) * 20;
-        bad[chdr + 16..chdr + 20].copy_from_slice(&new_crc.to_be_bytes());
+        let mut cdescs = hdr.descs;
+        let mut frame = vec![0u8; MAX_COMPACT_BLOCK_HEADER_BYTES];
+        frame.extend_from_slice(&bad[b0_off + hdr.header_len..b0_end]);
+        let start = finalize_compact_block_in_place(&mut cdescs, 0, &mut frame);
+        assert_eq!(frame.len() - start, b0.block_len as usize);
+        bad[b0_off..b0_end].copy_from_slice(&frame[start..]);
 
         let p = dir.path().join("corrupt-legacy-max-total.eblk");
         fs::write(&p, &bad).unwrap();
@@ -5254,13 +5363,13 @@ fn lazy_block_prefix_decode_crc_and_promotion() {
 
     // 4. Bitflip at the very END of packed Text MUST still fail full ColumnDesc::crc32c even when
     // requesting only rows 0..2!
-    let descs = reader.read_block_header(&meta).unwrap();
-    let text_desc = descs[ColumnKind::Text as usize];
+    let hdr = reader.read_block_header_parsed(&meta).unwrap();
+    let text_desc = hdr.descs[ColumnKind::Text as usize];
     let corrupt_path = dir.path().join("prefix-decode-corrupt.eblk");
     let mut raw = fs::read(&path).unwrap();
     let last_byte = usize::try_from(
         meta.file_offset
-            + BLOCK_HEADER_BYTES as u64
+            + hdr.header_len as u64
             + u64::from(text_desc.rel_offset)
             + u64::from(text_desc.packed_len)
             - 1,
@@ -5347,11 +5456,12 @@ fn self_funding_multigranularity_budget_and_compaction() {
             .posting_dir(PostingSectionKind::Fts)
             .unwrap()
             .unwrap();
-        let p_idx = dir.find_page(term).unwrap();
+        let key = fts_posting_key(term, reader.has_canonical_posting_keys());
+        let p_idx = dir.find_page(key).unwrap();
         let page = reader
             .read_posting_page(PostingSectionKind::Fts, dir.pages[p_idx])
             .unwrap();
-        let entry = page.lookup_entry(term).unwrap();
+        let entry = page.lookup_entry(key).unwrap();
         let ids: Vec<u32> = DeltaIds::new(page.slice(entry)).collect();
         (entry.granularity, entry.byte_len(), ids)
     };
@@ -5593,11 +5703,12 @@ fn rolling_dense_multigran_crossing_64_and_parallel_fuse8() {
             .posting_dir(PostingSectionKind::Fts)
             .unwrap()
             .unwrap();
-        let p_idx = dir.find_page(term).unwrap();
+        let key = fts_posting_key(term, reader.has_canonical_posting_keys());
+        let p_idx = dir.find_page(key).unwrap();
         let page = reader
             .read_posting_page(PostingSectionKind::Fts, dir.pages[p_idx])
             .unwrap();
-        let entry = page.lookup_entry(term).unwrap();
+        let entry = page.lookup_entry(key).unwrap();
         let ids: Vec<u32> = DeltaIds::new(page.slice(entry)).collect();
         (entry.granularity, ids)
     };
@@ -6380,10 +6491,20 @@ fn assert_parallel_merge_outputs_match(
             posting_entry_blocks(*g4, ids4, row_bits, sum_4.block_count),
             "FTS block hit mismatch for key {k1}"
         );
-        assert!(fts_fuse.might_contain(*k4));
+        let filter_key = if reader_4.has_canonical_posting_keys() {
+            canonical_fts_to_filter_hash(*k4)
+        } else {
+            *k4
+        };
+        assert!(fts_fuse.might_contain(filter_key));
     }
     for (k, _, _) in all_posting_entries(reader_4, PostingSectionKind::Senders) {
-        assert!(sender_fuse.might_contain(k));
+        let filter_key = if reader_4.has_canonical_posting_keys() {
+            canonical_sender_to_filter_hash(k)
+        } else {
+            k
+        };
+        assert!(sender_fuse.might_contain(filter_key));
     }
     for (k, _, _) in all_posting_entries(reader_4, PostingSectionKind::Parents) {
         assert!(parent_fuse.might_contain(k));
@@ -6814,6 +6935,252 @@ fn compaction_dict_training_respects_stream_indices_and_time_epoch_filter() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn shared_compaction_dict_reuses_trained_dict_for_eligible_buckets_and_skips_ineligible_buckets() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let l1_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::from([]),
+        block_events: 128,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let l2_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: Some(Arc::from("zstd")),
+        fast_text_codec: true,
+        zstd_level: 3,
+        shapes: Arc::from([]),
+        block_events: 128,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    // Build a fanout parent containing:
+    // - 40 small streams (4 events each -> 40 blocks, avg 4 events/block): eligible for shared dict
+    // - 16 small streams (4 events each -> 16 blocks < 32): skips embedding shared dict
+    // - 32 dense streams (128 events each -> 32 blocks, avg 128 events/block): skips embedding shared dict
+    let mut all_events = Vec::new();
+    let mut eligible_expected = Vec::new();
+    let mut tiny_expected = Vec::new();
+    let mut dense_expected = Vec::new();
+    let mut seq = 1u64;
+
+    for stream_idx in 0..56usize {
+        let stream_name = format!("a-small-{stream_idx:03}");
+        for row in 0..4usize {
+            let kind = if row.is_multiple_of(2) {
+                "push"
+            } else {
+                "issue"
+            };
+            let body = format!(
+                r#"{{"type":"{kind}","actor":{{"id":{},"login":"user_{stream_idx}","url":"https://api.github.com/users/user_{stream_idx}"}},"repo":{{"name":"org/{stream_name}","url":"https://api.github.com/repos/org/{stream_name}"}},"payload":{{"ref":"refs/heads/main","size":1,"distinct":true,"message":"shared compaction dict test event {stream_idx} row {row}"}}}}"#,
+                3000 + stream_idx,
+            );
+            let stored = make_stored(
+                seq,
+                EventSpec {
+                    source: "gh",
+                    stream: &stream_name,
+                    kind,
+                    key: Some(&format!("ev-{seq}")),
+                    at_ms: 1_737_000_000_000 + i64::try_from(seq * 1_000).unwrap(),
+                    node_tag: b"shared-dict-node",
+                    origin_seq: seq,
+                    parent: None,
+                    body: &body,
+                },
+            );
+            if stream_idx < 40 {
+                eligible_expected.push(stored.clone());
+            } else {
+                tiny_expected.push(stored.clone());
+            }
+            all_events.push(stored);
+            seq += 1;
+        }
+    }
+
+    for stream_idx in 0..32usize {
+        let stream_name = format!("b-dense-{stream_idx:03}");
+        for row in 0..128usize {
+            let body = format!(
+                r#"{{"type":"push","actor":{{"id":{},"login":"dense_{stream_idx}"}},"repo":{{"name":"org/{stream_name}"}},"payload":{{"ref":"refs/heads/main","row":{row},"message":"dense block payload for {stream_name} row {row}"}}}}"#,
+                4000 + stream_idx,
+            );
+            let stored = make_stored(
+                seq,
+                EventSpec {
+                    source: "gh",
+                    stream: &stream_name,
+                    kind: "push",
+                    key: Some(&format!("dense-{seq}")),
+                    at_ms: 1_737_100_000_000 + i64::try_from(seq * 1_000).unwrap(),
+                    node_tag: b"shared-dict-node",
+                    origin_seq: seq,
+                    parent: None,
+                    body: &body,
+                },
+            );
+            dense_expected.push(stored.clone());
+            all_events.push(stored);
+            seq += 1;
+        }
+    }
+
+    let parent_path = dir.path().join("shared_dict_parent.eblk");
+    write_segment_from_arc_slice(&parent_path, Arc::from(all_events), &l1_opts, 2).unwrap();
+    let parent_reader = Arc::new(SegmentReader::open(&parent_path, Arc::clone(&codecs)).unwrap());
+    assert_eq!(parent_reader.block_count(), 88);
+
+    // zstd_level < 3 skips training.
+    assert!(train_shared_compaction_dict(&[Arc::clone(&parent_reader)], &l1_opts).is_none());
+
+    // Train ONE shared dictionary across the fanout input readers.
+    let shared_dict = train_shared_compaction_dict(&[Arc::clone(&parent_reader)], &l2_opts)
+        .expect("expected shared dictionary to train at zstd_level >= 3");
+    assert!(shared_dict.raw_dict.len() >= 256);
+    assert!(shared_dict.raw_dict.len() <= (48 << 10));
+
+    // 1. Eligible bucket (>= 32 blocks, avg_events < 128) reuses the shared dict verbatim.
+    let eligible_indices: Arc<[u32]> = Arc::from((0..40u32).collect::<Vec<_>>());
+    let eligible_inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: Arc::clone(&parent_reader),
+        stream_indices: Some(eligible_indices),
+        passthrough: PassthroughMode::Disabled,
+        time_epoch_filter: None,
+    }]);
+    let eligible_path = dir.path().join("shared_bucket_eligible.eblk");
+    let eligible_staged = compact_segments_streaming_staged_with_dict(
+        &eligible_path,
+        &eligible_inputs,
+        &l2_opts,
+        2,
+        Some(&shared_dict),
+        fold_dedup_test,
+    )
+    .unwrap()
+    .unwrap();
+    eligible_staged.publish().unwrap();
+
+    let eligible_reader = SegmentReader::open(&eligible_path, Arc::clone(&codecs)).unwrap();
+    assert!(
+        eligible_reader.has_rest_dict(),
+        "bucket with >= 32 small blocks must reuse the shared dictionary"
+    );
+    let eligible_raw = fs::read(&eligible_path).unwrap();
+    let dict_off = usize::try_from(eligible_reader.dir.rest_dict.offset).unwrap();
+    let dict_len = usize::try_from(eligible_reader.dir.rest_dict.len).unwrap();
+    let expected_comp_dict = compress_section(&shared_dict.raw_dict, l2_opts.zstd_level);
+    assert_eq!(
+        &eligible_raw[dict_off..dict_off + dict_len],
+        expected_comp_dict.as_slice(),
+        "eligible bucket must embed the exact shared dictionary without retraining"
+    );
+
+    let mut eligible_actual = Vec::new();
+    let mut eligible_lazy = Vec::new();
+    let mut used_dict_blocks = 0usize;
+    for meta in eligible_reader.all_blocks().unwrap() {
+        let descs = eligible_reader.read_block_header(&meta).unwrap();
+        let rest_used = descs[ColumnKind::Rest as usize].flags & FLAG_ZSTD_SEG_DICT != 0;
+        let text_used = descs[ColumnKind::Text as usize].flags & FLAG_ZSTD_SEG_DICT != 0;
+        if rest_used || text_used {
+            used_dict_blocks += 1;
+        }
+        eligible_actual.extend(eligible_reader.read_block(&meta).unwrap());
+        let mut lazy =
+            LazyBlock::open_with_hint(&eligible_reader, &meta, BlockReadHint::MetadataPrefix)
+                .unwrap();
+        lazy.decode_row_range(0, meta.event_count as usize, &mut eligible_lazy)
+            .unwrap();
+    }
+    assert!(used_dict_blocks > 0);
+    eligible_actual.sort_by_key(|ev| ev.sequence);
+    eligible_lazy.sort_by_key(|ev| ev.sequence);
+    eligible_expected.sort_by_key(|ev| ev.sequence);
+    assert_eq!(eligible_actual, eligible_expected);
+    assert_eq!(eligible_lazy, eligible_expected);
+
+    // 2. Small bucket (< 32 blocks) skips embedding the shared dictionary and round-trips.
+    let tiny_indices: Arc<[u32]> = Arc::from((40..56u32).collect::<Vec<_>>());
+    let tiny_inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: Arc::clone(&parent_reader),
+        stream_indices: Some(tiny_indices),
+        passthrough: PassthroughMode::Disabled,
+        time_epoch_filter: None,
+    }]);
+    let tiny_path = dir.path().join("shared_bucket_tiny.eblk");
+    let tiny_staged = compact_segments_streaming_staged_with_dict(
+        &tiny_path,
+        &tiny_inputs,
+        &l2_opts,
+        2,
+        Some(&shared_dict),
+        fold_dedup_test,
+    )
+    .unwrap()
+    .unwrap();
+    tiny_staged.publish().unwrap();
+
+    let tiny_reader = SegmentReader::open(&tiny_path, Arc::clone(&codecs)).unwrap();
+    assert!(
+        !tiny_reader.has_rest_dict(),
+        "bucket with < 32 blocks must skip embedding the shared dictionary"
+    );
+    let mut tiny_actual = Vec::new();
+    for meta in tiny_reader.all_blocks().unwrap() {
+        tiny_actual.extend(tiny_reader.read_block(&meta).unwrap());
+    }
+    tiny_actual.sort_by_key(|ev| ev.sequence);
+    tiny_expected.sort_by_key(|ev| ev.sequence);
+    assert_eq!(tiny_actual, tiny_expected);
+
+    // 3. Dense bucket (>= 32 blocks, avg_events >= 128) skips embedding the shared dictionary and round-trips.
+    let dense_indices: Arc<[u32]> = Arc::from((56..88u32).collect::<Vec<_>>());
+    let dense_inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: parent_reader,
+        stream_indices: Some(dense_indices),
+        passthrough: PassthroughMode::Disabled,
+        time_epoch_filter: None,
+    }]);
+    let dense_path = dir.path().join("shared_bucket_dense.eblk");
+    let dense_staged = compact_segments_streaming_staged_with_dict(
+        &dense_path,
+        &dense_inputs,
+        &l2_opts,
+        2,
+        Some(&shared_dict),
+        fold_dedup_test,
+    )
+    .unwrap()
+    .unwrap();
+    dense_staged.publish().unwrap();
+
+    let dense_reader = SegmentReader::open(&dense_path, codecs).unwrap();
+    assert!(
+        !dense_reader.has_rest_dict(),
+        "bucket with avg_events >= 128 must skip embedding the shared dictionary"
+    );
+    let mut dense_actual = Vec::new();
+    for meta in dense_reader.all_blocks().unwrap() {
+        dense_actual.extend(dense_reader.read_block(&meta).unwrap());
+    }
+    dense_actual.sort_by_key(|ev| ev.sequence);
+    dense_expected.sort_by_key(|ev| ev.sequence);
+    assert_eq!(dense_actual, dense_expected);
+}
+
+#[test]
 fn passthrough_agg_count_decoders_reject_corrupt_columns() {
     let kind_map = [10u16, 20u16];
 
@@ -6894,4 +7261,1755 @@ fn passthrough_agg_count_decoders_reject_corrupt_columns() {
         ),
         None
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn compact_block_headers_whole_block_crc_text_only_hint_and_passthrough() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let write_opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &shapes,
+        block_events: 64,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+
+    // Block 0 (stream "s-small"): <= 16 KiB -> compact header with whole-block CRC.
+    // Block 1 (stream "s-large"): > 16 KiB with large Rest column past 16 KiB -> per-column CRC
+    // so BlockReadHint::TextOnly skips Rest completely.
+    let mut events = Vec::new();
+    let mut seq = 1u64;
+    for row in 0..4usize {
+        events.push(make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: "s-0-small",
+                kind: "post",
+                key: Some("k-small"),
+                at_ms: 1_700_000_000_000 + i64::try_from(row * 1000).unwrap(),
+                node_tag: b"compact-hdr",
+                origin_seq: seq,
+                parent: None,
+                body: &format!("s=1|t=small compact header row {row}"),
+            },
+        ));
+        seq += 1;
+    }
+    // High-entropy Rest prefixes push the compressed Rest column well beyond 16 KiB while
+    // keeping Cuts+Text compact and located before Rest.
+    for row in 0..48usize {
+        let mut rest = String::with_capacity(1400);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ (row as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        for _ in 0..175 {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let v = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            let _ = write!(rest, "{:08x}", (v >> 32) as u32);
+        }
+        let body = format!("s=7|r={rest}|t=searchable text needle-{row:02} in large block");
+        events.push(make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: "s-1-large",
+                kind: "post",
+                key: None,
+                at_ms: 1_700_001_000_000 + i64::try_from(row * 1000).unwrap(),
+                node_tag: b"compact-hdr",
+                origin_seq: seq,
+                parent: None,
+                body: &body,
+            },
+        ));
+        seq += 1;
+    }
+
+    let path = dir.path().join("compact-blocks.eblk");
+    write_segment(&path, events.clone(), &write_opts).unwrap();
+    let reader = Arc::new(SegmentReader::open(&path, Arc::clone(&codecs)).unwrap());
+    assert_ne!(reader.trailer_flags() & TRAILER_FLAG_COMPACT_BLOCKS, 0);
+    assert_ne!(reader.trailer_flags() & TRAILER_FLAG_COLUMNAR_META, 0);
+
+    let blocks = reader.all_blocks().unwrap();
+    assert_eq!(blocks.len(), 2);
+    let small_meta = blocks[0];
+    let large_meta = blocks[1];
+    assert!(small_meta.block_len <= LAZY_METADATA_PREFIX_BYTES);
+    assert!(large_meta.block_len > LAZY_METADATA_PREFIX_BYTES);
+
+    let small_hdr = reader.read_block_header_parsed(&small_meta).unwrap();
+    assert!(small_hdr.header_len < BLOCK_HEADER_BYTES);
+    assert!(small_hdr.whole_block_crc.is_some());
+
+    let large_hdr = reader.read_block_header_parsed(&large_meta).unwrap();
+    assert!(large_hdr.header_len < BLOCK_HEADER_BYTES);
+    assert!(large_hdr.whole_block_crc.is_none());
+
+    // 1. Whole-block CRC detects any single-bit flip in the <= 16 KiB block body.
+    {
+        let mut damaged = fs::read(&path).unwrap();
+        let body_pos = usize::try_from(small_meta.file_offset).unwrap() + small_hdr.header_len;
+        damaged[body_pos] ^= 0x01;
+        let bad_path = dir.path().join("compact-small-bitflip.eblk");
+        fs::write(&bad_path, &damaged).unwrap();
+        let bad_reader = SegmentReader::open(&bad_path, Arc::clone(&codecs)).unwrap();
+        assert!(matches!(
+            bad_reader.read_block(&small_meta),
+            Err(SegmentError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            bad_reader.decode_block_soa(&small_meta),
+            Err(SegmentError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            bad_reader.read_column(&small_meta, ColumnKind::Text),
+            Err(SegmentError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            LazyBlock::open(&bad_reader, &small_meta),
+            Err(SegmentError::Corrupt { .. })
+        ));
+    }
+
+    // 2. BlockReadHint::TextOnly skips Rest on > 16 KiB blocks, then loads Rest on demand.
+    {
+        let mut scratch = LazyScratch::new();
+        let mut lazy = LazyBlock::open_with_scratch(
+            &reader,
+            &large_meta,
+            BlockReadHint::TextOnly,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(lazy.is_prefix_prefetch());
+        assert!(
+            lazy.prefetched_bytes() < large_meta.block_len as usize,
+            "TextOnly hint must stop before Rest: prefetched={} block_len={}",
+            lazy.prefetched_bytes(),
+            large_meta.block_len
+        );
+        assert!(!lazy.is_col_loaded(ColumnKind::Rest));
+
+        let matcher = TextMatcher::new("needle-27");
+        let mut lower = String::new();
+        assert!(lazy.text_column_matches(&matcher, &mut lower).unwrap());
+        let mut surviving: Vec<usize> = (0..large_meta.event_count as usize).collect();
+        assert!(
+            lazy.filter_rows_by_text_cuts(&matcher, true, false, &mut surviving, &mut lower)
+                .unwrap()
+        );
+        assert_eq!(surviving, vec![27]);
+        assert!(
+            !lazy.is_col_loaded(ColumnKind::Rest),
+            "text filtering must not load Rest"
+        );
+
+        let rest_bytes = lazy.ensure_col(ColumnKind::Rest).unwrap();
+        assert!(!rest_bytes.is_empty());
+        assert!(lazy.is_col_loaded(ColumnKind::Rest));
+        let cached = lazy.into_cached_block().unwrap();
+        assert_eq!(cached.materialize_row(27).unwrap(), events[4 + 27]);
+    }
+
+    // 3. Per-column CRC on > 16 KiB block: corrupting Rest does not block TextOnly scans,
+    //    but loading Rest returns Corrupt.
+    {
+        let rest_desc = large_hdr.descs[ColumnKind::Rest as usize];
+        assert!(rest_desc.packed_len > 0);
+        let rest_abs = usize::try_from(large_meta.file_offset).unwrap()
+            + large_hdr.header_len
+            + rest_desc.rel_offset as usize;
+        let mut damaged = fs::read(&path).unwrap();
+        damaged[rest_abs + rest_desc.packed_len as usize / 2] ^= 0x80;
+        let bad_path = dir.path().join("compact-large-rest-bitflip.eblk");
+        fs::write(&bad_path, &damaged).unwrap();
+        let bad_reader = SegmentReader::open(&bad_path, Arc::clone(&codecs)).unwrap();
+        let mut lazy =
+            LazyBlock::open_with_hint(&bad_reader, &large_meta, BlockReadHint::TextOnly).unwrap();
+        let matcher = TextMatcher::new("needle-05");
+        let mut lower = String::new();
+        assert!(lazy.text_column_matches(&matcher, &mut lower).unwrap());
+        assert!(matches!(
+            lazy.ensure_col(ColumnKind::Rest),
+            Err(SegmentError::Corrupt { .. })
+        ));
+    }
+
+    // 4. Compact -> compact zero-decode passthrough preserves all rows.
+    let owned_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::clone(&shapes),
+        block_events: 64,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let pt_path = dir.path().join("compact-passthrough.eblk");
+    let inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: Arc::clone(&reader),
+        stream_indices: None,
+        passthrough: PassthroughMode::Full,
+        time_epoch_filter: None,
+    }]);
+    let (_, stats) = compact_segments_inner(&pt_path, &inputs, &owned_opts, 2, |v| v)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats.passthrough_blocks, 2);
+    assert_eq!(stats.decoded_blocks, 0);
+    let pt_reader = SegmentReader::open(&pt_path, Arc::clone(&codecs)).unwrap();
+    assert_ne!(pt_reader.trailer_flags() & TRAILER_FLAG_COMPACT_BLOCKS, 0);
+    let mut pt_events = Vec::new();
+    for meta in pt_reader.all_blocks().unwrap() {
+        pt_events.extend(pt_reader.read_block(&meta).unwrap());
+    }
+    assert_eq!(pt_events, events);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn columnar_block_meta_front_coded_stream_table_and_single_key_filter_round_trip() {
+    // 1. Columnar BlockMeta round-trip across negative/positive timestamps and all flags.
+    let mut metas = Vec::new();
+    let mut offset = 16u64;
+    let mut seq = 100u64;
+    for i in 0..32u32 {
+        let block_len = 512 + (i % 7) * 333;
+        let event_count = 1 + (i % 13) * 5;
+        let min_seq = Sequence::new(NonZeroU64::new(seq).unwrap());
+        let max_seq = Sequence::new(
+            NonZeroU64::new(seq + u64::from(event_count) + u64::from(i % 3)).unwrap(),
+        );
+        seq = max_seq.get() + 1;
+        let earliest_ms = if i % 2 == 0 {
+            -50_000_000 + i64::from(i) * 12_345
+        } else {
+            1_700_000_000_000 + i64::from(i) * 98_765
+        };
+        let latest_ms = earliest_ms + i64::from(i) * 500;
+        let earliest_ing_ms = earliest_ms + if i % 3 == 0 { -250 } else { 750 };
+        let latest_ing_ms = earliest_ing_ms + i64::from(i % 5) * 120;
+        metas.push(BlockMeta {
+            block_id: 128 + i,
+            stream_idx: i / 3,
+            file_offset: offset,
+            block_len,
+            event_count,
+            min_seq,
+            max_seq,
+            earliest_at: Timestamp::from_millis(earliest_ms),
+            latest_at: Timestamp::from_millis(latest_ms),
+            earliest_ingested_at: Timestamp::from_millis(earliest_ing_ms),
+            latest_ingested_at: Timestamp::from_millis(latest_ing_ms),
+            kind_mask: 1u64 << (i % 8),
+            has_parents: i % 3 == 0,
+            seq_sorted: i % 5 != 0,
+            has_dedups: i % 7 == 0,
+        });
+        offset += u64::from(block_len);
+    }
+    let legacy_page = encode_block_page(&metas);
+    let columnar_page = encode_block_page_columnar(&metas);
+    assert!(
+        columnar_page.len() < legacy_page.len(),
+        "columnar BlockMeta page must shrink vs legacy: {} vs {}",
+        columnar_page.len(),
+        legacy_page.len()
+    );
+    let decoded_metas = decode_block_page_columnar(&columnar_page).unwrap();
+    assert_eq!(decoded_metas, metas);
+
+    // 2. Source-RLE front-coded Dictionaries -> flat StreamTable arena.
+    let mut stream_ids = Vec::new();
+    for src in ["alpha-edge", "beta-edge", "gamma-edge"] {
+        for idx in 0..20u32 {
+            stream_ids.push(StreamId {
+                source: InstanceName::try_from(src).unwrap(),
+                stream: kernel::Stream::try_from(format!("service/prod/shard-{idx:02}")).unwrap(),
+            });
+        }
+    }
+    let kinds = vec![
+        Kind::try_from("msg").unwrap(),
+        Kind::try_from("log").unwrap(),
+    ];
+    let nodes = vec![
+        NodeId::from_public_key(b"node-a"),
+        NodeId::from_public_key(b"node-b"),
+    ];
+    let legacy_dicts = encode_dicts(&stream_ids, &kinds, &nodes);
+    let compact_dicts = encode_dicts_compact(&stream_ids, &kinds, &nodes);
+    assert!(
+        compact_dicts.len() < legacy_dicts.len(),
+        "compact Dictionaries must shrink vs legacy: {} vs {}",
+        compact_dicts.len(),
+        legacy_dicts.len()
+    );
+    let decoded_dicts = decode_dicts_compact(&compact_dicts).unwrap();
+    assert!(!decoded_dicts.streams.is_empty());
+    assert_eq!(decoded_dicts.streams.len(), stream_ids.len());
+    assert!(decoded_dicts.streams.approx_bytes() > 0);
+    for (idx, expected) in stream_ids.iter().enumerate() {
+        assert_eq!(
+            decoded_dicts.streams.get_parts(idx),
+            Some((&expected.source, expected.stream.as_ref()))
+        );
+        assert_eq!(
+            decoded_dicts.streams.get_owned(idx).as_ref(),
+            Some(expected)
+        );
+        assert_eq!(decoded_dicts.streams.binary_search(expected), Ok(idx));
+    }
+    let beta = InstanceName::try_from("beta-edge").unwrap();
+    assert!(decoded_dicts.streams.has_source(&beta));
+    assert!(
+        !decoded_dicts
+            .streams
+            .has_source(&InstanceName::try_from("missing-edge").unwrap())
+    );
+    assert_eq!(
+        decoded_dicts
+            .streams
+            .prefix_range(&beta, "service/prod/shard-1"),
+        30..40
+    );
+
+    // 3. KEY_FILTER_TAG_SINGLE unit + end-to-end segment verification.
+    let single_block = BlockKeyFilter::ShortlexRange {
+        min: Box::from(*b"only-key"),
+        max: Box::from(*b"only-key"),
+    };
+    let range_block = BlockKeyFilter::ShortlexRange {
+        min: Box::from(*b"key-0001"),
+        max: Box::from(*b"key-0099"),
+    };
+    let page_single = encode_adaptive_key_filter_page(&[
+        BlockKeyFilter::Empty,
+        single_block.clone(),
+        range_block.clone(),
+    ]);
+    assert_eq!(page_single[3], KEY_FILTER_TAG_SINGLE);
+    let page_double_key = encode_adaptive_key_filter_page(&[
+        BlockKeyFilter::Empty,
+        BlockKeyFilter::ShortlexRange {
+            min: Box::from(*b"only-key"),
+            max: Box::from(*b"only-kez"),
+        },
+        range_block,
+    ]);
+    assert!(
+        page_single.len() < page_double_key.len(),
+        "single-key filter must encode the key once"
+    );
+    let decoded_kf = KeyFilterPage::decode_adaptive(&page_single, 3, true).unwrap();
+    assert_eq!(decoded_kf.block_filter(1), Some(single_block));
+    let hit_probe = BlockBloomProbe::for_bytes(b"only-key");
+    let miss_probe = BlockBloomProbe::for_bytes(b"only-kez");
+    assert_eq!(
+        decoded_kf.probe_page_mask(b"only-key", hit_probe, 0, 3),
+        1 << 1
+    );
+    assert_eq!(decoded_kf.probe_page_mask(b"only-kez", miss_probe, 0, 3), 0);
+
+    // End-to-end segment with a single-key block.
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let path = dir.path().join("single-key-filter.eblk");
+    let seg_events = vec![
+        make_stored(
+            1,
+            EventSpec {
+                source: "src",
+                stream: "s-one-key",
+                kind: "msg",
+                key: Some("singleton-key"),
+                at_ms: 1_700_000_000_000,
+                node_tag: b"sk",
+                origin_seq: 1,
+                parent: None,
+                body: "first",
+            },
+        ),
+        make_stored(
+            2,
+            EventSpec {
+                source: "src",
+                stream: "s-one-key",
+                kind: "msg",
+                key: Some("singleton-key"),
+                at_ms: 1_700_000_001_000,
+                node_tag: b"sk",
+                origin_seq: 2,
+                parent: None,
+                body: "second",
+            },
+        ),
+    ];
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    write_segment(&path, seg_events, &opts).unwrap();
+    let reader = SegmentReader::open(&path, codecs).unwrap();
+    let kf = reader.read_key_filter_page(0).unwrap();
+    assert_eq!(
+        kf.block_filter(0),
+        Some(BlockKeyFilter::ShortlexRange {
+            min: Box::from(*b"singleton-key"),
+            max: Box::from(*b"singleton-key"),
+        })
+    );
+}
+
+struct ZeroSpanShape;
+
+impl Shape for ZeroSpanShape {
+    fn kind(&self) -> kernel::KindVersion {
+        kernel::KindVersion::static_new("zero_span", 1)
+    }
+
+    fn extract(&self, _payload: &[u8], out: &mut Extracted) {
+        out.sender = Some(1);
+    }
+}
+
+struct TwoSpanShape;
+
+impl Shape for TwoSpanShape {
+    fn kind(&self) -> kernel::KindVersion {
+        kernel::KindVersion::static_new("multi_span", 1)
+    }
+
+    fn extract(&self, payload: &[u8], out: &mut Extracted) {
+        if let Some(mid) = payload.iter().position(|&b| b == b'|') {
+            out.sender = Some(2);
+            out.text_spans.push(0..mid);
+            out.text_spans.push((mid + 1)..payload.len());
+        }
+    }
+}
+
+struct InvalidUtf8SpanShape;
+
+impl Shape for InvalidUtf8SpanShape {
+    fn kind(&self) -> kernel::KindVersion {
+        kernel::KindVersion::static_new("bad_utf8_span", 1)
+    }
+
+    fn extract(&self, payload: &[u8], out: &mut Extracted) {
+        out.sender = Some(3);
+        out.text_spans.push(0..payload.len());
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cuts_no_unshaped_rest_flag_distinguishes_shaped_binary_and_dropped_spans() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([
+        Arc::new(ZeroSpanShape) as Arc<dyn Shape>,
+        Arc::new(TwoSpanShape) as Arc<dyn Shape>,
+        Arc::new(InvalidUtf8SpanShape) as Arc<dyn Shape>,
+    ]);
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &shapes,
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+
+    let mk_raw = |seq: u64, stream: &str, kind: &str, bytes: Vec<u8>| StoredEvent {
+        sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+        event: Event {
+            source: InstanceName::try_from("src").unwrap(),
+            kind: Kind::try_from(kind).unwrap(),
+            version: 1,
+            stream: kernel::Stream::try_from(stream).unwrap(),
+            key: None,
+            at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(seq * 1000).unwrap()),
+            ingested_at: Timestamp::from_millis(
+                1_700_000_000_000 + i64::try_from(seq * 1000).unwrap(),
+            ),
+            origin: None,
+            parent: None,
+            dedup_key: None,
+            payload: Payload::from(bytes),
+        },
+    };
+
+    let events = vec![
+        // Block 0: shaped 0-span rows (Rest has non-empty payload, but all rows matched shape).
+        mk_raw(
+            1,
+            "s0-zero-span",
+            "zero_span",
+            b"opaque-header-only".to_vec(),
+        ),
+        mk_raw(
+            2,
+            "s0-zero-span",
+            "zero_span",
+            b"opaque-header-two".to_vec(),
+        ),
+        // Block 1: shaped multi-span rows (non-transposed Cuts, still no unshaped rest).
+        mk_raw(3, "s1-multi-span", "multi_span", b"alpha|beta".to_vec()),
+        mk_raw(4, "s1-multi-span", "multi_span", b"gamma|delta".to_vec()),
+        // Block 2: unshaped non-UTF-8 binary row -> must clear FLAG_CUTS_NO_UNSHAPED_REST.
+        mk_raw(
+            5,
+            "s2-unshaped-bin",
+            "unshaped_bin",
+            vec![0xff, 0xfe, b'a', b'b'],
+        ),
+        // Block 3: shaped row whose extracted span is invalid UTF-8 and gets dropped -> must clear flag.
+        mk_raw(
+            6,
+            "s3-dropped-span",
+            "bad_utf8_span",
+            vec![0xff, 0xfe, b'x', b'y'],
+        ),
+    ];
+
+    let path = dir.path().join("cuts-no-unshaped-rest.eblk");
+    write_segment(&path, events, &opts).unwrap();
+    let reader = SegmentReader::open(&path, codecs).unwrap();
+    let blocks = reader.all_blocks().unwrap();
+    assert_eq!(blocks.len(), 4);
+
+    // Block 0 (shaped 0-span): flag set; may_have_unshaped_rest_rows(false) == false, (true) == true.
+    let d0 = reader.read_block_header(&blocks[0]).unwrap();
+    assert_ne!(
+        d0[ColumnKind::Cuts as usize].flags & FLAG_CUTS_NO_UNSHAPED_REST,
+        0
+    );
+    let lazy0 = LazyBlock::open(&reader, &blocks[0]).unwrap();
+    assert!(!lazy0.may_have_unshaped_rest_rows(false));
+    assert!(lazy0.may_have_unshaped_rest_rows(true));
+    assert!(
+        !reader
+            .decode_block_soa(&blocks[0])
+            .unwrap()
+            .has_unshaped_rest_rows()
+    );
+
+    // Block 1 (shaped multi-span): flag set; not transposed; no unshaped rest.
+    let d1 = reader.read_block_header(&blocks[1]).unwrap();
+    assert_ne!(
+        d1[ColumnKind::Cuts as usize].flags & FLAG_CUTS_NO_UNSHAPED_REST,
+        0
+    );
+    assert_eq!(
+        d1[ColumnKind::Cuts as usize].flags & FLAG_CUTS_SINGLE_SPAN_TRANSPOSED,
+        0
+    );
+    let lazy1 = LazyBlock::open(&reader, &blocks[1]).unwrap();
+    assert!(!lazy1.may_have_unshaped_rest_rows(false));
+    assert!(
+        !reader
+            .decode_block_soa(&blocks[1])
+            .unwrap()
+            .has_unshaped_rest_rows()
+    );
+
+    // Block 2 (unshaped binary): flag cleared.
+    let d2 = reader.read_block_header(&blocks[2]).unwrap();
+    assert_eq!(
+        d2[ColumnKind::Cuts as usize].flags & FLAG_CUTS_NO_UNSHAPED_REST,
+        0
+    );
+    let lazy2 = LazyBlock::open(&reader, &blocks[2]).unwrap();
+    assert!(lazy2.may_have_unshaped_rest_rows(false));
+    assert!(
+        reader
+            .decode_block_soa(&blocks[2])
+            .unwrap()
+            .has_unshaped_rest_rows()
+    );
+
+    // Block 3 (dropped non-UTF-8 span): flag cleared.
+    let d3 = reader.read_block_header(&blocks[3]).unwrap();
+    assert_eq!(
+        d3[ColumnKind::Cuts as usize].flags & FLAG_CUTS_NO_UNSHAPED_REST,
+        0
+    );
+    let lazy3 = LazyBlock::open(&reader, &blocks[3]).unwrap();
+    assert!(lazy3.may_have_unshaped_rest_rows(false));
+    assert!(
+        reader
+            .decode_block_soa(&blocks[3])
+            .unwrap()
+            .has_unshaped_rest_rows()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn small_blocks_skip_minigroup_sparse_rows_stay_row_and_l2_adaptive_dict_covers_256k() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+
+    let lookup_gran = |reader: &SegmentReader, term: u64| {
+        let dir = reader
+            .posting_dir(PostingSectionKind::Fts)
+            .unwrap()
+            .unwrap();
+        let key = fts_posting_key(term, reader.has_canonical_posting_keys());
+        let p_idx = dir.find_page(key).unwrap();
+        let page = reader
+            .read_posting_page(PostingSectionKind::Fts, dir.pages[p_idx])
+            .unwrap();
+        page.lookup_entry(key).unwrap().granularity
+    };
+
+    // 1. Small blocks (2 rows per block with block_events = 256 -> mg_size = 16):
+    //    - No term may promote to MiniGroup16 because no block exceeds one mini-group.
+    //    - Sparse medium term (72 rows across 36 blocks, <= block_df * 2) stays Row unconditionally
+    //      even with 0 universal terms (saved_raw == 0).
+    let small_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::clone(&shapes),
+        block_events: 256,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let mut small_events = Vec::new();
+    let mut seq = 1u64;
+    for blk in 0..80usize {
+        let stream = format!("small-{blk:03}");
+        for row in 0..2usize {
+            let sparse = if blk < 36 { " sparserowterm" } else { "" };
+            let heavy = if blk < 45 { " smallblkheavy" } else { "" };
+            // Distinct per-block token prevents universal terms (DF < 65% for all words).
+            let body = format!(
+                "s=1|t=grp{g:02} blk{blk:03} row{row}{sparse}{heavy}",
+                g = blk % 4
+            );
+            small_events.push(make_stored(
+                seq,
+                EventSpec {
+                    source: "src",
+                    stream: &stream,
+                    kind: "post",
+                    key: None,
+                    at_ms: 1_700_000_000_000 + i64::try_from(seq * 1000).unwrap(),
+                    node_tag: b"mg-small",
+                    origin_seq: seq,
+                    parent: None,
+                    body: &body,
+                },
+            ));
+            seq += 1;
+        }
+    }
+    let small_path = dir.path().join("small-blocks-no-mg.eblk");
+    write_segment_from_arc_slice(&small_path, Arc::from(small_events), &small_opts, 2).unwrap();
+    let small_reader = SegmentReader::open(&small_path, Arc::clone(&codecs)).unwrap();
+    assert_eq!(small_reader.block_count(), 80);
+    let fts_dir = small_reader
+        .posting_dir(PostingSectionKind::Fts)
+        .unwrap()
+        .unwrap();
+    for &pmeta in &fts_dir.pages {
+        let page = small_reader
+            .read_posting_page(PostingSectionKind::Fts, pmeta)
+            .unwrap();
+        for idx in 0..page.len() {
+            let entry = page.entry(idx).unwrap();
+            assert_ne!(
+                entry.granularity,
+                PostingGranularity::MiniGroup16,
+                "small blocks (<= 1 mini-group/block) must never emit MiniGroup16"
+            );
+        }
+    }
+    let sparse_term = crate::index::query_trigrams("sparserowterm")[0];
+    assert_eq!(
+        lookup_gran(&small_reader, sparse_term),
+        PostingGranularity::Row,
+        "sparse medium term (<= 2 * block_df and <= 256) must remain Row unconditionally"
+    );
+
+    // 2. L2 compaction (zstd_level = 3, fast_text_codec = true) trains adaptive unified Rest+Text
+    //    dictionary and applies it to Rest columns > 64 KiB (<= 256 KiB).
+    let l1_opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &shapes,
+        block_events: 128,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    let mut dict_events = Vec::new();
+    // 39 small structured blocks + 1 large block with ~120 KiB raw Rest payload (> 64 KiB, <= 256 KiB).
+    for blk in 0..39usize {
+        let stream = format!("dict-s-{blk:02}");
+        for row in 0..8usize {
+            let body = format!(
+                "s=42|meta={{\"service\":\"payments-api\",\"region\":\"us-east-1\",\"env\":\"prod\",\"blk\":{blk},\"row\":{row},\"status\":\"ok\"}}|t=structured text message payload for payments-api block {blk} row {row}"
+            );
+            dict_events.push(make_stored(
+                seq,
+                EventSpec {
+                    source: "src",
+                    stream: &stream,
+                    kind: "post",
+                    key: None,
+                    at_ms: 1_700_005_000_000 + i64::try_from(seq * 1000).unwrap(),
+                    node_tag: b"l2-dict",
+                    origin_seq: seq,
+                    parent: None,
+                    body: &body,
+                },
+            ));
+            seq += 1;
+        }
+    }
+    for row in 0..128usize {
+        let repeated_meta = format!(
+            "{{\"service\":\"payments-api\",\"region\":\"us-east-1\",\"env\":\"prod\",\"trace\":\"trace-{row:04}\",\"fields\":[{{\"k\":\"merchant_id\",\"v\":\"m-{row:04}\"}},{{\"k\":\"currency\",\"v\":\"USD\"}},{{\"k\":\"gateway\",\"v\":\"stripe-primary\"}},{{\"k\":\"tier\",\"v\":\"enterprise\"}},{{\"k\":\"shard\",\"v\":\"payments-shard-07\"}},{{\"k\":\"datacenter\",\"v\":\"iad-03\"}},{{\"k\":\"pipeline\",\"v\":\"ingest-v2\"}},{{\"k\":\"schema\",\"v\":\"payment.authorized.v4\"}},{{\"k\":\"attempt\",\"v\":\"1\"}},{{\"k\":\"route\",\"v\":\"/v4/payments/authorize\"}},{{\"k\":\"customer_segment\",\"v\":\"global-enterprise-north-america\"}},{{\"k\":\"settlement_bank\",\"v\":\"jpm-chase-commercial-clearing\"}},{{\"k\":\"risk_engine\",\"v\":\"radar-realtime-v7-enforced\"}},{{\"k\":\"compliance_profile\",\"v\":\"pci-dss-4-level-1-verified\"}},{{\"k\":\"idempotency_scope\",\"v\":\"checkout-order-authorization\"}}]}}"
+        );
+        let body = format!(
+            "s=42|meta={repeated_meta}|t=large block payment authorization event {row:04} for payments-api"
+        );
+        dict_events.push(make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: "dict-s-99-large",
+                kind: "post",
+                key: None,
+                at_ms: 1_700_006_000_000 + i64::try_from(seq * 1000).unwrap(),
+                node_tag: b"l2-dict",
+                origin_seq: seq,
+                parent: None,
+                body: &body,
+            },
+        ));
+        seq += 1;
+    }
+
+    let l1_path = dir.path().join("l1-for-l2-dict.eblk");
+    write_segment(&l1_path, dict_events.clone(), &l1_opts).unwrap();
+    let l1_reader = Arc::new(SegmentReader::open(&l1_path, Arc::clone(&codecs)).unwrap());
+    assert!(!l1_reader.has_rest_dict());
+
+    let l2_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: true,
+        zstd_level: 3,
+        shapes: Arc::clone(&shapes),
+        block_events: 128,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let l2_path = dir.path().join("l2-adaptive-dict.eblk");
+    let inputs: Arc<[CompactInput]> = Arc::from([CompactInput {
+        reader: Arc::clone(&l1_reader),
+        stream_indices: None,
+        passthrough: PassthroughMode::Full,
+        time_epoch_filter: None,
+    }]);
+    compact_segments_inner(&l2_path, &inputs, &l2_opts, 2, |v| v)
+        .unwrap()
+        .unwrap();
+    let l2_reader = SegmentReader::open(&l2_path, Arc::clone(&codecs)).unwrap();
+    assert!(
+        l2_reader.has_rest_dict(),
+        "L2 compaction (zstd_level = 3, fast_text_codec = true) must train adaptive Rest+Text dictionary"
+    );
+
+    let l2_blocks = l2_reader.all_blocks().unwrap();
+    let large_meta = l2_blocks.last().copied().unwrap();
+    let large_descs = l2_reader.read_block_header(&large_meta).unwrap();
+    let rest_desc = large_descs[ColumnKind::Rest as usize];
+    assert!(
+        rest_desc.raw_len > (64 << 10) && rest_desc.raw_len <= (256 << 10),
+        "expected Rest raw_len in (64 KiB, 256 KiB], got {}",
+        rest_desc.raw_len
+    );
+    assert_ne!(
+        rest_desc.flags & FLAG_ZSTD_SEG_DICT,
+        0,
+        "Rest column in (64 KiB, 256 KiB] must use segment Zstd dictionary"
+    );
+
+    let mut roundtrip = Vec::new();
+    for meta in &l2_blocks {
+        roundtrip.extend(l2_reader.read_block(meta).unwrap());
+    }
+    assert_eq!(roundtrip, dict_events);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn compact_cached_block_columns_and_streaming_compaction_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+
+    let mut events = Vec::new();
+    let mut seq = 10u64;
+    // Block 0: unit-stride sequences, constant event timestamp, constant ingested timestamp.
+    for row in 0..16usize {
+        events.push(make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: "s-000-compact",
+                kind: "msg",
+                key: None,
+                at_ms: 1_700_000_000_000,
+                node_tag: b"soa",
+                origin_seq: seq,
+                parent: None,
+                body: &format!("compact soa row {row}"),
+            },
+        ));
+        seq += 1;
+    }
+    // Block 1: non-unit-stride sequences and varying timestamps.
+    for row in 0..8usize {
+        seq += 2;
+        events.push(make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: "s-001-explicit",
+                kind: "msg",
+                key: None,
+                at_ms: 1_700_000_100_000 + i64::try_from(row * 1000).unwrap(),
+                node_tag: b"soa",
+                origin_seq: seq,
+                parent: None,
+                body: &format!("explicit soa row {row}"),
+            },
+        ));
+    }
+    // Extra streams to span > PAGE_BLOCKS (2 BlockMeta pages) for streaming compaction open.
+    for extra in 2..(PAGE_BLOCKS + 10) {
+        seq += 1;
+        events.push(make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: &format!("s-{extra:03}-page"),
+                kind: "msg",
+                key: None,
+                at_ms: 1_700_000_200_000,
+                node_tag: b"soa",
+                origin_seq: seq,
+                parent: None,
+                body: "page stream row",
+            },
+        ));
+    }
+
+    let path = dir.path().join("compact-soa-streaming.eblk");
+    write_segment(&path, events, &opts).unwrap();
+
+    let query_reader = SegmentReader::open(&path, Arc::clone(&codecs)).unwrap();
+    let blocks = query_reader.all_blocks().unwrap();
+    assert_eq!(blocks.len(), PAGE_BLOCKS + 10);
+    assert!(query_reader.loaded_page_count() >= 2);
+
+    let compact_cached = query_reader.decode_block_soa(&blocks[0]).unwrap();
+    assert!(matches!(
+        compact_cached.sequences_col(),
+        SeqCol::UnitStride { start: 10, len: 16 }
+    ));
+    assert!(matches!(
+        compact_cached.times_col(),
+        TimeCol::Const {
+            value: 1_700_000_000_000,
+            len: 16
+        }
+    ));
+    assert!(matches!(
+        compact_cached.ingested_times_col(),
+        TimeCol::Const {
+            value: 1_700_000_000_050,
+            len: 16
+        }
+    ));
+    assert_eq!(compact_cached.sequences_col().len(), 16);
+    assert_eq!(compact_cached.sequences_col().get(5), Some(15));
+    assert_eq!(compact_cached.times_col().get(15), Some(1_700_000_000_000));
+
+    let explicit_cached = query_reader.decode_block_soa(&blocks[1]).unwrap();
+    assert!(matches!(
+        explicit_cached.sequences_col(),
+        SeqCol::Explicit(_)
+    ));
+    assert!(matches!(explicit_cached.times_col(), TimeCol::Explicit(_)));
+
+    // Compaction reader streams multi-page BlockMeta without retaining pages in pages_cache.
+    let seg_len = fs::metadata(&path).unwrap().len();
+    let compact_reader = SegmentReader::open_for_compaction(&path, seg_len, codecs).unwrap();
+    assert_eq!(compact_reader.loaded_page_count(), 0);
+    let streamed_blocks = compact_reader.all_blocks().unwrap();
+    assert_eq!(streamed_blocks.len(), PAGE_BLOCKS + 10);
+    assert_eq!(
+        compact_reader.loaded_page_count(),
+        0,
+        "open_for_compaction must stream BlockMeta pages without populating pages_cache"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mixed_legacy_and_canonical_compaction_upgrades_postings_and_shrinks_key_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+
+    // 1. Open golden legacy segment (has_canonical_posting_keys() == false) alongside a fresh
+    //    canonical segment, then compact both together.
+    let golden_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden_v2/segment_v2.eblk");
+    let legacy_reader = Arc::new(SegmentReader::open(&golden_path, Arc::clone(&codecs)).unwrap());
+    assert!(!legacy_reader.has_canonical_posting_keys());
+    assert_eq!(legacy_reader.top_streams(), None);
+    assert_eq!(legacy_reader.top_senders(), None);
+
+    let mut canonical_events = Vec::new();
+    for i in 0..48u64 {
+        let sender = if i % 3 == 0 {
+            -1_001_000_000i64 - i64::try_from(i).unwrap()
+        } else {
+            101 + i64::try_from(i % 10).unwrap()
+        };
+        let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+        let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+        let body = format!(
+            "s={sender}|t=canonical alpha{a}{b} token{i:03} привет золотой 你好世界 emoji\u{1f600}"
+        );
+        canonical_events.push(make_stored(
+            100 + i,
+            EventSpec {
+                source: "chat",
+                stream: "zzz-canonical",
+                kind: "post",
+                key: None,
+                at_ms: 1_700_000_100_000 + i64::try_from(i * 1_000).unwrap(),
+                node_tag: b"canon-node",
+                origin_seq: 100 + i,
+                parent: None,
+                body: &body,
+            },
+        ));
+    }
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::clone(&shapes),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let canon_path = dir.path().join("canon_input.eblk");
+    write_segment_from_arc_slice(&canon_path, Arc::from(canonical_events), &opts, 2).unwrap();
+    let canon_reader = Arc::new(SegmentReader::open(&canon_path, Arc::clone(&codecs)).unwrap());
+    assert!(canon_reader.has_canonical_posting_keys());
+
+    let inputs: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: Arc::clone(&legacy_reader),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+            time_epoch_filter: None,
+        },
+        CompactInput {
+            reader: Arc::clone(&canon_reader),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+            time_epoch_filter: None,
+        },
+    ]);
+    let merged_path = dir.path().join("mixed_merged.eblk");
+    let (merged_sum, stats) =
+        compact_segments_inner(&merged_path, &inputs, &opts, 2, fold_dedup_test)
+            .unwrap()
+            .unwrap();
+    // Canonical input passed through zero-decode; legacy golden input decoded & upgraded cleanly.
+    assert_eq!(stats.passthrough_blocks, canon_reader.block_count());
+    assert!(stats.decoded_blocks > 0);
+
+    let merged = SegmentReader::open(&merged_path, Arc::clone(&codecs)).unwrap();
+    assert!(merged.has_canonical_posting_keys());
+    assert_ne!(
+        merged.trailer_flags() & TRAILER_FLAG_CANONICAL_POSTING_KEYS,
+        0
+    );
+    assert_eq!(
+        merged.event_count(),
+        legacy_reader.event_count() + canon_reader.event_count()
+    );
+
+    // Verify FTS queries from BOTH legacy golden events and canonical events hit in merged postings
+    // and in the legacy-hashed SegmentFilter.
+    let fts_dir = merged
+        .posting_dir(PostingSectionKind::Fts)
+        .unwrap()
+        .unwrap();
+    for needle in [
+        "golden",
+        "привет",
+        "你好黄金",
+        "alpha",
+        "token047",
+        "你好世界",
+        "emoji\u{1f600}",
+    ] {
+        for &legacy_term in crate::index::QueryTerms::from_needle(needle).as_slice() {
+            let filter_hit = match &merged_sum.filter.fts {
+                TermFilter4096::Bloom(b) => b.might_contain_u64(legacy_term),
+                TermFilter4096::Fuse(f) => f.might_contain(legacy_term),
+                TermFilter4096::None => false,
+            };
+            assert!(filter_hit, "SegmentFilter missed FTS term for {needle:?}");
+
+            let canon_key = fts_posting_key(legacy_term, true);
+            let pidx = fts_dir
+                .find_page(canon_key)
+                .unwrap_or_else(|| panic!("missing FTS page for {needle:?}"));
+            let page = merged
+                .read_posting_page(PostingSectionKind::Fts, fts_dir.pages[pidx])
+                .unwrap();
+            assert!(
+                page.lookup_entry(canon_key).is_some(),
+                "missing canonical FTS posting for {needle:?}"
+            );
+        }
+    }
+
+    // Verify Senders from BOTH legacy golden events (101, 102, 201, 202) and negative canonical
+    // senders hit in canonical Senders postings and legacy-hashed SegmentFilter.
+    let sender_dir = merged
+        .posting_dir(PostingSectionKind::Senders)
+        .unwrap()
+        .unwrap();
+    for sender in [101i64, 102, 201, 202, -1_001_000_000, -1_001_000_045] {
+        let legacy_hash = hash_i64_u64(sender);
+        let filter_hit = match &merged_sum.filter.senders {
+            TermFilter2048::Bloom(b) => b.might_contain_u64(legacy_hash),
+            TermFilter2048::Fuse(f) => f.might_contain(legacy_hash),
+            TermFilter2048::None => false,
+        };
+        assert!(filter_hit, "SegmentFilter missed sender {sender}");
+
+        let canon_key = crate::index::ordered_i64_to_u64(sender);
+        let pidx = sender_dir
+            .find_page(canon_key)
+            .unwrap_or_else(|| panic!("missing Senders page for {sender}"));
+        let page = merged
+            .read_posting_page(PostingSectionKind::Senders, sender_dir.pages[pidx])
+            .unwrap();
+        assert!(
+            page.lookup_entry(canon_key).is_some(),
+            "missing canonical sender posting for {sender}"
+        );
+    }
+
+    // 2. Measure Golomb-Rice key header savings directly: 512 dense canonical ASCII trigrams vs
+    //    their 512 legacy splitmix64-hashed equivalents on an identical compact posting page.
+    let mut canon_keys = Vec::with_capacity(512);
+    let mut legacy_keys = Vec::with_capacity(512);
+    for i in 0..512u32 {
+        let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+        let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+        let c = char::from(b'a' + u8::try_from((i / 676) % 26).unwrap());
+        canon_keys.push(crate::index::pack_canonical_trigram(a, b, c));
+        legacy_keys.push(crate::index::pack_trigram(a, b, c));
+    }
+    canon_keys.sort_unstable();
+    legacy_keys.sort_unstable();
+
+    let mut canon_bucket = crate::postings::BucketEncoded::default();
+    let mut legacy_bucket = crate::postings::BucketEncoded::default();
+    for (&ck, &lk) in canon_keys.iter().zip(legacy_keys.iter()) {
+        canon_bucket.push_delta_ids(ck, PostingGranularity::Row, &[42]);
+        legacy_bucket.push_delta_ids(lk, PostingGranularity::Row, &[42]);
+    }
+    let (_, canon_body) = crate::postings::encode_single_posting_bucket(&canon_bucket, 1);
+    let (_, legacy_body) = crate::postings::encode_single_posting_bucket(&legacy_bucket, 1);
+    assert!(
+        canon_body.len() * 3 < legacy_body.len(),
+        "expected canonical Golomb-Rice posting page ({} B) to be >3x smaller than legacy ({} B)",
+        canon_body.len(),
+        legacy_body.len()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn directory_topk_summary_exactness_across_fresh_write_passthrough_compaction_and_disabled_senders()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+
+    // 1. Fresh write with 90 streams (> 64) and 180 senders (> 128) including ties and negatives.
+    let mut events = Vec::new();
+    let mut expected_stream_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut expected_sender_counts: HashMap<i64, u64> = HashMap::new();
+    let mut seq = 1u64;
+
+    for s_idx in 0..90usize {
+        let sname = format!("stream-{s_idx:03}");
+        // Deliberate ties and distinct counts across top-64 and tail (26 tail streams).
+        let n_rows = if s_idx < 20 {
+            10 + (s_idx % 5)
+        } else if s_idx < 64 {
+            5
+        } else if s_idx == 70 {
+            4
+        } else {
+            1 + (s_idx % 3)
+        };
+        for r in 0..n_rows {
+            let sender = match seq % 180 {
+                0 => i64::MIN,
+                1 => -1,
+                2 => 0,
+                3 => 1,
+                4 => i64::MAX,
+                k => i64::try_from(k).unwrap() - 90,
+            };
+            let body = format!("s={sender}|t=topk row {s_idx} {r}");
+            *expected_stream_counts.entry(sname.clone()).or_insert(0) += 1;
+            *expected_sender_counts.entry(sender).or_insert(0) += 1;
+            events.push(make_stored(
+                seq,
+                EventSpec {
+                    source: "src",
+                    stream: &sname,
+                    kind: "post",
+                    key: None,
+                    at_ms: 1_700_000_000_000 + i64::try_from(seq * 10).unwrap(),
+                    node_tag: b"topk-n",
+                    origin_seq: seq,
+                    parent: None,
+                    body: &body,
+                },
+            ));
+            seq += 1;
+        }
+    }
+    // Add extra concentrated sender activity so top-128 vs tail-max (> 0) is non-trivial.
+    for extra in 0..180i64 {
+        let sender = match extra {
+            0 => i64::MIN,
+            1 => -1,
+            2 => 0,
+            3 => 1,
+            4 => i64::MAX,
+            k => k - 90,
+        };
+        let extra_rows = if extra < 30 {
+            6
+        } else if extra < 128 {
+            3
+        } else if extra == 150 {
+            2
+        } else {
+            1
+        };
+        for _ in 0..extra_rows {
+            let sname = "stream-000";
+            let body = format!("s={sender}|t=extra sender boost");
+            *expected_stream_counts.entry(sname.to_owned()).or_insert(0) += 1;
+            *expected_sender_counts.entry(sender).or_insert(0) += 1;
+            events.push(make_stored(
+                seq,
+                EventSpec {
+                    source: "src",
+                    stream: sname,
+                    kind: "post",
+                    key: None,
+                    at_ms: 1_700_000_000_000 + i64::try_from(seq * 10).unwrap(),
+                    node_tag: b"topk-n",
+                    origin_seq: seq,
+                    parent: None,
+                    body: &body,
+                },
+            ));
+            seq += 1;
+        }
+    }
+
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::clone(&shapes),
+        block_events: 16,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let fresh_path = dir.path().join("topk_fresh.eblk");
+    write_segment_from_arc_slice(&fresh_path, Arc::from(events.clone()), &opts, 4).unwrap();
+    let fresh_reader = Arc::new(SegmentReader::open(&fresh_path, Arc::clone(&codecs)).unwrap());
+    assert_ne!(fresh_reader.trailer_flags() & TRAILER_FLAG_TOPK_SUMMARY, 0);
+
+    let verify_topk = |reader: &SegmentReader,
+                       stream_map: &BTreeMap<String, u64>,
+                       sender_map: &HashMap<i64, u64>| {
+        let mut all_streams: Vec<(u32, u64)> = reader
+            .streams()
+            .iter()
+            .enumerate()
+            .map(|(idx, sid)| (u32::try_from(idx).unwrap(), stream_map[sid.stream.as_ref()]))
+            .collect();
+        all_streams.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let want_top_streams = &all_streams[..all_streams.len().min(TOPK_SUMMARY_STREAMS)];
+        let want_stream_tail = all_streams.get(TOPK_SUMMARY_STREAMS).map_or(0, |&(_, c)| c);
+        let (got_streams, got_stream_tail) = reader.top_streams().expect("expected top_streams");
+        assert_eq!(got_streams, want_top_streams);
+        assert_eq!(got_stream_tail, want_stream_tail);
+
+        let mut all_senders: Vec<(i64, u64)> = sender_map.iter().map(|(&s, &c)| (s, c)).collect();
+        all_senders.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let want_top_senders = &all_senders[..all_senders.len().min(TOPK_SUMMARY_SENDERS)];
+        let want_sender_tail = all_senders.get(TOPK_SUMMARY_SENDERS).map_or(0, |&(_, c)| c);
+        let (got_senders, got_sender_tail) = reader.top_senders().expect("expected top_senders");
+        assert_eq!(got_senders, want_top_senders);
+        assert_eq!(got_sender_tail, want_sender_tail);
+        assert!(reader.approx_bytes() > 0);
+    };
+
+    verify_topk(
+        &fresh_reader,
+        &expected_stream_counts,
+        &expected_sender_counts,
+    );
+    assert!(fresh_reader.top_streams().unwrap().1 > 0);
+    assert!(fresh_reader.top_senders().unwrap().1 > 0);
+
+    // 2. Passthrough compaction combining `fresh_reader` with a second segment containing
+    //    both overlapping senders and new streams + senders (including >= 16 sender pages to
+    //    exercise parallel range-merge TopKTracker merging!).
+    let mut extra_events = Vec::new();
+    for i in 0..8_500u64 {
+        let sname = format!("zzz-extra-{:03}", i % 75);
+        let sender = 10_000 + i64::try_from(i).unwrap();
+        let body = format!("s={sender}|t=parallel sender merge {i}");
+        *expected_stream_counts.entry(sname.clone()).or_insert(0) += 1;
+        *expected_sender_counts.entry(sender).or_insert(0) += 1;
+        extra_events.push(make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream: &sname,
+                kind: "post",
+                key: None,
+                at_ms: 1_700_001_000_000 + i64::try_from(seq * 10).unwrap(),
+                node_tag: b"topk-n2",
+                origin_seq: seq,
+                parent: None,
+                body: &body,
+            },
+        ));
+        seq += 1;
+    }
+    let second_path = dir.path().join("topk_second.eblk");
+    write_segment_from_arc_slice(&second_path, Arc::from(extra_events), &opts, 4).unwrap();
+    let second_reader = Arc::new(SegmentReader::open(&second_path, Arc::clone(&codecs)).unwrap());
+    assert!(
+        second_reader
+            .posting_dir(PostingSectionKind::Senders)
+            .unwrap()
+            .unwrap()
+            .pages
+            .len()
+            >= 16
+    );
+
+    let pt_path = dir.path().join("topk_passthrough.eblk");
+    let inputs: Arc<[CompactInput]> = Arc::from([
+        CompactInput {
+            reader: Arc::clone(&fresh_reader),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+            time_epoch_filter: None,
+        },
+        CompactInput {
+            reader: Arc::clone(&second_reader),
+            stream_indices: None,
+            passthrough: PassthroughMode::Full,
+            time_epoch_filter: None,
+        },
+    ]);
+    let (_, stats) = compact_segments_inner(&pt_path, &inputs, &opts, 4, fold_dedup_test)
+        .unwrap()
+        .unwrap();
+    assert!(stats.passthrough_blocks > 0);
+    let pt_reader = SegmentReader::open(&pt_path, Arc::clone(&codecs)).unwrap();
+    verify_topk(&pt_reader, &expected_stream_counts, &expected_sender_counts);
+
+    // 3. Disabled sender indexing (`sender_enabled = false`) keeps `top_streams() == Some(...)`
+    //    while reporting `top_senders() == None` (never confused with 0 senders!).
+    let no_sender_opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: Arc::clone(&shapes),
+        block_events: 16,
+        index: IndexConfig {
+            fts_enabled: true,
+            sender_enabled: false,
+        },
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+    let no_sender_path = dir.path().join("topk_no_senders.eblk");
+    write_segment_from_arc_slice(&no_sender_path, Arc::from(events), &no_sender_opts, 2).unwrap();
+    let no_sender_reader = SegmentReader::open(&no_sender_path, Arc::clone(&codecs)).unwrap();
+    assert!(no_sender_reader.top_streams().is_some());
+    assert_eq!(no_sender_reader.top_senders(), None);
+
+    // 4. Enabled sender indexing with genuinely 0 senders returns `Some((&[], 0))`.
+    let zero_sender_events = vec![make_stored(
+        1,
+        EventSpec {
+            source: "src",
+            stream: "only-stream",
+            kind: "note",
+            key: None,
+            at_ms: 1_700_000_000_000,
+            node_tag: b"zero-s",
+            origin_seq: 1,
+            parent: None,
+            body: "unshaped message with no sender",
+        },
+    )];
+    let zero_sender_path = dir.path().join("topk_zero_senders.eblk");
+    write_segment_from_arc_slice(&zero_sender_path, Arc::from(zero_sender_events), &opts, 1)
+        .unwrap();
+    let zero_sender_reader = SegmentReader::open(&zero_sender_path, codecs).unwrap();
+    assert_eq!(
+        zero_sender_reader.top_streams(),
+        Some((&[(0u32, 1u64)][..], 0))
+    );
+    assert_eq!(zero_sender_reader.top_senders(), Some((&[][..], 0)));
+}
+
+#[test]
+fn directory_topk_summary_decoder_rejects_malformed_inputs_without_oom() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 8,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    let path = dir.path().join("topk_corrupt_base.eblk");
+    let events = vec![
+        make_stored(
+            1,
+            EventSpec {
+                source: "src",
+                stream: "s0",
+                kind: "msg",
+                key: None,
+                at_ms: 1_700_000_000_000,
+                node_tag: b"c",
+                origin_seq: 1,
+                parent: None,
+                body: "one",
+            },
+        ),
+        make_stored(
+            2,
+            EventSpec {
+                source: "src",
+                stream: "s1",
+                kind: "msg",
+                key: None,
+                at_ms: 1_700_000_000_001,
+                node_tag: b"c",
+                origin_seq: 2,
+                parent: None,
+                body: "two",
+            },
+        ),
+    ];
+    write_segment(&path, events, &opts).unwrap();
+    let reader = SegmentReader::open(&path, codecs).unwrap();
+    let mut base_dir = reader.dir.clone();
+    base_dir.trailer_flags &= !TRAILER_FLAG_TOPK_SUMMARY;
+    let base_without_topk = encode_directory(&base_dir, &[]);
+    let flags_with_topk = base_dir.trailer_flags | TRAILER_FLAG_TOPK_SUMMARY;
+
+    // 1. Unknown summary_flags bit rejected.
+    let mut bad_flags = base_without_topk.clone();
+    bad_flags.push(0x04);
+    assert!(decode_directory(&bad_flags, 0, flags_with_topk).is_none());
+
+    // 2. Oversized stream count (> TOPK_SUMMARY_STREAMS) rejected without OOM.
+    let mut huge_count = base_without_topk.clone();
+    huge_count.push(1);
+    encode_uvarint(0, &mut huge_count);
+    encode_uvarint(
+        u64::try_from(TOPK_SUMMARY_STREAMS + 1).unwrap(),
+        &mut huge_count,
+    );
+    assert!(decode_directory(&huge_count, 0, flags_with_topk).is_none());
+
+    // 3. Non-zero tail_max when fewer than K entries are present rejected.
+    let mut bad_tail = base_without_topk.clone();
+    bad_tail.push(1);
+    encode_uvarint(5, &mut bad_tail);
+    encode_uvarint(1, &mut bad_tail);
+    encode_uvarint(0, &mut bad_tail);
+    encode_uvarint(10, &mut bad_tail);
+    assert!(decode_directory(&bad_tail, 0, flags_with_topk).is_none());
+
+    // 4. Out-of-order stream entries (wrong tie-break order) rejected.
+    let mut bad_order = base_without_topk.clone();
+    bad_order.push(1);
+    encode_uvarint(0, &mut bad_order);
+    encode_uvarint(2, &mut bad_order);
+    encode_uvarint(1, &mut bad_order);
+    encode_uvarint(5, &mut bad_order);
+    encode_uvarint(0, &mut bad_order);
+    encode_uvarint(5, &mut bad_order);
+    assert!(decode_directory(&bad_order, 0, flags_with_topk).is_none());
+
+    // 5. Zero event count in sender top-k rejected.
+    let mut zero_sender_cnt = base_without_topk;
+    zero_sender_cnt.push(2);
+    encode_uvarint(0, &mut zero_sender_cnt);
+    encode_uvarint(1, &mut zero_sender_cnt);
+    encode_uvarint(0, &mut zero_sender_cnt);
+    encode_uvarint(0, &mut zero_sender_cnt);
+    assert!(decode_directory(&zero_sender_cnt, 0, flags_with_topk).is_none());
+}
+
+#[test]
+fn fuse8_sender_and_parent_thresholds_activate_above_150_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let shapes: Arc<[Arc<dyn Shape>]> = Arc::from([Arc::new(SenderTextShape) as Arc<dyn Shape>]);
+    let opts = Arc::new(OwnedWriteOptions {
+        codecs: Arc::clone(&codecs),
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes,
+        block_events: 64,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+        boot_gen: 0,
+    });
+
+    // 120 unique senders & parents -> stays Bloom2048.
+    let (events_small, _, _, _) = build_fuse8_test_events(120);
+    let p_small = dir.path().join("fuse_threshold_120.eblk");
+    let sum_small =
+        write_segment_from_arc_slice(&p_small, Arc::from(events_small), &opts, 2).unwrap();
+    assert!(sum_small.filter.senders.as_bloom().is_some());
+    assert!(sum_small.filter.parents.as_bloom().is_some());
+
+    // 200 unique senders & parents (> 150) -> upgrades to Fuse8 with zero false negatives.
+    let (events_mid, _, expected_senders, expected_parents) = build_fuse8_test_events(200);
+    let p_mid = dir.path().join("fuse_threshold_200.eblk");
+    let sum_mid = write_segment_from_arc_slice(&p_mid, Arc::from(events_mid), &opts, 2).unwrap();
+    let sender_fuse = sum_mid
+        .filter
+        .senders
+        .as_fuse()
+        .expect("expected Sender Fuse8 above 150 keys");
+    let parent_fuse = sum_mid
+        .filter
+        .parents
+        .as_fuse()
+        .expect("expected Parent Fuse8 above 150 keys");
+    for &sh in &expected_senders {
+        assert!(sender_fuse.might_contain(sh));
+    }
+    for &ph in &expected_parents {
+        assert!(parent_fuse.might_contain(ph));
+    }
+}
+
+#[test]
+fn stream_table_supports_more_than_65536_distinct_sources_in_legacy_and_compact_dicts() {
+    let source_count = 65_540usize;
+    let mut stream_ids = Vec::with_capacity(source_count + 1);
+    for idx in 0..source_count {
+        let source = InstanceName::try_from(format!("src-{idx:06}")).unwrap();
+        stream_ids.push(StreamId {
+            source: source.clone(),
+            stream: kernel::Stream::try_from("s0").unwrap(),
+        });
+        if idx == source_count - 1 {
+            stream_ids.push(StreamId {
+                source,
+                stream: kernel::Stream::try_from("s1").unwrap(),
+            });
+        }
+    }
+    let kinds = vec![Kind::try_from("msg").unwrap()];
+    let nodes = vec![NodeId::from_public_key(b"wide-sources-node")];
+
+    // Exact u16 boundary (65_536 distinct sources) stays in U16 mode.
+    let at_u16_cap = StreamTable::from_stream_ids(&stream_ids[..65_536]).unwrap();
+    assert!(!at_u16_cap.uses_u32_source_indices());
+    assert_eq!(at_u16_cap.binary_search(&stream_ids[65_535]), Ok(65_535));
+    let compact_at_cap = encode_dicts_compact(&stream_ids[..65_536], &kinds, &nodes);
+    let decoded_at_cap = decode_dicts_compact(&compact_at_cap).unwrap();
+    assert_eq!(decoded_at_cap.streams, at_u16_cap);
+    assert!(!decoded_at_cap.streams.uses_u32_source_indices());
+
+    // Above 65_536 distinct sources upgrades seamlessly to U32 mode across direct, compact, and legacy paths.
+    let direct = StreamTable::from_stream_ids(&stream_ids).unwrap();
+    assert!(direct.uses_u32_source_indices());
+    assert_eq!(direct.len(), stream_ids.len());
+    assert!(direct.approx_bytes() > at_u16_cap.approx_bytes());
+
+    let compact_bytes = encode_dicts_compact(&stream_ids, &kinds, &nodes);
+    let decoded_compact = decode_dicts_compact(&compact_bytes).unwrap();
+    assert_eq!(decoded_compact.streams, direct);
+    assert!(decoded_compact.streams.uses_u32_source_indices());
+
+    let legacy_bytes = encode_dicts(&stream_ids, &kinds, &nodes);
+    let decoded_legacy = decode_dicts(&legacy_bytes).unwrap();
+    assert_eq!(decoded_legacy.streams, direct);
+    assert!(decoded_legacy.streams.uses_u32_source_indices());
+
+    let sample_indices = [0usize, 1, 65_535, 65_536, 65_537, 65_539, 65_540];
+    for table in [&direct, &decoded_compact.streams, &decoded_legacy.streams] {
+        for &idx in &sample_indices {
+            let expected = &stream_ids[idx];
+            assert_eq!(
+                table.get_parts(idx),
+                Some((&expected.source, expected.stream.as_ref()))
+            );
+            assert_eq!(table.get_owned(idx).as_ref(), Some(expected));
+            assert_eq!(table.binary_search(expected), Ok(idx));
+            assert!(table.has_source(&expected.source));
+        }
+        let last_source = &stream_ids[source_count].source;
+        assert_eq!(
+            table.prefix_range(last_source, "s"),
+            (source_count - 1)..(source_count + 1)
+        );
+        let missing = StreamId {
+            source: InstanceName::try_from("src-999999").unwrap(),
+            stream: kernel::Stream::try_from("s0").unwrap(),
+        };
+        assert_eq!(table.binary_search(&missing), Err(stream_ids.len()));
+        assert!(!table.has_source(&missing.source));
+    }
+}
+
+fn encode_stream_topk_suffix(base: &[u8], tail_max: u64, entries: &[(u32, u64)]) -> Vec<u8> {
+    let mut out = base.to_vec();
+    out.push(1);
+    encode_uvarint(tail_max, &mut out);
+    encode_uvarint(entries.len() as u64, &mut out);
+    for &(sid, cnt) in entries {
+        encode_uvarint(u64::from(sid), &mut out);
+        encode_uvarint(cnt, &mut out);
+    }
+    out
+}
+
+fn encode_sender_topk_suffix(base: &[u8], tail_max: u64, entries: &[(i64, u64)]) -> Vec<u8> {
+    let mut out = base.to_vec();
+    out.push(2);
+    encode_uvarint(tail_max, &mut out);
+    encode_uvarint(entries.len() as u64, &mut out);
+    for &(sender, cnt) in entries {
+        encode_uvarint(zigzag_encode(sender), &mut out);
+        encode_uvarint(cnt, &mut out);
+    }
+    out
+}
+
+fn rewrite_segment_directory_crc_valid(clean: &[u8], dir: &super::format::Directory) -> Vec<u8> {
+    let trailer = &clean[clean.len() - TRAILER_BYTES..];
+    let old_dir_off =
+        usize::try_from(u64::from_be_bytes(trailer[0..8].try_into().unwrap())).unwrap();
+    let mut rewritten = clean[..old_dir_off].to_vec();
+    let dir_blob = encode_directory(dir, &[]);
+    let dir_off = u64::try_from(rewritten.len()).unwrap();
+    let dir_len = u32::try_from(dir_blob.len()).unwrap();
+    let dir_crc = crc32c::crc32c(&dir_blob);
+    rewritten.extend_from_slice(&dir_blob);
+    let tail_len = u32::try_from(rewritten.len() + TRAILER_BYTES).unwrap();
+    let mut new_trailer = [0u8; TRAILER_BYTES];
+    new_trailer[0..8].copy_from_slice(&dir_off.to_be_bytes());
+    new_trailer[8..12].copy_from_slice(&dir_len.to_be_bytes());
+    new_trailer[12..16].copy_from_slice(&dir_crc.to_be_bytes());
+    new_trailer[16..20].copy_from_slice(&tail_len.to_be_bytes());
+    new_trailer[20..24].copy_from_slice(&dir.trailer_flags.to_be_bytes());
+    new_trailer[24..32].copy_from_slice(SEGMENT_MAGIC);
+    rewritten.extend_from_slice(&new_trailer);
+    rewritten
+}
+
+#[test]
+fn directory_topk_summary_rejects_empty_streams_on_nonempty_segment_and_overflowing_sums() {
+    let dir = tempfile::tempdir().unwrap();
+    let codecs = Arc::new(Codecs::default());
+    let opts = SegmentWriteOptions {
+        codecs: &codecs,
+        text_codec: None,
+        fast_text_codec: false,
+        zstd_level: 1,
+        shapes: &[],
+        block_events: 8,
+        index: IndexConfig::default(),
+        sync_file: false,
+        sync_parent_dir: false,
+    };
+    let path = dir.path().join("topk_bounds_base.eblk");
+    let mk = |seq, stream| {
+        make_stored(
+            seq,
+            EventSpec {
+                source: "src",
+                stream,
+                kind: "msg",
+                key: None,
+                at_ms: 1_700_000_000_000 + i64::try_from(seq).unwrap(),
+                node_tag: b"b",
+                origin_seq: seq,
+                parent: None,
+                body: "payload",
+            },
+        )
+    };
+    write_segment(&path, vec![mk(1, "s0"), mk(2, "s1")], &opts).unwrap();
+    let reader = SegmentReader::open(&path, Arc::clone(&codecs)).unwrap();
+    let mut base_dir = reader.dir.clone();
+    base_dir.trailer_flags &= !TRAILER_FLAG_TOPK_SUMMARY;
+    let flags_with_topk = base_dir.trailer_flags | TRAILER_FLAG_TOPK_SUMMARY;
+    let base_with_events = |event_count: u64| {
+        let mut d = base_dir.clone();
+        d.event_count = event_count;
+        encode_directory(&d, &[])
+    };
+    let base_2 = base_with_events(2);
+    let base_3 = base_with_events(3);
+    let base_64 = base_with_events(64);
+    let base_128 = base_with_events(128);
+    let base_200 = base_with_events(200);
+    let base_max = base_with_events(u64::MAX);
+
+    let full_streams: Vec<(u32, u64)> = (0..u32::try_from(TOPK_SUMMARY_STREAMS).unwrap())
+        .map(|i| (i, 1))
+        .collect();
+    for bad in [
+        encode_stream_topk_suffix(&base_2, 0, &[]),
+        encode_stream_topk_suffix(&base_2, 0, &[(0, 2), (1, 1)]),
+        encode_stream_topk_suffix(&base_max, 0, &[(0, u64::MAX), (1, 1)]),
+        encode_stream_topk_suffix(&base_2, 3, &full_streams),
+        encode_stream_topk_suffix(&base_64, 1, &full_streams),
+        encode_stream_topk_suffix(&base_200, 2, &full_streams),
+        encode_stream_topk_suffix(&base_2, 0, &[(0, 1)]),
+        encode_stream_topk_suffix(&base_3, 0, &[(0, 2), (0, 1)]),
+    ] {
+        assert!(decode_directory(&bad, 0, flags_with_topk).is_none());
+    }
+
+    let full_senders: Vec<(i64, u64)> = (0..i64::try_from(TOPK_SUMMARY_SENDERS).unwrap())
+        .map(|i| (i, 1))
+        .collect();
+    for bad in [
+        encode_sender_topk_suffix(&base_2, 0, &[(10, 2), (20, 1)]),
+        encode_sender_topk_suffix(&base_max, 0, &[(10, u64::MAX), (20, 1)]),
+        encode_sender_topk_suffix(&base_2, 3, &full_senders),
+        encode_sender_topk_suffix(&base_200, 2, &full_senders),
+        encode_sender_topk_suffix(&base_128, 1, &full_senders),
+        encode_sender_topk_suffix(&base_3, 0, &[(10, 2), (10, 1)]),
+    ] {
+        assert!(decode_directory(&bad, 0, flags_with_topk).is_none());
+    }
+    for ok in [
+        encode_sender_topk_suffix(&base_2, 0, &[]),
+        encode_sender_topk_suffix(&base_2, 0, &[(10, 1)]),
+    ] {
+        assert!(decode_directory(&ok, 0, flags_with_topk).is_some());
+    }
+
+    // SegmentReader::open rejects a CRC-valid rewritten segment whose exact top_streams omits a dictionary stream.
+    let clean = fs::read(&path).unwrap();
+    let mut bad_dir = reader.dir.clone();
+    bad_dir.top_streams = Box::from([(0u32, 2u64)]);
+    bad_dir.stream_tail_max = 0;
+    let corrupt_path = dir.path().join("topk_missing_dict_stream.eblk");
+    fs::write(
+        &corrupt_path,
+        rewrite_segment_directory_crc_valid(&clean, &bad_dir),
+    )
+    .unwrap();
+    assert!(matches!(
+        SegmentReader::open(&corrupt_path, codecs),
+        Err(SegmentError::Corrupt { .. })
+    ));
 }

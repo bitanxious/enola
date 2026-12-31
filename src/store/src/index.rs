@@ -14,7 +14,19 @@ const FUSE8_MIN_LOG2: u8 = 4;
 const FUSE8_MAX_LOG2: u8 = 18;
 const FUSE8_MAX_RETRIES: u64 = 64;
 const FUSE8_HEADER_BYTES: usize = 13;
-const FUSE8_SCRATCH_TRIM_BYTES: usize = 4 << 20;
+const FUSE8_SCRATCH_TRIM_BYTES: usize = 256 << 10;
+const CANONICAL_UNICODE_RADIX: u64 = 0x11_0000;
+const CANONICAL_UNICODE_RADIX_SQ: u64 = CANONICAL_UNICODE_RADIX * CANONICAL_UNICODE_RADIX;
+const CANONICAL_TAG_NON_ASCII_TRIGRAM: u64 = 0b01u64 << 62;
+const CANONICAL_TAG_UNIGRAM: u64 = 0b10u64 << 62;
+const CANONICAL_TAG_BIGRAM: u64 = 0b11u64 << 62;
+const CANONICAL_PAYLOAD_MASK: u64 = (1u64 << 62) - 1;
+const LEGACY_BIGRAM_HI_TAG: u64 = 0b11u64 << 20;
+
+const _: () = assert!(
+    CANONICAL_UNICODE_RADIX * CANONICAL_UNICODE_RADIX * CANONICAL_UNICODE_RADIX < (1u64 << 61)
+);
+const _: () = assert!(CANONICAL_UNICODE_RADIX * CANONICAL_UNICODE_RADIX < (1u64 << 42));
 
 thread_local! {
     static FUSE8_SCRATCH: RefCell<Fuse8Scratch> = RefCell::new(Fuse8Scratch::default());
@@ -469,7 +481,14 @@ impl Fuse8 {
     }
 
     pub(crate) fn build_unique_slices(slices: &[&[u64]]) -> Option<Self> {
-        Self::build_unique_slices_at(slices, 0)
+        Self::build_unique_slices_at(slices, 0, |k| k)
+    }
+
+    pub(crate) fn build_unique_slices_mapped<F>(slices: &[&[u64]], map: F) -> Option<Self>
+    where
+        F: Fn(u64) -> u64 + Copy,
+    {
+        Self::build_unique_slices_at(slices, 0, map)
     }
 
     #[inline]
@@ -539,7 +558,10 @@ impl Fuse8 {
         Some((seed, segment_length_log2, segment_count_length, end))
     }
 
-    fn build_unique_slices_at(slices: &[&[u64]], start_attempt: u64) -> Option<Self> {
+    fn build_unique_slices_at<F>(slices: &[&[u64]], start_attempt: u64, map: F) -> Option<Self>
+    where
+        F: Fn(u64) -> u64 + Copy,
+    {
         let n = slices
             .iter()
             .try_fold(0usize, |acc, slice| acc.checked_add(slice.len()))?;
@@ -562,6 +584,7 @@ impl Fuse8 {
             segment_count_length,
             array_len,
             start_attempt,
+            map,
         )
     }
 
@@ -580,17 +603,22 @@ impl Fuse8 {
             segment_count_length,
             array_len,
             start_attempt,
+            |k| k,
         )
     }
 
-    fn build_with_layout_slices(
+    fn build_with_layout_slices<F>(
         slices: &[&[u64]],
         n: usize,
         log2: u8,
         segment_count_length: u32,
         array_len: usize,
         start_attempt: u64,
-    ) -> Option<Self> {
+        map: F,
+    ) -> Option<Self>
+    where
+        F: Fn(u64) -> u64 + Copy,
+    {
         let seg_len = 1usize << log2;
         let seg_mask = seg_len - 1;
         let segment_count = (segment_count_length as usize) >> log2;
@@ -611,6 +639,7 @@ impl Fuse8 {
                     segment_count,
                     array_len,
                     &mut scratch,
+                    map,
                 ) {
                     built = Some(Self {
                         seed,
@@ -885,6 +914,50 @@ pub(crate) const fn unhash_i64_u64(hashed: u64) -> i64 {
     inv_splitmix64(hashed).cast_signed()
 }
 
+/// Maps a signed `i64` to an order-preserving unsigned `u64` canonical posting key.
+#[inline]
+pub(crate) const fn ordered_i64_to_u64(v: i64) -> u64 {
+    v.cast_unsigned() ^ (1u64 << 63)
+}
+
+/// Exact inverse of [`ordered_i64_to_u64`] recovering the signed `i64` sender identifier.
+#[inline]
+pub(crate) const fn unorder_u64_to_i64(v: u64) -> i64 {
+    (v ^ (1u64 << 63)).cast_signed()
+}
+
+/// Maps a canonical ordered sender posting key back to its legacy `splitmix64` filter hash.
+#[inline]
+pub(crate) const fn canonical_sender_to_filter_hash(canonical: u64) -> u64 {
+    hash_i64_u64(unorder_u64_to_i64(canonical))
+}
+
+/// Converts a legacy `splitmix64`-hashed sender key into its canonical ordered `u64` posting key.
+#[inline]
+pub(crate) const fn legacy_sender_to_canonical(hashed: u64) -> u64 {
+    ordered_i64_to_u64(unhash_i64_u64(hashed))
+}
+
+/// Returns the on-disk sender posting key for a filter-hashed sender lookup.
+#[inline]
+pub(crate) const fn sender_posting_key(filter_hash: u64, canonical: bool) -> u64 {
+    if canonical {
+        legacy_sender_to_canonical(filter_hash)
+    } else {
+        filter_hash
+    }
+}
+
+/// Decodes an on-disk sender posting key into the original `i64` sender identifier.
+#[inline]
+pub(crate) const fn decode_sender_posting_key(posting_key: u64, canonical: bool) -> i64 {
+    if canonical {
+        unorder_u64_to_i64(posting_key)
+    } else {
+        unhash_i64_u64(posting_key)
+    }
+}
+
 #[inline]
 pub(crate) fn hash_origin(origin: Origin) -> u64 {
     let bytes = origin.node.as_bytes();
@@ -952,6 +1025,109 @@ pub(crate) const fn roll_trigram_raw(prev: u64, next: char) -> u64 {
 #[inline]
 pub(crate) const fn pack_trigram(a: char, b: char, c: char) -> u64 {
     splitmix64(pack_trigram_raw(a, b, c))
+}
+
+/// Packs three codepoints into a strictly injective, tag-disjoint canonical 64-bit trigram key.
+///
+/// Pure ASCII trigrams occupy `0..2^21` (tag `0b00`) for dense Golomb-Rice deltas; trigrams with
+/// any non-ASCII scalar use base-`0x11_0000` encoding under tag `0b01`.
+#[inline]
+pub(crate) const fn pack_canonical_trigram(a: char, b: char, c: char) -> u64 {
+    let a = a as u64;
+    let b = b as u64;
+    let c = c as u64;
+    if (a | b | c) < 128 {
+        (a << 14) | (b << 7) | c
+    } else {
+        CANONICAL_TAG_NON_ASCII_TRIGRAM
+            | (a * CANONICAL_UNICODE_RADIX_SQ + b * CANONICAL_UNICODE_RADIX + c)
+    }
+}
+
+/// Converts a rolled [`pack_trigram_raw`] word directly into its canonical 64-bit posting key.
+#[inline]
+pub(crate) const fn pack_trigram_raw_to_canonical(raw: u64) -> u64 {
+    let a = raw & 0x1f_ffff;
+    let b = (raw >> 21) & 0x1f_ffff;
+    let c = (raw >> 42) & 0x1f_ffff;
+    if (a | b | c) < 128 {
+        (a << 14) | (b << 7) | c
+    } else {
+        CANONICAL_TAG_NON_ASCII_TRIGRAM
+            | (a * CANONICAL_UNICODE_RADIX_SQ + b * CANONICAL_UNICODE_RADIX + c)
+    }
+}
+
+/// Packs a single codepoint into a tag-disjoint (`0b10`) canonical 64-bit unigram posting key.
+#[inline]
+pub(crate) const fn pack_canonical_unigram(a: char) -> u64 {
+    CANONICAL_TAG_UNIGRAM | (a as u64)
+}
+
+/// Packs two codepoints into a tag-disjoint (`0b11`) canonical 64-bit bigram posting key.
+#[inline]
+pub(crate) const fn pack_canonical_bigram(a: char, b: char) -> u64 {
+    CANONICAL_TAG_BIGRAM | ((a as u64) * CANONICAL_UNICODE_RADIX + (b as u64))
+}
+
+/// Maps any canonical FTS posting key back to its exact legacy `splitmix64` filter hash.
+#[inline]
+pub(crate) const fn canonical_fts_to_filter_hash(canonical: u64) -> u64 {
+    let payload = canonical & CANONICAL_PAYLOAD_MASK;
+    match canonical >> 62 {
+        0 => {
+            let a = (payload >> 14) & 0x7f;
+            let b = (payload >> 7) & 0x7f;
+            let c = payload & 0x7f;
+            splitmix64(a | (b << 21) | (c << 42))
+        }
+        1 => {
+            let c = payload % CANONICAL_UNICODE_RADIX;
+            let rem = payload / CANONICAL_UNICODE_RADIX;
+            let b = rem % CANONICAL_UNICODE_RADIX;
+            let a = rem / CANONICAL_UNICODE_RADIX;
+            splitmix64(a | (b << 21) | (c << 42))
+        }
+        2 => splitmix64((1u64 << 63) | payload),
+        _ => {
+            let b = payload % CANONICAL_UNICODE_RADIX;
+            let a = payload / CANONICAL_UNICODE_RADIX;
+            splitmix64((1u64 << 63) | (1u64 << 62) | a | (b << 21))
+        }
+    }
+}
+
+/// Inverts a legacy `splitmix64`-hashed FTS posting key into its canonical 64-bit posting key.
+#[inline]
+pub(crate) fn legacy_fts_to_canonical(hashed: u64) -> Option<u64> {
+    let raw = inv_splitmix64(hashed);
+    if (raw >> 63) == 0 {
+        let a = char::from_u32(u32::try_from(raw & 0x1f_ffff).ok()?)?;
+        let b = char::from_u32(u32::try_from((raw >> 21) & 0x1f_ffff).ok()?)?;
+        let c = char::from_u32(u32::try_from((raw >> 42) & 0x1f_ffff).ok()?)?;
+        return Some(pack_canonical_trigram(a, b, c));
+    }
+    if (raw >> 62) == 0b10 {
+        let payload = raw & !(1u64 << 63);
+        let a = char::from_u32(u32::try_from(payload).ok()?)?;
+        return Some(pack_canonical_unigram(a));
+    }
+    if (raw >> 42) != LEGACY_BIGRAM_HI_TAG {
+        return None;
+    }
+    let a = char::from_u32(u32::try_from(raw & 0x1f_ffff).ok()?)?;
+    let b = char::from_u32(u32::try_from((raw >> 21) & 0x1f_ffff).ok()?)?;
+    Some(pack_canonical_bigram(a, b))
+}
+
+/// Returns the on-disk FTS posting key for a filter-hashed query term.
+#[inline]
+pub(crate) fn fts_posting_key(filter_term: u64, canonical: bool) -> u64 {
+    if canonical {
+        legacy_fts_to_canonical(filter_term).unwrap_or(filter_term)
+    } else {
+        filter_term
+    }
 }
 
 #[inline]
@@ -1280,17 +1456,21 @@ fn fuse8_insert_hash(
     true
 }
 
-fn fuse8_populate_direct(
+fn fuse8_populate_direct<F>(
     slices: &[&[u64]],
     seed: u64,
     seg_len: usize,
     seg_mask: usize,
     segment_count_length: u32,
     scratch: &mut Fuse8Scratch,
-) -> bool {
+    map: F,
+) -> bool
+where
+    F: Fn(u64) -> u64 + Copy,
+{
     for &slice in slices {
         for &key in slice {
-            let h = splitmix64(key.wrapping_add(seed));
+            let h = splitmix64(map(key).wrapping_add(seed));
             if !fuse8_insert_hash(
                 h,
                 seg_len,
@@ -1307,7 +1487,7 @@ fn fuse8_populate_direct(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fuse8_populate_bucketed(
+fn fuse8_populate_bucketed<F>(
     slices: &[&[u64]],
     n: usize,
     seed: u64,
@@ -1317,12 +1497,16 @@ fn fuse8_populate_bucketed(
     segment_count_length: u32,
     segment_count: usize,
     scratch: &mut Fuse8Scratch,
-) -> bool {
+    map: F,
+) -> bool
+where
+    F: Fn(u64) -> u64 + Copy,
+{
     scratch.seg_counts[..segment_count].fill(0);
     let mut write_idx = 0usize;
     for &slice in slices {
         for &key in slice {
-            let h = splitmix64(key.wrapping_add(seed));
+            let h = splitmix64(map(key).wrapping_add(seed));
             let h0 = usize::try_from((u128::from(h) * u128::from(segment_count_length)) >> 64)
                 .unwrap_or(0);
             let seg = h0 >> log2;
@@ -1368,7 +1552,7 @@ fn fuse8_populate_bucketed(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fuse8_try_seed(
+fn fuse8_try_seed<F>(
     slices: &[&[u64]],
     n: usize,
     seed: u64,
@@ -1379,7 +1563,11 @@ fn fuse8_try_seed(
     segment_count: usize,
     array_len: usize,
     scratch: &mut Fuse8Scratch,
-) -> Option<Box<[u8]>> {
+    map: F,
+) -> Option<Box<[u8]>>
+where
+    F: Fn(u64) -> u64 + Copy,
+{
     scratch.t2count[..array_len].fill(0);
     scratch.t2hash[..array_len].fill(0);
     let populated = if segment_count > 4 {
@@ -1393,6 +1581,7 @@ fn fuse8_try_seed(
             segment_count_length,
             segment_count,
             scratch,
+            map,
         )
     } else {
         fuse8_populate_direct(
@@ -1402,6 +1591,7 @@ fn fuse8_try_seed(
             seg_mask,
             segment_count_length,
             scratch,
+            map,
         )
     };
     if !populated {
@@ -1944,6 +2134,220 @@ mod tests {
             assert_eq!(splitmix64(inv_splitmix64(state)), state);
             let signed = state.cast_signed();
             assert_eq!(unhash_i64_u64(hash_i64_u64(signed)), signed);
+        }
+    }
+
+    #[test]
+    fn fuse8_scratch_trims_oversized_buffers_after_large_build() {
+        let n = 120_000usize;
+        let keys: Vec<u64> = (0..n as u64).map(|i| splitmix64(i ^ 0x55aa_1234)).collect();
+        let filter = Fuse8::build(&keys).unwrap();
+        assert!(filter.might_contain(keys[0]));
+        assert!(filter.might_contain(keys[n - 1]));
+
+        FUSE8_SCRATCH.with(|cell| {
+            let scratch = cell.borrow();
+            assert!(
+                scratch.t2count.capacity() * std::mem::size_of::<u8>() <= FUSE8_SCRATCH_TRIM_BYTES
+            );
+            assert!(
+                scratch.t2hash.capacity() * std::mem::size_of::<u64>() <= FUSE8_SCRATCH_TRIM_BYTES
+            );
+            assert!(
+                scratch.alone.capacity() * std::mem::size_of::<u32>() <= FUSE8_SCRATCH_TRIM_BYTES
+            );
+            assert!(
+                scratch.reverse_order.capacity() * std::mem::size_of::<u64>()
+                    <= FUSE8_SCRATCH_TRIM_BYTES
+            );
+            assert!(
+                scratch.reverse_h.capacity() * std::mem::size_of::<u8>()
+                    <= FUSE8_SCRATCH_TRIM_BYTES
+            );
+            assert!(
+                scratch.seg_counts.capacity() * std::mem::size_of::<u32>()
+                    <= FUSE8_SCRATCH_TRIM_BYTES
+            );
+            assert!(
+                scratch.seg_offsets.capacity() * std::mem::size_of::<u32>()
+                    <= FUSE8_SCRATCH_TRIM_BYTES
+            );
+            assert!(
+                scratch.bucketed_hashes.capacity() * std::mem::size_of::<u64>()
+                    <= FUSE8_SCRATCH_TRIM_BYTES
+            );
+            // Large 120k-key build requires ~960 KiB for t2hash/reverse_order/bucketed_hashes,
+            // so trimming must have released those buffers back to 0 capacity.
+            assert_eq!(scratch.t2hash.capacity(), 0);
+            assert_eq!(scratch.reverse_order.capacity(), 0);
+            assert_eq!(scratch.bucketed_hashes.capacity(), 0);
+        });
+    }
+
+    #[test]
+    fn canonical_fts_keys_are_injective_tag_disjoint_and_match_legacy_filter_hashes() {
+        let ascii_chars = ['\0', '\n', ' ', '0', 'a', 'z', '\x7f'];
+        let unicode_chars = [
+            '\u{0080}',
+            'é',
+            'я',
+            'σ',
+            '你',
+            '好',
+            '世',
+            '界',
+            '\u{1f600}',
+            '\u{10fffe}',
+            '\u{10ffff}',
+        ];
+        let mut seen = HashSet::new();
+
+        // 1. ASCII trigrams: tag 0b00, range 0..2^21, exact filter hash & legacy round-trip.
+        for &a in &ascii_chars {
+            for &b in &ascii_chars {
+                for &c in &ascii_chars {
+                    let canon = pack_canonical_trigram(a, b, c);
+                    assert_eq!(canon >> 62, 0);
+                    assert!(canon < (1u64 << 21));
+                    assert!(seen.insert(canon), "duplicate canonical ASCII trigram");
+
+                    let raw = pack_trigram_raw(a, b, c);
+                    assert_eq!(pack_trigram_raw_to_canonical(raw), canon);
+
+                    let legacy = pack_trigram(a, b, c);
+                    assert_eq!(canonical_fts_to_filter_hash(canon), legacy);
+                    assert_eq!(legacy_fts_to_canonical(legacy), Some(canon));
+                    assert_eq!(fts_posting_key(legacy, true), canon);
+                    assert_eq!(fts_posting_key(legacy, false), legacy);
+                }
+            }
+        }
+
+        // 2. Non-ASCII trigrams (pure Unicode and mixed ASCII+Unicode): tag 0b01, < 2^61 payload.
+        let mixed_pool = [
+            '\0',
+            'a',
+            '\x7f',
+            '\u{0080}',
+            'я',
+            '你',
+            '\u{1f600}',
+            '\u{10ffff}',
+        ];
+        for &a in &mixed_pool {
+            for &b in &mixed_pool {
+                for &c in &mixed_pool {
+                    if a.is_ascii() && b.is_ascii() && c.is_ascii() {
+                        continue;
+                    }
+                    let canon = pack_canonical_trigram(a, b, c);
+                    assert_eq!(canon >> 62, 1);
+                    assert_eq!((canon >> 61) & 1, 0);
+                    assert!(seen.insert(canon), "duplicate canonical non-ASCII trigram");
+
+                    let raw = pack_trigram_raw(a, b, c);
+                    assert_eq!(pack_trigram_raw_to_canonical(raw), canon);
+
+                    let legacy = pack_trigram(a, b, c);
+                    assert_eq!(canonical_fts_to_filter_hash(canon), legacy);
+                    assert_eq!(legacy_fts_to_canonical(legacy), Some(canon));
+                }
+            }
+        }
+
+        // 3. Unigrams: tag 0b10 across ASCII, CJK, emoji, and U+10FFFF.
+        for &ch in ascii_chars.iter().chain(unicode_chars.iter()) {
+            let canon = pack_canonical_unigram(ch);
+            assert_eq!(canon >> 62, 2);
+            assert!(seen.insert(canon), "duplicate canonical unigram");
+
+            let legacy = pack_unigram(ch);
+            assert_eq!(canonical_fts_to_filter_hash(canon), legacy);
+            assert_eq!(legacy_fts_to_canonical(legacy), Some(canon));
+        }
+
+        // 4. Bigrams: tag 0b11 across ASCII, CJK, emoji, and U+10FFFF.
+        for &a in &mixed_pool {
+            for &b in &mixed_pool {
+                let canon = pack_canonical_bigram(a, b);
+                assert_eq!(canon >> 62, 3);
+                assert!(seen.insert(canon), "duplicate canonical bigram");
+
+                let legacy = pack_bigram(a, b);
+                assert_eq!(canonical_fts_to_filter_hash(canon), legacy);
+                assert_eq!(legacy_fts_to_canonical(legacy), Some(canon));
+            }
+        }
+
+        // 5. Invalid legacy raw tags (surrogate codepoints, non-zero bigram high bits) return None.
+        let surrogate_uni = splitmix64((1u64 << 63) | 0xd800);
+        assert_eq!(legacy_fts_to_canonical(surrogate_uni), None);
+        let bad_bigram_hi = splitmix64((0b11u64 << 62) | (1u64 << 50) | u64::from('a' as u32));
+        assert_eq!(legacy_fts_to_canonical(bad_bigram_hi), None);
+        let surrogate_tri = splitmix64(0xdfff);
+        assert_eq!(legacy_fts_to_canonical(surrogate_tri), None);
+    }
+
+    #[test]
+    fn canonical_sender_keys_preserve_order_round_trip_and_match_legacy_filter_hashes() {
+        let sorted_senders = [
+            i64::MIN,
+            i64::MIN + 1,
+            -1_001_234_567_890,
+            -42,
+            -1,
+            0,
+            1,
+            42,
+            1_001_234_567_890,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let mut prev_u: Option<u64> = None;
+        for &sender in &sorted_senders {
+            let canon = ordered_i64_to_u64(sender);
+            if let Some(prev) = prev_u {
+                assert!(canon > prev, "sender ordering broken at {sender}");
+            }
+            prev_u = Some(canon);
+
+            assert_eq!(unorder_u64_to_i64(canon), sender);
+            let legacy = hash_i64_u64(sender);
+            assert_eq!(canonical_sender_to_filter_hash(canon), legacy);
+            assert_eq!(legacy_sender_to_canonical(legacy), canon);
+            assert_eq!(sender_posting_key(legacy, true), canon);
+            assert_eq!(sender_posting_key(legacy, false), legacy);
+            assert_eq!(decode_sender_posting_key(canon, true), sender);
+            assert_eq!(decode_sender_posting_key(legacy, false), sender);
+        }
+    }
+
+    #[test]
+    fn fuse8_build_unique_slices_mapped_matches_legacy_filter_hashes() {
+        let mut canonical_fts: Vec<u64> = Vec::with_capacity(2_000);
+        for i in 0..1_500u32 {
+            let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+            let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+            let c = char::from(b'0' + u8::try_from((i / 676) % 10).unwrap());
+            canonical_fts.push(pack_canonical_trigram(a, b, c));
+        }
+        canonical_fts.push(pack_canonical_trigram('你', '好', '世'));
+        canonical_fts.push(pack_canonical_unigram('я'));
+        canonical_fts.push(pack_canonical_bigram('\u{1f600}', '\u{10ffff}'));
+        canonical_fts.sort_unstable();
+        canonical_fts.dedup();
+
+        let mapped_fuse =
+            Fuse8::build_unique_slices_mapped(&[&canonical_fts], canonical_fts_to_filter_hash)
+                .unwrap();
+        let legacy_keys: Vec<u64> = canonical_fts
+            .iter()
+            .map(|&k| canonical_fts_to_filter_hash(k))
+            .collect();
+        let direct_fuse = Fuse8::build(&legacy_keys).unwrap();
+        assert_eq!(mapped_fuse, direct_fuse);
+        for &legacy in &legacy_keys {
+            assert!(mapped_fuse.might_contain(legacy));
         }
     }
 }

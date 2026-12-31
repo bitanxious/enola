@@ -16,7 +16,9 @@ use crate::pool::segment_pool;
 use crate::retention::RetentionTimeBasis;
 use crate::segment::{
     BlockReadHint, CompactInput, LazyBlock, OwnedWriteOptions, PassthroughMode, SegmentFilter,
-    SegmentReader, SegmentSummary, StagedSegment, compact_segments_streaming_staged,
+    SegmentReader, SegmentSummary, SharedCompactionDict, StagedSegment,
+    compact_segments_streaming_staged, compact_segments_streaming_staged_with_dict,
+    train_shared_compaction_dict,
 };
 use crate::wal::sync_dir;
 
@@ -31,12 +33,14 @@ const L3_TIER_COMPACTION_TRIGGER: usize = 4;
 const L3_TIER_BOUNDS: [u64; 3] = [4 << 20, 16 << 20, 64 << 20];
 pub(super) const COMPACTION_MEM_BUDGET_BYTES: u64 = 2 << 30;
 pub(super) const BACKGROUND_COMPACTION_MEM_BUDGET_BYTES: u64 = COMPACTION_MEM_BUDGET_BYTES / 4;
-pub(super) const BACKGROUND_COMPACTION_MAX_WORKERS: usize = 4;
+pub(super) const BACKGROUND_COMPACTION_MAX_WORKERS: usize = 6;
+const BACKGROUND_COMPACTION_MAX_OUTER_WORKERS: usize = 2;
 #[cfg(target_os = "linux")]
 pub(super) const MAX_COMPACTION_OPEN_FDS: usize = 64;
 #[cfg(not(target_os = "linux"))]
 pub(super) const MAX_COMPACTION_OPEN_FDS: usize = 48;
 const MIN_ESTIMATED_JOB_WORKING_SET_BYTES: u64 = 32 << 20;
+const BACKGROUND_LARGE_JOB_THRESHOLD_BYTES: u64 = MIN_ESTIMATED_JOB_WORKING_SET_BYTES;
 const PUBLISH_PIPELINE_CAPACITY: usize = 2;
 pub(super) const MAX_FANOUT_INPUT_SEGMENTS: usize = 96;
 const MAX_DIRECT_L3_WINDOW_BYTES: u64 = 2 << 30;
@@ -84,6 +88,31 @@ struct PublishOutcome {
 struct CompactionBudget {
     workers: usize,
     mem_budget_bytes: u64,
+    max_outer_workers_for_large_jobs: usize,
+}
+
+impl CompactionBudget {
+    fn split_workers(
+        self,
+        jobs: usize,
+        estimated_job_bytes: u64,
+        max_inputs_per_job: usize,
+    ) -> (usize, usize) {
+        let (mut outer, mut inner) = split_compaction_worker_budget(
+            self.workers,
+            jobs,
+            estimated_job_bytes,
+            max_inputs_per_job,
+            self.mem_budget_bytes,
+        );
+        if estimated_job_bytes >= BACKGROUND_LARGE_JOB_THRESHOLD_BYTES
+            && outer > self.max_outer_workers_for_large_jobs
+        {
+            outer = self.max_outer_workers_for_large_jobs.max(1);
+            inner = (self.workers.max(1) / outer).max(1);
+        }
+        (outer, inner)
+    }
 }
 
 struct BucketRunCtx<'a> {
@@ -91,6 +120,7 @@ struct BucketRunCtx<'a> {
     level: SegmentLevel,
     epoch: u64,
     opts: &'a Arc<OwnedWriteOptions>,
+    shared_dict: Option<&'a Arc<SharedCompactionDict>>,
     outer_workers: usize,
     inner_workers: usize,
 }
@@ -101,6 +131,7 @@ impl StoreInner {
         self.compact_step_with_budget(|local| CompactionBudget {
             workers: resolve_compaction_workers(local.config.compaction_workers),
             mem_budget_bytes: COMPACTION_MEM_BUDGET_BYTES,
+            max_outer_workers_for_large_jobs: usize::MAX,
         })
     }
 
@@ -110,6 +141,7 @@ impl StoreInner {
         self.compact_step_with_budget(|local| CompactionBudget {
             workers: background_compaction_workers(local.config.compaction_workers),
             mem_budget_bytes: BACKGROUND_COMPACTION_MEM_BUDGET_BYTES,
+            max_outer_workers_for_large_jobs: BACKGROUND_COMPACTION_MAX_OUTER_WORKERS,
         })
     }
 
@@ -125,6 +157,7 @@ impl StoreInner {
             Ok(false) => {
                 self.health_errors.lock().last_merge = None;
                 let _ = local.manifest.flush_pending_purges();
+                local.manifest.incremental_vacuum_and_checkpoint();
             }
             Ok(true) => self.health_errors.lock().last_merge = None,
             Err(error) => self.health_errors.lock().last_merge = Some(error.to_string()),
@@ -423,18 +456,14 @@ impl StoreInner {
 
         let opts = self.owned_write_options_for(local, SegmentLevel::L3, true, true);
         let epoch = self.writer_epoch();
-        let (outer_workers, inner_workers) = split_compaction_worker_budget(
-            budget.workers,
-            jobs.len(),
-            max_job_bytes,
-            max_inputs_per_job,
-            budget.mem_budget_bytes,
-        );
+        let (outer_workers, inner_workers) =
+            budget.split_workers(jobs.len(), max_job_bytes, max_inputs_per_job);
         let ctx = BucketRunCtx {
             store: self,
             level: SegmentLevel::L3,
             epoch,
             opts: &opts,
+            shared_dict: None,
             outer_workers,
             inner_workers,
         };
@@ -486,15 +515,15 @@ impl StoreInner {
 
         let sync_parent_dir = target_level == SegmentLevel::L3;
         let opts = self.owned_write_options_for(local, target_level, true, sync_parent_dir);
+        let shared_dict = if !jobs.is_empty() && opts.zstd_level >= 3 {
+            train_shared_compaction_dict(&readers, &opts)
+        } else {
+            None
+        };
         let epoch = self.writer_epoch();
         let estimated_job_bytes = total_input_bytes / (jobs.len().max(1) as u64);
-        let (mut outer_workers, mut inner_workers) = split_compaction_worker_budget(
-            budget.workers,
-            jobs.len(),
-            estimated_job_bytes,
-            0,
-            budget.mem_budget_bytes,
-        );
+        let (mut outer_workers, mut inner_workers) =
+            budget.split_workers(jobs.len(), estimated_job_bytes, 0);
         let max_outer_for_shared_fds = MAX_COMPACTION_OPEN_FDS
             .saturating_sub(readers.len().saturating_add(PUBLISH_PIPELINE_CAPACITY))
             .max(1);
@@ -509,6 +538,7 @@ impl StoreInner {
             level: target_level,
             epoch,
             opts: &opts,
+            shared_dict: shared_dict.as_ref(),
             outer_workers,
             inner_workers,
         };
@@ -758,8 +788,8 @@ fn build_fanout_bucket_jobs(
     let mut reader_bucket_streams: Vec<[Vec<u32>; 256]> = Vec::with_capacity(readers.len());
     for reader in readers {
         let mut per_bucket: [Vec<u32>; 256] = std::array::from_fn(|_| Vec::new());
-        for (s_idx, sid) in reader.streams().iter().enumerate() {
-            let b = stream_bucket_parts(sid.source.as_ref(), sid.stream.as_ref());
+        for (s_idx, (src, stream)) in reader.stream_table().iter_parts().enumerate() {
+            let b = stream_bucket_parts(src.as_ref(), stream);
             per_bucket[usize::from(b)].push(u32::try_from(s_idx).unwrap_or(u32::MAX));
         }
         reader_bucket_streams.push(per_bucket);
@@ -811,9 +841,9 @@ fn build_fanout_epoch_jobs(
 
     for (r_idx, reader) in readers.iter().enumerate() {
         let stream_buckets: Vec<u8> = reader
-            .streams()
-            .iter()
-            .map(|sid| stream_bucket_parts(sid.source.as_ref(), sid.stream.as_ref()))
+            .stream_table()
+            .iter_parts()
+            .map(|(src, stream)| stream_bucket_parts(src.as_ref(), stream))
             .collect();
         reader.for_each_block_meta(|meta| {
             let Some(&bucket) = stream_buckets.get(meta.stream_idx as usize) else {
@@ -943,7 +973,7 @@ pub(super) fn resolve_compaction_workers(configured: usize) -> usize {
 }
 
 pub(super) fn background_compaction_workers(configured: usize) -> usize {
-    (resolve_compaction_workers(configured) / 4).clamp(1, BACKGROUND_COMPACTION_MAX_WORKERS)
+    (resolve_compaction_workers(configured) / 2).clamp(2, BACKGROUND_COMPACTION_MAX_WORKERS)
 }
 
 pub(super) fn split_worker_budget(budget: usize, jobs: usize) -> (usize, usize) {
@@ -990,6 +1020,7 @@ fn stage_bucket_job(
     store: &StoreInner,
     job: BucketJob,
     opts: &Arc<OwnedWriteOptions>,
+    shared_dict: Option<&Arc<SharedCompactionDict>>,
     inner_workers: usize,
 ) -> Result<Option<StagedBucketOutput>, StoreError> {
     let BucketJob {
@@ -1015,11 +1046,12 @@ fn stage_bucket_job(
             Arc::from(opened)
         }
     };
-    let staged_opt = compact_segments_streaming_staged(
+    let staged_opt = compact_segments_streaming_staged_with_dict(
         &abs_path,
         &compact_inputs,
         opts,
         inner_workers,
+        shared_dict,
         fold_duplicates,
     )?;
     Ok(staged_opt.map(|staged| StagedBucketOutput {
@@ -1093,7 +1125,7 @@ fn stage_jobs_into_channel(
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            match stage_bucket_job(ctx.store, job, ctx.opts, ctx.inner_workers) {
+            match stage_bucket_job(ctx.store, job, ctx.opts, ctx.shared_dict, ctx.inner_workers) {
                 Ok(Some(staged)) => {
                     if tx.send(staged).is_err() {
                         cancel.store(true, Ordering::Release);
@@ -1118,6 +1150,7 @@ fn stage_jobs_into_channel(
     let slots_ref = Arc::clone(&slots);
     let store_ref = Arc::clone(ctx.store);
     let opts_ref = Arc::clone(ctx.opts);
+    let shared_dict_ref = ctx.shared_dict.cloned();
     let cancel_ref = Arc::clone(cancel);
     let inner_workers = ctx.inner_workers;
     let tx_work = tx.clone();
@@ -1130,7 +1163,13 @@ fn stage_jobs_into_channel(
         if cancel_ref.load(Ordering::Acquire) {
             return Ok(());
         }
-        match stage_bucket_job(&store_ref, job, &opts_ref, inner_workers) {
+        match stage_bucket_job(
+            &store_ref,
+            job,
+            &opts_ref,
+            shared_dict_ref.as_ref(),
+            inner_workers,
+        ) {
             Ok(Some(staged)) => {
                 if cancel_ref.load(Ordering::Acquire) {
                     return Ok(());
@@ -1167,7 +1206,9 @@ fn run_bucket_compactions(
         let Some(job) = jobs.pop() else {
             return Ok(Vec::new());
         };
-        let Some(staged) = stage_bucket_job(ctx.store, job, ctx.opts, ctx.inner_workers)? else {
+        let Some(staged) =
+            stage_bucket_job(ctx.store, job, ctx.opts, ctx.shared_dict, ctx.inner_workers)?
+        else {
             return Ok(Vec::new());
         };
         let abs_path = staged.abs_path.clone();
@@ -1256,5 +1297,33 @@ pub(super) fn meta_from_summary(
         earliest_ingested_at: summary.earliest_ingested_at,
         latest_ingested_at: summary.latest_ingested_at,
         replicas: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_budget_caps_outer_workers_on_large_jobs_and_reallocates_to_inner() {
+        let bg = CompactionBudget {
+            workers: BACKGROUND_COMPACTION_MAX_WORKERS,
+            mem_budget_bytes: BACKGROUND_COMPACTION_MEM_BUDGET_BYTES,
+            max_outer_workers_for_large_jobs: BACKGROUND_COMPACTION_MAX_OUTER_WORKERS,
+        };
+        // Small jobs below threshold can still use all 6 background workers across outer buckets.
+        assert_eq!(bg.split_workers(8, 4 << 20, 2), (6, 1));
+        // Significant jobs cap outer concurrency at 2 and route the remaining workers to inner.
+        assert_eq!(bg.split_workers(8, 64 << 20, 2), (2, 3));
+        assert_eq!(bg.split_workers(8, 128 << 20, 2), (2, 3));
+        assert_eq!(bg.split_workers(8, 256 << 20, 2), (1, 6));
+
+        // Foreground budget remains unconstrained by the background outer cap.
+        let fg = CompactionBudget {
+            workers: 16,
+            mem_budget_bytes: COMPACTION_MEM_BUDGET_BYTES,
+            max_outer_workers_for_large_jobs: usize::MAX,
+        };
+        assert_eq!(fg.split_workers(16, 64 << 20, 1), (16, 1));
     }
 }

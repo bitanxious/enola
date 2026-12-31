@@ -457,10 +457,7 @@ fn scan_block_for_wanted_keys(
                 continue;
             }
             if let Some(limit_ms) = as_of_ms
-                && block
-                    .ingested_times()
-                    .get(row)
-                    .is_none_or(|&t| t > limit_ms)
+                && block.ingested_times().get(row).is_none_or(|t| t > limit_ms)
             {
                 continue;
             }

@@ -11,8 +11,50 @@ const WAYS: usize = 8;
 const GHOST_LEN: usize = 8;
 const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
 const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-const NEIGHBOR_PROBES: usize = 2;
-const NEIGHBOR_LOCK_ATTEMPTS: usize = 8;
+const NEIGHBOR_SHED_SHARDS: usize = 16;
+const NEIGHBOR_LOCK_ATTEMPTS: usize = 32;
+
+/// Shared approximate byte budget coordinated across multiple [`ShardedArcCache`] instances.
+pub(crate) struct SharedByteBudget {
+    used_bytes: AtomicUsize,
+    max_bytes: usize,
+}
+
+impl SharedByteBudget {
+    /// Creates a shared byte budget with ceiling `max_bytes`.
+    pub(crate) const fn new(max_bytes: usize) -> Self {
+        Self {
+            used_bytes: AtomicUsize::new(0),
+            max_bytes,
+        }
+    }
+
+    /// Returns the approximate combined bytes currently tracked across attached caches.
+    #[inline]
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    #[inline]
+    fn add_bytes(&self, delta: usize) {
+        if delta > 0 {
+            self.used_bytes.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn sub_bytes(&self, delta: usize) {
+        if delta > 0 {
+            self.used_bytes.fetch_sub(delta, Ordering::Relaxed);
+        }
+    }
+}
 
 struct SlotEntry<K, V> {
     key: K,
@@ -85,10 +127,22 @@ pub(crate) struct ShardedArcCache<K, V> {
     enabled: bool,
     shard_mask: u64,
     max_bytes: usize,
+    min_floor_bytes: usize,
+    shared_budget: Option<Arc<SharedByteBudget>>,
     total_bytes: AtomicUsize,
     entry_count: AtomicUsize,
+    shed_cursor: AtomicUsize,
     read_shards: Box<[ReadShard<K, V>]>,
     write_shards: Box<[WriteShard]>,
+}
+
+impl<K, V> Drop for ShardedArcCache<K, V> {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared_budget {
+            let live = *self.total_bytes.get_mut();
+            shared.sub_bytes(live);
+        }
+    }
 }
 
 /// Borrowed reference guard into a live cache slot without incrementing the value's `Arc` count.
@@ -161,13 +215,41 @@ where
 
     /// Creates a cache bounded by both entry count and approximate byte budget.
     pub fn with_capacity_and_bytes(max_entries: usize, max_bytes: usize) -> Self {
+        Self::build(max_entries, max_bytes, None, 0)
+    }
+
+    /// Creates a cache bounded by entry count, its own `max_bytes`, and a shared byte budget
+    /// with a protected `min_floor_bytes` reservation.
+    pub(crate) fn with_shared_budget(
+        max_entries: usize,
+        max_bytes: usize,
+        shared_budget: Arc<SharedByteBudget>,
+        min_floor_bytes: usize,
+    ) -> Self {
+        Self::build(
+            max_entries,
+            max_bytes,
+            Some(shared_budget),
+            min_floor_bytes.min(max_bytes),
+        )
+    }
+
+    fn build(
+        max_entries: usize,
+        max_bytes: usize,
+        shared_budget: Option<Arc<SharedByteBudget>>,
+        min_floor_bytes: usize,
+    ) -> Self {
         if max_entries == 0 || max_bytes == 0 {
             return Self {
                 enabled: false,
                 shard_mask: 0,
                 max_bytes: 0,
+                min_floor_bytes: 0,
+                shared_budget: None,
                 total_bytes: AtomicUsize::new(0),
                 entry_count: AtomicUsize::new(0),
+                shed_cursor: AtomicUsize::new(0),
                 read_shards: Box::default(),
                 write_shards: Box::default(),
             };
@@ -183,8 +265,11 @@ where
             enabled: true,
             shard_mask: (num_shards as u64) - 1,
             max_bytes,
+            min_floor_bytes,
+            shared_budget,
             total_bytes: AtomicUsize::new(0),
             entry_count: AtomicUsize::new(0),
+            shed_cursor: AtomicUsize::new(0),
             read_shards: read_shards.into_boxed_slice(),
             write_shards: write_shards.into_boxed_slice(),
         }
@@ -277,7 +362,16 @@ where
         if !self.enabled {
             return;
         }
-        if self.max_bytes < usize::MAX && bytes > (self.max_bytes / WAYS).max(1) {
+        let entry_budget_cap = match &self.shared_budget {
+            Some(shared) if self.max_bytes == usize::MAX => shared.max_bytes,
+            _ => self.max_bytes,
+        };
+        if entry_budget_cap < usize::MAX && bytes > (entry_budget_cap / WAYS).max(1) {
+            return;
+        }
+        if let Some(shared) = &self.shared_budget
+            && bytes > shared.max_bytes.max(self.min_floor_bytes)
+        {
             return;
         }
         let bytes_u32 = u32::try_from(bytes).unwrap_or(u32::MAX);
@@ -293,23 +387,16 @@ where
                 return;
             };
             let old_bytes = state.slot_bytes[slot];
-            if self.max_bytes < usize::MAX {
-                let projected = self
-                    .total_bytes
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(old_bytes as usize)
-                    .saturating_add(bytes_u32 as usize);
-                if projected > self.max_bytes {
-                    tags = self.shed_shard_for_budget(
-                        read,
-                        &mut state,
-                        tags,
-                        Some(slot),
-                        old_bytes,
-                        bytes_u32,
-                        &mut evicted,
-                    );
-                }
+            if self.exceeds_budget(old_bytes, bytes_u32) {
+                tags = self.shed_shard_for_budget(
+                    read,
+                    &mut state,
+                    tags,
+                    Some(slot),
+                    old_bytes,
+                    bytes_u32,
+                    &mut evicted,
+                );
             }
             let replaced = self.store_slot(
                 read,
@@ -323,7 +410,7 @@ where
                 initial_ref,
             );
             evicted.push(replaced);
-            self.max_bytes < usize::MAX && self.total_bytes.load(Ordering::Relaxed) > self.max_bytes
+            self.exceeds_budget(0, 0)
         };
         drop(evicted);
         if need_neighbor_shed {
@@ -363,26 +450,38 @@ where
     }
 
     /// Removes all entries matching `pred` across every shard and clears ghost rings.
+    #[cfg(test)]
     pub fn remove_where(&self, mut pred: impl FnMut(K) -> bool) {
-        self.remove_where_entry(|k, _| pred(k));
+        self.remove_where_entry(|k, _| pred(k), true);
+    }
+
+    /// Removes retired entries matching `pred`, skipping empty shards lock-free and preserving
+    /// ghost admission history for surviving keys.
+    pub(crate) fn evict_retired_where(&self, mut pred: impl FnMut(K) -> bool) {
+        self.remove_where_entry(|k, _| pred(k), false);
     }
 
     /// Removes all entries whose cached value matches `pred` across every shard.
     #[cfg(any(test, feature = "files"))]
     pub fn remove_where_value(&self, mut pred: impl FnMut(&V) -> bool) {
-        self.remove_where_entry(|_, v| pred(v));
+        self.remove_where_entry(|_, v| pred(v), true);
     }
 
-    fn remove_where_entry(&self, mut pred: impl FnMut(K, &V) -> bool) {
+    fn remove_where_entry(&self, mut pred: impl FnMut(K, &V) -> bool, clear_ghosts: bool) {
         if !self.enabled || self.entry_count.load(Ordering::Acquire) == 0 {
             return;
         }
         for idx in 0..self.read_shards.len() {
+            let read = &self.read_shards[idx];
+            if !clear_ghosts && read.tags.load(Ordering::Acquire) == 0 {
+                continue;
+            }
             let mut evicted = DeferredDrops::new();
             {
-                let read = &self.read_shards[idx];
                 let mut state = self.write_shards[idx].mu.lock();
-                state.ghost = GhostRing::default();
+                if clear_ghosts {
+                    state.ghost = GhostRing::default();
+                }
                 let mut tags = read.tags.load(Ordering::Relaxed);
                 if tags == 0 {
                     continue;
@@ -395,6 +494,9 @@ where
                         && let Some(entry) = read.slots[slot].load().as_ref()
                         && pred(entry.key, entry.value.as_ref())
                     {
+                        if !clear_ghosts {
+                            let _ = state.ghost.take(entry.hash);
+                        }
                         tags = set_tag_byte(tags, slot, 0);
                         clear_mask |= 1u8 << slot;
                         *removed = true;
@@ -414,9 +516,7 @@ where
                     }
                 }
                 read.referenced.fetch_and(!clear_mask, Ordering::Relaxed);
-                if freed_bytes > 0 {
-                    self.total_bytes.fetch_sub(freed_bytes, Ordering::Relaxed);
-                }
+                self.sub_tracked_bytes(freed_bytes);
                 self.entry_count.fetch_sub(removed_count, Ordering::Release);
             }
             drop(evicted);
@@ -427,15 +527,53 @@ where
     fn adjust_total_bytes(&self, old_bytes: u32, new_bytes: u32) {
         match new_bytes.cmp(&old_bytes) {
             CmpOrdering::Greater => {
-                self.total_bytes
-                    .fetch_add((new_bytes - old_bytes) as usize, Ordering::Relaxed);
+                let delta = (new_bytes - old_bytes) as usize;
+                self.total_bytes.fetch_add(delta, Ordering::Relaxed);
+                if let Some(shared) = &self.shared_budget {
+                    shared.add_bytes(delta);
+                }
             }
             CmpOrdering::Less => {
-                self.total_bytes
-                    .fetch_sub((old_bytes - new_bytes) as usize, Ordering::Relaxed);
+                self.sub_tracked_bytes((old_bytes - new_bytes) as usize);
             }
             CmpOrdering::Equal => {}
         }
+    }
+
+    #[inline]
+    fn sub_tracked_bytes(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        self.total_bytes.fetch_sub(delta, Ordering::Relaxed);
+        if let Some(shared) = &self.shared_budget {
+            shared.sub_bytes(delta);
+        }
+    }
+
+    #[inline]
+    fn exceeds_budget(&self, pending_old_bytes: u32, pending_new_bytes: u32) -> bool {
+        if self.max_bytes == usize::MAX && self.shared_budget.is_none() {
+            return false;
+        }
+        let projected_local = self
+            .total_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(pending_old_bytes as usize)
+            .saturating_add(pending_new_bytes as usize);
+        if self.max_bytes < usize::MAX && projected_local > self.max_bytes {
+            return true;
+        }
+        if let Some(shared) = &self.shared_budget {
+            let projected_shared = shared
+                .used_bytes()
+                .saturating_sub(pending_old_bytes as usize)
+                .saturating_add(pending_new_bytes as usize);
+            if projected_shared > shared.max_bytes && projected_local > self.min_floor_bytes {
+                return true;
+            }
+        }
+        false
     }
 
     /// Publishes an entry into `slot`: swap slot -> update ref bit -> publish tag (`Release`).
@@ -508,13 +646,7 @@ where
         pending_new_bytes: u32,
         evicted: &mut DeferredDrops<K, V>,
     ) -> u64 {
-        while self
-            .total_bytes
-            .load(Ordering::Relaxed)
-            .saturating_sub(pending_old_bytes as usize)
-            .saturating_add(pending_new_bytes as usize)
-            > self.max_bytes
-        {
+        while self.exceeds_budget(pending_old_bytes, pending_new_bytes) {
             let refs = read.referenced.load(Ordering::Relaxed);
             let Some(victim) = pick_eviction_slot(tags, refs, state.hand, exclude_slot) else {
                 break;
@@ -535,16 +667,22 @@ where
         if shard_count <= 1 {
             return;
         }
+        let start = self.shed_cursor.fetch_add(1, Ordering::Relaxed);
+        let mut steps_taken = 0usize;
         let mut evicted_shards = 0usize;
         let mut lock_attempts = 0usize;
-        for step in 1..shard_count {
-            if self.total_bytes.load(Ordering::Relaxed) <= self.max_bytes
-                || evicted_shards >= NEIGHBOR_PROBES
+        for step in 0..shard_count {
+            if !self.exceeds_budget(0, 0)
+                || evicted_shards >= NEIGHBOR_SHED_SHARDS
                 || lock_attempts >= NEIGHBOR_LOCK_ATTEMPTS
             {
                 break;
             }
-            let probe = (origin_idx + step) & (shard_count - 1);
+            steps_taken = step + 1;
+            let probe = start.wrapping_add(step) & (shard_count - 1);
+            if probe == origin_idx {
+                continue;
+            }
             if self.read_shards[probe].tags.load(Ordering::Relaxed) == 0 {
                 continue;
             }
@@ -567,6 +705,10 @@ where
             if changed {
                 evicted_shards += 1;
             }
+        }
+        if steps_taken > 1 {
+            self.shed_cursor
+                .fetch_add(steps_taken - 1, Ordering::Relaxed);
         }
     }
 }
@@ -1147,5 +1289,179 @@ mod tests {
             dropped,
             "every evicted or replaced cache value must drop after releasing the shard mutex"
         );
+    }
+
+    #[test]
+    fn shared_byte_budget_enforces_combined_cap_and_protects_floors() {
+        let shared = Arc::new(SharedByteBudget::new(24_576));
+        assert_eq!(shared.max_bytes(), 24_576);
+        assert_eq!(shared.used_bytes(), 0);
+
+        let cache_a: ShardedArcCache<u64, u64> =
+            ShardedArcCache::with_shared_budget(256, 32_768, Arc::clone(&shared), 8_192);
+        let cache_b: ShardedArcCache<u64, u64> =
+            ShardedArcCache::with_shared_budget(256, 32_768, Arc::clone(&shared), 8_192);
+
+        // Fill cache_a up to the shared ceiling on its own.
+        for key in 0..48u64 {
+            cache_a.insert_sized(key, splitmix64(key), Arc::new(key), 1_024);
+            assert!(
+                shared.used_bytes() <= shared.max_bytes(),
+                "cache_a fill exceeded shared budget: {}",
+                shared.used_bytes()
+            );
+        }
+        assert_eq!(shared.used_bytes(), cache_a.approx_bytes());
+        assert!(cache_a.approx_bytes() > 16_384);
+
+        // Cache B can claim up to its protected 8 KiB floor without self-evicting.
+        for key in 1_000..1_008u64 {
+            cache_b.insert_sized(key, splitmix64(key), Arc::new(key), 1_024);
+        }
+        assert_eq!(cache_b.approx_bytes(), 8_192);
+        assert_eq!(
+            shared.used_bytes(),
+            cache_a.approx_bytes() + cache_b.approx_bytes()
+        );
+
+        // Subsequent inserts into cache_a shed from cache_a until combined usage returns <= 24 KiB,
+        // without draining cache_a below its 8 KiB floor or disturbing cache_b.
+        for key in 2_000..2_032u64 {
+            cache_a.insert_sized(key, splitmix64(key), Arc::new(key), 1_024);
+            assert!(
+                cache_a.approx_bytes() >= 8_192,
+                "cache_a dropped below protected floor: {}",
+                cache_a.approx_bytes()
+            );
+        }
+        assert!(shared.used_bytes() <= shared.max_bytes());
+        assert_eq!(cache_b.approx_bytes(), 8_192);
+
+        // Flood cache_b; combined total stays bounded and cache_b keeps at least its floor.
+        for key in 3_000..3_048u64 {
+            cache_b.insert_sized(key, splitmix64(key), Arc::new(key), 1_024);
+            assert!(
+                shared.used_bytes() <= shared.max_bytes(),
+                "cache_b flood exceeded shared budget: {}",
+                shared.used_bytes()
+            );
+            assert!(cache_b.approx_bytes() >= 8_192);
+        }
+
+        // Removing entries and dropping cache_b keep shared accounting exact.
+        cache_b.evict_retired_where(|k| k % 2 == 0);
+        assert_eq!(
+            shared.used_bytes(),
+            cache_a.approx_bytes() + cache_b.approx_bytes()
+        );
+        drop(cache_b);
+        assert_eq!(shared.used_bytes(), cache_a.approx_bytes());
+
+        cache_a.remove_where(|_| true);
+        assert_eq!(cache_a.approx_bytes(), 0);
+        assert_eq!(shared.used_bytes(), 0);
+    }
+
+    #[test]
+    fn neighbor_shedding_cursor_reaches_budget_without_overshoot() {
+        let max_bytes = 16_384;
+        let cache: ShardedArcCache<u64, u64> =
+            ShardedArcCache::with_capacity_and_bytes(256, max_bytes);
+        assert_eq!(cache.shard_count(), 32);
+
+        // Seed 1 small 512-byte entry in every shard (32 * 512 = 16_384 == exact budget).
+        for shard in 0..32u64 {
+            let key = shard + 1;
+            let hash = (splitmix64(key) & !31) | shard;
+            cache.insert_sized(key, hash, Arc::new(key), 512);
+        }
+        assert_eq!(cache.approx_bytes(), max_bytes);
+
+        // Insert a 2_048-byte entry into shard 5: requires shedding shard 5 plus 3 neighbor shards.
+        let large_key = 10_005u64;
+        let large_hash = (splitmix64(large_key) & !31) | 5;
+        cache.insert_sized(large_key, large_hash, Arc::new(large_key), 2_048);
+        assert!(
+            cache.approx_bytes() <= max_bytes,
+            "multi-shard shed overshot budget: {} > {max_bytes}",
+            cache.approx_bytes()
+        );
+        let cursor_after_first = cache.shed_cursor.load(Ordering::Relaxed);
+        assert!(
+            cursor_after_first >= 3,
+            "shed_cursor should advance past visited shards, got {cursor_after_first}"
+        );
+
+        // Insert 2_048-byte entries across a sparse bed of 256-byte entries (8 neighbor shards).
+        cache.remove_where(|_| true);
+        for shard in 0..32u64 {
+            for slot in 0..2u64 {
+                let key = 20_000 + shard * 10 + slot;
+                let hash = (splitmix64(key) & !31) | shard;
+                cache.insert_sized(key, hash, Arc::new(key), 256);
+            }
+        }
+        assert_eq!(cache.approx_bytes(), max_bytes);
+
+        for i in 0..20u64 {
+            let key = 30_000 + i;
+            let shard = (i * 3) & 31;
+            let hash = (splitmix64(key) & !31) | shard;
+            cache.insert_sized(key, hash, Arc::new(key), 2_048);
+            assert!(
+                cache.approx_bytes() <= max_bytes,
+                "insert {i} overshot budget: {} > {max_bytes}",
+                cache.approx_bytes()
+            );
+        }
+        assert!(cache.shed_cursor.load(Ordering::Relaxed) > cursor_after_first);
+    }
+
+    #[test]
+    fn evict_retired_where_skips_empty_shards_and_preserves_live_ghosts() {
+        let shared = Arc::new(SharedByteBudget::new(65_536));
+        let cache: ShardedArcCache<u64, u64> =
+            ShardedArcCache::with_shared_budget(128, 65_536, Arc::clone(&shared), 8_192);
+        assert_eq!(cache.shard_count(), 16);
+
+        // Populate only shard 0 so shards 1..16 have tags == 0.
+        let retired_key = 10u64;
+        let retired_hash = splitmix64(retired_key) & !15;
+        let live_key = 20u64;
+        let live_hash = splitmix64(live_key) & !15;
+        cache.insert_sized(retired_key, retired_hash, Arc::new(100), 512);
+        cache.insert_sized(live_key, live_hash, Arc::new(200), 768);
+        assert_eq!(cache.entry_count(), 2);
+        assert_eq!(cache.approx_bytes(), 1_280);
+        assert_eq!(shared.used_bytes(), 1_280);
+
+        // Record ghost entries in both occupied shard 0 and empty shard 1.
+        let live_ghost_shard0 = splitmix64(500) & !15;
+        let live_ghost_shard1 = (splitmix64(501) & !15) | 1;
+        assert!(!cache.touch_ghost_admission(live_ghost_shard0));
+        assert!(!cache.touch_ghost_admission(live_ghost_shard1));
+
+        // Hold empty shard 1's mutex while running evict_retired_where to prove it skips empty
+        // shards lock-free without ever attempting to lock shard 1.
+        let empty_shard_guard = cache.write_shards[1].mu.lock();
+        cache.evict_retired_where(|k| k == retired_key);
+        drop(empty_shard_guard);
+
+        assert!(cache.get(retired_key, retired_hash).is_none());
+        assert_eq!(cache.get(live_key, live_hash).as_deref(), Some(&200));
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(cache.approx_bytes(), 768);
+        assert_eq!(shared.used_bytes(), 768);
+
+        // Surviving ghost history in both shard 0 and shard 1 must stay intact.
+        assert!(cache.touch_ghost_admission(live_ghost_shard0));
+        assert!(cache.touch_ghost_admission(live_ghost_shard1));
+
+        // Full remove_where still resets ghost history as expected.
+        cache.remove_where(|_| true);
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(shared.used_bytes(), 0);
+        assert!(!cache.touch_ghost_admission(live_ghost_shard0));
+        assert!(!cache.touch_ghost_admission(live_ghost_shard1));
     }
 }

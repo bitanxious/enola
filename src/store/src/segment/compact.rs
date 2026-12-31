@@ -11,7 +11,8 @@ use std::sync::{Arc, OnceLock};
 use kernel::{CodecId, Key, NodeId, Sequence, StoredEvent, StreamId, Timestamp, time_bucket_start};
 
 use crate::index::{
-    BlockBloomProbe, Bloom2048, Bloom4096, FastBuildHasher, Fuse8, decode_uvarint, zigzag_decode,
+    BlockBloomProbe, Bloom2048, Bloom4096, FastBuildHasher, Fuse8, canonical_fts_to_filter_hash,
+    canonical_sender_to_filter_hash, decode_uvarint, unorder_u64_to_i64, zigzag_decode,
 };
 use crate::pool::segment_pool;
 use crate::postings::{
@@ -20,36 +21,51 @@ use crate::postings::{
     MULTIGRAN_BUDGET_NUM, MULTIGRAN_MIN_BLOCKS, POSTING_PAGE_KEYS, PostingDirBuilder,
     PostingGranularity, PostingPageMeta, RawCompactPostingPage, RawPostingPageBuilder,
     UNIVERSAL_DF_DEN, UNIVERSAL_DF_NUM, build_raw_ingested_page, compress_raw_ingested_pages_batch,
-    compress_raw_posting_pages_batch, decode_ingested_page, decode_posting_page,
-    delta_uvarint_byte_len, ordered_i64_to_u64, ordered_u64_to_i64, zstd_train_dict,
+    compress_raw_posting_pages_batch, count_delta_u32_fast, decode_ingested_page,
+    decode_posting_page, delta_uvarint_byte_len, ordered_i64_to_u64, ordered_u64_to_i64,
+    zstd_train_dict,
 };
 use crate::retention::RetentionTimeBasis;
 
 #[cfg(test)]
 use super::format::SegmentSummary;
 use super::format::{
-    BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COLUMN_COUNT, ColumnDesc, ColumnKind,
+    BlockKeyFilter, BlockMeta, COLUMN_COUNT, ColumnDesc, ColumnKind, DICT_COL_MAX_BYTES,
     FLAG_CONSTANT_KIND, FLAG_DELTA_ORIGINS, FLAG_SPARSE_EMPTY, FLAG_TIMES_GCD1000,
     FLAG_TIMES_UNSIGNED_DELTA, FLAG_ZSTD_SEG_DICT, FTS_ROW_LEVEL_MAX, FUSE8_FTS_MIN_KEYS,
-    FUSE8_PARENT_MIN_KEYS, FUSE8_SENDER_MIN_KEYS, L1_L2_PREUNION_MAX_NODES, PARALLEL_BLOCK_WAVE,
-    PASSTHROUGH_CHUNK_BLOCKS, PostingSectionKind, RAW_CODEC, ReaderOverlaysMap, SCRATCH_TRIM_BYTES,
-    SEGMENT_MAGIC, STREAM_MERGE_PAGE_BATCH, SectionRef, SegmentError, TRAILER_INDEX_FLAGS_MASK,
-    WAVE_RAW_BYTES_CAP, ZSTD_CODEC, ZSTD_MIN_BYTES, decode_sparse_parents, encode_sparse_parents,
-    expected_trailer_flags, temp_path_for_boot,
+    FUSE8_PARENT_MIN_KEYS, FUSE8_SENDER_MIN_KEYS, L1_L2_PREUNION_MAX_NODES,
+    MAX_COMPACT_BLOCK_HEADER_BYTES, PARALLEL_BLOCK_WAVE, PASSTHROUGH_CHUNK_BLOCKS,
+    ParsedBlockHeader, PostingSectionKind, RAW_CODEC, ReaderOverlaysMap, SCRATCH_TRIM_BYTES,
+    SEGMENT_MAGIC, STREAM_MERGE_PAGE_BATCH, SectionRef, SegmentError, TOPK_SUMMARY_SENDERS,
+    TRAILER_INDEX_FLAGS_MASK, TopKTracker, WAVE_RAW_BYTES_CAP, ZSTD_CODEC, ZSTD_MIN_BYTES,
+    decode_sparse_parents, encode_sparse_parents, expected_trailer_flags,
+    finalize_compact_block_in_place, temp_path_for_boot,
 };
 use super::reader::{KeyFilterPageCache, SegmentReader};
 use super::writer::{
     BlockRows, BuiltBlock, DictSnapshot, HashedWriter, IngestedBloomBuilder, OwnedBlockSource,
     OwnedWriteOptions, PassthroughKindInfo, SegmentBounds, SegmentIndexAcc, SliceSlot,
     SortedIngestedBuckets, SortedPostingBuckets, StagedSegment, StreamedIndexes,
-    StreamedIngestedSection, TempPathGuard, WorkSpanSpec, build_block_wave, build_overlays_section,
-    build_single_block_tl, compute_row_bits, empty_bounds, finish_segment_file_staged,
-    pack_column_into, pool_err, sort_block_postings_soa, sort_fts_postings_multigran,
-    sort_ingested_soa, sort_row_postings_soa, trim_vec, write_fresh_indexes_streaming,
+    StreamedIngestedSection, TempPathGuard, WorkSpanSpec, active_mini_groups,
+    build_block_mini_group_counts, build_block_wave, build_overlays_section, build_single_block_tl,
+    compute_row_bits, empty_bounds, finish_segment_file_staged, pack_column_into, pool_err,
+    sort_block_postings_soa, sort_canonical_sender_postings_soa, sort_fts_postings_multigran,
+    sort_ingested_soa, sort_row_postings_soa, trim_msd_sort_scratch, trim_vec,
+    write_fresh_indexes_streaming,
 };
 
 const PARALLEL_MERGE_MIN_PAGES: usize = 16;
 const SPLIT_SAMPLE_MAX_PER_DIR: usize = 512;
+const COMPACTION_DICT_MAX_SAMPLE_BYTES: usize = 512 << 10;
+const COMPACTION_DICT_REST_BUDGET_BYTES: usize = (COMPACTION_DICT_MAX_SAMPLE_BYTES * 4) / 5;
+const COMPACTION_DICT_TEXT_BUDGET_BYTES: usize =
+    COMPACTION_DICT_MAX_SAMPLE_BYTES - COMPACTION_DICT_REST_BUDGET_BYTES;
+const COMPACTION_DICT_MAX_SINGLE_SAMPLE: usize = 4 << 10;
+const COMPACTION_DICT_MAX_SAMPLED_BLOCKS: usize = 384;
+const COMPACTION_DICT_MIN_BLOCKS: u64 = 32;
+const COMPACTION_DICT_MIN_BYTES: usize = 16 << 10;
+const COMPACTION_DICT_MAX_BYTES: usize = 48 << 10;
+const SHARED_COMPACTION_DICT_MAX_AVG_EVENTS: u64 = 128;
 
 thread_local! {
     static COMPACT_DEC_SCRATCH: RefCell<CompactDecodeScratch> = RefCell::new(CompactDecodeScratch::new());
@@ -68,6 +84,11 @@ pub(crate) struct CompactInput {
     pub passthrough: PassthroughMode,
     /// Optional `(basis, target_epoch, epoch_ms)` epoch filter (`ts.div_euclid(epoch_ms) == target_epoch`).
     pub time_epoch_filter: Option<(RetentionTimeBasis, i64, i64)>,
+}
+
+pub(crate) struct SharedCompactionDict {
+    pub(crate) raw_dict: Vec<u8>,
+    pub(crate) encoder: Arc<zstd::dict::EncoderDictionary<'static>>,
 }
 
 struct ReaderDictRemap {
@@ -93,6 +114,8 @@ struct PassthroughState {
     remaps: Arc<[Vec<Option<u32>>]>,
     pt_new_bids: Arc<[Vec<u32>]>,
     has_passthrough: Arc<[bool]>,
+    block_mgs: Arc<[u8]>,
+    allow_mg: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,13 +240,15 @@ struct MergeRunsScratch {
 enum PostingBloomKind {
     None,
     Fts4096,
-    Hash2048,
+    Sender2048,
+    Parent2048,
 }
 
 enum LocalPostingBloom {
     None,
     Fts4096(Box<Bloom4096>),
-    Hash2048(Box<Bloom2048>),
+    Sender2048(Box<Bloom2048>),
+    Parent2048(Box<Bloom2048>),
 }
 
 impl LocalPostingBloom {
@@ -231,7 +256,8 @@ impl LocalPostingBloom {
         match kind {
             PostingBloomKind::None => Self::None,
             PostingBloomKind::Fts4096 => Self::Fts4096(Box::default()),
-            PostingBloomKind::Hash2048 => Self::Hash2048(Box::default()),
+            PostingBloomKind::Sender2048 => Self::Sender2048(Box::default()),
+            PostingBloomKind::Parent2048 => Self::Parent2048(Box::default()),
         }
     }
 
@@ -239,15 +265,19 @@ impl LocalPostingBloom {
     fn insert(&mut self, key: u64) {
         match self {
             Self::None => {}
-            Self::Fts4096(b) => b.insert_bit_u64(key),
-            Self::Hash2048(b) => b.insert_u64(key),
+            Self::Fts4096(b) => b.insert_bit_u64(canonical_fts_to_filter_hash(key)),
+            Self::Sender2048(b) => b.insert_u64(canonical_sender_to_filter_hash(key)),
+            Self::Parent2048(b) => b.insert_u64(key),
         }
     }
 
     fn merge_into(self, dst: &mut PostingBloomTarget<'_>) {
         match (self, dst) {
             (Self::Fts4096(src), PostingBloomTarget::Fts4096(target)) => target.merge_or(&src),
-            (Self::Hash2048(src), PostingBloomTarget::Hash2048(target)) => target.merge_or(&src),
+            (Self::Sender2048(src), PostingBloomTarget::Sender2048(target))
+            | (Self::Parent2048(src), PostingBloomTarget::Parent2048(target)) => {
+                target.merge_or(&src);
+            }
             _ => {}
         }
     }
@@ -256,7 +286,8 @@ impl LocalPostingBloom {
 enum PostingBloomTarget<'a> {
     None,
     Fts4096(&'a mut Bloom4096),
-    Hash2048(&'a mut Bloom2048),
+    Sender2048(&'a mut Bloom2048),
+    Parent2048(&'a mut Bloom2048),
 }
 
 impl PostingBloomTarget<'_> {
@@ -264,7 +295,8 @@ impl PostingBloomTarget<'_> {
         match self {
             Self::None => PostingBloomKind::None,
             Self::Fts4096(_) => PostingBloomKind::Fts4096,
-            Self::Hash2048(_) => PostingBloomKind::Hash2048,
+            Self::Sender2048(_) => PostingBloomKind::Sender2048,
+            Self::Parent2048(_) => PostingBloomKind::Parent2048,
         }
     }
 
@@ -272,8 +304,9 @@ impl PostingBloomTarget<'_> {
     fn insert(&mut self, key: u64) {
         match self {
             Self::None => {}
-            Self::Fts4096(b) => b.insert_bit_u64(key),
-            Self::Hash2048(b) => b.insert_u64(key),
+            Self::Fts4096(b) => b.insert_bit_u64(canonical_fts_to_filter_hash(key)),
+            Self::Sender2048(b) => b.insert_u64(canonical_sender_to_filter_hash(key)),
+            Self::Parent2048(b) => b.insert_u64(key),
         }
     }
 }
@@ -282,6 +315,17 @@ struct RangeMergeOutput {
     encoded_pages: Vec<(u64, PostingPageMeta, Vec<u8>)>,
     keys: Vec<u64>,
     bloom: LocalPostingBloom,
+    sender_topk: Option<TopKTracker<i64, TOPK_SUMMARY_SENDERS>>,
+    sender_topk_valid: bool,
+}
+
+type SenderTopKSummary = (Box<[(i64, u64)]>, u64);
+
+struct StreamedMergedPosting {
+    section: SectionRef,
+    dir: Vec<u8>,
+    fuse: Option<Fuse8>,
+    sender_topk: Option<SenderTopKSummary>,
 }
 
 #[cfg(test)]
@@ -952,15 +996,16 @@ fn push_next_input_stream(
     pos: usize,
 ) {
     let input = &inputs[r_idx];
-    let streams = input.reader.streams();
     let sid_opt = match &input.stream_indices {
         Some(indices) => indices
             .get(pos)
-            .and_then(|&sidx| streams.get(sidx as usize)),
-        None => streams.get(pos),
+            .and_then(|&sidx| input.reader.stream_at(sidx)),
+        None => u32::try_from(pos)
+            .ok()
+            .and_then(|sidx| input.reader.stream_at(sidx)),
     };
     if let Some(sid) = sid_opt {
-        heap.push(Reverse((sid.clone(), r_idx, pos)));
+        heap.push(Reverse((sid, r_idx, pos)));
     }
 }
 
@@ -1306,16 +1351,6 @@ fn plan_stream_passthrough_spans(
     (spans, total_out_blocks)
 }
 
-fn write_col_desc(frame_buf: &mut [u8], idx: usize, desc: ColumnDesc) {
-    let base = idx * 20;
-    frame_buf[base..base + 4].copy_from_slice(&desc.rel_offset.to_be_bytes());
-    frame_buf[base + 4..base + 8].copy_from_slice(&desc.packed_len.to_be_bytes());
-    frame_buf[base + 8..base + 12].copy_from_slice(&desc.raw_len.to_be_bytes());
-    frame_buf[base + 12..base + 14].copy_from_slice(&desc.codec.0.to_be_bytes());
-    frame_buf[base + 14..base + 16].copy_from_slice(&desc.flags.to_be_bytes());
-    frame_buf[base + 16..base + 20].copy_from_slice(&desc.crc32c.to_be_bytes());
-}
-
 fn remap_kinds_column(
     path: &Path,
     col_buf: &mut [u8],
@@ -1605,7 +1640,7 @@ fn rewrite_passthrough_block(
     orig_meta: &BlockMeta,
     new_bid: u32,
     stream_idx: u32,
-    descs: &[ColumnDesc; COLUMN_COUNT],
+    hdr: &ParsedBlockHeader,
     raw_buf: &[u8],
     reader: &SegmentReader,
     remap: &ReaderDictRemap,
@@ -1616,7 +1651,8 @@ fn rewrite_passthrough_block(
     zstd_scratch: &mut Vec<u8>,
     frame_buf: &mut Vec<u8>,
 ) -> Result<RewrittenPassthroughBlock, SegmentError> {
-    let body = &raw_buf[BLOCK_HEADER_BYTES..];
+    let descs = &hdr.descs;
+    let body = &raw_buf[hdr.header_len..];
     let (kind_counts, hour_counts) =
         extract_passthrough_agg_counts(orig_meta, descs, body, reader, remap, col_buf);
 
@@ -1630,18 +1666,25 @@ fn rewrite_passthrough_block(
     let text_desc = descs[ColumnKind::Text as usize];
     let rest_desc = descs[ColumnKind::Rest as usize];
     let min_dict_len = u32::try_from(ZSTD_MIN_BYTES).unwrap_or(64);
+    let max_dict_len = u32::try_from(DICT_COL_MAX_BYTES).unwrap_or(256 << 10);
     let rewrite_text = (mode == PassthroughMode::TextUpgrade && text_desc.raw_len > 0)
         || (text_desc.flags & FLAG_ZSTD_SEG_DICT != 0)
         || (seg_dict.is_some()
             && text_desc.raw_len >= min_dict_len
-            && text_desc.raw_len <= (64 << 10)
+            && text_desc.raw_len <= max_dict_len
             && (text_desc.codec == ZSTD_CODEC || text_desc.codec == RAW_CODEC));
     let rewrite_rest = (rest_desc.flags & FLAG_ZSTD_SEG_DICT != 0)
         || (seg_dict.is_some()
             && rest_desc.raw_len >= min_dict_len
-            && rest_desc.raw_len <= (64 << 10));
+            && rest_desc.raw_len <= max_dict_len);
 
-    if !rewrite_kinds && !rewrite_origins && !rewrite_parents && !rewrite_text && !rewrite_rest {
+    if reader.has_compact_blocks()
+        && !rewrite_kinds
+        && !rewrite_origins
+        && !rewrite_parents
+        && !rewrite_text
+        && !rewrite_rest
+    {
         let updated_meta = BlockMeta {
             block_id: new_bid,
             stream_idx,
@@ -1658,42 +1701,58 @@ fn rewrite_passthrough_block(
     }
 
     frame_buf.clear();
-    frame_buf.resize(BLOCK_HEADER_BYTES, 0);
+    frame_buf.resize(MAX_COMPACT_BLOCK_HEADER_BYTES, 0);
 
     let mut new_kind_mask = orig_meta.kind_mask;
     let mut remapped_kinds: Option<(u64, Vec<u16>)> = None;
+    let mut out_descs = [ColumnDesc {
+        rel_offset: 0,
+        packed_len: 0,
+        raw_len: 0,
+        codec: RAW_CODEC,
+        flags: FLAG_SPARSE_EMPTY,
+        crc32c: 0,
+    }; COLUMN_COUNT];
+    let mut known_crc_mask = 0u16;
+    let input_has_per_col_crcs = hdr.whole_block_crc.is_none();
 
     for (idx, &desc) in descs.iter().enumerate() {
-        let rel_offset = u32::try_from(frame_buf.len() - BLOCK_HEADER_BYTES).unwrap_or(u32::MAX);
+        let rel_offset =
+            u32::try_from(frame_buf.len() - MAX_COMPACT_BLOCK_HEADER_BYTES).unwrap_or(u32::MAX);
         let packed_start = frame_buf.len();
 
-        let copy_raw = |out: &mut Vec<u8>| -> Result<ColumnDesc, SegmentError> {
-            if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
-                return Ok(ColumnDesc {
-                    rel_offset,
-                    packed_len: 0,
-                    raw_len: 0,
-                    codec: desc.codec,
-                    flags: desc.flags,
-                    crc32c: desc.crc32c,
-                });
-            }
-            let start = desc.rel_offset as usize;
-            let end = start.checked_add(desc.packed_len as usize).ok_or_else(|| {
-                SegmentError::Corrupt {
+        let copy_raw =
+            |out: &mut Vec<u8>, known_mask: &mut u16| -> Result<ColumnDesc, SegmentError> {
+                if desc.flags & FLAG_SPARSE_EMPTY != 0 && desc.raw_len == 0 {
+                    *known_mask |= 1u16 << idx;
+                    return Ok(ColumnDesc {
+                        rel_offset,
+                        packed_len: 0,
+                        raw_len: 0,
+                        codec: desc.codec,
+                        flags: desc.flags,
+                        crc32c: 0,
+                    });
+                }
+                let start = desc.rel_offset as usize;
+                let end = start.checked_add(desc.packed_len as usize).ok_or_else(|| {
+                    SegmentError::Corrupt {
+                        path: path.to_path_buf(),
+                        reason: "column slice out of bounds during rewrite",
+                    }
+                })?;
+                let packed = body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
                     path: path.to_path_buf(),
                     reason: "column slice out of bounds during rewrite",
+                })?;
+                out.extend_from_slice(packed);
+                if input_has_per_col_crcs {
+                    *known_mask |= 1u16 << idx;
                 }
-            })?;
-            let packed = body.get(start..end).ok_or_else(|| SegmentError::Corrupt {
-                path: path.to_path_buf(),
-                reason: "column slice out of bounds during rewrite",
-            })?;
-            out.extend_from_slice(packed);
-            Ok(ColumnDesc { rel_offset, ..desc })
-        };
+                Ok(ColumnDesc { rel_offset, ..desc })
+            };
 
-        let out_desc = if idx == ColumnKind::Kinds as usize && rewrite_kinds {
+        out_descs[idx] = if idx == ColumnKind::Kinds as usize && rewrite_kinds {
             reader.unpack_single_column_from_body(desc, body, col_buf)?;
             let constant_kind = desc.flags & FLAG_CONSTANT_KIND != 0;
             let (km, low_km, high_ids) = remap_kinds_column(
@@ -1713,14 +1772,13 @@ fn rewrite_passthrough_block(
                 pack_column_into(col_buf, false, None, opts, zstd_scratch, frame_buf).0
             };
             let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
-            let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
             ColumnDesc {
                 rel_offset,
                 packed_len,
                 raw_len,
                 codec,
                 flags: desc.flags,
-                crc32c,
+                crc32c: 0,
             }
         } else if idx == ColumnKind::Origins as usize && rewrite_origins {
             reader.unpack_single_column_from_body(desc, body, col_buf)?;
@@ -1736,17 +1794,16 @@ fn rewrite_passthrough_block(
                 let raw_len = u32::try_from(col_buf.len()).unwrap_or(u32::MAX);
                 let codec = pack_column_into(col_buf, false, None, opts, zstd_scratch, frame_buf).0;
                 let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
-                let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
                 ColumnDesc {
                     rel_offset,
                     packed_len,
                     raw_len,
                     codec,
                     flags: desc.flags,
-                    crc32c,
+                    crc32c: 0,
                 }
             } else {
-                copy_raw(frame_buf)?
+                copy_raw(frame_buf, &mut known_crc_mask)?
             }
         } else if idx == ColumnKind::Parents as usize && rewrite_parents {
             reader.unpack_single_column_from_body(desc, body, col_buf)?;
@@ -1776,17 +1833,16 @@ fn rewrite_passthrough_block(
                 let codec =
                     pack_column_into(&reencoded, false, None, opts, zstd_scratch, frame_buf).0;
                 let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
-                let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
                 ColumnDesc {
                     rel_offset,
                     packed_len,
                     raw_len,
                     codec,
                     flags: desc.flags,
-                    crc32c,
+                    crc32c: 0,
                 }
             } else {
-                copy_raw(frame_buf)?
+                copy_raw(frame_buf, &mut known_crc_mask)?
             }
         } else if idx == ColumnKind::Text as usize && rewrite_text {
             reader.unpack_single_column_from_body(desc, body, col_buf)?;
@@ -1794,7 +1850,6 @@ fn rewrite_passthrough_block(
             let (codec, used_dict) =
                 pack_column_into(col_buf, true, seg_dict, opts, zstd_scratch, frame_buf);
             let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
-            let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
             let mut flags = desc.flags & !FLAG_ZSTD_SEG_DICT;
             if used_dict {
                 flags |= FLAG_ZSTD_SEG_DICT;
@@ -1805,7 +1860,7 @@ fn rewrite_passthrough_block(
                 raw_len,
                 codec,
                 flags,
-                crc32c,
+                crc32c: 0,
             }
         } else if idx == ColumnKind::Rest as usize && rewrite_rest {
             reader.unpack_single_column_from_body(desc, body, col_buf)?;
@@ -1813,7 +1868,6 @@ fn rewrite_passthrough_block(
             let (codec, used_dict) =
                 pack_column_into(col_buf, false, seg_dict, opts, zstd_scratch, frame_buf);
             let packed_len = u32::try_from(frame_buf.len() - packed_start).unwrap_or(u32::MAX);
-            let crc32c = crc32c::crc32c(&frame_buf[packed_start..]);
             let mut flags = desc.flags & !FLAG_ZSTD_SEG_DICT;
             if used_dict {
                 flags |= FLAG_ZSTD_SEG_DICT;
@@ -1824,26 +1878,25 @@ fn rewrite_passthrough_block(
                 raw_len,
                 codec,
                 flags,
-                crc32c,
+                crc32c: 0,
             }
         } else {
-            copy_raw(frame_buf)?
+            copy_raw(frame_buf, &mut known_crc_mask)?
         };
-
-        write_col_desc(frame_buf, idx, out_desc);
     }
 
+    let start = finalize_compact_block_in_place(&mut out_descs, known_crc_mask, frame_buf);
     let updated_meta = BlockMeta {
         block_id: new_bid,
         stream_idx,
         file_offset: 0,
-        block_len: u32::try_from(frame_buf.len()).unwrap_or(u32::MAX),
+        block_len: u32::try_from(frame_buf.len() - start).unwrap_or(u32::MAX),
         kind_mask: new_kind_mask,
         ..*orig_meta
     };
     Ok(RewrittenPassthroughBlock {
         meta: updated_meta,
-        raw_bytes: frame_buf.as_slice().to_vec(),
+        raw_bytes: frame_buf[start..].to_vec(),
         remapped_kinds,
         kind_counts,
         hour_counts,
@@ -2186,9 +2239,9 @@ fn execute_pure_passthrough_chunk(
         let new_bid = base_block_id + u32::try_from(offset).unwrap_or(u32::MAX);
         let reader = &inputs[reader_idx].reader;
         let mode = inputs[reader_idx].passthrough;
-        let descs = reader.read_raw_block_uncached_into(&meta, &mut dec.raw_buf)?;
+        let hdr = reader.read_raw_block_parsed_into(&meta, &mut dec.raw_buf)?;
         let can_pass = mode == PassthroughMode::TextUpgrade
-            || text_codec_passes_gate(&descs, target_text_codec_id);
+            || text_codec_passes_gate(&hdr.descs, target_text_codec_id);
         if can_pass {
             let key_filter =
                 reader.read_key_filter_cached(&kf_caches[reader_idx], meta.block_id)?;
@@ -2197,7 +2250,7 @@ fn execute_pure_passthrough_chunk(
                 &meta,
                 new_bid,
                 stream_idx,
-                &descs,
+                &hdr,
                 &dec.raw_buf,
                 reader,
                 &dict_remaps[reader_idx],
@@ -2224,7 +2277,7 @@ fn execute_pure_passthrough_chunk(
             dec.events.clear();
             reader.decode_block_from_raw_buf(
                 &meta,
-                &descs,
+                &hdr,
                 &dec.raw_buf,
                 &mut dec.cols,
                 &mut dec.events,
@@ -2282,9 +2335,9 @@ fn execute_compact_stream_task(
                     let reader = &inputs[r_idx].reader;
                     let mode = inputs[r_idx].passthrough;
                     let new_bid = base_block_id + u32::try_from(offset).unwrap_or(u32::MAX);
-                    let descs = reader.read_raw_block_uncached_into(&meta, &mut dec.raw_buf)?;
+                    let hdr = reader.read_raw_block_parsed_into(&meta, &mut dec.raw_buf)?;
                     let can_pass = mode == PassthroughMode::TextUpgrade
-                        || text_codec_passes_gate(&descs, target_text_codec_id);
+                        || text_codec_passes_gate(&hdr.descs, target_text_codec_id);
                     if can_pass {
                         let key_filter =
                             reader.read_key_filter_cached(&kf_caches[r_idx], meta.block_id)?;
@@ -2293,7 +2346,7 @@ fn execute_compact_stream_task(
                             &meta,
                             new_bid,
                             stream_idx,
-                            &descs,
+                            &hdr,
                             &dec.raw_buf,
                             reader,
                             &dict_remaps[r_idx],
@@ -2323,7 +2376,7 @@ fn execute_compact_stream_task(
                         dec.events.clear();
                         reader.decode_block_from_raw_buf(
                             &meta,
-                            &descs,
+                            &hdr,
                             &dec.raw_buf,
                             &mut dec.cols,
                             &mut dec.events,
@@ -2608,11 +2661,8 @@ fn for_each_input_block(
         }),
         Some(indices) => {
             for &sidx in indices.iter() {
-                let Some(sid) = reader.stream_at(sidx) else {
-                    continue;
-                };
                 let mut keep_going = true;
-                reader.for_each_stream_block::<SegmentError>(sid, |meta| {
+                reader.for_each_stream_idx_block::<SegmentError>(sidx, |meta| {
                     if !block_matches_epoch_filter(meta, epoch_filter) {
                         return Ok(true);
                     }
@@ -2655,35 +2705,131 @@ fn count_compaction_input_blocks(inputs: &[CompactInput]) -> Option<(u64, u64, V
     Some((total_blocks, total_events, input_block_counts))
 }
 
+struct DictSampleState {
+    sample_buf: Vec<u8>,
+    sample_sizes: Vec<usize>,
+    raw_buf: Vec<u8>,
+    col_buf: Vec<u8>,
+    rest_sampled_bytes: usize,
+    text_sampled_bytes: usize,
+    sampled_blocks: u64,
+    sampled_eligible_raw: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_block_for_dict(
+    reader: &SegmentReader,
+    meta: &BlockMeta,
+    text_uses_zstd: bool,
+    min_col_len: u32,
+    max_col_len: u32,
+    rest_budget: usize,
+    text_budget: usize,
+    max_sample_bytes: usize,
+    max_single_sample: usize,
+    st: &mut DictSampleState,
+) {
+    let Ok(hdr) = reader.read_raw_block_parsed_into(meta, &mut st.raw_buf) else {
+        return;
+    };
+    let Some(body) = st.raw_buf.get(hdr.header_len..) else {
+        return;
+    };
+    st.sampled_blocks += 1;
+    let rest_desc = hdr.descs[ColumnKind::Rest as usize];
+    let text_desc = hdr.descs[ColumnKind::Text as usize];
+
+    if rest_desc.raw_len >= min_col_len && rest_desc.raw_len <= max_col_len {
+        st.sampled_eligible_raw = st
+            .sampled_eligible_raw
+            .saturating_add(u64::from(rest_desc.raw_len));
+    }
+    if text_uses_zstd && text_desc.raw_len >= min_col_len && text_desc.raw_len <= max_col_len {
+        st.sampled_eligible_raw = st
+            .sampled_eligible_raw
+            .saturating_add(u64::from(text_desc.raw_len));
+    }
+
+    if rest_desc.raw_len >= min_col_len
+        && st.rest_sampled_bytes < rest_budget
+        && st.sample_buf.len() < max_sample_bytes
+        && reader
+            .unpack_single_column_from_body(rest_desc, body, &mut st.col_buf)
+            .is_ok()
+    {
+        let avail = rest_budget
+            .saturating_sub(st.rest_sampled_bytes)
+            .min(max_sample_bytes.saturating_sub(st.sample_buf.len()));
+        let len = st.col_buf.len().min(max_single_sample).min(avail);
+        if len >= 32 {
+            st.sample_buf.extend_from_slice(&st.col_buf[..len]);
+            st.sample_sizes.push(len);
+            st.rest_sampled_bytes += len;
+        }
+    }
+
+    let text_cap = if rest_desc.raw_len >= min_col_len {
+        text_budget.saturating_sub(st.text_sampled_bytes)
+    } else {
+        max_sample_bytes.saturating_sub(st.sample_buf.len())
+    };
+    if text_uses_zstd
+        && text_desc.raw_len >= min_col_len
+        && text_cap >= 32
+        && st.sample_buf.len() < max_sample_bytes
+        && reader
+            .unpack_single_column_from_body(text_desc, body, &mut st.col_buf)
+            .is_ok()
+    {
+        let avail = text_cap.min(max_sample_bytes.saturating_sub(st.sample_buf.len()));
+        let len = st.col_buf.len().min(max_single_sample).min(avail);
+        if len >= 32 {
+            st.sample_buf.extend_from_slice(&st.col_buf[..len]);
+            st.sample_sizes.push(len);
+            st.text_sampled_bytes += len;
+        }
+    }
+}
+
 fn maybe_train_compaction_dict(
     inputs: &[CompactInput],
     opts: &OwnedWriteOptions,
 ) -> Option<(Vec<u8>, Arc<zstd::dict::EncoderDictionary<'static>>)> {
-    const MAX_SAMPLE_BYTES: usize = 256 << 10;
-    const MAX_SINGLE_SAMPLE: usize = 4 << 10;
-    const MAX_SAMPLES: usize = 256;
-
-    // Only train per-segment dictionaries on L3 resting segments with high-cardinality small blocks.
-    if opts.zstd_level < 3 || opts.fast_text_codec {
+    if opts.zstd_level < 3 {
         return None;
     }
-    let (total_blocks, total_events, input_block_counts) = count_compaction_input_blocks(inputs)?;
-    if total_blocks < 32 || total_events / total_blocks.max(1) >= 128 {
+    let (total_blocks, _total_events, input_block_counts) = count_compaction_input_blocks(inputs)?;
+    if total_blocks < COMPACTION_DICT_MIN_BLOCKS {
         return None;
     }
 
-    let mut sample_buf = Vec::with_capacity(MAX_SAMPLE_BYTES);
-    let mut sample_sizes = Vec::with_capacity(MAX_SAMPLES);
-    let mut raw_buf = Vec::new();
-    let mut col_buf = Vec::new();
+    let text_uses_zstd = opts
+        .target_text_codec_id()
+        .is_none_or(|id| id == ZSTD_CODEC);
+    let min_col_len = u32::try_from(ZSTD_MIN_BYTES).unwrap_or(64);
+    let max_col_len = u32::try_from(DICT_COL_MAX_BYTES).unwrap_or(256 << 10);
 
-    let active_inputs = input_block_counts.iter().filter(|&&b| b > 0).count().max(1);
-    let per_input_budget = (MAX_SAMPLES / active_inputs).max(8);
+    let mut st = DictSampleState {
+        sample_buf: Vec::with_capacity(COMPACTION_DICT_MAX_SAMPLE_BYTES.min(256 << 10)),
+        sample_sizes: Vec::with_capacity(COMPACTION_DICT_MAX_SAMPLED_BLOCKS),
+        raw_buf: Vec::new(),
+        col_buf: Vec::new(),
+        rest_sampled_bytes: 0,
+        text_sampled_bytes: 0,
+        sampled_blocks: 0,
+        sampled_eligible_raw: 0,
+    };
+
+    let total_blocks_usize = usize::try_from(total_blocks).unwrap_or(usize::MAX).max(1);
     for (input, &bcount) in inputs.iter().zip(&input_block_counts) {
         if bcount == 0 {
             continue;
         }
         let reader = &input.reader;
+        let per_input_budget = bcount
+            .saturating_mul(COMPACTION_DICT_MAX_SAMPLED_BLOCKS)
+            .div_ceil(total_blocks_usize)
+            .max(1);
         let step = (bcount / per_input_budget).max(1);
         let mut seen = 0usize;
         let _ = for_each_input_block(input, |meta| {
@@ -2692,46 +2838,91 @@ fn maybe_train_compaction_dict(
             if !take_this {
                 return Ok(true);
             }
-            if sample_sizes.len() >= MAX_SAMPLES || sample_buf.len() >= MAX_SAMPLE_BYTES {
+            if st.sampled_blocks >= COMPACTION_DICT_MAX_SAMPLED_BLOCKS as u64
+                || st.sample_buf.len() >= COMPACTION_DICT_MAX_SAMPLE_BYTES
+            {
                 return Ok(false);
             }
-            if let Ok(descs) = reader.read_raw_block_uncached_into(meta, &mut raw_buf)
-                && let Some(body) = raw_buf.get(BLOCK_HEADER_BYTES..)
-            {
-                let rest_desc = descs[ColumnKind::Rest as usize];
-                let pick = if rest_desc.raw_len >= 64 {
-                    rest_desc
-                } else {
-                    descs[ColumnKind::Text as usize]
-                };
-                if pick.raw_len >= 64
-                    && reader
-                        .unpack_single_column_from_body(pick, body, &mut col_buf)
-                        .is_ok()
-                {
-                    let len = col_buf
-                        .len()
-                        .min(MAX_SINGLE_SAMPLE)
-                        .min(MAX_SAMPLE_BYTES.saturating_sub(sample_buf.len()));
-                    if len >= 32 {
-                        sample_buf.extend_from_slice(&col_buf[..len]);
-                        sample_sizes.push(len);
-                    }
-                }
-            }
-            Ok(sample_sizes.len() < MAX_SAMPLES && sample_buf.len() < MAX_SAMPLE_BYTES)
+            sample_block_for_dict(
+                reader,
+                meta,
+                text_uses_zstd,
+                min_col_len,
+                max_col_len,
+                COMPACTION_DICT_REST_BUDGET_BYTES,
+                COMPACTION_DICT_TEXT_BUDGET_BYTES,
+                COMPACTION_DICT_MAX_SAMPLE_BYTES,
+                COMPACTION_DICT_MAX_SINGLE_SAMPLE,
+                &mut st,
+            );
+            Ok(
+                st.sampled_blocks < COMPACTION_DICT_MAX_SAMPLED_BLOCKS as u64
+                    && st.sample_buf.len() < COMPACTION_DICT_MAX_SAMPLE_BYTES,
+            )
         });
-        if sample_sizes.len() >= MAX_SAMPLES || sample_buf.len() >= MAX_SAMPLE_BYTES {
+        if st.sampled_blocks >= COMPACTION_DICT_MAX_SAMPLED_BLOCKS as u64
+            || st.sample_buf.len() >= COMPACTION_DICT_MAX_SAMPLE_BYTES
+        {
             break;
         }
     }
 
-    let raw_dict = zstd_train_dict(&sample_buf, &sample_sizes, 32 << 10)?;
+    if st.sampled_blocks == 0 || st.sample_sizes.len() < 8 {
+        return None;
+    }
+    let est_raw = usize::try_from(
+        (u128::from(st.sampled_eligible_raw) * u128::from(total_blocks))
+            / u128::from(st.sampled_blocks),
+    )
+    .unwrap_or(usize::MAX);
+    let dict_size = (est_raw / 64).clamp(COMPACTION_DICT_MIN_BYTES, COMPACTION_DICT_MAX_BYTES);
+    let raw_dict = zstd_train_dict(&st.sample_buf, &st.sample_sizes, dict_size)?;
     let enc = Arc::new(zstd::dict::EncoderDictionary::copy(
         &raw_dict,
         opts.zstd_level,
     ));
     Some((raw_dict, enc))
+}
+
+pub(crate) fn train_shared_compaction_dict(
+    readers: &[Arc<SegmentReader>],
+    opts: &OwnedWriteOptions,
+) -> Option<Arc<SharedCompactionDict>> {
+    if opts.zstd_level < 3 || readers.is_empty() {
+        return None;
+    }
+    let inputs: Vec<CompactInput> = readers
+        .iter()
+        .map(|reader| CompactInput {
+            reader: Arc::clone(reader),
+            stream_indices: None,
+            passthrough: PassthroughMode::Disabled,
+            time_epoch_filter: None,
+        })
+        .collect();
+    let (raw_dict, encoder) = maybe_train_compaction_dict(&inputs, opts)?;
+    Some(Arc::new(SharedCompactionDict { raw_dict, encoder }))
+}
+
+fn resolve_compaction_dict(
+    inputs: &[CompactInput],
+    opts: &OwnedWriteOptions,
+    shared_dict: Option<&Arc<SharedCompactionDict>>,
+    acc: &mut SegmentIndexAcc,
+) -> Option<Arc<zstd::dict::EncoderDictionary<'static>>> {
+    if let Some(shared) = shared_dict {
+        let (total_blocks, total_events, _) = count_compaction_input_blocks(inputs)?;
+        if total_blocks >= COMPACTION_DICT_MIN_BLOCKS
+            && total_events / total_blocks.max(1) < SHARED_COMPACTION_DICT_MAX_AVG_EVENTS
+        {
+            acc.rest_dict_raw = Some(shared.raw_dict.clone());
+            return Some(Arc::clone(&shared.encoder));
+        }
+        return None;
+    }
+    let (raw_dict, enc_dict) = maybe_train_compaction_dict(inputs, opts)?;
+    acc.rest_dict_raw = Some(raw_dict);
+    Some(enc_dict)
 }
 
 pub(crate) fn compact_segments_streaming_staged(
@@ -2741,16 +2932,32 @@ pub(crate) fn compact_segments_streaming_staged(
     inner_workers: usize,
     dedup_fold: impl Fn(Vec<StoredEvent>) -> Vec<StoredEvent>,
 ) -> Result<Option<StagedSegment>, SegmentError> {
+    compact_segments_streaming_staged_with_dict(path, inputs, opts, inner_workers, None, dedup_fold)
+}
+
+pub(crate) fn compact_segments_streaming_staged_with_dict(
+    path: &Path,
+    inputs: &Arc<[CompactInput]>,
+    opts: &Arc<OwnedWriteOptions>,
+    inner_workers: usize,
+    shared_dict: Option<&Arc<SharedCompactionDict>>,
+    dedup_fold: impl Fn(Vec<StoredEvent>) -> Vec<StoredEvent>,
+) -> Result<Option<StagedSegment>, SegmentError> {
     #[cfg(test)]
     {
-        Ok(
-            compact_segments_inner_staged(path, inputs, opts, inner_workers, dedup_fold)?
-                .map(|(staged, _)| staged),
-        )
+        Ok(compact_segments_inner_staged(
+            path,
+            inputs,
+            opts,
+            inner_workers,
+            shared_dict,
+            dedup_fold,
+        )?
+        .map(|(staged, _)| staged))
     }
     #[cfg(not(test))]
     {
-        compact_segments_inner_staged(path, inputs, opts, inner_workers, dedup_fold)
+        compact_segments_inner_staged(path, inputs, opts, inner_workers, shared_dict, dedup_fold)
     }
 }
 
@@ -2762,7 +2969,7 @@ pub(super) fn compact_segments_inner(
     inner_workers: usize,
     dedup_fold: impl Fn(Vec<StoredEvent>) -> Vec<StoredEvent>,
 ) -> Result<Option<(SegmentSummary, CompactionStats)>, SegmentError> {
-    match compact_segments_inner_staged(path, inputs, opts, inner_workers, dedup_fold)? {
+    match compact_segments_inner_staged(path, inputs, opts, inner_workers, None, dedup_fold)? {
         Some((staged, stats)) => Ok(Some((staged.publish()?, stats))),
         None => Ok(None),
     }
@@ -2774,6 +2981,7 @@ fn compact_segments_inner_staged(
     inputs: &Arc<[CompactInput]>,
     opts: &Arc<OwnedWriteOptions>,
     inner_workers: usize,
+    shared_dict: Option<&Arc<SharedCompactionDict>>,
     dedup_fold: impl Fn(Vec<StoredEvent>) -> Vec<StoredEvent>,
 ) -> Result<Option<CompactInnerStagedOut>, SegmentError> {
     if inputs.is_empty() {
@@ -2796,12 +3004,7 @@ fn compact_segments_inner_staged(
     let row_bits = compute_row_bits(block_cap);
     let max_blocks = 1usize << (32 - usize::from(row_bits));
     let mut acc = SegmentIndexAcc::new(row_bits);
-    let seg_dict = if let Some((raw_dict, enc_dict)) = maybe_train_compaction_dict(inputs, opts) {
-        acc.rest_dict_raw = Some(raw_dict);
-        Some(enc_dict)
-    } else {
-        None
-    };
+    let seg_dict = resolve_compaction_dict(inputs, opts, shared_dict, &mut acc);
     let (nodes_preunioned, dict_remaps_vec) = preunion_compaction_dicts(path, inputs, &mut acc)?;
     let dict_remaps: Arc<[ReaderDictRemap]> = Arc::from(dict_remaps_vec);
     let expected_flags = expected_trailer_flags(opts.index);
@@ -3150,17 +3353,21 @@ fn compact_segments_inner_staged(
                 bids
             })
             .collect();
+        let (block_mgs, allow_mg) = build_block_mini_group_counts(&acc.blocks, row_bits);
         let pt = PassthroughState {
             inputs: Arc::clone(inputs),
             remaps: Arc::from(remaps),
             pt_new_bids: Arc::from(pt_new_bids),
             has_passthrough: Arc::from(has_passthrough),
+            block_mgs,
+            allow_mg,
         };
         write_passthrough_indexes_streaming(path, &mut out, &mut acc, opts, inner_workers, &pt)?
     } else {
         write_fresh_indexes_streaming(path, &mut out, &mut acc, opts, inner_workers)?
     };
     let (file, summary) = finish_segment_file_staged(out, &acc, &bounds, opts, indexes)?;
+    trim_msd_sort_scratch();
     let staged = StagedSegment::new(
         file,
         tmp_path,
@@ -3384,8 +3591,19 @@ const fn is_universal_df(block_df: usize, out_total_blocks: usize) -> bool {
 }
 
 #[inline]
-const fn multigran_budget_allows(saved_raw: usize, spent_raw: usize, extra_cost: usize) -> bool {
-    let budget = saved_raw.saturating_mul(MULTIGRAN_BUDGET_NUM) / MULTIGRAN_BUDGET_DEN;
+const fn multigran_budget_allows(
+    saved_raw: usize,
+    seen_fts_raw: usize,
+    spent_raw: usize,
+    extra_cost: usize,
+) -> bool {
+    let saved_budget = saved_raw.saturating_mul(MULTIGRAN_BUDGET_NUM) / MULTIGRAN_BUDGET_DEN;
+    let bounded_cap = seen_fts_raw / 50;
+    let budget = if saved_budget > bounded_cap {
+        saved_budget
+    } else {
+        bounded_cap
+    };
     spent_raw.saturating_add(extra_cost) <= budget
 }
 
@@ -3394,12 +3612,13 @@ fn try_multigran_budget_spend(
     candidate_ids: &[u32],
     block_ids: &[u32],
     saved_universal_raw: usize,
+    seen_fts_raw: usize,
     spent_promoted_raw: &mut usize,
 ) -> bool {
     let block_bytes = delta_uvarint_byte_len(block_ids);
     let cand_bytes = delta_uvarint_byte_len(candidate_ids);
     let cost = cand_bytes.saturating_sub(block_bytes).max(1);
-    if multigran_budget_allows(saved_universal_raw, *spent_promoted_raw, cost) {
+    if multigran_budget_allows(saved_universal_raw, seen_fts_raw, *spent_promoted_raw, cost) {
         *spent_promoted_raw += cost;
         true
     } else {
@@ -3411,20 +3630,31 @@ fn try_multigran_budget_spend(
 fn emit_mg_or_block_term(
     min_key: u64,
     out_total_blocks: usize,
+    block_mgs: &[u8],
+    allow_mg: bool,
     mg_ids: &[u32],
     block_ids: &[u32],
     saved_universal_raw: &mut usize,
+    seen_fts_raw: &mut usize,
     spent_promoted_raw: &mut usize,
     page_builder: &mut RawPostingPageBuilder,
     bloom_sink: &mut impl FnMut(u64),
 ) {
+    let block_bytes = delta_uvarint_byte_len(block_ids);
+    *seen_fts_raw = seen_fts_raw.saturating_add(block_bytes);
     if is_universal_df(block_ids.len(), out_total_blocks) {
-        *saved_universal_raw =
-            saved_universal_raw.saturating_add(delta_uvarint_byte_len(block_ids));
+        *saved_universal_raw = saved_universal_raw.saturating_add(block_bytes);
         page_builder.push_ids(min_key, PostingGranularity::Universal, &[]);
-    } else if out_total_blocks >= MULTIGRAN_MIN_BLOCKS
-        && mg_ids.len() < block_ids.len().saturating_mul(8)
-        && try_multigran_budget_spend(mg_ids, block_ids, *saved_universal_raw, spent_promoted_raw)
+    } else if allow_mg
+        && out_total_blocks >= MULTIGRAN_MIN_BLOCKS
+        && mg_ids.len() < active_mini_groups(block_ids, block_mgs) / 2
+        && try_multigran_budget_spend(
+            mg_ids,
+            block_ids,
+            *saved_universal_raw,
+            *seen_fts_raw,
+            spent_promoted_raw,
+        )
     {
         page_builder.push_ids(min_key, PostingGranularity::MiniGroup16, mg_ids);
     } else {
@@ -3438,11 +3668,14 @@ fn emit_merged_all_row_term(
     min_key: u64,
     row_bits: u8,
     out_total_blocks: usize,
+    block_mgs: &[u8],
+    allow_mg: bool,
     active_runs: &mut [MergeRun],
     merge_scratch: &mut MergeRunsScratch,
     merged_ids: &mut Vec<u32>,
     block_scratch: &mut Vec<u32>,
     saved_universal_raw: &mut usize,
+    seen_fts_raw: &mut usize,
     spent_promoted_raw: &mut usize,
     page_builder: &mut RawPostingPageBuilder,
     bloom_sink: &mut impl FnMut(u64),
@@ -3451,6 +3684,7 @@ fn emit_merged_all_row_term(
         && active_runs[0].ids.len() <= FTS_ROW_LEVEL_MAX
         && !is_universal_df(active_runs[0].ids.len(), out_total_blocks)
     {
+        *seen_fts_raw = seen_fts_raw.saturating_add(delta_uvarint_byte_len(&active_runs[0].ids));
         page_builder.push_ids(min_key, PostingGranularity::Row, &active_runs[0].ids);
         bloom_sink(min_key);
         return;
@@ -3458,33 +3692,45 @@ fn emit_merged_all_row_term(
     merge_sorted_u32_runs(active_runs, merge_scratch, merged_ids);
     if merged_ids.len() <= FTS_ROW_LEVEL_MAX && !is_universal_df(merged_ids.len(), out_total_blocks)
     {
+        *seen_fts_raw = seen_fts_raw.saturating_add(delta_uvarint_byte_len(merged_ids));
         page_builder.push_ids(min_key, PostingGranularity::Row, merged_ids);
         bloom_sink(min_key);
         return;
     }
     demote_ids_shifted(merged_ids, row_bits, block_scratch);
+    let block_bytes = delta_uvarint_byte_len(block_scratch);
     if is_universal_df(block_scratch.len(), out_total_blocks) {
-        *saved_universal_raw =
-            saved_universal_raw.saturating_add(delta_uvarint_byte_len(block_scratch));
+        *saved_universal_raw = saved_universal_raw.saturating_add(block_bytes);
+        *seen_fts_raw = seen_fts_raw.saturating_add(block_bytes);
         page_builder.push_ids(min_key, PostingGranularity::Universal, &[]);
         bloom_sink(min_key);
         return;
     }
-    let keep_row = merged_ids.len() <= FTS_ROW_LEVEL_MAX
+    let unconditional_row = merged_ids.len() <= FTS_ROW_LEVEL_MAX
         || (merged_ids.len() <= FTS_PROMOTE_ROW_MAX
-            && out_total_blocks >= MULTIGRAN_MIN_BLOCKS
-            && try_multigran_budget_spend(
-                merged_ids,
-                block_scratch,
-                *saved_universal_raw,
-                spent_promoted_raw,
-            ));
-    if keep_row {
+            && merged_ids.len() <= block_scratch.len().saturating_mul(2));
+    if unconditional_row {
+        *seen_fts_raw = seen_fts_raw.saturating_add(delta_uvarint_byte_len(merged_ids));
         page_builder.push_ids(min_key, PostingGranularity::Row, merged_ids);
         bloom_sink(min_key);
         return;
     }
-    if row_bits > MINI_GROUP_BITS {
+    let promoted_row = merged_ids.len() <= FTS_PROMOTE_ROW_MAX
+        && out_total_blocks >= MULTIGRAN_MIN_BLOCKS
+        && try_multigran_budget_spend(
+            merged_ids,
+            block_scratch,
+            *saved_universal_raw,
+            seen_fts_raw.saturating_add(block_bytes),
+            spent_promoted_raw,
+        );
+    if promoted_row {
+        *seen_fts_raw = seen_fts_raw.saturating_add(block_bytes);
+        page_builder.push_ids(min_key, PostingGranularity::Row, merged_ids);
+        bloom_sink(min_key);
+        return;
+    }
+    if allow_mg && row_bits > MINI_GROUP_BITS {
         let mini_shift = row_bits - MINI_GROUP_BITS;
         for id in merged_ids.iter_mut() {
             *id >>= mini_shift;
@@ -3493,15 +3739,19 @@ fn emit_merged_all_row_term(
         emit_mg_or_block_term(
             min_key,
             out_total_blocks,
+            block_mgs,
+            allow_mg,
             merged_ids,
             block_scratch,
             saved_universal_raw,
+            seen_fts_raw,
             spent_promoted_raw,
             page_builder,
             bloom_sink,
         );
         return;
     }
+    *seen_fts_raw = seen_fts_raw.saturating_add(block_bytes);
     page_builder.push_ids(min_key, PostingGranularity::Block, block_scratch);
     bloom_sink(min_key);
 }
@@ -3511,11 +3761,14 @@ fn emit_merged_adaptive_term(
     min_key: u64,
     row_bits: u8,
     out_total_blocks: usize,
+    block_mgs: &[u8],
+    allow_mg: bool,
     active_runs: &mut [MergeRun],
     merge_scratch: &mut MergeRunsScratch,
     merged_ids: &mut Vec<u32>,
     block_scratch: &mut Vec<u32>,
     saved_universal_raw: &mut usize,
+    seen_fts_raw: &mut usize,
     spent_promoted_raw: &mut usize,
     page_builder: &mut RawPostingPageBuilder,
     bloom_sink: &mut impl FnMut(u64),
@@ -3528,11 +3781,14 @@ fn emit_merged_adaptive_term(
             min_key,
             row_bits,
             out_total_blocks,
+            block_mgs,
+            allow_mg,
             active_runs,
             merge_scratch,
             merged_ids,
             block_scratch,
             saved_universal_raw,
+            seen_fts_raw,
             spent_promoted_raw,
             page_builder,
             bloom_sink,
@@ -3546,7 +3802,7 @@ fn emit_merged_adaptive_term(
             PostingGranularity::Row | PostingGranularity::MiniGroup16
         )
     });
-    if all_mg_or_row && row_bits > MINI_GROUP_BITS {
+    if allow_mg && all_mg_or_row && row_bits > MINI_GROUP_BITS {
         let mini_shift = row_bits - MINI_GROUP_BITS;
         for run in active_runs.iter_mut() {
             if run.granularity == PostingGranularity::Row {
@@ -3562,9 +3818,12 @@ fn emit_merged_adaptive_term(
         emit_mg_or_block_term(
             min_key,
             out_total_blocks,
+            block_mgs,
+            allow_mg,
             merged_ids,
             block_scratch,
             saved_universal_raw,
+            seen_fts_raw,
             spent_promoted_raw,
             page_builder,
             bloom_sink,
@@ -3587,9 +3846,10 @@ fn emit_merged_adaptive_term(
         }
     }
     merge_sorted_u32_runs(active_runs, merge_scratch, merged_ids);
+    let block_bytes = delta_uvarint_byte_len(merged_ids);
+    *seen_fts_raw = seen_fts_raw.saturating_add(block_bytes);
     if is_universal_df(merged_ids.len(), out_total_blocks) {
-        *saved_universal_raw =
-            saved_universal_raw.saturating_add(delta_uvarint_byte_len(merged_ids));
+        *saved_universal_raw = saved_universal_raw.saturating_add(block_bytes);
         page_builder.push_ids(min_key, PostingGranularity::Universal, &[]);
     } else {
         page_builder.push_ids(min_key, PostingGranularity::Block, merged_ids);
@@ -3610,7 +3870,7 @@ fn merge_posting_range_core(
     hi_excl: Option<u64>,
     zstd_level: i32,
     compress_workers: usize,
-    mut key_sink: impl FnMut(u64),
+    mut key_sink: impl FnMut(u64, PostingGranularity, u64),
     mut emit_batch: impl FnMut(Vec<(u64, PostingPageMeta, Vec<u8>)>) -> Result<(), SegmentError>,
 ) -> Result<(), SegmentError> {
     let row_mask = (1u32 << row_bits) - 1;
@@ -3658,6 +3918,7 @@ fn merge_posting_range_core(
     let mut merged_ids: Vec<u32> = Vec::new();
     let mut block_scratch: Vec<u32> = Vec::new();
     let mut saved_universal_raw = 0usize;
+    let mut seen_fts_raw = 0usize;
     let mut spent_promoted_raw = 0usize;
 
     while let Some(&Reverse((min_key, _))) = heap.peek() {
@@ -3685,8 +3946,18 @@ fn merge_posting_range_core(
         if fresh_passthrough_ok {
             if let Some(fc) = &mut fresh_cursor {
                 if let Some((key, granularity, bytes)) = fc.current() {
+                    if adaptive {
+                        seen_fts_raw = seen_fts_raw.saturating_add(bytes.len());
+                    }
                     page_builder.push_raw_bytes(key, granularity, bytes);
-                    key_sink(key);
+                    let doc_count = if kind == PostingSectionKind::Senders
+                        && granularity == PostingGranularity::Row
+                    {
+                        count_delta_u32_fast(bytes)
+                    } else {
+                        0
+                    };
+                    key_sink(key, granularity, doc_count);
                 }
                 fc.advance();
                 if let Some((next_k, _, _)) = fc.current() {
@@ -3723,7 +3994,14 @@ fn merge_posting_range_core(
                 if !adaptive && active_runs.is_empty() {
                     if let Some((key, granularity, bytes)) = fc.current() {
                         page_builder.push_raw_bytes(key, granularity, bytes);
-                        key_sink(key);
+                        let doc_count = if kind == PostingSectionKind::Senders
+                            && granularity == PostingGranularity::Row
+                        {
+                            count_delta_u32_fast(bytes)
+                        } else {
+                            0
+                        };
+                        key_sink(key, granularity, doc_count);
                     }
                     fc.advance();
                     if let Some((next_k, _, _)) = fc.current() {
@@ -3768,23 +4046,27 @@ fn merge_posting_range_core(
                 continue;
             }
             if adaptive {
+                let mut fts_sink = |k| key_sink(k, PostingGranularity::Block, 0);
                 emit_merged_adaptive_term(
                     min_key,
                     row_bits,
                     out_total_blocks,
+                    &passthrough.block_mgs,
+                    passthrough.allow_mg,
                     &mut active_runs,
                     &mut merge_scratch,
                     &mut merged_ids,
                     &mut block_scratch,
                     &mut saved_universal_raw,
+                    &mut seen_fts_raw,
                     &mut spent_promoted_raw,
                     &mut page_builder,
-                    &mut key_sink,
+                    &mut fts_sink,
                 );
             } else if active_runs.len() == 1 {
                 let run = &active_runs[0];
                 page_builder.push_ids(min_key, run.granularity, &run.ids);
-                key_sink(min_key);
+                key_sink(min_key, run.granularity, run.ids.len() as u64);
             } else {
                 let all_row = active_runs
                     .iter()
@@ -3805,7 +4087,7 @@ fn merge_posting_range_core(
                 };
                 merge_sorted_u32_runs(&active_runs, &mut merge_scratch, &mut merged_ids);
                 page_builder.push_ids(min_key, out_granularity, &merged_ids);
-                key_sink(min_key);
+                key_sink(min_key, out_granularity, merged_ids.len() as u64);
             }
         }
 
@@ -3928,7 +4210,18 @@ fn sample_posting_key_ranges(
     Ok(ranges)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[inline]
+const fn posting_filter_key_fn(kind: PostingSectionKind) -> fn(u64) -> u64 {
+    match kind {
+        PostingSectionKind::Fts => canonical_fts_to_filter_hash,
+        PostingSectionKind::Senders => canonical_sender_to_filter_hash,
+        PostingSectionKind::Parents | PostingSectionKind::SeqMap => |k| k,
+    }
+}
+
+type ParallelMergeResult = (Option<Fuse8>, Option<SenderTopKSummary>);
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn stream_merged_posting_ranges_parallel(
     path: &Path,
     out: &mut HashedWriter,
@@ -3945,12 +4238,16 @@ fn stream_merged_posting_ranges_parallel(
     inner_workers: usize,
     min_fuse_keys: Option<usize>,
     bloom_target: &mut PostingBloomTarget<'_>,
-) -> Result<Option<Fuse8>, SegmentError> {
+) -> Result<ParallelMergeResult, SegmentError> {
     let path_arc: Arc<Path> = Arc::from(path);
     let bloom_kind = bloom_target.kind();
     let collect_keys = min_fuse_keys.is_some();
+    let track_sender_topk = kind == PostingSectionKind::Senders;
     let mut key_chunks: Vec<Vec<u64>> = Vec::with_capacity(ranges.len());
     let mut total_keys = 0usize;
+    let mut global_sender_topk =
+        track_sender_topk.then(TopKTracker::<i64, TOPK_SUMMARY_SENDERS>::new);
+    let mut sender_topk_valid = track_sender_topk;
 
     for range_chunk in ranges.chunks(inner_workers) {
         let chunk_ranges: Arc<[(u64, Option<u64>)]> = Arc::from(range_chunk);
@@ -3966,6 +4263,9 @@ fn stream_merged_posting_ranges_parallel(
                 let mut encoded_pages = Vec::new();
                 let mut keys = Vec::new();
                 let mut local_bloom = LocalPostingBloom::new(bloom_kind);
+                let mut local_topk =
+                    track_sender_topk.then(TopKTracker::<i64, TOPK_SUMMARY_SENDERS>::new);
+                let mut local_topk_valid = track_sender_topk;
                 merge_posting_range_core(
                     &path_ref,
                     kind,
@@ -3978,10 +4278,17 @@ fn stream_merged_posting_ranges_parallel(
                     hi_excl,
                     zstd_level,
                     1,
-                    |k| {
+                    |k, gran, doc_count| {
                         local_bloom.insert(k);
                         if collect_keys {
                             keys.push(k);
+                        }
+                        if let Some(tracker) = local_topk.as_mut() {
+                            if gran == PostingGranularity::Row {
+                                tracker.push(unorder_u64_to_i64(k), doc_count);
+                            } else {
+                                local_topk_valid = false;
+                            }
                         }
                     },
                     |batch| {
@@ -3993,6 +4300,8 @@ fn stream_merged_posting_ranges_parallel(
                     encoded_pages,
                     keys,
                     bloom: local_bloom,
+                    sender_topk: local_topk,
+                    sender_topk_valid: local_topk_valid,
                 })
             })
             .map_err(|err| pool_err(path, err))?;
@@ -4013,15 +4322,31 @@ fn stream_merged_posting_ranges_parallel(
                 total_keys += range_out.keys.len();
                 key_chunks.push(range_out.keys);
             }
+            if track_sender_topk {
+                if !range_out.sender_topk_valid {
+                    sender_topk_valid = false;
+                } else if let (Some(dst), Some(src)) =
+                    (global_sender_topk.as_mut(), range_out.sender_topk)
+                {
+                    dst.merge(src);
+                }
+            }
         }
     }
 
-    Ok(min_fuse_keys
+    let filter_fn = posting_filter_key_fn(kind);
+    let fuse = min_fuse_keys
         .filter(|&min_k| total_keys > min_k)
         .and_then(|_| {
             let slices: Vec<&[u64]> = key_chunks.iter().map(Vec::as_slice).collect();
-            Fuse8::build_unique_slices(&slices)
-        }))
+            Fuse8::build_unique_slices_mapped(&slices, filter_fn)
+        });
+    let sender_topk = if sender_topk_valid {
+        global_sender_topk.map(TopKTracker::finish)
+    } else {
+        None
+    };
+    Ok((fuse, sender_topk))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4038,14 +4363,17 @@ fn stream_merged_posting_section(
     inner_workers: usize,
     min_fuse_keys: Option<usize>,
     mut bloom_target: PostingBloomTarget<'_>,
-) -> Result<(SectionRef, Vec<u8>, Option<Fuse8>), SegmentError> {
+) -> Result<StreamedMergedPosting, SegmentError> {
     let mut sec = out.begin_section();
     let mut dir_builder = PostingDirBuilder::default();
     let ranges = sample_posting_key_ranges(kind, fresh, passthrough, inner_workers)?;
 
-    let fuse = if ranges.len() <= 1 {
+    let (fuse, sender_topk) = if ranges.len() <= 1 {
         let collect_keys = min_fuse_keys.is_some();
+        let track_sender_topk = kind == PostingSectionKind::Senders;
         let mut keys = Vec::new();
+        let mut tracker = track_sender_topk.then(TopKTracker::<i64, TOPK_SUMMARY_SENDERS>::new);
+        let mut topk_valid = track_sender_topk;
         merge_posting_range_core(
             path,
             kind,
@@ -4058,10 +4386,17 @@ fn stream_merged_posting_section(
             None,
             zstd_level,
             inner_workers,
-            |k| {
+            |k, gran, doc_count| {
                 bloom_target.insert(k);
                 if collect_keys {
                     keys.push(k);
+                }
+                if let Some(t) = tracker.as_mut() {
+                    if gran == PostingGranularity::Row {
+                        t.push(unorder_u64_to_i64(k), doc_count);
+                    } else {
+                        topk_valid = false;
+                    }
                 }
             },
             |batch| {
@@ -4077,9 +4412,16 @@ fn stream_merged_posting_section(
                 Ok(())
             },
         )?;
-        min_fuse_keys
+        let filter_fn = posting_filter_key_fn(kind);
+        let fuse = min_fuse_keys
             .filter(|&min_k| keys.len() > min_k)
-            .and_then(|_| Fuse8::build_unique_slices(&[&keys]))
+            .and_then(|_| Fuse8::build_unique_slices_mapped(&[&keys], filter_fn));
+        let topk = if topk_valid {
+            tracker.map(TopKTracker::finish)
+        } else {
+            None
+        };
+        (fuse, topk)
     } else {
         stream_merged_posting_ranges_parallel(
             path,
@@ -4099,11 +4441,12 @@ fn stream_merged_posting_section(
             &mut bloom_target,
         )?
     };
-    Ok((
-        HashedWriter::finish_section(sec),
-        dir_builder.finish(),
+    Ok(StreamedMergedPosting {
+        section: HashedWriter::finish_section(sec),
+        dir: dir_builder.finish(),
         fuse,
-    ))
+        sender_topk,
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4269,9 +4612,11 @@ fn write_passthrough_indexes_streaming(
             &mut acc.fts_heavy_pairs,
             row_bits,
             None,
+            Arc::clone(&pt.block_mgs),
+            pt.allow_mg,
             inner_workers,
         )?;
-        stream_merged_posting_section(
+        let merged = stream_merged_posting_section(
             path,
             out,
             PostingSectionKind::Fts,
@@ -4284,34 +4629,56 @@ fn write_passthrough_indexes_streaming(
             inner_workers,
             Some(FUSE8_FTS_MIN_KEYS),
             PostingBloomTarget::Fts4096(&mut acc.fts_bloom),
-        )?
+        )?;
+        (merged.section, merged.dir, merged.fuse)
     } else {
         (out.write_section(&[])?, Vec::new(), None)
     };
 
-    let (senders, senders_dir, sender_fuse) = if opts.index.sender_enabled {
-        let sender_sorted = sort_row_postings_soa(path, &mut acc.sender_pairs, inner_workers)?;
-        stream_merged_posting_section(
-            path,
-            out,
-            PostingSectionKind::Senders,
-            false,
-            row_bits,
-            out_total_blocks,
-            sender_sorted.as_ref(),
-            pt,
-            zstd_level,
-            inner_workers,
-            Some(FUSE8_SENDER_MIN_KEYS),
-            PostingBloomTarget::Hash2048(&mut acc.sender_bloom),
-        )?
-    } else {
-        (out.write_section(&[])?, Vec::new(), None)
-    };
+    let (senders, senders_dir, sender_fuse, has_sender_topk, top_senders, sender_tail_max) =
+        if opts.index.sender_enabled {
+            let (sender_sorted, _) =
+                sort_canonical_sender_postings_soa(path, &mut acc.sender_pairs, inner_workers)?;
+            let merged = stream_merged_posting_section(
+                path,
+                out,
+                PostingSectionKind::Senders,
+                false,
+                row_bits,
+                out_total_blocks,
+                sender_sorted.as_ref(),
+                pt,
+                zstd_level,
+                inner_workers,
+                Some(FUSE8_SENDER_MIN_KEYS),
+                PostingBloomTarget::Sender2048(&mut acc.sender_bloom),
+            )?;
+            let (has_topk, top, tail_max) = match merged.sender_topk {
+                Some((top, tail_max)) => (true, top, tail_max),
+                None => (false, Box::default(), 0),
+            };
+            (
+                merged.section,
+                merged.dir,
+                merged.fuse,
+                has_topk,
+                top,
+                tail_max,
+            )
+        } else {
+            (
+                out.write_section(&[])?,
+                Vec::new(),
+                None,
+                false,
+                Box::default(),
+                0,
+            )
+        };
 
     let (parents, parents_dir, parent_fuse) = if acc.has_parents {
         let parent_sorted = sort_row_postings_soa(path, &mut acc.parent_pairs, inner_workers)?;
-        stream_merged_posting_section(
+        let merged = stream_merged_posting_section(
             path,
             out,
             PostingSectionKind::Parents,
@@ -4323,14 +4690,15 @@ fn write_passthrough_indexes_streaming(
             zstd_level,
             inner_workers,
             Some(FUSE8_PARENT_MIN_KEYS),
-            PostingBloomTarget::Hash2048(&mut acc.parent_bloom),
-        )?
+            PostingBloomTarget::Parent2048(&mut acc.parent_bloom),
+        )?;
+        (merged.section, merged.dir, merged.fuse)
     } else {
         (out.write_section(&[])?, Vec::new(), None)
     };
 
     let seq_sorted = sort_block_postings_soa(path, &mut acc.seq_pairs, inner_workers)?;
-    let (seq_map, seq_map_dir, _) = stream_merged_posting_section(
+    let seq_merged = stream_merged_posting_section(
         path,
         out,
         PostingSectionKind::SeqMap,
@@ -4344,6 +4712,7 @@ fn write_passthrough_indexes_streaming(
         None,
         PostingBloomTarget::None,
     )?;
+    let (seq_map, seq_map_dir) = (seq_merged.section, seq_merged.dir);
     drop(seq_sorted);
 
     let ing_sorted = sort_ingested_soa(path, &mut acc.ingested_rows, inner_workers)?;
@@ -4375,6 +4744,9 @@ fn write_passthrough_indexes_streaming(
         fts_fuse,
         sender_fuse,
         parent_fuse,
+        has_sender_topk,
+        top_senders,
+        sender_tail_max,
     })
 }
 

@@ -11,11 +11,13 @@ use crate::event::InstanceName;
 const DEFAULT_QUEUE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4_095);
 const DEFAULT_BATCH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(511);
 const DEFAULT_RING_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(65_535);
+pub const DEFAULT_RING_MAX_BYTES: usize = 16 << 20;
 const DEFAULT_REPLAY_IO_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 const DEFAULT_CIRCUIT_BREAKER: u32 = 12;
 const MAX_QUEUE: usize = 1_048_576;
 const MAX_BATCH: usize = 65_536;
 const MAX_RING_CAPACITY: usize = 16_777_216;
+const MAX_RING_MAX_BYTES: usize = 1 << 30;
 const MAX_REPLAY_IO_LIMIT: usize = 1_024;
 const MAX_FLUSH_MS: u64 = 3_600_000;
 const MAX_SHUTDOWN_MS: u64 = 3_600_000;
@@ -49,6 +51,7 @@ pub struct KernelConfig {
     pub restart_max_ms: u64,
     pub shutdown_ms: u64,
     pub ring_capacity: NonZeroUsize,
+    pub ring_max_bytes: usize,
     pub replay_io_limit: NonZeroUsize,
     pub circuit_breaker_failures: u32,
 }
@@ -88,6 +91,7 @@ impl Default for KernelConfig {
             restart_max_ms: 60_000,
             shutdown_ms: 10_000,
             ring_capacity: DEFAULT_RING_CAPACITY,
+            ring_max_bytes: DEFAULT_RING_MAX_BYTES,
             replay_io_limit: DEFAULT_REPLAY_IO_LIMIT,
             circuit_breaker_failures: DEFAULT_CIRCUIT_BREAKER,
         }
@@ -121,6 +125,9 @@ impl KernelConfig {
         }
         if self.ring_capacity.get() > MAX_RING_CAPACITY {
             return Err(ConfigError::Invalid("ringCapacity exceeds maximum"));
+        }
+        if self.ring_max_bytes > MAX_RING_MAX_BYTES {
+            return Err(ConfigError::Invalid("ringMaxBytes exceeds maximum"));
         }
         if self.replay_io_limit.get() > MAX_REPLAY_IO_LIMIT {
             return Err(ConfigError::Invalid("replayIoLimit exceeds maximum"));
@@ -216,5 +223,21 @@ mod tests {
         let jittered = config.delay(2, 42);
         assert!(jittered >= Duration::from_millis(1_600));
         assert!(jittered <= Duration::from_millis(2_400));
+    }
+
+    #[test]
+    fn ring_max_bytes_defaults_parses_and_validates() {
+        let defaults = KernelConfig::default();
+        assert_eq!(defaults.ring_max_bytes, DEFAULT_RING_MAX_BYTES);
+        assert_eq!(defaults.ring_max_bytes, 16 << 20);
+
+        let custom: Config = "[kernel]\nringMaxBytes = 4194304".parse().unwrap();
+        assert_eq!(custom.kernel.ring_max_bytes, 4 << 20);
+
+        let disabled: Config = "[kernel]\nringMaxBytes = 0".parse().unwrap();
+        assert_eq!(disabled.kernel.ring_max_bytes, 0);
+
+        let too_large = format!("[kernel]\nringMaxBytes = {}", MAX_RING_MAX_BYTES + 1);
+        assert!(too_large.parse::<Config>().is_err());
     }
 }

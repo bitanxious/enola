@@ -35,7 +35,7 @@ use kernel::{
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 
-use crate::cache::ShardedArcCache;
+use crate::cache::{ShardedArcCache, SharedByteBudget};
 #[cfg(feature = "files")]
 use crate::files::FileStore;
 use crate::index::{FastBuildHasher, splitmix64};
@@ -95,6 +95,8 @@ pub const DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES: usize = 256 << 20;
 pub const DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES: usize = 32 << 20;
 /// Default byte budget for cached per-block key filter pages (`32 MiB`).
 pub const DEFAULT_KEY_FILTER_CACHE_MAX_BYTES: usize = 32 << 20;
+/// Default unified byte budget across all five read caches (`384 MiB`).
+pub const DEFAULT_SHARED_CACHE_MAX_BYTES: usize = 384 << 20;
 #[cfg(feature = "mesh")]
 const DEFAULT_HYDRATED_CACHE_MAX_BYTES: u64 = 512 << 20;
 #[cfg(feature = "mesh")]
@@ -176,6 +178,7 @@ pub struct RemoteReaderConfig {
     pub posting_page_cache_max_bytes: usize,
     pub ingested_page_cache_max_bytes: usize,
     pub key_filter_cache_max_bytes: usize,
+    pub shared_cache_max_bytes: usize,
 }
 
 #[cfg(feature = "mesh")]
@@ -196,6 +199,7 @@ impl Default for RemoteReaderConfig {
             posting_page_cache_max_bytes: DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES,
             ingested_page_cache_max_bytes: DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES,
             key_filter_cache_max_bytes: DEFAULT_KEY_FILTER_CACHE_MAX_BYTES,
+            shared_cache_max_bytes: DEFAULT_SHARED_CACHE_MAX_BYTES,
         }
     }
 }
@@ -232,6 +236,8 @@ pub struct StoreConfig {
     pub posting_page_cache_max_bytes: usize,
     pub ingested_page_cache_max_bytes: usize,
     pub key_filter_cache_max_bytes: usize,
+    /// Unified byte budget across all five read caches (`0` disables the shared cap).
+    pub shared_cache_max_bytes: usize,
     #[cfg(feature = "mesh")]
     pub hydrated_cache_max_bytes: u64,
     pub initial_epoch: u64,
@@ -528,6 +534,7 @@ impl StoreConfig {
             posting_page_cache_max_bytes: DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES,
             ingested_page_cache_max_bytes: DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES,
             key_filter_cache_max_bytes: DEFAULT_KEY_FILTER_CACHE_MAX_BYTES,
+            shared_cache_max_bytes: DEFAULT_SHARED_CACHE_MAX_BYTES,
             #[cfg(feature = "mesh")]
             hydrated_cache_max_bytes: DEFAULT_HYDRATED_CACHE_MAX_BYTES,
             initial_epoch: 1,
@@ -894,16 +901,21 @@ impl Store {
             config.data_dir.join("cache/segments"),
             config.hydrated_cache_max_bytes,
         );
-        let reader_cap = config.reader_cache_entries;
-        let reader_max_bytes = config.reader_cache_max_bytes;
-        let block_cap = config.block_cache_entries;
-        let block_max_bytes = config.block_cache_max_bytes;
-        let posting_cap = config.posting_page_cache_entries;
-        let posting_max_bytes = config.posting_page_cache_max_bytes;
-        let ingested_cap = config.ingested_page_cache_entries;
-        let ingested_max_bytes = config.ingested_page_cache_max_bytes;
-        let key_filter_cap = config.key_filter_cache_entries;
-        let key_filter_max_bytes = config.key_filter_cache_max_bytes;
+        let cache_spec = ReadCacheSpec {
+            reader_entries: config.reader_cache_entries,
+            reader_max_bytes: config.reader_cache_max_bytes,
+            block_entries: config.block_cache_entries,
+            block_max_bytes: config.block_cache_max_bytes,
+            posting_entries: config.posting_page_cache_entries,
+            posting_max_bytes: config.posting_page_cache_max_bytes,
+            ingested_entries: config.ingested_page_cache_entries,
+            ingested_max_bytes: config.ingested_page_cache_max_bytes,
+            key_filter_entries: config.key_filter_cache_entries,
+            key_filter_max_bytes: config.key_filter_cache_max_bytes,
+            shared_max_bytes: config.shared_cache_max_bytes,
+        };
+        let (readers, blocks, posting_pages, ingested_pages, key_filters) =
+            build_read_caches(&cache_spec);
         let retention_floor = manifest.retention_floor_seq()?;
         let orphan_sweep = crash_sweep_ids.map(|live_ids| {
             let data_dir = config.data_dir.clone();
@@ -956,20 +968,11 @@ impl Store {
                 empty_hot: Arc::new(HotState::default()),
                 catalog: ArcSwap::from_pointee(catalog),
                 open_files,
-                readers: ShardedArcCache::with_capacity_and_bytes(reader_cap, reader_max_bytes),
-                blocks: ShardedArcCache::with_capacity_and_bytes(block_cap, block_max_bytes),
-                posting_pages: ShardedArcCache::with_capacity_and_bytes(
-                    posting_cap,
-                    posting_max_bytes,
-                ),
-                ingested_pages: ShardedArcCache::with_capacity_and_bytes(
-                    ingested_cap,
-                    ingested_max_bytes,
-                ),
-                key_filters: ShardedArcCache::with_capacity_and_bytes(
-                    key_filter_cap,
-                    key_filter_max_bytes,
-                ),
+                readers,
+                blocks,
+                posting_pages,
+                ingested_pages,
+                key_filters,
             },
             health_errors: Mutex::new(HealthErrors {
                 last_seal: None,
@@ -1304,6 +1307,11 @@ impl Store {
         self.inner.compact_step()
     }
 
+    /// Executes a single throttled background compaction step, returning `true` if work was done.
+    pub fn compact_step_background(&self) -> Result<bool, StoreError> {
+        self.inner.compact_step_background()
+    }
+
     /// Seals all pending WAL data and runs compaction steps until quiescent.
     pub fn compact_all(&self) -> Result<(), StoreError> {
         self.inner.compact_all()
@@ -1589,14 +1597,16 @@ impl StoreInner {
     fn evict_segment_id_caches(&self, seg_id: SegmentId) {
         self.read.readers.remove(seg_id, hash_seg_id(seg_id));
         self.read.open_files.remove(seg_id.0);
-        self.read.blocks.remove_where(|(id, _)| id == seg_id);
+        self.read.blocks.evict_retired_where(|(id, _)| id == seg_id);
         self.read
             .posting_pages
-            .remove_where(|(id, _, _)| id == seg_id);
+            .evict_retired_where(|(id, _, _)| id == seg_id);
         self.read
             .ingested_pages
-            .remove_where(|(id, _)| id == seg_id);
-        self.read.key_filters.remove_where(|(id, _)| id == seg_id);
+            .evict_retired_where(|(id, _)| id == seg_id);
+        self.read
+            .key_filters
+            .evict_retired_where(|(id, _)| id == seg_id);
     }
 
     fn evict_segment_id_set(&self, set: &HashSet<SegmentId, FastBuildHasher>) {
@@ -1604,16 +1614,18 @@ impl StoreInner {
             self.read.readers.remove(seg_id, hash_seg_id(seg_id));
             self.read.open_files.remove(seg_id.0);
         }
-        self.read.blocks.remove_where(|(id, _)| set.contains(&id));
+        self.read
+            .blocks
+            .evict_retired_where(|(id, _)| set.contains(&id));
         self.read
             .posting_pages
-            .remove_where(|(id, _, _)| set.contains(&id));
+            .evict_retired_where(|(id, _, _)| set.contains(&id));
         self.read
             .ingested_pages
-            .remove_where(|(id, _)| set.contains(&id));
+            .evict_retired_where(|(id, _)| set.contains(&id));
         self.read
             .key_filters
-            .remove_where(|(id, _)| set.contains(&id));
+            .evict_retired_where(|(id, _)| set.contains(&id));
     }
 
     fn evict_segment_caches(&self, retired: &[SegmentMeta]) {
@@ -1861,7 +1873,7 @@ impl StoreInner {
         let (text_codec, fast_text_codec, zstd_level) = match level {
             SegmentLevel::L0 | SegmentLevel::L1 => (None, false, 1),
             SegmentLevel::L2 => (Some(Arc::from(local.config.text_codec.as_str())), true, 3),
-            SegmentLevel::L3 => (Some(Arc::from(local.config.text_codec.as_str())), false, 3),
+            SegmentLevel::L3 => (Some(Arc::from(local.config.text_codec.as_str())), false, 5),
         };
         Arc::new(OwnedWriteOptions {
             codecs: Arc::clone(&self.codecs),
@@ -2125,6 +2137,111 @@ fn to_storage_err<E: std::error::Error + Send + Sync + 'static>(
     }
 }
 
+struct ReadCacheSpec {
+    reader_entries: usize,
+    reader_max_bytes: usize,
+    block_entries: usize,
+    block_max_bytes: usize,
+    posting_entries: usize,
+    posting_max_bytes: usize,
+    ingested_entries: usize,
+    ingested_max_bytes: usize,
+    key_filter_entries: usize,
+    key_filter_max_bytes: usize,
+    shared_max_bytes: usize,
+}
+
+type ReadCacheTuple = (
+    ShardedArcCache<SegmentId, SegmentReader>,
+    ShardedArcCache<(SegmentId, u32), CachedBlockEntry>,
+    ShardedArcCache<(SegmentId, u8, u32), DecodedPostingPage>,
+    ShardedArcCache<(SegmentId, u32), DecodedIngestedPage>,
+    ShardedArcCache<(SegmentId, u32), KeyFilterPage>,
+);
+
+fn build_read_caches(spec: &ReadCacheSpec) -> ReadCacheTuple {
+    if spec.shared_max_bytes == 0 {
+        return (
+            ShardedArcCache::with_capacity_and_bytes(spec.reader_entries, spec.reader_max_bytes),
+            ShardedArcCache::with_capacity_and_bytes(spec.block_entries, spec.block_max_bytes),
+            ShardedArcCache::with_capacity_and_bytes(spec.posting_entries, spec.posting_max_bytes),
+            ShardedArcCache::with_capacity_and_bytes(
+                spec.ingested_entries,
+                spec.ingested_max_bytes,
+            ),
+            ShardedArcCache::with_capacity_and_bytes(
+                spec.key_filter_entries,
+                spec.key_filter_max_bytes,
+            ),
+        );
+    }
+
+    let extra_above_default = spec
+        .reader_max_bytes
+        .saturating_sub(DEFAULT_READER_CACHE_MAX_BYTES)
+        .saturating_add(
+            spec.block_max_bytes
+                .saturating_sub(DEFAULT_BLOCK_CACHE_MAX_BYTES),
+        )
+        .saturating_add(
+            spec.posting_max_bytes
+                .saturating_sub(DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES),
+        )
+        .saturating_add(
+            spec.ingested_max_bytes
+                .saturating_sub(DEFAULT_INGESTED_PAGE_CACHE_MAX_BYTES),
+        )
+        .saturating_add(
+            spec.key_filter_max_bytes
+                .saturating_sub(DEFAULT_KEY_FILTER_CACHE_MAX_BYTES),
+        );
+    let effective_shared = if spec.shared_max_bytes == DEFAULT_SHARED_CACHE_MAX_BYTES {
+        spec.shared_max_bytes.saturating_add(extra_above_default)
+    } else {
+        spec.shared_max_bytes
+    };
+
+    let shared = Arc::new(SharedByteBudget::new(effective_shared));
+    let reader_floor = (effective_shared / 4).min(spec.reader_max_bytes);
+    let block_floor = (effective_shared / 6).min(spec.block_max_bytes);
+    let posting_floor = (effective_shared / 6).min(spec.posting_max_bytes);
+    let ingested_floor = (effective_shared / 24).min(spec.ingested_max_bytes);
+    let key_filter_floor = (effective_shared / 24).min(spec.key_filter_max_bytes);
+
+    (
+        ShardedArcCache::with_shared_budget(
+            spec.reader_entries,
+            spec.reader_max_bytes,
+            Arc::clone(&shared),
+            reader_floor,
+        ),
+        ShardedArcCache::with_shared_budget(
+            spec.block_entries,
+            spec.block_max_bytes,
+            Arc::clone(&shared),
+            block_floor,
+        ),
+        ShardedArcCache::with_shared_budget(
+            spec.posting_entries,
+            spec.posting_max_bytes,
+            Arc::clone(&shared),
+            posting_floor,
+        ),
+        ShardedArcCache::with_shared_budget(
+            spec.ingested_entries,
+            spec.ingested_max_bytes,
+            Arc::clone(&shared),
+            ingested_floor,
+        ),
+        ShardedArcCache::with_shared_budget(
+            spec.key_filter_entries,
+            spec.key_filter_max_bytes,
+            shared,
+            key_filter_floor,
+        ),
+    )
+}
+
 #[cfg(feature = "mesh")]
 fn build_remote_read_hot(
     cfg: &RemoteReaderConfig,
@@ -2132,6 +2249,20 @@ fn build_remote_read_hot(
     last_seq: u64,
     retention_floor: u64,
 ) -> ReadHot {
+    let spec = ReadCacheSpec {
+        reader_entries: cfg.reader_cache_entries,
+        reader_max_bytes: cfg.reader_cache_max_bytes,
+        block_entries: cfg.block_cache_entries,
+        block_max_bytes: cfg.block_cache_max_bytes,
+        posting_entries: cfg.posting_page_cache_entries,
+        posting_max_bytes: cfg.posting_page_cache_max_bytes,
+        ingested_entries: cfg.ingested_page_cache_entries,
+        ingested_max_bytes: cfg.ingested_page_cache_max_bytes,
+        key_filter_entries: cfg.key_filter_cache_entries,
+        key_filter_max_bytes: cfg.key_filter_cache_max_bytes,
+        shared_max_bytes: cfg.shared_cache_max_bytes,
+    };
+    let (readers, blocks, posting_pages, ingested_pages, key_filters) = build_read_caches(&spec);
     ReadHot {
         last_seq: AtomicU64::new(last_seq),
         retention_floor_seq: AtomicU64::new(retention_floor),
@@ -2139,26 +2270,11 @@ fn build_remote_read_hot(
         empty_hot: Arc::new(HotState::default()),
         catalog: ArcSwap::from_pointee(catalog),
         open_files: Arc::new(SegmentFilePool::new(DEFAULT_OPEN_SEGMENT_FILES)),
-        readers: ShardedArcCache::with_capacity_and_bytes(
-            cfg.reader_cache_entries,
-            cfg.reader_cache_max_bytes,
-        ),
-        blocks: ShardedArcCache::with_capacity_and_bytes(
-            cfg.block_cache_entries,
-            cfg.block_cache_max_bytes,
-        ),
-        posting_pages: ShardedArcCache::with_capacity_and_bytes(
-            cfg.posting_page_cache_entries,
-            cfg.posting_page_cache_max_bytes,
-        ),
-        ingested_pages: ShardedArcCache::with_capacity_and_bytes(
-            cfg.ingested_page_cache_entries,
-            cfg.ingested_page_cache_max_bytes,
-        ),
-        key_filters: ShardedArcCache::with_capacity_and_bytes(
-            cfg.key_filter_cache_entries,
-            cfg.key_filter_cache_max_bytes,
-        ),
+        readers,
+        blocks,
+        posting_pages,
+        ingested_pages,
+        key_filters,
     }
 }
 

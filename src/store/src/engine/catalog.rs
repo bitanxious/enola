@@ -202,6 +202,13 @@ impl SegmentEntry {
         })
     }
 
+    fn from_lazy(meta: SegmentMeta, leases: Option<&Arc<LeaseTable>>) -> Arc<Self> {
+        let lease = leases.and_then(|table| {
+            (meta.replicas & REPLICA_BIT_LOCAL != 0).then(|| table.acquire(meta.seg_id))
+        });
+        Self::from_boot_lazy(meta, lease)
+    }
+
     #[inline]
     pub(super) fn may_contain_source(&self, source: &InstanceName) -> bool {
         self.filter
@@ -1330,12 +1337,36 @@ impl LiveCatalog {
         Ok(())
     }
 
+    pub(super) fn ensure_all_cold_hydrated(
+        &self,
+        manifest: Option<&ManifestDb>,
+    ) -> Result<(), ManifestError> {
+        let Some(db) = manifest else {
+            return Ok(());
+        };
+        let mut err: Option<ManifestError> = None;
+        self.cold.for_each_non_empty_bucket(|_, cold_bucket| {
+            if !cold_bucket.is_hydrated()
+                && let Err(e) = cold_bucket.slabs(Some(db))
+            {
+                err = Some(e);
+                return false;
+            }
+            true
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_delta(
         &self,
         retired: &[SegmentMeta],
         added: Vec<(SegmentMeta, Option<SegmentFilter>)>,
         leases: &Arc<LeaseTable>,
     ) -> Self {
+        let was_hydrated: [bool; 256] = std::array::from_fn(|i| self.cold.buckets[i].is_hydrated());
         let mut retired_set: HashSet<SegmentId, FastBuildHasher> =
             HashSet::with_capacity_and_hasher(retired.len(), FastBuildHasher);
         let mut hot_touched = false;
@@ -1357,14 +1388,19 @@ impl LiveCatalog {
             HashMap::with_hasher(FastBuildHasher);
         for (meta, filter) in added {
             let bucket = meta.bucket;
-            let entry = SegmentEntry::from_item(meta, filter, Some(leases));
             if let Some(b) = bucket {
                 cold_touched[usize::from(b)] = true;
                 any_cold_touched = true;
+                let entry = if was_hydrated[usize::from(b)] {
+                    SegmentEntry::from_item(meta, filter, Some(leases))
+                } else {
+                    drop(filter);
+                    SegmentEntry::from_lazy(meta, Some(leases))
+                };
                 added_cold.entry(b).or_default().push(entry);
             } else {
                 hot_touched = true;
-                added_hot.push(entry);
+                added_hot.push(SegmentEntry::from_item(meta, filter, Some(leases)));
             }
         }
 
@@ -1385,7 +1421,7 @@ impl LiveCatalog {
                     let key = u8::try_from(b_idx).unwrap_or(0);
                     let bucket_added = added_cold.remove(&key).unwrap_or_default();
                     let merged = merge_entries(&old_bucket.entries, &retired_set, bucket_added);
-                    let rebuilt = if old_bucket.is_hydrated() {
+                    let rebuilt = if was_hydrated[b_idx] {
                         ColdBucket::from_hydrated(merged)
                     } else {
                         ColdBucket::from_unhydrated(merged)
@@ -2061,4 +2097,148 @@ fn merge_slab_entries(
         }
     }
     merged
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use kernel::Timestamp;
+
+    use crate::manifest::SegmentLevel;
+    use crate::segment::SegmentKeyRange;
+
+    use super::*;
+
+    fn test_segment_meta(seg_id: u64, bucket: Option<u8>, seq: u64) -> SegmentMeta {
+        let seq = Sequence::new(NonZeroU64::new(seq).unwrap());
+        SegmentMeta {
+            seg_id: SegmentId(seg_id),
+            level: if bucket.is_some() {
+                SegmentLevel::L3
+            } else {
+                SegmentLevel::L0
+            },
+            bucket,
+            rel_path: format!("blocks/test/{seg_id:08}.eblk"),
+            epoch: 1,
+            size_bytes: 1_024,
+            sha256: [0u8; 32],
+            event_count: 10,
+            min_seq: seq,
+            max_seq: seq,
+            earliest_at: Timestamp::from_millis(1_000),
+            latest_at: Timestamp::from_millis(2_000),
+            earliest_ingested_at: Timestamp::from_millis(1_000),
+            latest_ingested_at: Timestamp::from_millis(2_000),
+            replicas: REPLICA_BIT_LOCAL,
+        }
+    }
+
+    fn test_segment_filter(kind_name: &str) -> SegmentFilter {
+        SegmentFilter {
+            has_parents: false,
+            has_fts: false,
+            has_senders: false,
+            has_ingested_fine: false,
+            has_ingested_coarse: false,
+            fts: TermFilter4096::None,
+            senders: TermFilter2048::None,
+            parents: TermFilter2048::None,
+            ingested_bloom: None,
+            kinds: LabelFilter::Exact(Box::from([Kind::try_from(kind_name).unwrap()])),
+            sources: LabelFilter::Unknown,
+            streams: LabelFilter::Unknown,
+            has_short_text: false,
+            ascii_chars: [0, 0],
+            key_range: SegmentKeyRange::default(),
+        }
+    }
+
+    #[test]
+    fn apply_delta_keeps_unhydrated_cold_buckets_lazy_and_retains_hydrated_filters() {
+        let leases = LeaseTable::new();
+        let unhydrated_bucket = 10u8;
+        let hydrated_bucket = 20u8;
+        let empty_bucket = 30u8;
+
+        let initial = LiveCatalog::from_boot_metas(
+            vec![
+                test_segment_meta(1, Some(unhydrated_bucket), 10),
+                test_segment_meta(2, Some(hydrated_bucket), 20),
+            ],
+            HashMap::new(),
+            &leases,
+        );
+        initial
+            .ensure_bucket_hydrated(hydrated_bucket, None)
+            .unwrap();
+        assert!(!initial.cold.buckets[usize::from(unhydrated_bucket)].is_hydrated());
+        assert!(initial.cold.buckets[usize::from(hydrated_bucket)].is_hydrated());
+        assert!(!initial.cold.buckets[usize::from(empty_bucket)].is_hydrated());
+
+        let next = initial.apply_delta(
+            &[],
+            vec![
+                (
+                    test_segment_meta(11, Some(unhydrated_bucket), 110),
+                    Some(test_segment_filter("alpha")),
+                ),
+                (
+                    test_segment_meta(21, Some(hydrated_bucket), 120),
+                    Some(test_segment_filter("beta")),
+                ),
+                (
+                    test_segment_meta(31, Some(empty_bucket), 130),
+                    Some(test_segment_filter("gamma")),
+                ),
+            ],
+            &leases,
+        );
+
+        // Unhydrated buckets stay unhydrated and drop the in-memory filter on newly added entries.
+        let b_unhydrated = &next.cold.buckets[usize::from(unhydrated_bucket)];
+        assert!(!b_unhydrated.is_hydrated());
+        let added_unhydrated = b_unhydrated
+            .entries
+            .iter()
+            .find(|e| e.meta.seg_id == SegmentId(11))
+            .expect("missing seg 11 in unhydrated bucket");
+        assert!(added_unhydrated.filter.get().is_none());
+
+        let b_empty = &next.cold.buckets[usize::from(empty_bucket)];
+        assert!(!b_empty.is_hydrated());
+        let added_empty = b_empty
+            .entries
+            .iter()
+            .find(|e| e.meta.seg_id == SegmentId(31))
+            .expect("missing seg 31 in previously empty bucket");
+        assert!(added_empty.filter.get().is_none());
+
+        // Already-hydrated bucket stays hydrated and retains the new segment's filter in memory.
+        let b_hydrated = &next.cold.buckets[usize::from(hydrated_bucket)];
+        assert!(b_hydrated.is_hydrated());
+        let added_hydrated = b_hydrated
+            .entries
+            .iter()
+            .find(|e| e.meta.seg_id == SegmentId(21))
+            .expect("missing seg 21 in hydrated bucket");
+        assert!(
+            added_hydrated
+                .filter
+                .get()
+                .and_then(Option::as_ref)
+                .is_some()
+        );
+
+        let slabs = b_hydrated.slabs(None).unwrap();
+        assert_eq!(slabs.len(), 1);
+        let beta = Kind::try_from("beta").unwrap();
+        let other = Kind::try_from("other").unwrap();
+        let beta_mask = slabs[0].probe_kind_mask(slabs[0].full_mask(), &beta);
+        let other_mask = slabs[0].probe_kind_mask(slabs[0].full_mask(), &other);
+        // Seg 21 (slot 0, newest) matches "beta" and is pruned for "other"; Seg 2 (slot 1, no filter)
+        // stays in fallback for both.
+        assert_eq!(beta_mask & 1, 1);
+        assert_eq!(other_mask & 1, 0);
+    }
 }

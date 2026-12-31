@@ -20,16 +20,19 @@ use sha2::{Digest, Sha256};
 use crate::engine::{WalChunk, WalFrozen};
 use crate::index::{
     Bloom2048, Bloom4096, FastBuildHasher, Fuse8, INGESTED_BLOOM_MAX_BUCKETS,
-    INGESTED_SHIFT_COARSE, INGESTED_SHIFT_FINE, decode_uvarint, encode_uvarint,
-    for_each_folded_char, hash_i64_u64, hash_origin, ingested_coarse_hash, ingested_fine_hash,
-    pack_bigram, pack_trigram_raw, pack_unigram, roll_trigram_raw, shortlex_cmp, splitmix64,
-    zigzag_encode,
+    INGESTED_SHIFT_COARSE, INGESTED_SHIFT_FINE, canonical_fts_to_filter_hash,
+    canonical_sender_to_filter_hash, decode_uvarint, encode_uvarint, for_each_folded_char,
+    hash_i64_u64, hash_origin, ingested_coarse_hash, ingested_fine_hash, ordered_i64_to_u64,
+    pack_bigram, pack_canonical_bigram, pack_canonical_unigram, pack_trigram_raw,
+    pack_trigram_raw_to_canonical, pack_unigram, roll_trigram_raw, shortlex_cmp, splitmix64,
+    unorder_u64_to_i64, zigzag_encode,
 };
 use crate::pool::{PoolError, segment_pool};
 use crate::postings::{
     BucketEncoded, FTS_PROMOTE_ROW_MAX, IngestedBucket, MINI_GROUP_BITS, MULTIGRAN_BUDGET_DEN,
-    MULTIGRAN_BUDGET_NUM, MULTIGRAN_MIN_BLOCKS, PostingGranularity, UNIVERSAL_DF_DEN,
-    UNIVERSAL_DF_NUM, delta_uvarint_byte_len, ordered_i64_to_u64, ordered_u64_to_i64,
+    MULTIGRAN_BUDGET_NUM, MULTIGRAN_MIN_BLOCKS, POSTING_PAGE_KEYS, PostingDirBuilder,
+    PostingGranularity, RawCompactPostingPage, RawPostingPageBuilder, UNIVERSAL_DF_DEN,
+    UNIVERSAL_DF_NUM, compress_raw_posting_pages_batch, delta_uvarint_byte_len,
     stream_ingested_buckets, stream_posting_buckets, stream_single_ingested_bucket,
     stream_single_posting_bucket, zstd_compress_dict_scratch, zstd_compress_tl_scratch,
 };
@@ -41,27 +44,33 @@ use crate::postings::{
 use crate::wal::sync_dir;
 
 use super::format::{
-    BLOCK_HEADER_BYTES, BlockKeyFilter, BlockMeta, COLUMN_COUNT, ColumnKind, Directory,
-    FLAG_CONSTANT_KIND, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, FLAG_DELTA_ORIGINS, FLAG_SPARSE_EMPTY,
-    FLAG_TIMES_GCD1000, FLAG_TIMES_UNSIGNED_DELTA, FLAG_UNIT_STRIDE_SEQ, FLAG_ZSTD_SEG_DICT,
-    FTS_ROW_LEVEL_MAX, FUSE8_FTS_MIN_KEYS, FUSE8_PARENT_MIN_KEYS, FUSE8_SENDER_MIN_KEYS,
-    IndexConfig, IndexPageRef, KEY_RANGE_MAX_BYTES, MAX_AGG_HOUR_BUCKETS, OverlayEntry,
-    PAGE_BLOCKS, PARALLEL_BLOCK_WAVE, RADIX_PARALLEL_MIN_LEN, RAW_CODEC,
+    BlockKeyFilter, BlockMeta, COLUMN_COUNT, ColumnDesc, ColumnKind, DICT_COL_MAX_BYTES, Directory,
+    FLAG_CONSTANT_KIND, FLAG_CUTS_NO_UNSHAPED_REST, FLAG_CUTS_SINGLE_SPAN_TRANSPOSED,
+    FLAG_DELTA_ORIGINS, FLAG_SPARSE_EMPTY, FLAG_TIMES_GCD1000, FLAG_TIMES_UNSIGNED_DELTA,
+    FLAG_UNIT_STRIDE_SEQ, FLAG_ZSTD_SEG_DICT, FTS_ROW_LEVEL_MAX, FUSE8_FTS_MIN_KEYS,
+    FUSE8_PARENT_MIN_KEYS, FUSE8_SENDER_MIN_KEYS, IndexConfig, IndexPageRef, KEY_RANGE_MAX_BYTES,
+    MAX_AGG_HOUR_BUCKETS, MAX_COMPACT_BLOCK_HEADER_BYTES, OverlayEntry, PAGE_BLOCKS,
+    PARALLEL_BLOCK_WAVE, RADIX_PARALLEL_MIN_LEN, RAW_CODEC, RAW_FLAG_CUTS_NO_UNSHAPED_REST,
     RAW_FLAG_CUTS_SINGLE_SPAN_TRANSPOSED, RAW_FLAG_HAS_DEDUPS, RAW_FLAG_HAS_PARENTS,
     RAW_FLAG_INGESTED_GCD1000, RAW_FLAG_INGESTED_UNSIGNED_DELTA, RAW_FLAG_KIND_CONSTANT,
     RAW_FLAG_ORIGINS_DELTA, RAW_FLAG_TIMES_GCD1000, RAW_FLAG_TIMES_UNSIGNED_DELTA,
     RAW_FLAG_UNIT_STRIDE_SEQ, SCRATCH_TRIM_BYTES, SEGMENT_MAGIC, SEQUENCE_STRIDE,
-    SHORT_TERM_EPOCH_MAX_UNIQUE, SHORT_TERM_EPOCH_SLOTS, SectionRef, SegmentError, SegmentFilter,
-    SegmentKeyRange, SegmentSummary, TRAILER_BYTES, TRAILER_FLAG_ADAPTIVE_KEY_FILTERS,
-    TRAILER_FLAG_AGG_SUMMARY, TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER,
-    TRAILER_FLAG_REST_DICT, TermFilter2048, TermFilter4096, WRITE_BUF_BYTES, ZSTD_CODEC,
-    ZSTD_MIN_BYTES, build_kinds_label_filter, build_sources_label_filter,
+    SHORT_TERM_EPOCH_MAX_UNIQUE, SHORT_TERM_EPOCH_SLOTS, STREAM_MERGE_PAGE_BATCH, SectionRef,
+    SegmentError, SegmentFilter, SegmentKeyRange, SegmentSummary, TOPK_SUMMARY_SENDERS,
+    TOPK_SUMMARY_STREAMS, TRAILER_BYTES, TRAILER_FLAG_ADAPTIVE_KEY_FILTERS,
+    TRAILER_FLAG_AGG_SUMMARY, TRAILER_FLAG_COLUMNAR_META, TRAILER_FLAG_COMPACT_BLOCKS,
+    TRAILER_FLAG_COMPRESSED_META, TRAILER_FLAG_DETACHED_FILTER, TRAILER_FLAG_REST_DICT,
+    TRAILER_FLAG_TOPK_SUMMARY, TermFilter2048, TermFilter4096, TopKTracker, WRITE_BUF_BYTES,
+    ZSTD_CODEC, ZSTD_MIN_BYTES, build_kinds_label_filter, build_sources_label_filter,
     build_streams_label_filter, compress_section, encode_adaptive_key_filter_page,
-    encode_block_page, encode_dicts, encode_directory, encode_hot_index_dirs, encode_overlays,
-    encode_sparse_dedups, encode_sparse_parents, expected_trailer_flags, temp_path_for_boot,
+    encode_block_page_columnar, encode_dicts_compact, encode_directory, encode_hot_index_dirs,
+    encode_overlays, encode_sparse_dedups, encode_sparse_parents, expected_trailer_flags,
+    finalize_compact_block_in_place, temp_path_for_boot,
 };
 
 const RADIX_PARTITION_SINGLE_MIN_LEN: usize = 65_536;
+const QUANTILE_SAMPLE_SIZE: usize = 4_096;
+const FTS_FLUSH_BATCH_MAX: usize = 16;
 
 thread_local! {
     static BLOCK_ENC_SCRATCH: RefCell<BlockEncoderScratch> = RefCell::new(BlockEncoderScratch::new());
@@ -207,7 +216,7 @@ pub(super) struct BuiltBlock {
 
 #[derive(Clone, Copy)]
 pub(super) struct BlockTermEntry {
-    pub(super) hashed: u64,
+    pub(super) key: u64,
     pub(super) count: u16,
     pub(super) mg_mask: u16,
 }
@@ -357,10 +366,12 @@ impl StagedSegment {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct BlockEncoderScratch {
     pub(super) cols: RawBlockColumns,
     pub(super) key_filter: BlockKeyFilterAcc,
     pub(super) all_single_span: bool,
+    pub(super) has_unshaped_or_dropped_rest_span: bool,
     pub(super) cuts_gaps: Vec<u8>,
     pub(super) cuts_tlens: Vec<u8>,
     pub(super) cuts_tails: Vec<u8>,
@@ -491,6 +502,9 @@ pub(super) struct StreamedIndexes {
     pub(super) fts_fuse: Option<Fuse8>,
     pub(super) sender_fuse: Option<Fuse8>,
     pub(super) parent_fuse: Option<Fuse8>,
+    pub(super) has_sender_topk: bool,
+    pub(super) top_senders: Box<[(i64, u64)]>,
+    pub(super) sender_tail_max: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -537,6 +551,9 @@ struct IndexBlobs {
     fts_fuse: Option<Fuse8>,
     sender_fuse: Option<Fuse8>,
     parent_fuse: Option<Fuse8>,
+    has_sender_topk: bool,
+    top_senders: Box<[(i64, u64)]>,
+    sender_tail_max: u64,
 }
 
 #[derive(Clone)]
@@ -593,6 +610,9 @@ struct FreshSortedBuckets {
     overlays: Vec<u8>,
     fts_sorted: Option<SortedPostingBuckets>,
     sender_sorted: Option<SortedPostingBuckets>,
+    has_sender_topk: bool,
+    top_senders: Box<[(i64, u64)]>,
+    sender_tail_max: u64,
     parent_sorted: Option<SortedPostingBuckets>,
     seq_sorted: Option<SortedPostingBuckets>,
     ing_sorted: Option<SortedIngestedBuckets>,
@@ -844,6 +864,7 @@ impl BlockEncoderScratch {
             cols: RawBlockColumns::default(),
             key_filter: BlockKeyFilterAcc::default(),
             all_single_span: true,
+            has_unshaped_or_dropped_rest_span: false,
             cuts_gaps: Vec::new(),
             cuts_tlens: Vec::new(),
             cuts_tails: Vec::new(),
@@ -881,6 +902,7 @@ impl BlockEncoderScratch {
         self.cols.clear();
         self.key_filter.clear();
         self.all_single_span = true;
+        self.has_unshaped_or_dropped_rest_span = false;
         self.cuts_gaps.clear();
         self.cuts_tlens.clear();
         self.cuts_tails.clear();
@@ -2281,6 +2303,7 @@ fn write_segment_from_source_staged(
 
     let indexes = write_fresh_indexes_streaming(path, &mut out, acc, opts, inner_workers)?;
     let (file, summary) = finish_segment_file_staged(out, acc, &bounds, opts, indexes)?;
+    trim_msd_sort_scratch();
     Ok(StagedSegment::new(
         file,
         tmp_path,
@@ -2683,6 +2706,9 @@ pub(super) fn build_single_block_tl(
             scratch.cols.cuts.extend_from_slice(&scratch.cuts_tlens);
             scratch.cols.cuts.extend_from_slice(&scratch.cuts_tails);
         }
+        if !scratch.has_unshaped_or_dropped_rest_span {
+            scratch.cols.col_flags |= RAW_FLAG_CUTS_NO_UNSHAPED_REST;
+        }
 
         scratch.seq_strides.sort_unstable();
         scratch.seq_strides.dedup();
@@ -2738,14 +2764,14 @@ pub(super) fn build_single_block_tl(
             scratch.file_hashes.clone()
         };
 
-        frame_block_columns_into(
+        let frame_start = frame_block_columns_into(
             &scratch.cols,
             opts,
             seg_dict,
             &mut scratch.zstd_scratch,
             &mut scratch.frame_buf,
         );
-        let bytes = scratch.frame_buf.as_slice().to_vec();
+        let bytes = scratch.frame_buf[frame_start..].to_vec();
         scratch.trim();
 
         let meta = BlockMeta {
@@ -2803,7 +2829,7 @@ fn finalize_block_fts_pairs(
     if !any_heavy {
         let mut kept_rows = PostingPairsSoa::with_capacity(raw_pairs.len());
         for &(term_id, doc_id) in raw_pairs {
-            kept_rows.push(block_terms[term_id as usize].hashed, doc_id);
+            kept_rows.push(block_terms[term_id as usize].key, doc_id);
         }
         return (kept_rows, mg_pairs, heavy_pairs);
     }
@@ -2818,7 +2844,7 @@ fn finalize_block_fts_pairs(
     for &(term_id, doc_id) in raw_pairs {
         let entry = block_terms[term_id as usize];
         if usize::from(entry.count) <= FTS_ROW_LEVEL_MAX {
-            kept_rows.push(entry.hashed, doc_id);
+            kept_rows.push(entry.key, doc_id);
         }
     }
     let track_mg = row_bits > MINI_GROUP_BITS;
@@ -2842,16 +2868,16 @@ fn finalize_block_fts_pairs(
             if track_mg {
                 let mut mask = entry.mg_mask;
                 if active_mg_count <= 1 || (mask & full_mg_mask) == full_mg_mask {
-                    heavy_pairs.push(entry.hashed, block_id);
+                    heavy_pairs.push(entry.key, block_id);
                 } else {
                     while mask != 0 {
                         let g = mask.trailing_zeros();
                         mask &= mask - 1;
-                        mg_pairs.push(entry.hashed, mg_base | g);
+                        mg_pairs.push(entry.key, mg_base | g);
                     }
                 }
             } else {
-                heavy_pairs.push(entry.hashed, block_id);
+                heavy_pairs.push(entry.key, block_id);
             }
         }
     }
@@ -3055,7 +3081,8 @@ fn push_short_epoch(
         return;
     }
     let mask = SHORT_TERM_EPOCH_SLOTS - 1;
-    let mut slot = usize::try_from(h).unwrap_or(0) & mask;
+    let shift = 64 - SHORT_TERM_EPOCH_SLOTS.trailing_zeros();
+    let mut slot = usize::try_from(h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift).unwrap_or(0);
     loop {
         if epochs[slot] != epoch {
             if out.len() < SHORT_TERM_EPOCH_MAX_UNIQUE {
@@ -3092,9 +3119,9 @@ fn append_block_short_terms(
             let bit = word.trailing_zeros() as usize;
             word &= word - 1;
             let b = u8::try_from((word_idx << 6) | bit).unwrap_or(0);
-            let h = pack_unigram(char::from(b));
-            fts_bloom.insert_bit_u64(h);
-            heavy_pairs.push(h, block_id);
+            let ch = char::from(b);
+            fts_bloom.insert_bit_u64(pack_unigram(ch));
+            heavy_pairs.push(pack_canonical_unigram(ch), block_id);
         }
     }
     if scratch.has_ascii_bigrams {
@@ -3107,15 +3134,15 @@ fn append_block_short_terms(
                 let bit_mask = 1u64 << bit;
                 word &= word - 1;
                 let idx = (word_idx << 6) | bit;
-                let a = u8::try_from(idx >> 7).unwrap_or(0);
-                let b = u8::try_from(idx & 0x7f).unwrap_or(0);
-                let h = pack_bigram(char::from(a), char::from(b));
-                fts_bloom.insert_bit_u64(h);
+                let a = char::from(u8::try_from(idx >> 7).unwrap_or(0));
+                let b = char::from(u8::try_from(idx & 0x7f).unwrap_or(0));
+                fts_bloom.insert_bit_u64(pack_bigram(a, b));
+                let canonical = pack_canonical_bigram(a, b);
                 if (multi & bit_mask) == 0 {
                     let doc_id = doc_base | u32::from(scratch.bigram_row[idx]);
-                    row_pairs.push(h, doc_id);
+                    row_pairs.push(canonical, doc_id);
                 } else {
-                    heavy_pairs.push(h, block_id);
+                    heavy_pairs.push(canonical, block_id);
                 }
             }
         }
@@ -3125,9 +3152,9 @@ fn append_block_short_terms(
             scratch.block_short_terms.sort_unstable();
             scratch.block_short_terms.dedup();
         }
-        for &h in &scratch.block_short_terms {
-            fts_bloom.insert_bit_u64(h);
-            heavy_pairs.push(h, block_id);
+        for &canonical in &scratch.block_short_terms {
+            fts_bloom.insert_bit_u64(canonical_fts_to_filter_hash(canonical));
+            heavy_pairs.push(canonical, block_id);
         }
     }
 }
@@ -3144,7 +3171,7 @@ fn record_folded_bigram(
         record_ascii_bigram(scratch, a as u8, b as u8, row);
     } else {
         push_short_epoch(
-            pack_bigram(a, b),
+            pack_canonical_bigram(a, b),
             &mut scratch.short_keys,
             &mut scratch.short_epochs,
             short_epoch,
@@ -3201,7 +3228,7 @@ fn extract_non_ascii_span_terms_epoch(
             set_ascii_bit(&mut scratch.folded_ascii_uni, ch as u8);
         } else {
             push_short_epoch(
-                pack_unigram(ch),
+                pack_canonical_unigram(ch),
                 &mut scratch.short_keys,
                 &mut scratch.short_epochs,
                 short_epoch,
@@ -3342,16 +3369,18 @@ fn record_row_payload_fast(
     if opts.index.sender_enabled
         && let Some(sender) = scratch.extracted.sender
     {
-        let sh = hash_i64_u64(sender);
-        sender_bloom.insert_u64(sh);
-        sender_pairs.push(sh, doc_id);
+        sender_bloom.insert_u64(hash_i64_u64(sender));
+        sender_pairs.push(ordered_i64_to_u64(sender), doc_id);
     }
-    normalize_spans_with_ascii(
+    let dropped_span = normalize_spans_with_ascii(
         payload,
         &scratch.extracted.text_spans,
         matched_shape,
         &mut scratch.spans_norm,
     );
+    if dropped_span || (!matched_shape && scratch.spans_norm.is_empty() && !payload.is_empty()) {
+        scratch.has_unshaped_or_dropped_rest_span = true;
+    }
     if scratch.all_single_span && scratch.spans_norm.len() != 1 {
         flush_single_span_cuts_to_legacy(row, scratch);
         scratch.all_single_span = false;
@@ -3463,10 +3492,10 @@ fn record_row_trigrams_into_block(
                 }
             }
             Err(id) => {
-                let hashed = splitmix64(packed);
-                fts_bloom.insert_bit_u64(hashed);
+                fts_bloom.insert_bit_u64(splitmix64(packed));
+                let key = pack_trigram_raw_to_canonical(packed);
                 scratch.block_terms.push(BlockTermEntry {
-                    hashed,
+                    key,
                     count: 1,
                     mg_mask: mg_bit,
                 });
@@ -3492,7 +3521,7 @@ fn normalize_spans_with_ascii(
     raw_spans: &[Range<usize>],
     matched_shape: bool,
     out: &mut Vec<(Range<usize>, bool)>,
-) {
+) -> bool {
     out.clear();
     if !matched_shape {
         if !payload.is_empty()
@@ -3500,24 +3529,27 @@ fn normalize_spans_with_ascii(
         {
             out.push((0..payload.len(), is_ascii));
         }
-        return;
+        return false;
     }
     if raw_spans.len() == 1 {
         let r = raw_spans[0].clone();
-        if r.start < r.end
-            && r.end <= payload.len()
-            && let Some(is_ascii) = validate_utf8_ascii(&payload[r.start..r.end])
-        {
-            out.push((r, is_ascii));
+        if r.start < r.end && r.end <= payload.len() {
+            if let Some(is_ascii) = validate_utf8_ascii(&payload[r.start..r.end]) {
+                out.push((r, is_ascii));
+                return false;
+            }
+            return true;
         }
-        return;
+        return false;
     }
+    let mut dropped = false;
     for r in raw_spans {
-        if r.start < r.end
-            && r.end <= payload.len()
-            && let Some(is_ascii) = validate_utf8_ascii(&payload[r.start..r.end])
-        {
-            out.push((r.clone(), is_ascii));
+        if r.start < r.end && r.end <= payload.len() {
+            if let Some(is_ascii) = validate_utf8_ascii(&payload[r.start..r.end]) {
+                out.push((r.clone(), is_ascii));
+            } else {
+                dropped = true;
+            }
         }
     }
     out.sort_unstable_by_key(|(r, _)| (r.start, r.end));
@@ -3530,9 +3562,12 @@ fn normalize_spans_with_ascii(
                 out[write] = out[read].clone();
             }
             write += 1;
+        } else if out[read].0.end > cursor {
+            dropped = true;
         }
     }
     out.truncate(write);
+    dropped
 }
 
 pub(super) fn frame_block_columns_into(
@@ -3541,7 +3576,7 @@ pub(super) fn frame_block_columns_into(
     seg_dict: Option<&zstd::dict::EncoderDictionary<'static>>,
     zstd_scratch: &mut Vec<u8>,
     frame_buf: &mut Vec<u8>,
-) {
+) -> usize {
     let raw_columns: [&[u8]; COLUMN_COUNT] = [
         &cols.seq,
         &cols.kinds,
@@ -3556,15 +3591,24 @@ pub(super) fn frame_block_columns_into(
         &cols.rest,
     ];
     frame_buf.clear();
-    frame_buf.resize(BLOCK_HEADER_BYTES, 0);
+    frame_buf.resize(MAX_COMPACT_BLOCK_HEADER_BYTES, 0);
 
     let kind_constant = cols.col_flags & RAW_FLAG_KIND_CONSTANT != 0;
     let origins_delta = cols.col_flags & RAW_FLAG_ORIGINS_DELTA != 0;
+    let mut descs = [ColumnDesc {
+        rel_offset: 0,
+        packed_len: 0,
+        raw_len: 0,
+        codec: RAW_CODEC,
+        flags: FLAG_SPARSE_EMPTY,
+        crc32c: 0,
+    }; COLUMN_COUNT];
+
     for (idx, &raw) in raw_columns.iter().enumerate() {
         let is_text = idx == ColumnKind::Text as usize;
         let allow_seg_dict = idx == ColumnKind::Rest as usize || is_text;
         let skip_compress = (idx == ColumnKind::Kinds as usize && kind_constant) || raw.is_empty();
-        let rel_offset = frame_buf.len() - BLOCK_HEADER_BYTES;
+        let rel_offset = frame_buf.len() - MAX_COMPACT_BLOCK_HEADER_BYTES;
         let packed_start = frame_buf.len();
         let (codec_id, used_seg_dict) = if skip_compress {
             frame_buf.extend_from_slice(raw);
@@ -3579,9 +3623,7 @@ pub(super) fn frame_block_columns_into(
                 frame_buf,
             )
         };
-        let packed_end = frame_buf.len();
-        let packed_len = packed_end - packed_start;
-        let crc = crc32c::crc32c(&frame_buf[packed_start..packed_end]);
+        let packed_len = frame_buf.len() - packed_start;
 
         let mut flags = if raw.is_empty() { FLAG_SPARSE_EMPTY } else { 0 };
         if used_seg_dict {
@@ -3613,22 +3655,25 @@ pub(super) fn frame_block_columns_into(
         if idx == ColumnKind::Origins as usize && origins_delta {
             flags |= FLAG_DELTA_ORIGINS;
         }
-        if idx == ColumnKind::Cuts as usize
-            && (cols.col_flags & RAW_FLAG_CUTS_SINGLE_SPAN_TRANSPOSED != 0)
-        {
-            flags |= FLAG_CUTS_SINGLE_SPAN_TRANSPOSED;
+        if idx == ColumnKind::Cuts as usize {
+            if cols.col_flags & RAW_FLAG_CUTS_SINGLE_SPAN_TRANSPOSED != 0 {
+                flags |= FLAG_CUTS_SINGLE_SPAN_TRANSPOSED;
+            }
+            if cols.col_flags & RAW_FLAG_CUTS_NO_UNSHAPED_REST != 0 {
+                flags |= FLAG_CUTS_NO_UNSHAPED_REST;
+            }
         }
-        let base = idx * 20;
-        frame_buf[base..base + 4]
-            .copy_from_slice(&u32::try_from(rel_offset).unwrap_or(u32::MAX).to_be_bytes());
-        frame_buf[base + 4..base + 8]
-            .copy_from_slice(&u32::try_from(packed_len).unwrap_or(u32::MAX).to_be_bytes());
-        frame_buf[base + 8..base + 12]
-            .copy_from_slice(&u32::try_from(raw.len()).unwrap_or(u32::MAX).to_be_bytes());
-        frame_buf[base + 12..base + 14].copy_from_slice(&codec_id.0.to_be_bytes());
-        frame_buf[base + 14..base + 16].copy_from_slice(&flags.to_be_bytes());
-        frame_buf[base + 16..base + 20].copy_from_slice(&crc.to_be_bytes());
+        descs[idx] = ColumnDesc {
+            rel_offset: u32::try_from(rel_offset).unwrap_or(u32::MAX),
+            packed_len: u32::try_from(packed_len).unwrap_or(u32::MAX),
+            raw_len: u32::try_from(raw.len()).unwrap_or(u32::MAX),
+            codec: codec_id,
+            flags,
+            crc32c: 0,
+        };
     }
+
+    finalize_compact_block_in_place(&mut descs, 0, frame_buf)
 }
 
 pub(super) fn pack_column_into(
@@ -3657,7 +3702,7 @@ pub(super) fn pack_column_into(
         }
     }
     if raw.len() >= ZSTD_MIN_BYTES
-        && raw.len() <= (64 << 10)
+        && raw.len() <= DICT_COL_MAX_BYTES
         && let Some(dict) = seg_dict
         && let Some(len) = zstd_compress_dict_scratch(raw, dict, zstd_scratch)
     {
@@ -3678,6 +3723,14 @@ pub(super) fn trim_vec<T>(v: &mut Vec<T>) {
     if v.capacity().saturating_mul(std::mem::size_of::<T>()) > SCRATCH_TRIM_BYTES {
         *v = Vec::new();
     }
+}
+
+pub(super) fn trim_msd_sort_scratch() {
+    MSD_SORT_SCRATCH.with(|cell| {
+        let (buf_k, buf_v) = &mut *cell.borrow_mut();
+        trim_vec(buf_k);
+        trim_vec(buf_v);
+    });
 }
 
 pub(super) fn build_overlays_section(
@@ -4054,17 +4107,54 @@ const fn is_universal_df(block_df: usize, total_blocks: usize) -> bool {
             >= total_blocks.saturating_mul(UNIVERSAL_DF_NUM)
 }
 
+pub(super) fn build_block_mini_group_counts(
+    blocks: &[BlockMeta],
+    row_bits: u8,
+) -> (Arc<[u8]>, bool) {
+    if row_bits <= MINI_GROUP_BITS {
+        return (Arc::from([]), false);
+    }
+    let mg_size = 1u32 << (row_bits - MINI_GROUP_BITS);
+    let any_multi = blocks.iter().any(|b| b.event_count > mg_size);
+    if !any_multi {
+        return (Arc::from([]), false);
+    }
+    let counts: Vec<u8> = blocks
+        .iter()
+        .map(|b| {
+            u8::try_from(b.event_count.div_ceil(mg_size))
+                .unwrap_or(16)
+                .max(1)
+        })
+        .collect();
+    (Arc::from(counts), true)
+}
+
+#[inline]
+pub(super) fn active_mini_groups(block_ids: &[u32], block_mgs: &[u8]) -> usize {
+    if block_mgs.is_empty() {
+        return block_ids.len().saturating_mul(16);
+    }
+    block_ids
+        .iter()
+        .map(|&bid| usize::from(block_mgs.get(bid as usize).copied().unwrap_or(16)))
+        .sum()
+}
+
 fn analyze_fts_bucket_multigran(
     bucket: &FtsSortedBucket,
     bucket_idx: u8,
     row_bits: u8,
     total_blocks: usize,
-) -> (usize, Vec<MultigranCandidate>) {
+    block_mgs: &[u8],
+    allow_mg: bool,
+) -> (usize, usize, Vec<MultigranCandidate>) {
     let mut saved_raw = 0usize;
+    let mut fts_raw = 0usize;
     let mut candidates = Vec::new();
     let mut block_ids = Vec::new();
     let mut mg_ids = Vec::new();
-    let can_mg = row_bits > MINI_GROUP_BITS;
+    let can_mg = allow_mg && row_bits > MINI_GROUP_BITS;
     let small_row_can_be_universal = is_universal_df(FTS_ROW_LEVEL_MAX, total_blocks);
 
     for_each_fts_key_run(bucket, |key, row_vals, mg_vals, heavy_vals| {
@@ -4073,9 +4163,13 @@ fn analyze_fts_bucket_multigran(
             if small_row_can_be_universal && is_universal_df(row_vals.len(), total_blocks) {
                 collect_term_block_ids(row_vals, &[], &[], row_bits, &mut block_ids);
                 if is_universal_df(block_ids.len(), total_blocks) {
-                    saved_raw = saved_raw.saturating_add(delta_uvarint_byte_len(&block_ids));
+                    let b_bytes = delta_uvarint_byte_len(&block_ids);
+                    saved_raw = saved_raw.saturating_add(b_bytes);
+                    fts_raw = fts_raw.saturating_add(b_bytes);
+                    return;
                 }
             }
+            fts_raw = fts_raw.saturating_add(delta_uvarint_byte_len(row_vals));
             return;
         }
         collect_term_block_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut block_ids);
@@ -4083,13 +4177,18 @@ fn analyze_fts_bucket_multigran(
         if block_df == 0 {
             return;
         }
+        let block_bytes = delta_uvarint_byte_len(&block_ids);
         if is_universal_df(block_df, total_blocks) {
-            saved_raw = saved_raw.saturating_add(delta_uvarint_byte_len(&block_ids));
+            saved_raw = saved_raw.saturating_add(block_bytes);
+            fts_raw = fts_raw.saturating_add(block_bytes);
             return;
         }
-        if only_rows && row_vals.len() > FTS_ROW_LEVEL_MAX && row_vals.len() <= FTS_PROMOTE_ROW_MAX
-        {
-            let block_bytes = delta_uvarint_byte_len(&block_ids);
+        if only_rows && row_vals.len() <= FTS_PROMOTE_ROW_MAX {
+            if row_vals.len() <= block_df.saturating_mul(2) {
+                fts_raw = fts_raw.saturating_add(delta_uvarint_byte_len(row_vals));
+                return;
+            }
+            fts_raw = fts_raw.saturating_add(block_bytes);
             let row_bytes = delta_uvarint_byte_len(row_vals);
             let extra_cost = row_bytes.saturating_sub(block_bytes).max(1);
             candidates.push(MultigranCandidate {
@@ -4102,11 +4201,12 @@ fn analyze_fts_bucket_multigran(
             });
             return;
         }
+        fts_raw = fts_raw.saturating_add(block_bytes);
         if can_mg && heavy_vals.len().saturating_mul(2) < block_df {
             collect_term_mg_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut mg_ids);
             let mg_count = mg_ids.len();
-            if mg_count < block_df.saturating_mul(8) {
-                let block_bytes = delta_uvarint_byte_len(&block_ids);
+            let active_mgs = active_mini_groups(&block_ids, block_mgs);
+            if mg_count < active_mgs / 2 {
                 let mg_bytes = delta_uvarint_byte_len(&mg_ids);
                 let extra_cost = mg_bytes.saturating_sub(block_bytes).max(1);
                 let score = mg_count.saturating_mul(100) / block_df;
@@ -4121,7 +4221,7 @@ fn analyze_fts_bucket_multigran(
             }
         }
     });
-    (saved_raw, candidates)
+    (saved_raw, fts_raw, candidates)
 }
 
 fn emit_fts_bucket_multigran(
@@ -4177,6 +4277,11 @@ fn emit_fts_bucket_multigran(
         collect_term_block_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut block_ids);
         if is_universal_df(block_ids.len(), total_blocks) {
             out.push_delta_ids(key, PostingGranularity::Universal, &[]);
+        } else if only_rows
+            && row_vals.len() <= FTS_PROMOTE_ROW_MAX
+            && row_vals.len() <= block_ids.len().saturating_mul(2)
+        {
+            out.push_delta_ids(key, PostingGranularity::Row, row_vals);
         } else {
             out.push_delta_ids(key, PostingGranularity::Block, &block_ids);
         }
@@ -4188,6 +4293,8 @@ fn encode_fts_bucket_simple(
     bucket: &FtsSortedBucket,
     row_bits: u8,
     preserve_promotable: bool,
+    block_mgs: &[u8],
+    allow_mg: bool,
 ) -> BucketEncoded {
     let est_keys = (bucket.rows.len() / 2)
         .saturating_add(bucket.mgs.len() / 4)
@@ -4201,7 +4308,7 @@ fn encode_fts_bucket_simple(
     let mut out = BucketEncoded::with_capacity(est_keys, est_payload);
     let mut block_ids = Vec::new();
     let mut mg_ids = Vec::new();
-    let can_mg = preserve_promotable && row_bits > MINI_GROUP_BITS;
+    let can_mg = preserve_promotable && allow_mg && row_bits > MINI_GROUP_BITS;
     let row_cap = if preserve_promotable {
         FTS_PROMOTE_ROW_MAX
     } else {
@@ -4209,14 +4316,24 @@ fn encode_fts_bucket_simple(
     };
 
     for_each_fts_key_run(bucket, |key, row_vals, mg_vals, heavy_vals| {
-        if mg_vals.is_empty() && heavy_vals.is_empty() && row_vals.len() <= row_cap {
+        let only_rows = mg_vals.is_empty() && heavy_vals.is_empty();
+        if only_rows && row_vals.len() <= row_cap {
             out.push_delta_ids(key, PostingGranularity::Row, row_vals);
             return;
         }
         collect_term_block_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut block_ids);
+        if !preserve_promotable
+            && only_rows
+            && row_vals.len() <= FTS_PROMOTE_ROW_MAX
+            && row_vals.len() <= block_ids.len().saturating_mul(2)
+        {
+            out.push_delta_ids(key, PostingGranularity::Row, row_vals);
+            return;
+        }
         if can_mg && heavy_vals.len().saturating_mul(2) < block_ids.len() {
             collect_term_mg_ids(row_vals, mg_vals, heavy_vals, row_bits, &mut mg_ids);
-            if mg_ids.len() < block_ids.len().saturating_mul(8) {
+            let active_mgs = active_mini_groups(&block_ids, block_mgs);
+            if mg_ids.len() < active_mgs / 2 {
                 out.push_delta_ids(key, PostingGranularity::MiniGroup16, &mg_ids);
                 return;
             }
@@ -4228,11 +4345,14 @@ fn encode_fts_bucket_simple(
 
 fn select_multigran_promotions(
     saved_raw: usize,
+    fts_raw_bytes: usize,
     mut candidates: Vec<MultigranCandidate>,
     num_buckets: usize,
 ) -> Vec<Vec<(u64, PostingGranularity)>> {
     let mut promoted = vec![Vec::new(); num_buckets];
-    let budget = saved_raw.saturating_mul(MULTIGRAN_BUDGET_NUM) / MULTIGRAN_BUDGET_DEN;
+    let saved_budget = saved_raw.saturating_mul(MULTIGRAN_BUDGET_NUM) / MULTIGRAN_BUDGET_DEN;
+    let bounded_cap = fts_raw_bytes / 50;
+    let budget = saved_budget.max(bounded_cap);
     if budget == 0 || candidates.is_empty() {
         return promoted;
     }
@@ -4251,49 +4371,118 @@ fn select_multigran_promotions(
     promoted
 }
 
-fn scatter_chunks_256(chunks: &[PostingPairsSoa]) -> ScatteredChunk256 {
-    let mut counts = [0usize; 256];
-    for chunk in chunks {
-        for &k in &chunk.keys {
-            counts[(k >> 56) as usize] += 1;
+/// Balanced 256-way quantile partitioner backed by a 1-indexed Eytzinger tree of 255 splitters.
+struct QuantileSplitters256 {
+    tree: [u64; 256],
+}
+
+impl QuantileSplitters256 {
+    fn from_chunked_sources(sources: &[&ChunkedPairsSoa]) -> Self {
+        let total: usize = sources.iter().map(|s| s.len()).sum();
+        if total == 0 {
+            return Self { tree: [0u64; 256] };
         }
-    }
-    let mut offsets = [0usize; 257];
-    let mut total = 0usize;
-    for b in 0..256 {
-        offsets[b] = total;
-        total += counts[b];
-    }
-    offsets[256] = total;
-    let mut keys = vec![0u64; total];
-    let mut vals = vec![0u32; total];
-    let mut write_pos = [0usize; 256];
-    write_pos.copy_from_slice(&offsets[..256]);
-    for chunk in chunks {
-        for (&k, &v) in chunk.keys.iter().zip(chunk.vals.iter()) {
-            let b = (k >> 56) as usize;
-            let pos = write_pos[b];
-            write_pos[b] = pos + 1;
-            keys[pos] = k;
-            vals[pos] = v;
+        let target = total.min(QUANTILE_SAMPLE_SIZE);
+        let stride = (total / target).max(1);
+        let mut samples = Vec::with_capacity(target);
+        let mut global_idx = 0usize;
+        let mut next_pick = 0usize;
+        'outer: for src in sources {
+            for chunk in &src.chunks {
+                let len = chunk.keys.len();
+                let chunk_end = global_idx + len;
+                while next_pick < chunk_end {
+                    samples.push(chunk.keys[next_pick - global_idx]);
+                    if samples.len() == target {
+                        break 'outer;
+                    }
+                    next_pick += stride;
+                }
+                global_idx = chunk_end;
+            }
         }
+        samples.sort_unstable();
+        let mut sorted = [0u64; 255];
+        let n = samples.len();
+        for (i, slot) in sorted.iter_mut().enumerate() {
+            let pos = ((i + 1) * n / 256).min(n - 1);
+            *slot = samples[pos];
+        }
+        Self::from_sorted_splitters(&sorted)
     }
-    ScatteredChunk256 {
-        keys,
-        vals,
-        offsets,
+
+    fn from_sorted_splitters(sorted: &[u64; 255]) -> Self {
+        let mut tree = [0u64; 256];
+        let mut cursor = 0usize;
+        build_eytzinger_255(sorted, &mut tree, 1, &mut cursor);
+        Self { tree }
+    }
+
+    #[inline]
+    fn bucket_of(&self, key: u64) -> usize {
+        let mut idx = 1usize;
+        idx = (idx << 1) | usize::from(self.tree[idx] < key);
+        idx = (idx << 1) | usize::from(self.tree[idx] < key);
+        idx = (idx << 1) | usize::from(self.tree[idx] < key);
+        idx = (idx << 1) | usize::from(self.tree[idx] < key);
+        idx = (idx << 1) | usize::from(self.tree[idx] < key);
+        idx = (idx << 1) | usize::from(self.tree[idx] < key);
+        idx = (idx << 1) | usize::from(self.tree[idx] < key);
+        idx = (idx << 1) | usize::from(self.tree[idx] < key);
+        idx & 0xff
     }
 }
 
-fn scatter_chunks_range_256(
-    chunks: &[PostingPairsSoa],
-    min_k: u64,
-    shift: u32,
+fn build_eytzinger_255(
+    sorted: &[u64; 255],
+    tree: &mut [u64; 256],
+    node: usize,
+    cursor: &mut usize,
+) {
+    if node <= 255 {
+        build_eytzinger_255(sorted, tree, node << 1, cursor);
+        tree[node] = sorted[*cursor];
+        *cursor += 1;
+        build_eytzinger_255(sorted, tree, (node << 1) | 1, cursor);
+    }
+}
+
+fn take_scatter_batches(
+    chunks: Vec<PostingPairsSoa>,
+    total_len: usize,
+    workers: usize,
+) -> Vec<Vec<PostingPairsSoa>> {
+    let target_batches = workers.saturating_mul(8).max(8);
+    let batch_target = total_len.div_ceil(target_batches).max(16_384);
+    let mut batches: Vec<Vec<PostingPairsSoa>> = Vec::with_capacity(target_batches);
+    let mut cur: Vec<PostingPairsSoa> = Vec::new();
+    let mut cur_len = 0usize;
+    for chunk in chunks {
+        if chunk.is_empty() {
+            continue;
+        }
+        let clen = chunk.len();
+        if !cur.is_empty() && cur_len.saturating_add(clen) > batch_target {
+            batches.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+        cur.push(chunk);
+        cur_len = cur_len.saturating_add(clen);
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    batches
+}
+
+fn scatter_owned_chunks_256(
+    chunks: Vec<PostingPairsSoa>,
+    bucket_fn: &(impl Fn(u64) -> usize + ?Sized),
 ) -> ScatteredChunk256 {
     let mut counts = [0usize; 256];
-    for chunk in chunks {
+    for chunk in &chunks {
         for &k in &chunk.keys {
-            counts[(((k - min_k) >> shift) & 0xff) as usize] += 1;
+            counts[bucket_fn(k)] += 1;
         }
     }
     let mut offsets = [0usize; 257];
@@ -4309,12 +4498,13 @@ fn scatter_chunks_range_256(
     write_pos.copy_from_slice(&offsets[..256]);
     for chunk in chunks {
         for (&k, &v) in chunk.keys.iter().zip(chunk.vals.iter()) {
-            let b = (((k - min_k) >> shift) & 0xff) as usize;
+            let b = bucket_fn(k);
             let pos = write_pos[b];
             write_pos[b] = pos + 1;
             keys[pos] = k;
             vals[pos] = v;
         }
+        drop(chunk);
     }
     ScatteredChunk256 {
         keys,
@@ -4323,26 +4513,48 @@ fn scatter_chunks_range_256(
     }
 }
 
-fn split_chunk_ranges_by_len(
-    chunks: &[PostingPairsSoa],
-    total_len: usize,
-    max_parts: usize,
-) -> Vec<Range<usize>> {
-    let parts = max_parts.clamp(1, chunks.len().max(1));
-    let target = total_len.div_ceil(parts).max(1);
-    let mut ranges = Vec::with_capacity(parts);
-    let mut start = 0usize;
-    while start < chunks.len() {
-        let mut acc = 0usize;
-        let mut end = start;
-        while end < chunks.len() && (end == start || acc + chunks[end].len() <= target) {
-            acc += chunks[end].len();
-            end += 1;
-        }
-        ranges.push(start..end);
-        start = end;
+fn parallel_partition_chunks_with<F>(
+    path: &Path,
+    chunked: ChunkedPairsSoa,
+    inner_workers: usize,
+    bucket_fn: &Arc<F>,
+) -> Result<Arc<[ScatteredChunk256]>, SegmentError>
+where
+    F: Fn(u64) -> usize + Send + Sync + 'static,
+{
+    if chunked.is_empty() {
+        return Ok(Arc::from(Vec::new()));
     }
-    ranges
+    let total = chunked.len();
+    let workers = inner_workers.clamp(1, 32);
+    let mut batches = take_scatter_batches(chunked.chunks, total, workers);
+    if workers <= 1 || total < RADIX_PARALLEL_MIN_LEN || batches.len() <= 1 {
+        let mut out = Vec::with_capacity(batches.len());
+        for batch in batches {
+            out.push(scatter_owned_chunks_256(batch, bucket_fn.as_ref()));
+        }
+        return Ok(Arc::from(out));
+    }
+    let mut out = Vec::with_capacity(batches.len());
+    let wave_size = workers.min(8);
+    while !batches.is_empty() {
+        let take_n = batches.len().min(wave_size);
+        let wave_batches: Vec<parking_lot::Mutex<Vec<PostingPairsSoa>>> = batches
+            .drain(..take_n)
+            .map(parking_lot::Mutex::new)
+            .collect();
+        let wave_arc: Arc<[parking_lot::Mutex<Vec<PostingPairsSoa>>]> = Arc::from(wave_batches);
+        let wave_ref = Arc::clone(&wave_arc);
+        let fn_ref = Arc::clone(bucket_fn);
+        let parts = segment_pool()
+            .run_collect(take_n, take_n.min(workers), move |idx| {
+                let owned = std::mem::take(&mut *wave_ref[idx].lock());
+                scatter_owned_chunks_256(owned, fn_ref.as_ref())
+            })
+            .map_err(|err| pool_err(path, err))?;
+        out.extend(parts);
+    }
+    Ok(Arc::from(out))
 }
 
 fn parallel_partition_chunks_256(
@@ -4350,27 +4562,19 @@ fn parallel_partition_chunks_256(
     chunked: ChunkedPairsSoa,
     inner_workers: usize,
 ) -> Result<Arc<[ScatteredChunk256]>, SegmentError> {
-    if chunked.is_empty() {
-        return Ok(Arc::from(Vec::new()));
-    }
-    let total = chunked.len();
-    let workers = inner_workers.clamp(1, 32);
-    if workers <= 1 || total < RADIX_PARALLEL_MIN_LEN || chunked.chunks.len() <= 1 {
-        return Ok(Arc::from(vec![scatter_chunks_256(&chunked.chunks)]));
-    }
-    let ranges: Arc<[Range<usize>]> =
-        Arc::from(split_chunk_ranges_by_len(&chunked.chunks, total, workers));
-    let num_parts = ranges.len();
-    let shared: Arc<[PostingPairsSoa]> = Arc::from(chunked.chunks);
-    let shared_ref = Arc::clone(&shared);
-    let ranges_ref = Arc::clone(&ranges);
-    let parts = segment_pool()
-        .run_collect(num_parts, num_parts, move |c| {
-            let r = ranges_ref[c].clone();
-            scatter_chunks_256(&shared_ref[r])
-        })
-        .map_err(|err| pool_err(path, err))?;
-    Ok(Arc::from(parts))
+    let bucket_fn = Arc::new(|k: u64| (k >> 56) as usize);
+    parallel_partition_chunks_with(path, chunked, inner_workers, &bucket_fn)
+}
+
+fn parallel_partition_chunks_quantile_256(
+    path: &Path,
+    chunked: ChunkedPairsSoa,
+    splitters: &Arc<QuantileSplitters256>,
+    inner_workers: usize,
+) -> Result<Arc<[ScatteredChunk256]>, SegmentError> {
+    let sp = Arc::clone(splitters);
+    let bucket_fn = Arc::new(move |k: u64| sp.bucket_of(k));
+    parallel_partition_chunks_with(path, chunked, inner_workers, &bucket_fn)
 }
 
 fn parallel_partition_chunks_range_256(
@@ -4380,31 +4584,14 @@ fn parallel_partition_chunks_range_256(
     shift: u32,
     inner_workers: usize,
 ) -> Result<Arc<[ScatteredChunk256]>, SegmentError> {
-    if chunked.is_empty() {
-        return Ok(Arc::from(Vec::new()));
-    }
-    let total = chunked.len();
-    let workers = inner_workers.clamp(1, 32);
-    if workers <= 1 || total < RADIX_PARALLEL_MIN_LEN || chunked.chunks.len() <= 1 {
-        return Ok(Arc::from(vec![scatter_chunks_range_256(
-            &chunked.chunks,
-            min_k,
-            shift,
-        )]));
-    }
-    let ranges: Arc<[Range<usize>]> =
-        Arc::from(split_chunk_ranges_by_len(&chunked.chunks, total, workers));
-    let num_parts = ranges.len();
-    let shared: Arc<[PostingPairsSoa]> = Arc::from(chunked.chunks);
-    let shared_ref = Arc::clone(&shared);
-    let ranges_ref = Arc::clone(&ranges);
-    let parts = segment_pool()
-        .run_collect(num_parts, num_parts, move |c| {
-            let r = ranges_ref[c].clone();
-            scatter_chunks_range_256(&shared_ref[r], min_k, shift)
-        })
-        .map_err(|err| pool_err(path, err))?;
-    Ok(Arc::from(parts))
+    let bucket_fn = Arc::new(move |k: u64| (((k - min_k) >> shift) & 0xff) as usize);
+    parallel_partition_chunks_with(path, chunked, inner_workers, &bucket_fn)
+}
+
+fn gather_and_sort_bucket_msd(chunks: &[ScatteredChunk256], bucket_idx: usize) -> PostingPairsSoa {
+    let mut out = gather_bucket_from_scattered(chunks, bucket_idx);
+    sort_soa_msd(&mut out.keys, &mut out.vals, 7);
+    out
 }
 
 fn gather_and_sort_bucket_top6(chunks: &[ScatteredChunk256], bucket_idx: usize) -> PostingPairsSoa {
@@ -4494,6 +4681,8 @@ pub(super) fn sort_fts_postings_multigran(
     heavy_pairs: &mut ChunkedPairsSoa,
     row_bits: u8,
     multigran_total_blocks: Option<usize>,
+    block_mgs: Arc<[u8]>,
+    allow_mg: bool,
     inner_workers: usize,
 ) -> Result<Option<SortedPostingBuckets>, SegmentError> {
     let rows_chunked = std::mem::take(row_pairs);
@@ -4515,19 +4704,33 @@ pub(super) fn sort_fts_postings_multigran(
         sort_fts_bucket_msd(&mut rows, &mut mgs, &mut heavies, 7);
         let sorted = FtsSortedBucket { rows, mgs, heavies };
         let encoded = if let Some(total_blocks) = run_multigran {
-            let (saved_raw, candidates) =
-                analyze_fts_bucket_multigran(&sorted, 0, row_bits, total_blocks);
-            let promoted = select_multigran_promotions(saved_raw, candidates, 1);
+            let (saved_raw, fts_raw, candidates) = analyze_fts_bucket_multigran(
+                &sorted,
+                0,
+                row_bits,
+                total_blocks,
+                &block_mgs,
+                allow_mg,
+            );
+            let promoted = select_multigran_promotions(saved_raw, fts_raw, candidates, 1);
             emit_fts_bucket_multigran(&sorted, &promoted[0], row_bits, total_blocks)
         } else {
-            encode_fts_bucket_simple(&sorted, row_bits, preserve_promotable)
+            encode_fts_bucket_simple(&sorted, row_bits, preserve_promotable, &block_mgs, allow_mg)
         };
         return Ok(Some(SortedPostingBuckets::Single(Arc::new(encoded))));
     }
 
-    let row_chunks = parallel_partition_chunks_256(path, rows_chunked, inner_workers)?;
-    let mg_chunks = parallel_partition_chunks_256(path, mgs_chunked, inner_workers)?;
-    let heavy_chunks = parallel_partition_chunks_256(path, heavies_chunked, inner_workers)?;
+    let splitters = Arc::new(QuantileSplitters256::from_chunked_sources(&[
+        &rows_chunked,
+        &mgs_chunked,
+        &heavies_chunked,
+    ]));
+    let row_chunks =
+        parallel_partition_chunks_quantile_256(path, rows_chunked, &splitters, inner_workers)?;
+    let mg_chunks =
+        parallel_partition_chunks_quantile_256(path, mgs_chunked, &splitters, inner_workers)?;
+    let heavy_chunks =
+        parallel_partition_chunks_quantile_256(path, heavies_chunked, &splitters, inner_workers)?;
 
     let vec_buckets = if let Some(total_blocks) = run_multigran {
         sort_fts_buckets_multigran_partitioned(
@@ -4537,6 +4740,8 @@ pub(super) fn sort_fts_postings_multigran(
             heavy_chunks,
             row_bits,
             total_blocks,
+            block_mgs,
+            allow_mg,
             inner_workers,
         )?
     } else {
@@ -4547,6 +4752,8 @@ pub(super) fn sort_fts_postings_multigran(
             heavy_chunks,
             row_bits,
             preserve_promotable,
+            block_mgs,
+            allow_mg,
             inner_workers,
         )?
     };
@@ -4576,32 +4783,38 @@ fn sort_fts_buckets_multigran_partitioned(
     heavy_chunks: Arc<[ScatteredChunk256]>,
     row_bits: u8,
     total_blocks: usize,
+    block_mgs: Arc<[u8]>,
+    allow_mg: bool,
     inner_workers: usize,
 ) -> Result<Vec<BucketEncoded>, SegmentError> {
     let mut total_saved = 0usize;
+    let mut total_fts_raw = 0usize;
     let mut all_cands = Vec::new();
     let mut raw_buckets = Vec::with_capacity(256);
 
     if inner_workers <= 1 {
         for b in 0..256 {
-            let rows = gather_and_sort_bucket_top6(&row_chunks, b);
-            let mgs = gather_and_sort_bucket_top6(&mg_chunks, b);
-            let heavies = gather_and_sort_bucket_top6(&heavy_chunks, b);
+            let rows = gather_and_sort_bucket_msd(&row_chunks, b);
+            let mgs = gather_and_sort_bucket_msd(&mg_chunks, b);
+            let heavies = gather_and_sort_bucket_msd(&heavy_chunks, b);
             let bucket = FtsSortedBucket { rows, mgs, heavies };
-            let (saved, cands) = analyze_fts_bucket_multigran(
+            let (saved, fts_raw, cands) = analyze_fts_bucket_multigran(
                 &bucket,
                 u8::try_from(b).unwrap_or(0),
                 row_bits,
                 total_blocks,
+                &block_mgs,
+                allow_mg,
             );
             total_saved = total_saved.saturating_add(saved);
+            total_fts_raw = total_fts_raw.saturating_add(fts_raw);
             all_cands.extend(cands);
             raw_buckets.push(bucket);
         }
         drop(row_chunks);
         drop(mg_chunks);
         drop(heavy_chunks);
-        let promoted = select_multigran_promotions(total_saved, all_cands, 256);
+        let promoted = select_multigran_promotions(total_saved, total_fts_raw, all_cands, 256);
         return Ok(raw_buckets
             .into_iter()
             .zip(promoted)
@@ -4611,28 +4824,32 @@ fn sort_fts_buckets_multigran_partitioned(
             .collect());
     }
 
-    let sorted_buckets: Vec<(FtsSortedBucket, usize, Vec<MultigranCandidate>)> = segment_pool()
-        .run_collect(256, inner_workers, move |b| {
-            let rows = gather_and_sort_bucket_top6(&row_chunks, b);
-            let mgs = gather_and_sort_bucket_top6(&mg_chunks, b);
-            let heavies = gather_and_sort_bucket_top6(&heavy_chunks, b);
-            let bucket = FtsSortedBucket { rows, mgs, heavies };
-            let (saved, cands) = analyze_fts_bucket_multigran(
-                &bucket,
-                u8::try_from(b).unwrap_or(0),
-                row_bits,
-                total_blocks,
-            );
-            (bucket, saved, cands)
-        })
-        .map_err(|err| pool_err(path, err))?;
+    let sorted_buckets: Vec<(FtsSortedBucket, usize, usize, Vec<MultigranCandidate>)> =
+        segment_pool()
+            .run_collect(256, inner_workers, move |b| {
+                let rows = gather_and_sort_bucket_msd(&row_chunks, b);
+                let mgs = gather_and_sort_bucket_msd(&mg_chunks, b);
+                let heavies = gather_and_sort_bucket_msd(&heavy_chunks, b);
+                let bucket = FtsSortedBucket { rows, mgs, heavies };
+                let (saved, fts_raw, cands) = analyze_fts_bucket_multigran(
+                    &bucket,
+                    u8::try_from(b).unwrap_or(0),
+                    row_bits,
+                    total_blocks,
+                    &block_mgs,
+                    allow_mg,
+                );
+                (bucket, saved, fts_raw, cands)
+            })
+            .map_err(|err| pool_err(path, err))?;
 
-    for (bucket, saved, cands) in sorted_buckets {
+    for (bucket, saved, fts_raw, cands) in sorted_buckets {
         total_saved = total_saved.saturating_add(saved);
+        total_fts_raw = total_fts_raw.saturating_add(fts_raw);
         all_cands.extend(cands);
         raw_buckets.push(bucket);
     }
-    let promoted = select_multigran_promotions(total_saved, all_cands, 256);
+    let promoted = select_multigran_promotions(total_saved, total_fts_raw, all_cands, 256);
 
     let emit_slots: Arc<[MultigranEmitSlot]> = Arc::from(
         raw_buckets
@@ -4660,32 +4877,115 @@ fn sort_fts_buckets_simple_partitioned(
     heavy_chunks: Arc<[ScatteredChunk256]>,
     row_bits: u8,
     preserve_promotable: bool,
+    block_mgs: Arc<[u8]>,
+    allow_mg: bool,
     inner_workers: usize,
 ) -> Result<Vec<BucketEncoded>, SegmentError> {
     if inner_workers <= 1 {
         let mut out = Vec::with_capacity(256);
         for b in 0..256 {
-            let rows = gather_and_sort_bucket_top6(&row_chunks, b);
-            let mgs = gather_and_sort_bucket_top6(&mg_chunks, b);
-            let heavies = gather_and_sort_bucket_top6(&heavy_chunks, b);
+            let rows = gather_and_sort_bucket_msd(&row_chunks, b);
+            let mgs = gather_and_sort_bucket_msd(&mg_chunks, b);
+            let heavies = gather_and_sort_bucket_msd(&heavy_chunks, b);
             let bucket = FtsSortedBucket { rows, mgs, heavies };
             out.push(encode_fts_bucket_simple(
                 &bucket,
                 row_bits,
                 preserve_promotable,
+                &block_mgs,
+                allow_mg,
             ));
         }
         return Ok(out);
     }
     segment_pool()
         .run_collect(256, inner_workers, move |b| {
-            let rows = gather_and_sort_bucket_top6(&row_chunks, b);
-            let mgs = gather_and_sort_bucket_top6(&mg_chunks, b);
-            let heavies = gather_and_sort_bucket_top6(&heavy_chunks, b);
+            let rows = gather_and_sort_bucket_msd(&row_chunks, b);
+            let mgs = gather_and_sort_bucket_msd(&mg_chunks, b);
+            let heavies = gather_and_sort_bucket_msd(&heavy_chunks, b);
             let bucket = FtsSortedBucket { rows, mgs, heavies };
-            encode_fts_bucket_simple(&bucket, row_bits, preserve_promotable)
+            encode_fts_bucket_simple(&bucket, row_bits, preserve_promotable, &block_mgs, allow_mg)
         })
         .map_err(|err| pool_err(path, err))
+}
+
+fn encode_sorted_bucket_row_with_sender_topk(
+    keys: &[u64],
+    vals: &[u32],
+) -> (BucketEncoded, TopKTracker<i64, TOPK_SUMMARY_SENDERS>) {
+    let mut out = BucketEncoded::with_capacity(keys.len() / 2, keys.len().saturating_mul(2));
+    let mut topk = TopKTracker::<i64, TOPK_SUMMARY_SENDERS>::new();
+    let mut idx = 0usize;
+    while idx < keys.len() {
+        let key = keys[idx];
+        let mut end = idx + 1;
+        while end < keys.len() && keys[end] == key {
+            end += 1;
+        }
+        let slice = &vals[idx..end];
+        out.push_delta_ids(key, PostingGranularity::Row, slice);
+        topk.push(unorder_u64_to_i64(key), slice.len() as u64);
+        idx = end;
+    }
+    (out, topk)
+}
+
+pub(super) type SenderSortResult = (Option<SortedPostingBuckets>, (Box<[(i64, u64)]>, u64));
+
+pub(super) fn sort_canonical_sender_postings_soa(
+    path: &Path,
+    row_pairs: &mut ChunkedPairsSoa,
+    inner_workers: usize,
+) -> Result<SenderSortResult, SegmentError> {
+    let chunked = std::mem::take(row_pairs);
+    let total = chunked.len();
+    if total == 0 {
+        return Ok((None, (Box::default(), 0)));
+    }
+    let use_partitioned = total >= RADIX_PARTITION_SINGLE_MIN_LEN
+        || (inner_workers > 1 && total >= RADIX_PARALLEL_MIN_LEN);
+    if !use_partitioned {
+        let mut rows = chunked.into_flat();
+        sort_soa_msd(&mut rows.keys, &mut rows.vals, 7);
+        let (encoded, topk) = encode_sorted_bucket_row_with_sender_topk(&rows.keys, &rows.vals);
+        return Ok((
+            Some(SortedPostingBuckets::Single(Arc::new(encoded))),
+            topk.finish(),
+        ));
+    }
+
+    let splitters = Arc::new(QuantileSplitters256::from_chunked_sources(&[&chunked]));
+    let row_chunks =
+        parallel_partition_chunks_quantile_256(path, chunked, &splitters, inner_workers)?;
+    let parts: Vec<(BucketEncoded, TopKTracker<i64, TOPK_SUMMARY_SENDERS>)> = if inner_workers <= 1
+    {
+        (0..256)
+            .map(|b| {
+                let bucket = gather_and_sort_bucket_msd(&row_chunks, b);
+                encode_sorted_bucket_row_with_sender_topk(&bucket.keys, &bucket.vals)
+            })
+            .collect()
+    } else {
+        segment_pool()
+            .run_collect(256, inner_workers, move |b| {
+                let bucket = gather_and_sort_bucket_msd(&row_chunks, b);
+                encode_sorted_bucket_row_with_sender_topk(&bucket.keys, &bucket.vals)
+            })
+            .map_err(|err| pool_err(path, err))?
+    };
+    let mut global_topk = TopKTracker::<i64, TOPK_SUMMARY_SENDERS>::new();
+    let mut vec_buckets = Vec::with_capacity(256);
+    for (bucket, local_topk) in parts {
+        global_topk.merge(local_topk);
+        vec_buckets.push(bucket);
+    }
+    let arr: [BucketEncoded; 256] = vec_buckets
+        .try_into()
+        .unwrap_or_else(|_| std::array::from_fn(|_| BucketEncoded::default()));
+    Ok((
+        Some(SortedPostingBuckets::Partitioned(Arc::new(arr))),
+        global_topk.finish(),
+    ))
 }
 
 fn encode_sorted_bucket_block(keys: &[u64], vals: &[u32]) -> BucketEncoded {
@@ -4778,8 +5078,8 @@ pub(super) fn sort_block_postings_soa(
 
     let shift = (64 - (max_k - min_k).leading_zeros()).saturating_sub(8);
     let taken = std::mem::take(pairs);
-    let scattered = scatter_chunks_range_256(std::slice::from_ref(&taken), min_k, shift);
-    drop(taken);
+    let scattered =
+        scatter_owned_chunks_256(vec![taken], &|k| (((k - min_k) >> shift) & 0xff) as usize);
     let vec_buckets = if inner_workers <= 1 {
         (0..256)
             .map(|b| {
@@ -4898,13 +5198,13 @@ fn build_ingested_bloom_from_sorted(
     match sorted {
         SortedIngestedBuckets::Single(bucket) => {
             for &ts_u in &bucket.times_u {
-                builder.push_sorted(ordered_u64_to_i64(ts_u));
+                builder.push_sorted(unorder_u64_to_i64(ts_u));
             }
         }
         SortedIngestedBuckets::Partitioned(buckets) => {
             for bucket in buckets.iter() {
                 for &ts_u in &bucket.times_u {
-                    builder.push_sorted(ordered_u64_to_i64(ts_u));
+                    builder.push_sorted(unorder_u64_to_i64(ts_u));
                 }
             }
         }
@@ -4953,6 +5253,7 @@ fn sorted_posting_key_count(sorted: Option<&SortedPostingBuckets>) -> usize {
 pub(super) fn build_fuse8_from_sorted(
     sorted: Option<&SortedPostingBuckets>,
     min_keys: usize,
+    map: fn(u64) -> u64,
 ) -> Option<Fuse8> {
     let sorted = sorted?;
     match sorted {
@@ -4960,7 +5261,7 @@ pub(super) fn build_fuse8_from_sorted(
             if bucket.keys.len() <= min_keys {
                 return None;
             }
-            Fuse8::build_unique_slices(&[bucket.keys.as_slice()])
+            Fuse8::build_unique_slices_mapped(&[bucket.keys.as_slice()], map)
         }
         SortedPostingBuckets::Partitioned(buckets) => {
             let total: usize = buckets.iter().map(|b| b.keys.len()).sum();
@@ -4968,7 +5269,7 @@ pub(super) fn build_fuse8_from_sorted(
                 return None;
             }
             let slices: [&[u64]; 256] = std::array::from_fn(|i| buckets[i].keys.as_slice());
-            Fuse8::build_unique_slices(&slices)
+            Fuse8::build_unique_slices_mapped(&slices, map)
         }
     }
 }
@@ -4987,6 +5288,7 @@ fn sort_fresh_index_buckets(
     let overlays = build_overlays_section(&acc.finished_overlays, zstd_level);
 
     let fts_sorted = if opts.index.fts_enabled {
+        let (block_mgs, allow_mg) = build_block_mini_group_counts(&acc.blocks, row_bits);
         sort_fts_postings_multigran(
             path,
             &mut acc.fts_row_pairs,
@@ -4994,16 +5296,21 @@ fn sort_fresh_index_buckets(
             &mut acc.fts_heavy_pairs,
             row_bits,
             multigran_total_blocks,
+            block_mgs,
+            allow_mg,
             inner_workers,
         )?
     } else {
         None
     };
-    let sender_sorted = if opts.index.sender_enabled {
-        sort_row_postings_soa(path, &mut acc.sender_pairs, inner_workers)?
-    } else {
-        None
-    };
+    let (sender_sorted, has_sender_topk, top_senders, sender_tail_max) =
+        if opts.index.sender_enabled {
+            let (sorted, (top, tail_max)) =
+                sort_canonical_sender_postings_soa(path, &mut acc.sender_pairs, inner_workers)?;
+            (sorted, true, top, tail_max)
+        } else {
+            (None, false, Box::default(), 0)
+        };
     let parent_sorted = if acc.has_parents {
         sort_row_postings_soa(path, &mut acc.parent_pairs, inner_workers)?
     } else {
@@ -5016,6 +5323,9 @@ fn sort_fresh_index_buckets(
         overlays,
         fts_sorted,
         sender_sorted,
+        has_sender_topk,
+        top_senders,
+        sender_tail_max,
         parent_sorted,
         seq_sorted,
         ing_sorted,
@@ -5028,6 +5338,9 @@ struct BuiltFuse8Filters {
     sender: Option<Fuse8>,
     parent: Option<Fuse8>,
 }
+
+#[cfg(test)]
+type Fuse8BuildJob = (u8, SortedPostingBuckets, usize, fn(u64) -> u64);
 
 #[cfg(test)]
 fn build_fresh_fuse8_filters(
@@ -5043,29 +5356,44 @@ fn build_fresh_fuse8_filters(
     let active = usize::from(needs_fts) + usize::from(needs_sender) + usize::from(needs_parent);
     if inner_workers <= 1 || active < 2 {
         return Ok(BuiltFuse8Filters {
-            fts: build_fuse8_from_sorted(sorted.fts_sorted.as_ref(), FUSE8_FTS_MIN_KEYS),
-            sender: build_fuse8_from_sorted(sorted.sender_sorted.as_ref(), FUSE8_SENDER_MIN_KEYS),
-            parent: build_fuse8_from_sorted(sorted.parent_sorted.as_ref(), FUSE8_PARENT_MIN_KEYS),
+            fts: build_fuse8_from_sorted(
+                sorted.fts_sorted.as_ref(),
+                FUSE8_FTS_MIN_KEYS,
+                canonical_fts_to_filter_hash,
+            ),
+            sender: build_fuse8_from_sorted(
+                sorted.sender_sorted.as_ref(),
+                FUSE8_SENDER_MIN_KEYS,
+                canonical_sender_to_filter_hash,
+            ),
+            parent: build_fuse8_from_sorted(
+                sorted.parent_sorted.as_ref(),
+                FUSE8_PARENT_MIN_KEYS,
+                |k| k,
+            ),
         });
     }
 
-    let mut jobs: Vec<(u8, SortedPostingBuckets, usize)> = Vec::with_capacity(active);
+    let mut jobs: Vec<Fuse8BuildJob> = Vec::with_capacity(active);
     if needs_fts && let Some(b) = sorted.fts_sorted.clone() {
-        jobs.push((0, b, FUSE8_FTS_MIN_KEYS));
+        jobs.push((0, b, FUSE8_FTS_MIN_KEYS, canonical_fts_to_filter_hash));
     }
     if needs_sender && let Some(b) = sorted.sender_sorted.clone() {
-        jobs.push((1, b, FUSE8_SENDER_MIN_KEYS));
+        jobs.push((1, b, FUSE8_SENDER_MIN_KEYS, canonical_sender_to_filter_hash));
     }
     if needs_parent && let Some(b) = sorted.parent_sorted.clone() {
-        jobs.push((2, b, FUSE8_PARENT_MIN_KEYS));
+        jobs.push((2, b, FUSE8_PARENT_MIN_KEYS, |k| k));
     }
     let count = jobs.len();
-    let jobs_arc: Arc<[(u8, SortedPostingBuckets, usize)]> = Arc::from(jobs);
+    let jobs_arc: Arc<[Fuse8BuildJob]> = Arc::from(jobs);
     let jobs_ref = Arc::clone(&jobs_arc);
     let built = segment_pool()
         .run_collect(count, inner_workers.min(count), move |idx| {
-            let (tag, ref buckets, min_keys) = jobs_ref[idx];
-            (tag, build_fuse8_from_sorted(Some(buckets), min_keys))
+            let (tag, ref buckets, min_keys, map_fn) = jobs_ref[idx];
+            (
+                tag,
+                build_fuse8_from_sorted(Some(buckets), min_keys, map_fn),
+            )
         })
         .map_err(|err| pool_err(path, err))?;
     let mut out = BuiltFuse8Filters {
@@ -5123,6 +5451,9 @@ fn build_fresh_index_blobs(
         fts_fuse,
         sender_fuse,
         parent_fuse,
+        has_sender_topk: sorted.has_sender_topk,
+        top_senders: sorted.top_senders,
+        sender_tail_max: sorted.sender_tail_max,
     })
 }
 
@@ -5205,6 +5536,304 @@ fn stream_sorted_ingested_section(
     })
 }
 
+fn flush_raw_posting_pages_batch(
+    path: &Path,
+    out: &mut HashedWriter,
+    sec: &mut StreamingSection,
+    dir_builder: &mut PostingDirBuilder,
+    pending: Vec<RawCompactPostingPage>,
+    zstd_level: i32,
+    inner_workers: usize,
+) -> Result<(), SegmentError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = compress_raw_posting_pages_batch(pending, zstd_level, inner_workers)
+        .map_err(|err| pool_err(path, err))?;
+    for (first_key, meta, packed) in batch {
+        out.write_section_chunk(sec, &packed)?;
+        dir_builder
+            .push_page(first_key, meta, packed.len())
+            .map_err(|_| SegmentError::Corrupt {
+                path: path.to_path_buf(),
+                reason: "index section exceeds 4 GiB u32 limit",
+            })?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_fts_multigran_in_batches(
+    path: &Path,
+    row_chunks: &Arc<[ScatteredChunk256]>,
+    mg_chunks: &Arc<[ScatteredChunk256]>,
+    heavy_chunks: &Arc<[ScatteredChunk256]>,
+    row_bits: u8,
+    total_blocks: usize,
+    block_mgs: &Arc<[u8]>,
+    allow_mg: bool,
+    batch_size: usize,
+    inner_workers: usize,
+) -> Result<Vec<Vec<(u64, PostingGranularity)>>, SegmentError> {
+    let mut total_saved = 0usize;
+    let mut total_fts_raw = 0usize;
+    let mut all_cands = Vec::new();
+    for batch_start in (0..256).step_by(batch_size) {
+        let batch_end = (batch_start + batch_size).min(256);
+        let batch_len = batch_end - batch_start;
+        if inner_workers <= 1 || batch_len <= 1 {
+            for b in batch_start..batch_end {
+                let bucket = FtsSortedBucket {
+                    rows: gather_and_sort_bucket_msd(row_chunks, b),
+                    mgs: gather_and_sort_bucket_msd(mg_chunks, b),
+                    heavies: gather_and_sort_bucket_msd(heavy_chunks, b),
+                };
+                let (saved, fts_raw, cands) = analyze_fts_bucket_multigran(
+                    &bucket,
+                    u8::try_from(b).unwrap_or(0),
+                    row_bits,
+                    total_blocks,
+                    block_mgs,
+                    allow_mg,
+                );
+                total_saved = total_saved.saturating_add(saved);
+                total_fts_raw = total_fts_raw.saturating_add(fts_raw);
+                all_cands.extend(cands);
+            }
+        } else {
+            let rows_ref = Arc::clone(row_chunks);
+            let mgs_ref = Arc::clone(mg_chunks);
+            let heavies_ref = Arc::clone(heavy_chunks);
+            let block_mgs_ref = Arc::clone(block_mgs);
+            let results = segment_pool()
+                .run_collect(batch_len, batch_len.min(inner_workers), move |offset| {
+                    let b = batch_start + offset;
+                    let bucket = FtsSortedBucket {
+                        rows: gather_and_sort_bucket_msd(&rows_ref, b),
+                        mgs: gather_and_sort_bucket_msd(&mgs_ref, b),
+                        heavies: gather_and_sort_bucket_msd(&heavies_ref, b),
+                    };
+                    analyze_fts_bucket_multigran(
+                        &bucket,
+                        u8::try_from(b).unwrap_or(0),
+                        row_bits,
+                        total_blocks,
+                        &block_mgs_ref,
+                        allow_mg,
+                    )
+                })
+                .map_err(|err| pool_err(path, err))?;
+            for (saved, fts_raw, cands) in results {
+                total_saved = total_saved.saturating_add(saved);
+                total_fts_raw = total_fts_raw.saturating_add(fts_raw);
+                all_cands.extend(cands);
+            }
+        }
+    }
+    Ok(select_multigran_promotions(
+        total_saved,
+        total_fts_raw,
+        all_cands,
+        256,
+    ))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn stream_fresh_fts_section(
+    path: &Path,
+    out: &mut HashedWriter,
+    acc: &mut SegmentIndexAcc,
+    zstd_level: i32,
+    inner_workers: usize,
+) -> Result<(SectionRef, Vec<u8>, Option<Fuse8>), SegmentError> {
+    let rows_chunked = std::mem::take(&mut acc.fts_row_pairs);
+    let mgs_chunked = std::mem::take(&mut acc.fts_mg_pairs);
+    let heavies_chunked = std::mem::take(&mut acc.fts_heavy_pairs);
+    let total = rows_chunked.len() + mgs_chunked.len() + heavies_chunked.len();
+    if total == 0 {
+        return Ok((out.write_section(&[])?, Vec::new(), None));
+    }
+
+    let total_blocks = acc.blocks.len();
+    let row_bits = acc.row_bits;
+    let (block_mgs, allow_mg) = build_block_mini_group_counts(&acc.blocks, row_bits);
+    let run_multigran = (total_blocks >= MULTIGRAN_MIN_BLOCKS).then_some(total_blocks);
+
+    let use_partitioned = total >= RADIX_PARTITION_SINGLE_MIN_LEN
+        || (inner_workers > 1 && total >= RADIX_PARALLEL_MIN_LEN);
+    if !use_partitioned {
+        let mut rows = rows_chunked.into_flat();
+        let mut mgs = mgs_chunked.into_flat();
+        let mut heavies = heavies_chunked.into_flat();
+        sort_fts_bucket_msd(&mut rows, &mut mgs, &mut heavies, 7);
+        let sorted = FtsSortedBucket { rows, mgs, heavies };
+        let encoded = if let Some(tb) = run_multigran {
+            let (saved_raw, fts_raw, candidates) =
+                analyze_fts_bucket_multigran(&sorted, 0, row_bits, tb, &block_mgs, allow_mg);
+            let promoted = select_multigran_promotions(saved_raw, fts_raw, candidates, 1);
+            emit_fts_bucket_multigran(&sorted, &promoted[0], row_bits, tb)
+        } else {
+            encode_fts_bucket_simple(&sorted, row_bits, false, &block_mgs, allow_mg)
+        };
+        drop(sorted);
+        let single = Some(SortedPostingBuckets::Single(Arc::new(encoded)));
+        let fuse = build_fuse8_from_sorted(
+            single.as_ref(),
+            FUSE8_FTS_MIN_KEYS,
+            canonical_fts_to_filter_hash,
+        );
+        let (sec, dir) =
+            stream_sorted_posting_section(path, out, single, zstd_level, inner_workers)?;
+        return Ok((sec, dir, fuse));
+    }
+
+    let splitters = Arc::new(QuantileSplitters256::from_chunked_sources(&[
+        &rows_chunked,
+        &mgs_chunked,
+        &heavies_chunked,
+    ]));
+    let row_chunks =
+        parallel_partition_chunks_quantile_256(path, rows_chunked, &splitters, inner_workers)?;
+    let mg_chunks =
+        parallel_partition_chunks_quantile_256(path, mgs_chunked, &splitters, inner_workers)?;
+    let heavy_chunks =
+        parallel_partition_chunks_quantile_256(path, heavies_chunked, &splitters, inner_workers)?;
+
+    let batch_size = inner_workers.clamp(1, FTS_FLUSH_BATCH_MAX);
+    let promoted = match run_multigran {
+        Some(tb) => Some(Arc::new(analyze_fts_multigran_in_batches(
+            path,
+            &row_chunks,
+            &mg_chunks,
+            &heavy_chunks,
+            row_bits,
+            tb,
+            &block_mgs,
+            allow_mg,
+            batch_size,
+            inner_workers,
+        )?)),
+        None => None,
+    };
+
+    let mut sec = out.begin_section();
+    let mut dir_builder = PostingDirBuilder::default();
+    let mut page_builder = RawPostingPageBuilder::new();
+    let mut pending_raw_pages: Vec<RawCompactPostingPage> =
+        Vec::with_capacity(STREAM_MERGE_PAGE_BATCH);
+    let mut unique_keys: Vec<u64> = Vec::new();
+
+    for batch_start in (0..256).step_by(batch_size) {
+        let batch_end = (batch_start + batch_size).min(256);
+        let batch_len = batch_end - batch_start;
+        let encoded_batch: Vec<BucketEncoded> = if inner_workers <= 1 || batch_len <= 1 {
+            (batch_start..batch_end)
+                .map(|b| {
+                    let bucket = FtsSortedBucket {
+                        rows: gather_and_sort_bucket_msd(&row_chunks, b),
+                        mgs: gather_and_sort_bucket_msd(&mg_chunks, b),
+                        heavies: gather_and_sort_bucket_msd(&heavy_chunks, b),
+                    };
+                    if let (Some(tb), Some(promo_all)) = (run_multigran, promoted.as_ref()) {
+                        emit_fts_bucket_multigran(&bucket, &promo_all[b], row_bits, tb)
+                    } else {
+                        encode_fts_bucket_simple(&bucket, row_bits, false, &block_mgs, allow_mg)
+                    }
+                })
+                .collect()
+        } else {
+            let rows_ref = Arc::clone(&row_chunks);
+            let mgs_ref = Arc::clone(&mg_chunks);
+            let heavies_ref = Arc::clone(&heavy_chunks);
+            let block_mgs_ref = Arc::clone(&block_mgs);
+            let promo_ref = promoted.clone();
+            segment_pool()
+                .run_collect(batch_len, batch_len.min(inner_workers), move |offset| {
+                    let b = batch_start + offset;
+                    let bucket = FtsSortedBucket {
+                        rows: gather_and_sort_bucket_msd(&rows_ref, b),
+                        mgs: gather_and_sort_bucket_msd(&mgs_ref, b),
+                        heavies: gather_and_sort_bucket_msd(&heavies_ref, b),
+                    };
+                    if let (Some(tb), Some(promo_all)) = (run_multigran, promo_ref.as_ref()) {
+                        emit_fts_bucket_multigran(&bucket, &promo_all[b], row_bits, tb)
+                    } else {
+                        encode_fts_bucket_simple(&bucket, row_bits, false, &block_mgs_ref, allow_mg)
+                    }
+                })
+                .map_err(|err| pool_err(path, err))?
+        };
+
+        for bucket in encoded_batch {
+            unique_keys.extend_from_slice(&bucket.keys);
+            for i in 0..bucket.keys.len() {
+                page_builder.push_raw_bytes(
+                    bucket.keys[i],
+                    bucket.granularities[i],
+                    bucket.entry_bytes(i),
+                );
+                if page_builder.len() >= POSTING_PAGE_KEYS {
+                    if let Some(raw) = page_builder.finish_raw_page() {
+                        pending_raw_pages.push(raw);
+                    }
+                    if pending_raw_pages.len() >= STREAM_MERGE_PAGE_BATCH {
+                        flush_raw_posting_pages_batch(
+                            path,
+                            out,
+                            &mut sec,
+                            &mut dir_builder,
+                            std::mem::take(&mut pending_raw_pages),
+                            zstd_level,
+                            inner_workers,
+                        )?;
+                    }
+                }
+            }
+            drop(bucket);
+        }
+        flush_raw_posting_pages_batch(
+            path,
+            out,
+            &mut sec,
+            &mut dir_builder,
+            std::mem::take(&mut pending_raw_pages),
+            zstd_level,
+            inner_workers,
+        )?;
+    }
+
+    drop(row_chunks);
+    drop(mg_chunks);
+    drop(heavy_chunks);
+    drop(promoted);
+
+    if !page_builder.is_empty()
+        && let Some(raw) = page_builder.finish_raw_page()
+    {
+        pending_raw_pages.push(raw);
+    }
+    flush_raw_posting_pages_batch(
+        path,
+        out,
+        &mut sec,
+        &mut dir_builder,
+        pending_raw_pages,
+        zstd_level,
+        inner_workers,
+    )?;
+
+    let fts_fuse = if unique_keys.len() > FUSE8_FTS_MIN_KEYS {
+        Fuse8::build_unique_slices_mapped(&[&unique_keys], canonical_fts_to_filter_hash)
+    } else {
+        None
+    };
+    Ok((
+        HashedWriter::finish_section(sec),
+        dir_builder.finish(),
+        fts_fuse,
+    ))
+}
+
 /// Sorts, streams directly to `out`, and frees each index section one at a time
 /// in exact file layout order (`overlays -> fts -> senders -> parents -> seq_map -> ingested`).
 pub(super) fn write_fresh_indexes_streaming(
@@ -5214,9 +5843,7 @@ pub(super) fn write_fresh_indexes_streaming(
     opts: &OwnedWriteOptions,
     inner_workers: usize,
 ) -> Result<StreamedIndexes, SegmentError> {
-    let total_blocks = acc.blocks.len();
     let zstd_level = opts.zstd_level;
-    let row_bits = acc.row_bits;
 
     acc.flush_active_stream_overlays();
     let overlays_bytes = build_overlays_section(&acc.finished_overlays, zstd_level);
@@ -5224,29 +5851,25 @@ pub(super) fn write_fresh_indexes_streaming(
     let overlays = out.write_section(&overlays_bytes)?;
     drop(overlays_bytes);
 
-    let fts_sorted = if opts.index.fts_enabled {
-        sort_fts_postings_multigran(
-            path,
-            &mut acc.fts_row_pairs,
-            &mut acc.fts_mg_pairs,
-            &mut acc.fts_heavy_pairs,
-            row_bits,
-            Some(total_blocks),
-            inner_workers,
-        )?
+    let (fts, fts_dir, fts_fuse) = if opts.index.fts_enabled {
+        stream_fresh_fts_section(path, out, acc, zstd_level, inner_workers)?
     } else {
-        None
+        (out.write_section(&[])?, Vec::new(), None)
     };
-    let fts_fuse = build_fuse8_from_sorted(fts_sorted.as_ref(), FUSE8_FTS_MIN_KEYS);
-    let (fts, fts_dir) =
-        stream_sorted_posting_section(path, out, fts_sorted, zstd_level, inner_workers)?;
 
-    let sender_sorted = if opts.index.sender_enabled {
-        sort_row_postings_soa(path, &mut acc.sender_pairs, inner_workers)?
-    } else {
-        None
-    };
-    let sender_fuse = build_fuse8_from_sorted(sender_sorted.as_ref(), FUSE8_SENDER_MIN_KEYS);
+    let (sender_sorted, has_sender_topk, top_senders, sender_tail_max) =
+        if opts.index.sender_enabled {
+            let (sorted, (top, tail_max)) =
+                sort_canonical_sender_postings_soa(path, &mut acc.sender_pairs, inner_workers)?;
+            (sorted, true, top, tail_max)
+        } else {
+            (None, false, Box::default(), 0)
+        };
+    let sender_fuse = build_fuse8_from_sorted(
+        sender_sorted.as_ref(),
+        FUSE8_SENDER_MIN_KEYS,
+        canonical_sender_to_filter_hash,
+    );
     let (senders, senders_dir) =
         stream_sorted_posting_section(path, out, sender_sorted, zstd_level, inner_workers)?;
 
@@ -5255,7 +5878,7 @@ pub(super) fn write_fresh_indexes_streaming(
     } else {
         None
     };
-    let parent_fuse = build_fuse8_from_sorted(parent_sorted.as_ref(), FUSE8_PARENT_MIN_KEYS);
+    let parent_fuse = build_fuse8_from_sorted(parent_sorted.as_ref(), FUSE8_PARENT_MIN_KEYS, |k| k);
     let (parents, parents_dir) =
         stream_sorted_posting_section(path, out, parent_sorted, zstd_level, inner_workers)?;
 
@@ -5285,6 +5908,9 @@ pub(super) fn write_fresh_indexes_streaming(
         fts_fuse,
         sender_fuse,
         parent_fuse,
+        has_sender_topk,
+        top_senders,
+        sender_tail_max,
     })
 }
 
@@ -5318,7 +5944,33 @@ fn write_segment_indexes(
         fts_fuse: blobs.fts_fuse,
         sender_fuse: blobs.sender_fuse,
         parent_fuse: blobs.parent_fuse,
+        has_sender_topk: blobs.has_sender_topk,
+        top_senders: blobs.top_senders,
+        sender_tail_max: blobs.sender_tail_max,
     })
+}
+
+fn compute_top_streams(blocks: &[BlockMeta]) -> (Box<[(u32, u64)]>, u64) {
+    let mut tracker = TopKTracker::<u32, TOPK_SUMMARY_STREAMS>::new();
+    let mut cur: Option<(u32, u64)> = None;
+    for b in blocks {
+        match cur {
+            Some((sid, ref mut cnt)) if sid == b.stream_idx => {
+                *cnt = cnt.saturating_add(u64::from(b.event_count));
+            }
+            Some((sid, cnt)) => {
+                tracker.push(sid, cnt);
+                cur = Some((b.stream_idx, u64::from(b.event_count)));
+            }
+            None => {
+                cur = Some((b.stream_idx, u64::from(b.event_count)));
+            }
+        }
+    }
+    if let Some((sid, cnt)) = cur {
+        tracker.push(sid, cnt);
+    }
+    tracker.finish()
 }
 
 #[cfg(test)]
@@ -5360,9 +6012,9 @@ pub(super) fn finish_segment_file_staged(
     }
     let mut raw_block_pages = Vec::with_capacity(page_count);
     for page_slice in acc.blocks.chunks(PAGE_BLOCKS) {
-        raw_block_pages.push(encode_block_page(page_slice));
+        raw_block_pages.push(encode_block_page_columnar(page_slice));
     }
-    let raw_dicts = encode_dicts(&acc.dicts.streams, &acc.dicts.kinds, &acc.dicts.nodes);
+    let raw_dicts = encode_dicts_compact(&acc.dicts.streams, &acc.dicts.kinds, &acc.dicts.nodes);
 
     let raw_meta_total: usize = raw_dicts.len()
         + raw_hot_index_dirs.len()
@@ -5504,10 +6156,14 @@ pub(super) fn finish_segment_file_staged(
 
     let mut trailer_flags = expected_trailer_flags(opts.index)
         | TRAILER_FLAG_ADAPTIVE_KEY_FILTERS
-        | TRAILER_FLAG_DETACHED_FILTER;
+        | TRAILER_FLAG_DETACHED_FILTER
+        | TRAILER_FLAG_COMPACT_BLOCKS
+        | TRAILER_FLAG_COLUMNAR_META
+        | TRAILER_FLAG_TOPK_SUMMARY;
     if compress_meta {
         trailer_flags |= TRAILER_FLAG_COMPRESSED_META;
     }
+    let (top_streams, stream_tail_max) = compute_top_streams(&acc.blocks);
     let kind_counts_out: Box<[u64]> = if acc.kind_counts_valid && !acc.dicts.kinds.is_empty() {
         let mut kc = acc.kind_counts.clone();
         kc.resize(acc.dicts.kinds.len(), 0);
@@ -5555,6 +6211,12 @@ pub(super) fn finish_segment_file_staged(
         rest_dict: rest_dict_ref,
         kind_counts: kind_counts_out,
         hour_counts: hour_counts_out,
+        has_stream_topk: true,
+        top_streams,
+        stream_tail_max,
+        has_sender_topk: indexes.has_sender_topk,
+        top_senders: indexes.top_senders,
+        sender_tail_max: indexes.sender_tail_max,
     };
     let dir_ref = out.write_section(&encode_directory(&dir, &[]))?;
     let tail_len = u32::try_from(out.cursor.saturating_sub(tail_start) + TRAILER_BYTES as u64)
@@ -5879,6 +6541,8 @@ mod tests {
                 &mut fts_heavy_single,
                 9,
                 multigran,
+                Arc::from([]),
+                true,
                 1,
             )
             .unwrap();
@@ -5889,6 +6553,8 @@ mod tests {
                 &mut fts_heavy_parallel,
                 9,
                 multigran,
+                Arc::from([]),
+                true,
                 4,
             )
             .unwrap();
@@ -6113,5 +6779,174 @@ mod tests {
         assert!(matches!(err, SegmentError::Corrupt { .. }));
         assert_eq!(writer.cursor, 4);
         assert_eq!(sec.len, u32::MAX);
+    }
+
+    #[test]
+    fn quantile_splitters_match_partition_point_and_balance_canonical_keys() {
+        // 1. Exact equivalence to `partition_point(|&s| s < k)` across distinct, duplicated,
+        //    and extreme splitters.
+        let mut distinct = [0u64; 255];
+        for (i, slot) in distinct.iter_mut().enumerate() {
+            *slot = (i as u64 + 1) * 1_000;
+        }
+        let mut duped = [0u64; 255];
+        for (i, slot) in duped.iter_mut().enumerate() {
+            *slot = match i {
+                0..=50 => 0,
+                51..=150 => 500,
+                151..=220 => 10_000,
+                _ => u64::MAX,
+            };
+        }
+        for sorted in [&distinct, &duped] {
+            let tree = QuantileSplitters256::from_sorted_splitters(sorted);
+            let mut probes = vec![
+                0u64,
+                1,
+                499,
+                500,
+                501,
+                999,
+                1_000,
+                1_001,
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            for &s in sorted {
+                probes.push(s);
+                probes.push(s.saturating_sub(1));
+                probes.push(s.saturating_add(1));
+            }
+            for k in probes {
+                assert_eq!(
+                    tree.bucket_of(k),
+                    sorted.partition_point(|&s| s < k),
+                    "bucket mismatch for key {k}"
+                );
+            }
+        }
+
+        // 2. Canonical ASCII trigrams (0..2^21) and positive senders (~1<<63) scatter across
+        //    many balanced buckets with strictly ascending bucket key ranges.
+        let mut ascii_chunked = ChunkedPairsSoa::default();
+        let mut sender_chunked = ChunkedPairsSoa::default();
+        for c in 0..32u32 {
+            let mut ascii_soa = PostingPairsSoa::with_capacity(2_500);
+            let mut sender_soa = PostingPairsSoa::with_capacity(2_500);
+            for j in 0..2_500u32 {
+                let id = c * 2_500 + j;
+                let a = char::from(b'a' + u8::try_from(id % 26).unwrap());
+                let b = char::from(b'a' + u8::try_from((id / 26) % 26).unwrap());
+                let ch = char::from(b'a' + u8::try_from((id / 676) % 26).unwrap());
+                let key = crate::index::pack_canonical_trigram(a, b, ch);
+                ascii_soa.push(key, id);
+                sender_soa.push(ordered_i64_to_u64(1_000_000 + i64::from(id % 20_000)), id);
+            }
+            ascii_chunked.push_chunk(ascii_soa);
+            sender_chunked.push_chunk(sender_soa);
+        }
+
+        for (label, chunked) in [
+            ("ascii_fts", ascii_chunked),
+            ("canonical_senders", sender_chunked),
+        ] {
+            let splitters = Arc::new(QuantileSplitters256::from_chunked_sources(&[&chunked]));
+            let scattered =
+                parallel_partition_chunks_quantile_256(Path::new(label), chunked, &splitters, 4)
+                    .unwrap();
+            let mut non_empty = 0usize;
+            let mut prev_max: Option<u64> = None;
+            let mut max_bucket = 0usize;
+            for b in 0..256 {
+                let bucket = gather_and_sort_bucket_msd(&scattered, b);
+                if bucket.is_empty() {
+                    continue;
+                }
+                non_empty += 1;
+                max_bucket = max_bucket.max(bucket.len());
+                if let Some(pm) = prev_max {
+                    assert!(
+                        bucket.keys[0] > pm,
+                        "{label}: bucket {b} first key {} not > previous max {pm}",
+                        bucket.keys[0]
+                    );
+                }
+                prev_max = bucket.keys.last().copied();
+            }
+            assert!(
+                non_empty >= 128,
+                "{label}: expected well-spread buckets, got only {non_empty}"
+            );
+            assert!(
+                max_bucket < 4_000,
+                "{label}: bucket skew too high ({max_bucket} items)"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_batch_fts_streaming_matches_single_worker_bit_for_bit() {
+        use kernel::{InstanceName, Origin, Payload, Stream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let codecs = Arc::new(Codecs::default());
+        let source_name = InstanceName::try_from("src").unwrap();
+        let stream_name = Stream::try_from("fts-stream-parity").unwrap();
+        let kind = Kind::try_from("msg").unwrap();
+        let node = NodeId::from_public_key(b"fts-stream-node");
+
+        // Build enough events (> 65,536 FTS pairs across > 16 blocks) so BOTH single-worker and
+        // multi-worker execute the partitioned quantile scatter + multigran + bounded-batch flush.
+        let mut events = Vec::with_capacity(2_400);
+        for i in 0..2_400u64 {
+            let seq = Sequence::new(NonZeroU64::new(i + 1).unwrap());
+            let ts = Timestamp::from_millis(1_700_000_000_000 + i.cast_signed() * 11);
+            let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+            let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+            let heavy = if i % 2 == 0 { " frequentcommon" } else { "" };
+            let text = format!(
+                "universalword tok{a}{b}{i:04} alpha{i:04} beta{i:04} gamma{i:04} привет{i:03} 你好{i:03}{heavy}"
+            );
+            events.push(StoredEvent {
+                sequence: seq,
+                event: Event {
+                    source: source_name.clone(),
+                    kind: kind.clone(),
+                    version: 1,
+                    stream: stream_name.clone(),
+                    key: None,
+                    at: ts,
+                    ingested_at: ts,
+                    origin: Some(Origin {
+                        node,
+                        sequence: seq,
+                    }),
+                    parent: None,
+                    dedup_key: None,
+                    payload: Payload::from(text.as_bytes()),
+                },
+            });
+        }
+        let shared: Arc<[StoredEvent]> = Arc::from(events);
+        let opts = Arc::new(OwnedWriteOptions {
+            codecs: Arc::clone(&codecs),
+            text_codec: None,
+            fast_text_codec: false,
+            zstd_level: 1,
+            shapes: Arc::from([]),
+            block_events: 100,
+            index: IndexConfig::default(),
+            sync_file: false,
+            sync_parent_dir: false,
+            boot_gen: 0,
+        });
+
+        let p1 = dir.path().join("fts_batch_w1.eblk");
+        let p8 = dir.path().join("fts_batch_w8.eblk");
+        let s1 = write_segment_from_arc_slice(&p1, Arc::clone(&shared), &opts, 1).unwrap();
+        let s8 = write_segment_from_arc_slice(&p8, shared, &opts, 8).unwrap();
+        assert_eq!(s1.sha256, s8.sha256);
+        assert_eq!(s1.size_bytes, s8.size_bytes);
+        assert_eq!(fs::read(&p1).unwrap(), fs::read(&p8).unwrap());
     }
 }

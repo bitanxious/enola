@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -13,12 +14,19 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::postings::{zstd_compress_tl, zstd_decompress_tl};
+
 pub const REPLICA_BIT_LOCAL: u64 = 1 << 0;
 pub const REPLICA_BIT_R2: u64 = 1 << 63;
 
 const HASH_BUF_BYTES: usize = 256 << 10;
 const SEG_ID_STRIDE: u64 = 1_024;
 const SCHEMA_VERSION: i64 = 6;
+const FILTER_BLOB_ZSTD_TAG: u8 = 0x31;
+const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const FILTER_ZSTD_MIN_BYTES: usize = 64;
+const FILTER_ZSTD_LEVEL: i32 = 1;
+const MAX_FILTER_BLOB_RAW_BYTES: usize = 16 << 20;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -577,13 +585,18 @@ impl ManifestDb {
         let mut conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA synchronous = FULL;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -1024;
+             PRAGMA journal_size_limit = 8388608;",
         )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(ManifestError::Corrupt("unsupported newer manifest schema"));
         }
         if version != SCHEMA_VERSION {
+            if version == 0 {
+                conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+            }
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(SCHEMA)?;
@@ -639,7 +652,9 @@ impl ManifestDb {
         )?;
         read_conn.execute_batch(
             "PRAGMA query_only = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -1024;
+             PRAGMA journal_size_limit = 8388608;",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -1262,6 +1277,16 @@ impl ManifestDb {
         Ok(())
     }
 
+    /// Reclaims up to 256 freelist pages and truncates the WAL file on a best-effort basis,
+    /// ignoring busy errors so concurrent readers are never blocked.
+    pub(crate) fn incremental_vacuum_and_checkpoint(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 0;");
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(256);");
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+    }
+
     pub fn live_segments(&self) -> Result<Vec<SegmentMeta>, ManifestError> {
         let conn = self.read_conn.lock();
         let mut stmt = conn.prepare_cached(
@@ -1313,7 +1338,8 @@ impl ManifestDb {
         let rows = stmt.query_map([], row_to_segment_with_filter)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let (meta, raw_blob) = row?;
+            out.push((meta, load_filter_blob(raw_blob)?));
         }
         Ok(out)
     }
@@ -1340,7 +1366,7 @@ impl ManifestDb {
                     .optional()?
                     && !blob.is_empty()
                 {
-                    out.insert(seg_id, blob);
+                    out.insert(seg_id, load_filter_blob(blob)?);
                 }
             }
         }
@@ -1437,7 +1463,8 @@ impl ManifestDb {
                 ))
             })?;
             for row in rows {
-                segment_filters.push(row?);
+                let (seg_id, raw_blob) = row?;
+                segment_filters.push((seg_id, load_filter_blob(raw_blob)?));
             }
         }
         let segment_pack_refs = query_live_segment_pack_refs(&tx)?;
@@ -2136,12 +2163,84 @@ fn insert_segment(
         seg.replicas.cast_signed(),
     ])?;
     if !filter_blob.is_empty() {
+        let stored = encode_filter_blob_for_storage(filter_blob);
         let mut filter_stmt = conn.prepare_cached(
             "INSERT OR REPLACE INTO segment_filters (seg_id, filter_blob) VALUES (?1, ?2)",
         )?;
-        filter_stmt.execute(params![seg.seg_id.0.cast_signed(), filter_blob])?;
+        filter_stmt.execute(params![seg.seg_id.0.cast_signed(), stored.as_ref()])?;
     }
     Ok(())
+}
+
+fn is_pure_fuse8_filter_blob(raw: &[u8]) -> bool {
+    const SEGMENT_FILTER_V2_TAG: u8 = 0x30;
+    const V2_FLAG_INGESTED_BLOOM: u16 = 1 << 3;
+    const V2_SHIFT_FTS_MODE: u32 = 6;
+    const V2_SHIFT_SENDERS_MODE: u32 = 8;
+    const V2_SHIFT_PARENTS_MODE: u32 = 10;
+    const TERM_MODE_BLOOM: u16 = 1;
+    const TERM_MODE_FUSE: u16 = 2;
+
+    if raw.len() < 3 || raw[0] != SEGMENT_FILTER_V2_TAG {
+        return false;
+    }
+    let flags = u16::from_le_bytes([raw[1], raw[2]]);
+    let fts_mode = (flags >> V2_SHIFT_FTS_MODE) & 3;
+    let senders_mode = (flags >> V2_SHIFT_SENDERS_MODE) & 3;
+    let parents_mode = (flags >> V2_SHIFT_PARENTS_MODE) & 3;
+    let has_bloom = fts_mode == TERM_MODE_BLOOM
+        || senders_mode == TERM_MODE_BLOOM
+        || parents_mode == TERM_MODE_BLOOM
+        || (flags & V2_FLAG_INGESTED_BLOOM) != 0;
+    let has_fuse = fts_mode == TERM_MODE_FUSE
+        || senders_mode == TERM_MODE_FUSE
+        || parents_mode == TERM_MODE_FUSE;
+    has_fuse && !has_bloom
+}
+
+fn encode_filter_blob_for_storage(raw: &[u8]) -> Cow<'_, [u8]> {
+    if raw.len() < FILTER_ZSTD_MIN_BYTES
+        || is_pure_fuse8_filter_blob(raw)
+        || (raw.first() == Some(&FILTER_BLOB_ZSTD_TAG)
+            && raw.get(1..5) == Some(ZSTD_FRAME_MAGIC.as_slice()))
+    {
+        return Cow::Borrowed(raw);
+    }
+    let Some(packed) = zstd_compress_tl(raw, FILTER_ZSTD_LEVEL) else {
+        return Cow::Borrowed(raw);
+    };
+    if packed.len().saturating_add(1) >= raw.len() {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = Vec::with_capacity(packed.len() + 1);
+    out.push(FILTER_BLOB_ZSTD_TAG);
+    out.extend_from_slice(&packed);
+    Cow::Owned(out)
+}
+
+fn load_filter_blob(stored: Vec<u8>) -> Result<Vec<u8>, ManifestError> {
+    let Some((&FILTER_BLOB_ZSTD_TAG, body)) = stored.split_first() else {
+        return Ok(stored);
+    };
+    if !body.starts_with(&ZSTD_FRAME_MAGIC) {
+        return Ok(stored);
+    }
+    let raw_len = match zstd::zstd_safe::get_frame_content_size(body) {
+        Ok(Some(len)) => usize::try_from(len)
+            .map_err(|_| ManifestError::Corrupt("compressed segment filter too large"))?,
+        _ => {
+            return Err(ManifestError::Corrupt(
+                "compressed segment filter missing frame size",
+            ));
+        }
+    };
+    if raw_len == 0 || raw_len > MAX_FILTER_BLOB_RAW_BYTES {
+        return Err(ManifestError::Corrupt(
+            "compressed segment filter length out of bounds",
+        ));
+    }
+    zstd_decompress_tl(body, raw_len)
+        .ok_or(ManifestError::Corrupt("corrupt compressed segment filter"))
 }
 
 fn row_to_pack(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackMeta> {
@@ -2942,5 +3041,322 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn fresh_manifest_enables_incremental_auto_vacuum_and_sqlite_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manifest.db");
+        let db = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        {
+            let w = db.conn.lock();
+            let auto_vacuum: i64 = w.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+            let cache_size: i64 = w.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            let journal_limit: i64 = w
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .unwrap();
+            let synchronous: i64 = w.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+            assert_eq!(
+                auto_vacuum, 2,
+                "expected INCREMENTAL auto_vacuum on fresh db"
+            );
+            assert_eq!(cache_size, -1024);
+            assert_eq!(journal_limit, 8_388_608);
+            assert_eq!(synchronous, 2, "synchronous must remain FULL");
+        }
+        {
+            let r = db.read_conn.lock();
+            let cache_size: i64 = r.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            let journal_limit: i64 = r
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .unwrap();
+            let query_only: i64 = r.query_row("PRAGMA query_only", [], |r| r.get(0)).unwrap();
+            assert_eq!(cache_size, -1024);
+            assert_eq!(journal_limit, 8_388_608);
+            assert_eq!(query_only, 1);
+        }
+
+        // Migrating an existing v4 DB leaves its original auto_vacuum mode untouched.
+        let v4_path = dir.path().join("legacy_v4.db");
+        seed_v4_manifest_db(&v4_path);
+        let migrated = ManifestDb::open(&v4_path, PartitionSpec::default(), 1).unwrap();
+        let legacy_auto_vacuum: i64 = migrated
+            .conn
+            .lock()
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy_auto_vacuum, 0);
+    }
+
+    #[test]
+    fn incremental_vacuum_and_checkpoint_reclaims_freelist_and_truncates_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manifest.db");
+        let wal_path = dir.path().join("manifest.db-wal");
+        let db = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+
+        let mk_seg = |id: u64| SegmentMeta {
+            seg_id: SegmentId(id),
+            level: SegmentLevel::L0,
+            bucket: None,
+            rel_path: format!("blocks/L0/{id:08}.eblk"),
+            epoch: 1,
+            size_bytes: 512,
+            sha256: [u8::try_from(id % 251).unwrap(); 32],
+            event_count: 10,
+            min_seq: Sequence::new(NonZeroU64::new((id - 1) * 10 + 1).unwrap()),
+            max_seq: Sequence::new(NonZeroU64::new(id * 10).unwrap()),
+            earliest_at: Timestamp::from_millis(100),
+            latest_at: Timestamp::from_millis(200),
+            earliest_ingested_at: Timestamp::from_millis(100),
+            latest_ingested_at: Timestamp::from_millis(200),
+            replicas: REPLICA_BIT_LOCAL,
+        };
+
+        // Pseudo-random incompressible payloads so segment_filters allocate real SQLite pages.
+        let mk_incompressible_blob = |seed: u64| -> Vec<u8> {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut out = Vec::with_capacity(8_192);
+            out.push(0x00);
+            for _ in 1..8_192 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.push((state & 0xff) as u8);
+            }
+            out
+        };
+
+        for id in 1..=64u64 {
+            let seg = mk_seg(id);
+            let blob = mk_incompressible_blob(id);
+            db.commit_sealed_wal(1, id, &seg, &blob).unwrap();
+        }
+
+        let retire_ids: Vec<SegmentId> = (1..=60u64).map(SegmentId).collect();
+        let replacement = mk_seg(65);
+        db.commit_compaction(1, &retire_ids, &[(&replacement, b"compact")])
+            .unwrap();
+        db.purge_retired(&retire_ids).unwrap();
+
+        let freelist_before: i64 = db
+            .conn
+            .lock()
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        let wal_size_before = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(freelist_before > 0, "expected freelist pages after purge");
+        assert!(
+            wal_size_before > 0,
+            "expected non-empty WAL before checkpoint"
+        );
+
+        db.incremental_vacuum_and_checkpoint();
+
+        let freelist_after: i64 = db
+            .conn
+            .lock()
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        let wal_size_after = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            freelist_after < freelist_before,
+            "expected incremental_vacuum to shrink freelist ({freelist_after} vs {freelist_before})"
+        );
+        assert_eq!(wal_size_after, 0, "expected WAL truncated to 0 bytes");
+
+        // Best-effort call while a read transaction is active must return without blocking.
+        {
+            let mut rconn = db.read_conn.lock();
+            let tx = rconn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .unwrap();
+            let _count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM segments", [], |r| r.get(0))
+                .unwrap();
+            db.incremental_vacuum_and_checkpoint();
+            tx.commit().unwrap();
+        }
+        let restored_timeout: i64 = db
+            .conn
+            .lock()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(restored_timeout, 5_000);
+    }
+
+    fn sample_segment_meta(id: u64) -> SegmentMeta {
+        SegmentMeta {
+            seg_id: SegmentId(id),
+            level: SegmentLevel::L0,
+            bucket: None,
+            rel_path: format!("blocks/L0/{id:08}.eblk"),
+            epoch: 1,
+            size_bytes: 512,
+            sha256: [u8::try_from(id % 251).unwrap(); 32],
+            event_count: 10,
+            min_seq: Sequence::new(NonZeroU64::new((id - 1) * 10 + 1).unwrap()),
+            max_seq: Sequence::new(NonZeroU64::new(id * 10).unwrap()),
+            earliest_at: Timestamp::from_millis(100),
+            latest_at: Timestamp::from_millis(200),
+            earliest_ingested_at: Timestamp::from_millis(100),
+            latest_ingested_at: Timestamp::from_millis(200),
+            replicas: REPLICA_BIT_LOCAL,
+        }
+    }
+
+    fn sample_bloom_and_fuse_blobs() -> (Vec<u8>, Vec<u8>) {
+        use crate::index::{Bloom2048, Bloom4096, Fuse8};
+        use crate::segment::{
+            LabelFilter, SegmentFilter, SegmentKeyRange, TermFilter2048, TermFilter4096,
+        };
+
+        let mut fts_bloom = Bloom4096::default();
+        fts_bloom.insert_bytes(b"hello");
+        let mut sender_bloom = Bloom2048::default();
+        sender_bloom.insert_i64(42);
+        let mut ingested_bloom = Bloom4096::default();
+        ingested_bloom.insert_bytes(b"100");
+        let bloom_filter = SegmentFilter {
+            has_parents: false,
+            has_fts: true,
+            has_senders: true,
+            has_ingested_fine: true,
+            has_ingested_coarse: false,
+            fts: TermFilter4096::Bloom(Box::new(fts_bloom)),
+            senders: TermFilter2048::Bloom(Box::new(sender_bloom)),
+            parents: TermFilter2048::None,
+            ingested_bloom: Some(Box::new(ingested_bloom)),
+            kinds: LabelFilter::Unknown,
+            sources: LabelFilter::Unknown,
+            streams: LabelFilter::Unknown,
+            has_short_text: false,
+            ascii_chars: [0, 0],
+            key_range: SegmentKeyRange::Unknown,
+        };
+
+        let keys: Vec<u64> = (1..=1_024u64)
+            .map(|k| k.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        let fuse = Fuse8::build(&keys).unwrap();
+        let fuse_filter = SegmentFilter {
+            has_parents: false,
+            has_fts: true,
+            has_senders: false,
+            has_ingested_fine: false,
+            has_ingested_coarse: false,
+            fts: TermFilter4096::Fuse(fuse),
+            senders: TermFilter2048::None,
+            parents: TermFilter2048::None,
+            ingested_bloom: None,
+            kinds: LabelFilter::Unknown,
+            sources: LabelFilter::Unknown,
+            streams: LabelFilter::Unknown,
+            has_short_text: false,
+            ascii_chars: [0, 0],
+            key_range: SegmentKeyRange::Unknown,
+        };
+        (bloom_filter.encode(), fuse_filter.encode())
+    }
+
+    #[test]
+    fn segment_filter_compression_round_trips_alongside_legacy_uncompressed_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manifest.db");
+        let db = ManifestDb::open(&db_path, PartitionSpec::default(), 1).unwrap();
+        let (bloom_blob, fuse_blob) = sample_bloom_and_fuse_blobs();
+        assert_eq!(bloom_blob[0], 0x30);
+        assert_eq!(fuse_blob[0], 0x30);
+
+        let (seg1, seg2, seg3) = (
+            sample_segment_meta(1),
+            sample_segment_meta(2),
+            sample_segment_meta(3),
+        );
+        db.commit_sealed_wal_batch(
+            1,
+            &[
+                (1, &seg1, bloom_blob.as_slice()),
+                (2, &seg2, fuse_blob.as_slice()),
+                (3, &seg3, b"legacy-raw"),
+            ],
+        )
+        .unwrap();
+
+        // Overwrite seg3 directly in SQLite with an uncompressed bloom blob to simulate legacy data.
+        db.conn
+            .lock()
+            .execute(
+                "INSERT OR REPLACE INTO segment_filters (seg_id, filter_blob) VALUES (?1, ?2)",
+                params![3i64, bloom_blob.as_slice()],
+            )
+            .unwrap();
+
+        {
+            let raw_conn = db.read_conn.lock();
+            let raw1: Vec<u8> = raw_conn
+                .query_row(
+                    "SELECT filter_blob FROM segment_filters WHERE seg_id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw1[0], FILTER_BLOB_ZSTD_TAG);
+            assert!(raw1.len() < bloom_blob.len());
+
+            let raw2: Vec<u8> = raw_conn
+                .query_row(
+                    "SELECT filter_blob FROM segment_filters WHERE seg_id = 2",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw2, fuse_blob);
+
+            let raw3: Vec<u8> = raw_conn
+                .query_row(
+                    "SELECT filter_blob FROM segment_filters WHERE seg_id = 3",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw3, bloom_blob);
+        }
+
+        let loaded = db
+            .filter_blobs_for(&[SegmentId(1), SegmentId(2), SegmentId(3)])
+            .unwrap();
+        assert_eq!(loaded[&SegmentId(1)], bloom_blob);
+        assert_eq!(loaded[&SegmentId(2)], fuse_blob);
+        assert_eq!(loaded[&SegmentId(3)], bloom_blob);
+        for seg_id in [SegmentId(1), SegmentId(2), SegmentId(3)] {
+            assert!(crate::segment::SegmentFilter::decode(&loaded[&seg_id]).is_some());
+        }
+
+        let with_filters = db.live_segments_with_filters().unwrap();
+        assert_eq!(with_filters.len(), 3);
+        assert_eq!(with_filters[0].1, bloom_blob);
+        assert_eq!(with_filters[1].1, fuse_blob);
+        assert_eq!(with_filters[2].1, bloom_blob);
+
+        let snap = db.snapshot_with_filters().unwrap();
+        assert_eq!(snap.segment_filters[0], (SegmentId(1), bloom_blob.clone()));
+        assert_eq!(snap.segment_filters[1], (SegmentId(2), fuse_blob.clone()));
+        assert_eq!(snap.segment_filters[2], (SegmentId(3), bloom_blob.clone()));
+
+        let seeded =
+            ManifestDb::open(&dir.path().join("seeded.db"), PartitionSpec::default(), 1).unwrap();
+        seeded
+            .seed_from_snapshot(
+                &snap.snapshot,
+                &snap.segment_filters,
+                &snap.segment_pack_refs,
+                true,
+            )
+            .unwrap();
+        let seeded_loaded = seeded
+            .filter_blobs_for(&[SegmentId(1), SegmentId(2), SegmentId(3)])
+            .unwrap();
+        assert_eq!(seeded_loaded, loaded);
     }
 }

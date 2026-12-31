@@ -6,7 +6,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use kernel::{
     AggregateQuery, AggregateResult, ContextQuery, ContextWindow, Cursor, DedupKey, Event,
@@ -18,8 +18,9 @@ use kernel::{
 use crate::cache::{BorrowedHit, ShardedArcCache};
 use crate::index::{
     BlockBloomProbe, FastBuildHasher, INGESTED_SHIFT_COARSE, INGESTED_SHIFT_FINE, QueryTerms,
-    TextMatcher, ascii_query_mask, hash_i64_u64, hash_origin, ingested_coarse_hash,
-    ingested_fine_hash, quick_text_contains_ci, short_query_term, stream_bucket,
+    TextMatcher, ascii_query_mask, fts_posting_key, hash_i64_u64, hash_origin,
+    ingested_coarse_hash, ingested_fine_hash, quick_text_contains_ci, sender_posting_key,
+    short_query_term, splitmix64, stream_bucket,
 };
 use crate::manifest::{REPLICA_BIT_LOCAL, SegmentId, SegmentMeta};
 use crate::pool::segment_pool;
@@ -53,10 +54,23 @@ const REPLAY_WINDOW_INITIAL_MAX: u64 = 65_536;
 const PARALLEL_COLD_SEG_THRESHOLD: usize = 2;
 const PARALLEL_COLD_MISS_THRESHOLD: usize = 2;
 const COLD_SEG_WAVE_SIZE: usize = 32;
+const RARE_SEG_WAVE_START: usize = 64;
+const RARE_SEG_WAVE_MAX: usize = 256;
 const STREAMING_SEG_WAVE_CAP: usize = 8;
 const INITIAL_SEG_WAVE_CAP: usize = 8;
 const BLOCK_WAVE_MAX_SIZE: usize = 256;
 const LOCAL_WAVE_COALESCE_GAP_BYTES: u64 = 64 << 10;
+const TEXT_ONLY_COALESCE_MAX_BYTES: u32 = 16 << 10;
+const ADAPTIVE_TERM_SLOTS: usize = 16;
+const ADAPTIVE_MIN_PROBES: u64 = 2;
+const ADAPTIVE_MAX_SAMPLES: u64 = 64;
+const ADAPTIVE_COST_MASK: u64 = (1u64 << 40) - 1;
+const ADAPTIVE_HIT_BASE_COST: u64 = 64;
+const ADAPTIVE_MAX_PACKED_BYTES: u64 = (1u64 << 20) - 65;
+const ADAPTIVE_UNPROBED_COST: u64 = (1u64 << 20) - 1;
+const ADAPTIVE_MG_BASE_COST: u64 = 1u64 << 20;
+const ADAPTIVE_BLOCK_BASE_COST: u64 = 2u64 << 20;
+const ADAPTIVE_UNIVERSAL_COST: u64 = 4u64 << 20;
 /// Cap simultaneous borrowed posting page guards below `arc-swap`'s 8 fast TLS debt slots
 /// (1 reader guard + up to 6 posting page guards = 7 slots).
 const MAX_BORROWED_POSTING_HITS: usize = 6;
@@ -67,6 +81,194 @@ const INLINE_MAX_SEGMENTS: usize = 32;
 const INLINE_MAX_UNFILTERED_SEGMENTS: usize = 8;
 const INLINE_MAX_BLOCKS: usize = 16;
 const INLINE_MAX_HOT_EVENTS: usize = INLINE_MAX_BLOCKS * HOT_PAGE_EVENTS;
+const INLINE_MAX_PRUNED_HOT_PAGES: usize = 512;
+const HOT_INDEX_MARK_SETS: usize = 512;
+const HOT_INDEX_MARK_WAYS: usize = 4;
+
+/// Lock-free 4-way set-associative tracker recording which immutable [`HotPage`] instances
+/// have already initialized their lazy sender index.
+struct HotPageIndexMarks {
+    slots: [AtomicU64; HOT_INDEX_MARK_SETS * HOT_INDEX_MARK_WAYS],
+}
+
+static HOT_SENDER_INDEX_MARKS: HotPageIndexMarks = HotPageIndexMarks::new();
+
+impl HotPageIndexMarks {
+    const fn new() -> Self {
+        Self {
+            slots: [const { AtomicU64::new(0) }; HOT_INDEX_MARK_SETS * HOT_INDEX_MARK_WAYS],
+        }
+    }
+
+    #[inline]
+    fn set_base(fp: u64) -> usize {
+        let mask = (HOT_INDEX_MARK_SETS - 1) as u64;
+        usize::try_from(fp & mask).unwrap_or(0) * HOT_INDEX_MARK_WAYS
+    }
+
+    #[inline]
+    fn contains(&self, fp: u64) -> bool {
+        let base = Self::set_base(fp);
+        self.slots[base].load(Ordering::Relaxed) == fp
+            || self.slots[base + 1].load(Ordering::Relaxed) == fp
+            || self.slots[base + 2].load(Ordering::Relaxed) == fp
+            || self.slots[base + 3].load(Ordering::Relaxed) == fp
+    }
+
+    #[inline]
+    fn mark(&self, fp: u64) {
+        let base = Self::set_base(fp);
+        let mut empty_way: Option<usize> = None;
+        for way in 0..HOT_INDEX_MARK_WAYS {
+            let cur = self.slots[base + way].load(Ordering::Relaxed);
+            if cur == fp {
+                return;
+            }
+            if cur == 0 && empty_way.is_none() {
+                empty_way = Some(way);
+            }
+        }
+        let way_mask = (HOT_INDEX_MARK_WAYS - 1) as u64;
+        let fallback = usize::try_from((fp >> 16) & way_mask).unwrap_or(0);
+        let target = empty_way.unwrap_or(fallback);
+        self.slots[base + target].store(fp, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn hot_page_fingerprint(store_addr: usize, page: &HotPage) -> u64 {
+    let page_addr = std::ptr::from_ref(page).addr();
+    let mixed = splitmix64(store_addr as u64)
+        ^ splitmix64((page_addr as u64).rotate_left(17) ^ page.wal_id)
+        ^ splitmix64(page.first_seq.get().rotate_left(31) ^ page.last_seq.get())
+        ^ splitmix64(page.approx_bytes);
+    mixed | 1
+}
+
+/// Lock-free cross-segment FTS trigram selectivity tracker shared across waves of a single query.
+///
+/// Each term slot packs `(samples << 40) | cost_sum` where empirically absent trigrams record
+/// zero cost and present trigrams record a granularity tier plus packed posting byte length.
+/// Once at least [`ADAPTIVE_MIN_PROBES`] segments have been observed, subsequent segments reorder
+/// term probes by ascending average cost.
+struct AdaptiveTermOrder {
+    probed_segments: AtomicU64,
+    term_stats: [AtomicU64; ADAPTIVE_TERM_SLOTS],
+}
+
+impl AdaptiveTermOrder {
+    fn new() -> Self {
+        Self {
+            probed_segments: AtomicU64::new(0),
+            term_stats: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn snapshot(&self) -> Self {
+        Self {
+            probed_segments: AtomicU64::new(self.probed_segments.load(Ordering::Relaxed)),
+            term_stats: std::array::from_fn(|i| {
+                AtomicU64::new(self.term_stats[i].load(Ordering::Relaxed))
+            }),
+        }
+    }
+
+    #[inline]
+    fn is_ready(&self) -> bool {
+        self.probed_segments.load(Ordering::Relaxed) >= ADAPTIVE_MIN_PROBES
+    }
+
+    #[inline]
+    fn record_segment_probed(&self) {
+        if self.probed_segments.load(Ordering::Relaxed) < ADAPTIVE_MAX_SAMPLES {
+            self.probed_segments.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn record_sample(&self, term_pos: usize, obs_cost: u64) {
+        let Some(slot) = self.term_stats.get(term_pos) else {
+            return;
+        };
+        if (slot.load(Ordering::Relaxed) >> 40) < ADAPTIVE_MAX_SAMPLES {
+            slot.fetch_add(
+                (1u64 << 40) | (obs_cost & ADAPTIVE_COST_MASK),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    #[inline]
+    fn record_absent(&self, term_pos: usize) {
+        self.record_sample(term_pos, 0);
+    }
+
+    #[inline]
+    fn record_hit(&self, term_pos: usize, granularity: PostingGranularity, packed_bytes: usize) {
+        let clamped = u64::try_from(packed_bytes)
+            .unwrap_or(ADAPTIVE_MAX_PACKED_BYTES)
+            .min(ADAPTIVE_MAX_PACKED_BYTES);
+        let cost = match granularity {
+            PostingGranularity::Row => ADAPTIVE_HIT_BASE_COST + clamped,
+            PostingGranularity::MiniGroup16 => ADAPTIVE_MG_BASE_COST + clamped,
+            PostingGranularity::Block => ADAPTIVE_BLOCK_BASE_COST + clamped,
+            PostingGranularity::Universal => ADAPTIVE_UNIVERSAL_COST,
+        };
+        self.record_sample(term_pos, cost);
+    }
+
+    #[inline]
+    fn effective_cost(&self, term_pos: usize) -> u64 {
+        let Some(slot) = self.term_stats.get(term_pos) else {
+            return ADAPTIVE_UNPROBED_COST;
+        };
+        let packed = slot.load(Ordering::Relaxed);
+        let samples = packed >> 40;
+        if samples == 0 {
+            ADAPTIVE_UNPROBED_COST
+        } else {
+            (packed & ADAPTIVE_COST_MASK) / samples
+        }
+    }
+
+    fn ordered_indices(&self, term_count: usize) -> ([u8; ADAPTIVE_TERM_SLOTS], usize) {
+        let len = term_count.min(ADAPTIVE_TERM_SLOTS);
+        let mut order = [0u8; ADAPTIVE_TERM_SLOTS];
+        for (i, slot) in order.iter_mut().take(len).enumerate() {
+            *slot = u8::try_from(i).unwrap_or(0);
+        }
+        if self.is_ready() && len > 1 {
+            order[..len].sort_unstable_by_key(|&pos| (self.effective_cost(usize::from(pos)), pos));
+        }
+        (order, len)
+    }
+}
+
+struct AdaptiveProbeGuard<'a> {
+    order: Option<&'a AdaptiveTermOrder>,
+}
+
+impl<'a> AdaptiveProbeGuard<'a> {
+    #[inline]
+    const fn new(order: Option<&'a AdaptiveTermOrder>) -> Self {
+        Self { order }
+    }
+}
+
+impl Drop for AdaptiveProbeGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(order) = self.order {
+            order.record_segment_probed();
+        }
+    }
+}
+
+enum AdaptiveTermSlot {
+    None,
+    Inline(AdaptiveTermOrder),
+    Shared(Arc<AdaptiveTermOrder>),
+}
 
 #[derive(Clone, Copy)]
 enum HotRowLoc {
@@ -151,6 +353,7 @@ pub(super) struct QueryPlan<'a> {
     pub(super) sender_hash: Option<u64>,
     pub(super) parent_hash: Option<u64>,
     pub(super) ingested_probes: IngestedWindowProbes,
+    adaptive_terms: AdaptiveTermSlot,
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +471,42 @@ struct RefRowSink<F>(F);
 struct OwnedRowSink<'a> {
     out: &'a mut Vec<StoredEvent>,
     cap: usize,
+}
+
+struct SharedLimitOwnedRowSink<'a> {
+    out: &'a mut Vec<StoredEvent>,
+    local_cap: usize,
+    wave_limit: usize,
+    prefix_slots: &'a [AtomicUsize],
+    own_slot: Option<&'a AtomicUsize>,
+}
+
+impl RowSink for SharedLimitOwnedRowSink<'_> {
+    #[inline]
+    fn emit_cached(&mut self, block: &CachedBlock, row: usize, payload_buf: &mut Vec<u8>) -> bool {
+        if let Some(stored) = block.materialize_row_with_scratch(row, payload_buf) {
+            return self.emit_owned(stored);
+        }
+        true
+    }
+
+    #[inline]
+    fn emit_owned(&mut self, stored: StoredEvent) -> bool {
+        self.out.push(stored);
+        if let Some(own_slot) = self.own_slot {
+            let mut prefix = own_slot.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            if prefix >= self.wave_limit {
+                return false;
+            }
+            for counter in self.prefix_slots {
+                prefix = prefix.saturating_add(counter.load(Ordering::Relaxed));
+                if prefix >= self.wave_limit {
+                    return false;
+                }
+            }
+        }
+        self.out.len() < self.local_cap
+    }
 }
 
 struct CountingSink<'a, S> {
@@ -429,8 +668,8 @@ impl<'a, 'q> BlockScanCtx<'a, 'q> {
         if let Some(source) = &self.query.source
             && self
                 .reader
-                .stream_at(meta.stream_idx)
-                .is_none_or(|stream| &stream.source != source)
+                .stream_parts(meta.stream_idx)
+                .is_none_or(|(src, _)| src != source)
         {
             return false;
         }
@@ -555,11 +794,15 @@ struct UncachedTerm {
     origin: TermOrigin,
     page_idx: usize,
     term: u64,
-    rarity: u32,
+    term_pos: Option<u8>,
+    rarity: u64,
 }
 
 enum ProbeCachedOutcome {
-    Hit,
+    Hit {
+        granularity: PostingGranularity,
+        byte_len: usize,
+    },
     Uncached,
     Empty,
 }
@@ -570,7 +813,7 @@ enum PeekDocs {
     More,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PruneOutcome {
     Keep { text_verified: bool },
     RejectedMeta,
@@ -1086,6 +1329,14 @@ impl OpenSegCursor {
 
 impl<'a> QueryPlan<'a> {
     pub(super) fn build(query: &'a Query) -> Self {
+        Self::build_inner(query, None)
+    }
+
+    fn build_with_adaptive(query: &'a Query, shared: Option<Arc<AdaptiveTermOrder>>) -> Self {
+        Self::build_inner(query, shared)
+    }
+
+    fn build_inner(query: &'a Query, shared: Option<Arc<AdaptiveTermOrder>>) -> Self {
         let raw_text = query.text.as_deref().filter(|s| !s.is_empty());
         let fts_terms = raw_text.and_then(|text| {
             let terms = QueryTerms::from_needle(text);
@@ -1099,6 +1350,13 @@ impl<'a> QueryPlan<'a> {
         let ascii_chars_mask = raw_text.and_then(ascii_query_mask);
         let ingested_probes =
             build_ingested_window_probes(query.ingested_since, query.ingested_until);
+        let adaptive_terms = match shared {
+            Some(arc) => AdaptiveTermSlot::Shared(arc),
+            None if fts_terms.as_ref().is_some_and(|t| t.as_slice().len() >= 2) => {
+                AdaptiveTermSlot::Inline(AdaptiveTermOrder::new())
+            }
+            None => AdaptiveTermSlot::None,
+        };
         Self {
             raw_text,
             fts_terms,
@@ -1107,12 +1365,36 @@ impl<'a> QueryPlan<'a> {
             sender_hash: query.sender.map(hash_i64_u64),
             parent_hash: query.parent.map(hash_origin),
             ingested_probes,
+            adaptive_terms,
         }
     }
 
     #[inline]
     pub(super) fn fts_terms(&self) -> &[u64] {
         self.fts_terms.as_ref().map_or(&[], QueryTerms::as_slice)
+    }
+
+    #[inline]
+    fn adaptive_order(&self) -> Option<&AdaptiveTermOrder> {
+        match &self.adaptive_terms {
+            AdaptiveTermSlot::None => None,
+            AdaptiveTermSlot::Inline(order) => Some(order),
+            AdaptiveTermSlot::Shared(arc) => Some(arc.as_ref()),
+        }
+    }
+
+    fn share_adaptive_order(&mut self) {
+        if let AdaptiveTermSlot::Inline(order) = &self.adaptive_terms {
+            self.adaptive_terms = AdaptiveTermSlot::Shared(Arc::new(order.snapshot()));
+        }
+    }
+
+    fn shared_adaptive_order(&self) -> Option<Arc<AdaptiveTermOrder>> {
+        match &self.adaptive_terms {
+            AdaptiveTermSlot::None => None,
+            AdaptiveTermSlot::Inline(order) => Some(Arc::new(order.snapshot())),
+            AdaptiveTermSlot::Shared(arc) => Some(Arc::clone(arc)),
+        }
     }
 }
 
@@ -1487,6 +1769,53 @@ fn push_oneshot_posting_term(
 }
 
 impl StoreInner {
+    #[inline]
+    pub(super) fn has_sender_shape(&self) -> bool {
+        self.shapes.iter().any(|shape| shape.has_sender_extractor())
+    }
+
+    #[inline]
+    fn store_addr(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    #[inline]
+    pub(super) fn hot_page_sender_rows<'a>(
+        &self,
+        page: &'a HotPage,
+        target: i64,
+    ) -> Option<&'a [(i64, u16)]> {
+        let rows = page.matching_sender_rows(target, &self.shapes);
+        HOT_SENDER_INDEX_MARKS.mark(hot_page_fingerprint(self.store_addr(), page));
+        rows
+    }
+
+    #[inline]
+    fn is_hot_page_sender_indexed(&self, page: &HotPage) -> bool {
+        HOT_SENDER_INDEX_MARKS.contains(hot_page_fingerprint(self.store_addr(), page))
+    }
+
+    fn all_eligible_hot_pages_sender_indexed(&self, pages: &[Arc<HotPage>], query: &Query) -> bool {
+        pages
+            .iter()
+            .filter(|page| page.may_match_query(query))
+            .all(|page| self.is_hot_page_sender_indexed(page))
+    }
+
+    #[inline]
+    fn extract_sender_fast(&self, kind: &Kind, version: u16, payload: &[u8]) -> Option<i64> {
+        for shape in self.shapes.iter() {
+            if shape.kind().matches(kind, version) {
+                if !shape.has_sender_extractor() {
+                    return None;
+                }
+                return shape.extract_sender(payload);
+            }
+        }
+        None
+    }
+
+    #[inline]
     fn row_matches_full(
         &self,
         event: &Event,
@@ -1495,52 +1824,32 @@ impl StoreInner {
         scratch: &mut ScanScratch,
         use_bmh: bool,
     ) -> bool {
-        if let Some(source) = &query.source
-            && &event.source != source
-        {
+        self.row_matches_full_inner(event, query, plan, scratch, use_bmh, false)
+    }
+
+    fn row_matches_full_inner(
+        &self,
+        event: &Event,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        scratch: &mut ScanScratch,
+        use_bmh: bool,
+        skip_sender_extract: bool,
+    ) -> bool {
+        if !row_matches_meta(event, query) {
             return false;
         }
-        if let Some(stream) = &query.stream
-            && !stream.holds(event)
-        {
-            return false;
-        }
-        if let Some(kind) = &query.kind
-            && &event.kind != kind
-        {
-            return false;
-        }
-        if let Some(since) = query.since
-            && event.at < since
-        {
-            return false;
-        }
-        if let Some(until) = query.until
-            && event.at > until
-        {
-            return false;
-        }
-        if let Some(since) = query.ingested_since
-            && event.ingested_at < since
-        {
-            return false;
-        }
-        if let Some(until) = query.ingested_until
-            && event.ingested_at > until
-        {
-            return false;
-        }
-        if let Some(parent) = query.parent
-            && event.parent != Some(parent)
-        {
-            return false;
-        }
-        if query.sender.is_some() || plan.raw_text.is_some() {
+        let check_sender = if skip_sender_extract {
+            None
+        } else {
+            query.sender
+        };
+        if check_sender.is_some() || plan.raw_text.is_some() {
             return self.row_matches_extracted_parts(
                 &event.kind,
                 event.version,
                 event.payload.as_ref(),
-                query.sender,
+                check_sender,
                 plan.raw_text,
                 &mut scratch.match_buf,
                 use_bmh,
@@ -1560,16 +1869,60 @@ impl StoreInner {
         scratch: &mut MatchScratch,
         use_bmh: bool,
     ) -> bool {
-        let prechecked = if let Some(needle) = raw_text
-            && (needle.is_ascii() || std::str::from_utf8(payload).is_ok())
+        if let Some(sender) = wanted_sender
+            && raw_text.is_none()
         {
-            if !matches_text_fast(payload, needle, scratch, use_bmh) {
-                return false;
+            return self.extract_sender_fast(kind, version, payload) == Some(sender);
+        }
+        let prechecked = if let Some(needle) = raw_text {
+            if use_bmh {
+                if scratch.matcher.is_none() {
+                    scratch.matcher = Some(Arc::new(TextMatcher::new(needle)));
+                }
+                if let Some(matcher) = scratch.matcher.as_deref() {
+                    match precheck_payload_text(matcher, payload, &mut scratch.lower) {
+                        TextPrecheck::Miss => return false,
+                        TextPrecheck::Hit => true,
+                        TextPrecheck::Uncertain => false,
+                    }
+                } else {
+                    false
+                }
+            } else if needle.is_ascii() || std::str::from_utf8(payload).is_ok() {
+                if !quick_text_contains_ci(payload, needle, &mut scratch.lower) {
+                    return false;
+                }
+                true
+            } else {
+                false
             }
-            true
         } else {
             false
         };
+        self.row_matches_extracted_after_precheck(
+            kind,
+            version,
+            payload,
+            wanted_sender,
+            raw_text,
+            prechecked,
+            scratch,
+            use_bmh,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row_matches_extracted_after_precheck(
+        &self,
+        kind: &Kind,
+        version: u16,
+        payload: &[u8],
+        wanted_sender: Option<i64>,
+        raw_text: Option<&str>,
+        text_prechecked: bool,
+        scratch: &mut MatchScratch,
+        use_bmh: bool,
+    ) -> bool {
         scratch.extracted.clear();
         let mut matched_shape = false;
         for shape in self.shapes.iter() {
@@ -1585,7 +1938,7 @@ impl StoreInner {
             return false;
         }
         if let Some(needle) = raw_text {
-            if !matched_shape && prechecked {
+            if !matched_shape && text_prechecked {
                 return true;
             }
             return text_matches_extracted(payload, matched_shape, needle, scratch, use_bmh);
@@ -1602,18 +1955,12 @@ impl StoreInner {
     ) -> Option<(&'a Kind, u16)> {
         if check_bounds {
             if let Some(since) = query.since
-                && block
-                    .times()
-                    .get(row)
-                    .is_none_or(|&t| t < since.as_millis())
+                && block.times().get(row).is_none_or(|t| t < since.as_millis())
             {
                 return None;
             }
             if let Some(until) = query.until
-                && block
-                    .times()
-                    .get(row)
-                    .is_none_or(|&t| t > until.as_millis())
+                && block.times().get(row).is_none_or(|t| t > until.as_millis())
             {
                 return None;
             }
@@ -1622,7 +1969,7 @@ impl StoreInner {
             && block
                 .ingested_times()
                 .get(row)
-                .is_none_or(|&t| t < since.as_millis())
+                .is_none_or(|t| t < since.as_millis())
         {
             return None;
         }
@@ -1630,7 +1977,7 @@ impl StoreInner {
             && block
                 .ingested_times()
                 .get(row)
-                .is_none_or(|&t| t > until.as_millis())
+                .is_none_or(|t| t > until.as_millis())
         {
             return None;
         }
@@ -1670,6 +2017,7 @@ impl StoreInner {
             query.sender
         };
         if check_sender.is_none()
+            && !self.shapes.is_empty()
             && let Some(needle) = plan.raw_text
             && let Some(text) = block.single_span_text_at(row)
         {
@@ -1719,11 +2067,16 @@ impl StoreInner {
                 return ProbeCachedOutcome::Empty;
             };
             if entry.granularity == PostingGranularity::Universal {
-                return ProbeCachedOutcome::Hit;
+                return ProbeCachedOutcome::Hit {
+                    granularity: PostingGranularity::Universal,
+                    byte_len: 0,
+                };
             }
             if entry.byte_len() == 0 {
                 return ProbeCachedOutcome::Empty;
             }
+            let granularity = entry.granularity;
+            let byte_len = entry.byte_len();
             *borrowed_count += 1;
             let _ = push_posting_entry(
                 PostingPageHandle::Borrowed(hit),
@@ -1734,12 +2087,17 @@ impl StoreInner {
                 block_terms,
                 sender_filtered,
             );
-            return ProbeCachedOutcome::Hit;
+            return ProbeCachedOutcome::Hit {
+                granularity,
+                byte_len,
+            };
         }
         if let Some(page) = self.read.posting_pages.get(key, hash) {
             let Some(entry) = page.lookup_entry(term) else {
                 return ProbeCachedOutcome::Empty;
             };
+            let granularity = entry.granularity;
+            let byte_len = entry.byte_len();
             if push_posting_entry(
                 PostingPageHandle::Owned(page),
                 entry,
@@ -1749,7 +2107,10 @@ impl StoreInner {
                 block_terms,
                 sender_filtered,
             ) {
-                return ProbeCachedOutcome::Hit;
+                return ProbeCachedOutcome::Hit {
+                    granularity,
+                    byte_len,
+                };
             }
             return ProbeCachedOutcome::Empty;
         }
@@ -1879,22 +2240,26 @@ impl StoreInner {
                 &mut block_terms,
                 &mut sender_filtered,
             ) {
-                ProbeCachedOutcome::Hit => {}
+                ProbeCachedOutcome::Hit { .. } => {}
                 ProbeCachedOutcome::Empty => return Ok(SegmentMatchStream::Empty),
                 ProbeCachedOutcome::Uncached => uncached.push(UncachedTerm {
                     kind: PostingSectionKind::Parents,
                     origin: TermOrigin::Parent,
                     page_idx,
                     term: ph,
+                    term_pos: None,
                     rarity: 0,
                 }),
             }
         }
 
+        let canonical_keys = reader.has_canonical_posting_keys();
+
         if let Some(sh) = plan.sender_hash
             && let Some(dir) = reader.posting_dir(PostingSectionKind::Senders)?
         {
-            let Some(page_idx) = dir.find_page(sh) else {
+            let sender_key = sender_posting_key(sh, canonical_keys);
+            let Some(page_idx) = dir.find_page(sender_key) else {
                 return Ok(SegmentMatchStream::Empty);
             };
             match self.probe_cached_posting_term(
@@ -1902,20 +2267,21 @@ impl StoreInner {
                 PostingSectionKind::Senders,
                 TermOrigin::Sender,
                 page_idx,
-                sh,
+                sender_key,
                 &mut borrowed_count,
                 &mut row_terms,
                 &mut mg_terms,
                 &mut block_terms,
                 &mut sender_filtered,
             ) {
-                ProbeCachedOutcome::Hit => {}
+                ProbeCachedOutcome::Hit { .. } => {}
                 ProbeCachedOutcome::Empty => return Ok(SegmentMatchStream::Empty),
                 ProbeCachedOutcome::Uncached => uncached.push(UncachedTerm {
                     kind: PostingSectionKind::Senders,
                     origin: TermOrigin::Sender,
                     page_idx,
-                    term: sh,
+                    term: sender_key,
+                    term_pos: None,
                     rarity: 1,
                 }),
             }
@@ -1933,10 +2299,28 @@ impl StoreInner {
         } else {
             &[]
         };
+        let adaptive = (fts_terms.len() >= 2)
+            .then(|| plan.adaptive_order())
+            .flatten();
+        let mut probe_guard = AdaptiveProbeGuard::new(None);
         if !terms.is_empty() {
             if let Some(fts_dir) = reader.posting_dir(PostingSectionKind::Fts)? {
-                for (term_pos, &term) in terms.iter().enumerate() {
-                    let Some(page_idx) = fts_dir.find_page(term) else {
+                probe_guard = AdaptiveProbeGuard::new(adaptive);
+                let (order_buf, tracked_len) = match adaptive {
+                    Some(order) => order.ordered_indices(terms.len()),
+                    None => ([0u8; ADAPTIVE_TERM_SLOTS], 0),
+                };
+                let probe_order = order_buf[..tracked_len]
+                    .iter()
+                    .map(|&pos| usize::from(pos))
+                    .chain(tracked_len..terms.len());
+                for (probe_rank, term_pos) in probe_order.enumerate() {
+                    let term = terms[term_pos];
+                    let fts_key = fts_posting_key(term, canonical_keys);
+                    let Some(page_idx) = fts_dir.find_page(fts_key) else {
+                        if let Some(order) = adaptive {
+                            order.record_absent(term_pos);
+                        }
                         return Ok(SegmentMatchStream::Empty);
                     };
                     match self.probe_cached_posting_term(
@@ -1944,22 +2328,35 @@ impl StoreInner {
                         PostingSectionKind::Fts,
                         TermOrigin::Fts,
                         page_idx,
-                        term,
+                        fts_key,
                         &mut borrowed_count,
                         &mut row_terms,
                         &mut mg_terms,
                         &mut block_terms,
                         &mut sender_filtered,
                     ) {
-                        ProbeCachedOutcome::Hit => {}
-                        ProbeCachedOutcome::Empty => return Ok(SegmentMatchStream::Empty),
+                        ProbeCachedOutcome::Hit {
+                            granularity,
+                            byte_len,
+                        } => {
+                            if let Some(order) = adaptive {
+                                order.record_hit(term_pos, granularity, byte_len);
+                            }
+                        }
+                        ProbeCachedOutcome::Empty => {
+                            if let Some(order) = adaptive {
+                                order.record_absent(term_pos);
+                            }
+                            return Ok(SegmentMatchStream::Empty);
+                        }
                         ProbeCachedOutcome::Uncached => uncached.push(UncachedTerm {
                             kind: PostingSectionKind::Fts,
                             origin: TermOrigin::Fts,
                             page_idx,
-                            term,
-                            rarity: 2u32
-                                .saturating_add(u32::try_from(term_pos).unwrap_or(u32::MAX)),
+                            term: fts_key,
+                            term_pos: u8::try_from(term_pos).ok(),
+                            rarity: 2u64
+                                .saturating_add(u64::try_from(probe_rank).unwrap_or(u64::MAX)),
                         }),
                     }
                 }
@@ -1967,6 +2364,7 @@ impl StoreInner {
                 return Ok(SegmentMatchStream::Empty);
             }
         }
+        let _probe_guard = probe_guard;
 
         let shift = reader.row_bits();
         let row_mask = (1u32 << shift) - 1;
@@ -2004,7 +2402,7 @@ impl StoreInner {
         // Step 3: Load uncached posting pages rarest-first, stopping on 0 or <= 4 candidates.
         if !uncached.is_empty() {
             uncached.sort_unstable_by_key(|u| (u.kind as u8, u.page_idx));
-            let mut page_groups: Vec<(u32, PostingSectionKind, usize, usize, usize)> = Vec::new();
+            let mut page_groups: Vec<(u64, PostingSectionKind, usize, usize, usize)> = Vec::new();
             let mut i = 0usize;
             while i < uncached.len() {
                 let kind = uncached[i].kind;
@@ -2025,12 +2423,12 @@ impl StoreInner {
                 (rarity, kind as u8, page_idx)
             });
 
-            // Always load the rarest page first to preserve zero-extra-I/O early exits;
-            // if > 4 candidates survive, load remaining cold posting pages in parallel waves.
+            // Always probe at least the first two cold posting pages individually so absent
+            // second terms or empty two-term intersections skip multi-page posting waves.
             let mut group_pos = 0usize;
             let wave_stride = workers.clamp(2, 8);
             while group_pos < page_groups.len() {
-                let batch_len = if group_pos == 0 || workers <= 1 {
+                let batch_len = if group_pos < 2 || workers <= 1 {
                     1
                 } else {
                     (page_groups.len() - group_pos).min(wave_stride)
@@ -2057,31 +2455,74 @@ impl StoreInner {
                     self.load_posting_pages_batch(seg, reader, reader_arc_slot, &specs, workers)?;
                 for (loaded_item, &(_, _, _, start, end)) in loaded.into_iter().zip(slice.iter()) {
                     match loaded_item {
-                        ColdPageLoaded::OneShot(lookup) => match lookup {
-                            ColdPostingLookup::Absent => return Ok(SegmentMatchStream::Empty),
-                            ColdPostingLookup::Universal => {}
-                            ColdPostingLookup::Hit { granularity, bytes } => {
-                                if !push_oneshot_posting_term(
-                                    granularity,
-                                    bytes,
-                                    uncached[start].origin,
-                                    &mut row_terms,
-                                    &mut mg_terms,
-                                    &mut block_terms,
-                                    &mut sender_filtered,
-                                ) {
+                        ColdPageLoaded::OneShot(lookup) => {
+                            let u = uncached[start];
+                            match lookup {
+                                ColdPostingLookup::Absent => {
+                                    if u.origin == TermOrigin::Fts
+                                        && let (Some(order), Some(pos)) = (adaptive, u.term_pos)
+                                    {
+                                        order.record_absent(usize::from(pos));
+                                    }
                                     return Ok(SegmentMatchStream::Empty);
                                 }
+                                ColdPostingLookup::Universal => {
+                                    if u.origin == TermOrigin::Fts
+                                        && let (Some(order), Some(pos)) = (adaptive, u.term_pos)
+                                    {
+                                        order.record_hit(
+                                            usize::from(pos),
+                                            PostingGranularity::Universal,
+                                            0,
+                                        );
+                                    }
+                                }
+                                ColdPostingLookup::Hit { granularity, bytes } => {
+                                    if u.origin == TermOrigin::Fts
+                                        && let (Some(order), Some(pos)) = (adaptive, u.term_pos)
+                                    {
+                                        order.record_hit(
+                                            usize::from(pos),
+                                            granularity,
+                                            bytes.len(),
+                                        );
+                                    }
+                                    if !push_oneshot_posting_term(
+                                        granularity,
+                                        bytes,
+                                        u.origin,
+                                        &mut row_terms,
+                                        &mut mg_terms,
+                                        &mut block_terms,
+                                        &mut sender_filtered,
+                                    ) {
+                                        return Ok(SegmentMatchStream::Empty);
+                                    }
+                                }
                             }
-                        },
+                        }
                         ColdPageLoaded::Full(page_opt) => {
                             let Some(page) = page_opt else {
                                 return Ok(SegmentMatchStream::Empty);
                             };
                             for u in &uncached[start..end] {
                                 let Some(entry) = page.lookup_entry(u.term) else {
+                                    if u.origin == TermOrigin::Fts
+                                        && let (Some(order), Some(pos)) = (adaptive, u.term_pos)
+                                    {
+                                        order.record_absent(usize::from(pos));
+                                    }
                                     return Ok(SegmentMatchStream::Empty);
                                 };
+                                if u.origin == TermOrigin::Fts
+                                    && let (Some(order), Some(pos)) = (adaptive, u.term_pos)
+                                {
+                                    order.record_hit(
+                                        usize::from(pos),
+                                        entry.granularity,
+                                        entry.byte_len(),
+                                    );
+                                }
                                 if !push_posting_entry(
                                     PostingPageHandle::Owned(Arc::clone(&page)),
                                     entry,
@@ -3219,13 +3660,20 @@ impl StoreInner {
             COALESCE_GAP_BYTES
         };
 
-        // Coalesce contiguous runs of <= 256 KiB full-block cold reads sorted by file_offset
-        // so density-ordered block scheduling never breaks read coalescing.
+        // Coalesce contiguous runs of full-block cold reads sorted by file_offset
+        // so density-ordered block scheduling never breaks read coalescing. For local raw-text
+        // queries, cap full-block coalescing at 16 KiB so larger blocks open with
+        // BlockReadHint::TextOnly and skip ColumnKind::Rest on disk until rows survive pruning.
+        let coalesce_max_block_len = if ctx.plan.raw_text.is_some() && ctx.reader.is_local() {
+            TEXT_ONLY_COALESCE_MAX_BYTES
+        } else {
+            LAZY_SINGLE_READ_MAX_BYTES
+        };
         let mut coalesce_indices: Vec<usize> = prepared
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                (p.preloaded_text.is_none() && p.meta.block_len <= LAZY_SINGLE_READ_MAX_BYTES)
+                (p.preloaded_text.is_none() && p.meta.block_len <= coalesce_max_block_len)
                     .then_some(i)
             })
             .collect();
@@ -3362,14 +3810,16 @@ impl StoreInner {
         let mut text_verified = false;
         if let Some(needle) = plan.raw_text {
             match_buf.ensure_matcher(needle);
-            if let Some(matcher) = &match_buf.matcher {
-                let may_match_rest = matcher.is_ascii() && lazy.may_have_unshaped_rest_rows();
+            if let Some(matcher) = &match_buf.matcher
+                && !(shapes_empty && lazy.may_have_unshaped_rest_rows(true))
+            {
+                let may_match_rest = matcher.is_ascii() && lazy.may_have_unshaped_rest_rows(false);
                 if !may_match_rest && !lazy.text_column_matches(matcher, &mut match_buf.lower)? {
                     return Ok(PruneOutcome::RejectedText);
                 }
                 text_verified = lazy.filter_rows_by_text_cuts(
                     matcher,
-                    matcher.is_ascii(),
+                    may_match_rest,
                     shapes_empty,
                     surviving,
                     &mut match_buf.lower,
@@ -3416,12 +3866,12 @@ impl StoreInner {
                     &mut scratch.lazy,
                 )?
             } else {
-                LazyBlock::open_with_scratch(
-                    reader,
-                    meta,
-                    BlockReadHint::FullOrText,
-                    &mut scratch.lazy,
-                )?
+                let hint = if plan.raw_text.is_some() {
+                    BlockReadHint::TextOnly
+                } else {
+                    BlockReadHint::FullOrText
+                };
+                LazyBlock::open_with_scratch(reader, meta, hint, &mut scratch.lazy)?
             };
             let text_verified = match Self::prune_cold_lazy_block(
                 &mut lazy,
@@ -3435,7 +3885,7 @@ impl StoreInner {
                 PruneOutcome::RejectedMeta => return Ok(true),
                 PruneOutcome::RejectedText => {
                     if !promote_from_text_only
-                        && !lazy.may_have_unshaped_rest_rows()
+                        && !lazy.may_have_unshaped_rest_rows(self.shapes.is_empty())
                         && self.read.blocks.touch_ghost_admission(block_hash)
                         && let Some(text) = lazy.take_text_col()
                     {
@@ -3603,12 +4053,12 @@ impl StoreInner {
         let times = block.times();
         let lo = query
             .since
-            .map_or(0, |since| times.partition_point(|&t| t < since.as_millis()))
+            .map_or(0, |since| times.partition_point(|t| t < since.as_millis()))
             .max(start_row);
         let hi = query
             .until
             .map_or(times.len(), |until| {
-                times.partition_point(|&t| t <= until.as_millis())
+                times.partition_point(|t| t <= until.as_millis())
             })
             .min(end_row);
         if lo >= hi {
@@ -3616,14 +4066,15 @@ impl StoreInner {
         }
         if let Some(needle) = plan.raw_text {
             scratch.match_buf.ensure_matcher(needle);
+            let (slab, offsets, separated) = block.text_scan_slab();
             if let Some((is_ascii, needle_len)) = scratch
                 .match_buf
                 .matcher
                 .as_deref()
                 .and_then(|m| Some((m.is_ascii(), m.byte_len()?)))
                 && !(is_ascii && block.has_unshaped_rest_rows())
+                && !(separated && self.shapes.is_empty())
             {
-                let (slab, offsets, separated) = block.text_scan_slab();
                 let end_byte = offsets
                     .get(hi)
                     .map_or(slab.len(), |&off| (off as usize).min(slab.len()));
@@ -3753,6 +4204,7 @@ impl StoreInner {
         self: &Arc<Self>,
         wave: &[&SegmentEntry],
         query_arc: &Arc<Query>,
+        adaptive: Option<Arc<AdaptiveTermOrder>>,
         remaining_limit: usize,
         workers: usize,
     ) -> Result<Vec<Vec<StoredEvent>>, StorageError> {
@@ -3764,6 +4216,14 @@ impl StoreInner {
         );
         let store = Arc::clone(self);
         let query_ref = Arc::clone(query_arc);
+        let slot_found: Option<Arc<[AtomicUsize]>> =
+            (remaining_limit < usize::MAX / 2).then(|| {
+                Arc::from(
+                    (0..wave_len)
+                        .map(|_| AtomicUsize::new(0))
+                        .collect::<Vec<_>>(),
+                )
+            });
         let run_workers = workers.min(wave_len);
         let block_workers = 1;
         let results = segment_pool()
@@ -3771,18 +4231,35 @@ impl StoreInner {
                 wave_len,
                 run_workers,
                 move |idx| -> Result<Vec<StoredEvent>, StoreError> {
-                    let worker_plan = QueryPlan::build(&query_ref);
+                    let (local_limit, prefix_slots, own_slot) = match slot_found.as_deref() {
+                        Some(slots) => {
+                            let prefix = &slots[..idx];
+                            let prior = prefix.iter().fold(0usize, |acc, c| {
+                                acc.saturating_add(c.load(Ordering::Relaxed))
+                            });
+                            let rem = remaining_limit.saturating_sub(prior);
+                            if rem == 0 {
+                                return Ok(Vec::new());
+                            }
+                            (rem, prefix, slots.get(idx))
+                        }
+                        None => (remaining_limit, &[][..], None),
+                    };
+                    let worker_plan = QueryPlan::build_with_adaptive(&query_ref, adaptive.clone());
                     let mut worker_scratch = ScanScratchGuard::acquire();
                     let mut local = Vec::new();
-                    let mut sink = OwnedRowSink {
+                    let mut sink = SharedLimitOwnedRowSink {
                         out: &mut local,
-                        cap: remaining_limit,
+                        local_cap: local_limit,
+                        wave_limit: remaining_limit,
+                        prefix_slots,
+                        own_slot,
                     };
                     store.visit_query_segment(
                         &metas[idx],
                         &query_ref,
                         &worker_plan,
-                        remaining_limit,
+                        local_limit,
                         block_workers,
                         &mut worker_scratch,
                         &mut sink,
@@ -3809,7 +4286,7 @@ impl StoreInner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn visit_query_entries(
         self: &Arc<Self>,
         entries: &[&SegmentEntry],
@@ -3827,13 +4304,19 @@ impl StoreInner {
         visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         let workers = self.query_worker_budget(12);
-        let max_wave_cap = if query.limit == 0 {
+        let normal_max_wave = if query.limit == 0 {
             workers.clamp(2, STREAMING_SEG_WAVE_CAP)
         } else {
             (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE)
         };
+        let max_wave_cap = if query.limit == 0 {
+            normal_max_wave
+        } else {
+            initial_wave_cap.max(normal_max_wave).min(RARE_SEG_WAVE_MAX)
+        };
         let mut cur_wave_cap = initial_wave_cap.clamp(1, max_wave_cap);
         let mut query_arc: Option<Arc<Query>> = None;
+        let adaptive = plan.shared_adaptive_order();
         let mut idx = 0usize;
         while idx < entries.len() {
             if *stopped || *emitted >= limit {
@@ -3842,8 +4325,16 @@ impl StoreInner {
             let rest = &entries[idx..];
             let allow_warm = allow_warm_parallel || idx >= 2 || query.limit == 0;
             if self.should_parallel_segment_wave(rest, query, allow_warm, workers) {
-                let wave_len = rest.len().min(cur_wave_cap);
-                cur_wave_cap = (cur_wave_cap * 2).min(max_wave_cap);
+                let effective_cap = if query.limit > 0
+                    && idx >= 2
+                    && (*emitted == 0 || emitted.saturating_mul(16) < limit)
+                {
+                    cur_wave_cap.clamp(RARE_SEG_WAVE_START, RARE_SEG_WAVE_MAX)
+                } else {
+                    cur_wave_cap
+                };
+                let wave_len = rest.len().min(effective_cap);
+                cur_wave_cap = (effective_cap.saturating_mul(2)).min(max_wave_cap);
                 let q_arc = query_arc.get_or_insert_with(|| Arc::new(query.clone()));
                 let remaining = limit.saturating_sub(*emitted);
                 let wave_limit = if dedup_against_overlap && !overlap_seen.is_empty() {
@@ -3851,8 +4342,13 @@ impl StoreInner {
                 } else {
                     remaining
                 };
-                let parts =
-                    self.run_cold_segment_wave(&rest[..wave_len], q_arc, wave_limit, workers)?;
+                let parts = self.run_cold_segment_wave(
+                    &rest[..wave_len],
+                    q_arc,
+                    adaptive.clone(),
+                    wave_limit,
+                    workers,
+                )?;
                 for part in parts {
                     for stored in part {
                         if dedup_against_overlap
@@ -3933,9 +4429,15 @@ impl StoreInner {
             return Ok(());
         }
         let workers = self.query_worker_budget(12);
-        let max_wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+        let normal_max_wave = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+        let max_wave_cap = if query.limit == 0 {
+            normal_max_wave
+        } else {
+            initial_wave_cap.max(normal_max_wave).min(RARE_SEG_WAVE_MAX)
+        };
         let mut cur_wave_cap = initial_wave_cap.clamp(1, max_wave_cap);
         let mut query_arc: Option<Arc<Query>> = None;
+        let adaptive = plan.shared_adaptive_order();
         let mut idx = 0usize;
         while idx < hits.len() {
             if out.len() >= limit {
@@ -3944,12 +4446,25 @@ impl StoreInner {
             let rest = &hits[idx..];
             let warm_ok = allow_warm_parallel || idx >= 2 || query.limit == 0;
             if self.should_parallel_segment_wave(rest, query, warm_ok, workers) {
-                let wave_len = rest.len().min(cur_wave_cap);
-                cur_wave_cap = (cur_wave_cap * 2).min(max_wave_cap);
+                let effective_cap = if query.limit > 0
+                    && idx >= 2
+                    && (out.is_empty() || out.len().saturating_mul(16) < limit)
+                {
+                    cur_wave_cap.clamp(RARE_SEG_WAVE_START, RARE_SEG_WAVE_MAX)
+                } else {
+                    cur_wave_cap
+                };
+                let wave_len = rest.len().min(effective_cap);
+                cur_wave_cap = (effective_cap.saturating_mul(2)).min(max_wave_cap);
                 let q_arc = query_arc.get_or_insert_with(|| Arc::new(query.clone()));
                 let remaining = limit.saturating_sub(out.len());
-                let parts =
-                    self.run_cold_segment_wave(&rest[..wave_len], q_arc, remaining, workers)?;
+                let parts = self.run_cold_segment_wave(
+                    &rest[..wave_len],
+                    q_arc,
+                    adaptive.clone(),
+                    remaining,
+                    workers,
+                )?;
                 for part in parts {
                     let take = limit.saturating_sub(out.len());
                     if take == 0 {
@@ -5159,7 +5674,154 @@ impl StoreInner {
         Ok(found)
     }
 
-    fn visit_hot_page_query(
+    #[allow(clippy::too_many_arguments)]
+    fn visit_hot_page_sender_rows(
+        &self,
+        page: &HotPage,
+        matches: &[(i64, u16)],
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        overlap_seen: &HashSet<Sequence, FastBuildHasher>,
+        scratch: &mut ScanScratch,
+        mut on_match: impl FnMut(Sequence, &Event) -> bool,
+    ) -> bool {
+        let events = page.events();
+        let use_bmh = matches.len() > ROW_VERIFY_BMH_THRESHOLD;
+        for &(_, row_u16) in matches {
+            let row_idx = usize::from(row_u16);
+            let Some(event) = events.get(row_idx) else {
+                continue;
+            };
+            let seq = page.first_seq.plus(row_idx as u64);
+            if !overlap_seen.contains(&seq)
+                && self.row_matches_full_inner(event, query, plan, scratch, use_bmh, true)
+                && !on_match(seq, event)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_hot_slice_text_scan(
+        &self,
+        first_seq: Sequence,
+        events: &[Event],
+        matcher: &TextMatcher,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        overlap_seen: &HashSet<Sequence, FastBuildHasher>,
+        scratch: &mut ScanScratch,
+        mut on_match: impl FnMut(Sequence, &Event) -> bool,
+    ) -> bool {
+        let check_overlap = !overlap_seen.is_empty();
+        let has_meta_filter = query_has_meta_filter(query);
+        for (offset, event) in events.iter().enumerate() {
+            let seq = first_seq.plus(offset as u64);
+            if check_overlap && overlap_seen.contains(&seq) {
+                continue;
+            }
+            if has_meta_filter && !row_matches_meta(event, query) {
+                continue;
+            }
+            let payload = event.payload.as_slice();
+            let text_prechecked =
+                match precheck_payload_text(matcher, payload, &mut scratch.match_buf.lower) {
+                    TextPrecheck::Miss => continue,
+                    TextPrecheck::Hit => true,
+                    TextPrecheck::Uncertain => false,
+                };
+            if self.row_matches_extracted_after_precheck(
+                &event.kind,
+                event.version,
+                payload,
+                query.sender,
+                plan.raw_text,
+                text_prechecked,
+                &mut scratch.match_buf,
+                true,
+            ) && !on_match(seq, event)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_hot_page_text_scan(
+        &self,
+        page: &HotPage,
+        needle: &str,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        overlap_seen: &HashSet<Sequence, FastBuildHasher>,
+        scratch: &mut ScanScratch,
+        mut on_match: impl FnMut(Sequence, &Event) -> bool,
+    ) -> bool {
+        let matcher = scratch.match_buf.ensure_matcher_arc(needle);
+        if let Some(idx) = page.text_index()
+            && let Some(needle_len) = matcher.byte_len()
+        {
+            let events = page.events();
+            let total_rows = events.len();
+            let end_byte = idx.slab.len();
+            let check_overlap = !overlap_seen.is_empty();
+            let has_meta_filter = query_has_meta_filter(query);
+            let mut row = 0usize;
+            while row < total_rows {
+                let start_byte = idx.offsets.get(row).map_or(end_byte, |&off| off as usize);
+                if start_byte >= end_byte {
+                    break;
+                }
+                let Some(rel) = matcher.find_byte_offset(&idx.slab[start_byte..end_byte]) else {
+                    break;
+                };
+                let abs_pos = start_byte + rel;
+                let hit_row = CachedBlock::row_for_offset(&idx.offsets, row, total_rows, abs_pos);
+                let row_end = idx
+                    .offsets
+                    .get(hit_row + 1)
+                    .map_or(end_byte, |&off| off as usize);
+                if abs_pos + needle_len <= row_end {
+                    let seq = page.first_seq.plus(hit_row as u64);
+                    if !(check_overlap && overlap_seen.contains(&seq)) {
+                        let event = &events[hit_row];
+                        if (!has_meta_filter || row_matches_meta(event, query))
+                            && self.row_matches_extracted_after_precheck(
+                                &event.kind,
+                                event.version,
+                                event.payload.as_slice(),
+                                query.sender,
+                                plan.raw_text,
+                                true,
+                                &mut scratch.match_buf,
+                                true,
+                            )
+                            && !on_match(seq, event)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                row = hit_row + 1;
+            }
+            return true;
+        }
+        self.visit_hot_slice_text_scan(
+            page.first_seq,
+            page.events(),
+            &matcher,
+            query,
+            plan,
+            overlap_seen,
+            scratch,
+            on_match,
+        )
+    }
+
+    fn visit_hot_page_all_rows(
         &self,
         page: &HotPage,
         query: &Query,
@@ -5168,67 +5830,6 @@ impl StoreInner {
         scratch: &mut ScanScratch,
         mut on_match: impl FnMut(Sequence, &Event) -> bool,
     ) -> bool {
-        if let Some(needle) = plan.raw_text {
-            if let Some(idx) = page.text_index() {
-                scratch.match_buf.ensure_matcher(needle);
-                if let Some(needle_len) = scratch
-                    .match_buf
-                    .matcher
-                    .as_deref()
-                    .and_then(TextMatcher::byte_len)
-                {
-                    let events = page.events();
-                    let total_rows = events.len();
-                    let end_byte = idx.slab.len();
-                    let mut row = 0usize;
-                    while row < total_rows {
-                        let start_byte = idx.offsets.get(row).map_or(end_byte, |&off| off as usize);
-                        if start_byte >= end_byte {
-                            break;
-                        }
-                        let Some(rel) = scratch
-                            .match_buf
-                            .matcher
-                            .as_ref()
-                            .and_then(|m| m.find_byte_offset(&idx.slab[start_byte..end_byte]))
-                        else {
-                            break;
-                        };
-                        let abs_pos = start_byte + rel;
-                        let hit_row =
-                            CachedBlock::row_for_offset(&idx.offsets, row, total_rows, abs_pos);
-                        let row_end = idx
-                            .offsets
-                            .get(hit_row + 1)
-                            .map_or(end_byte, |&off| off as usize);
-                        if abs_pos + needle_len <= row_end {
-                            let seq = page.first_seq.plus(hit_row as u64);
-                            if !overlap_seen.contains(&seq) {
-                                let event = &events[hit_row];
-                                if self.row_matches_full(event, query, plan, scratch, true)
-                                    && !on_match(seq, event)
-                                {
-                                    return false;
-                                }
-                            }
-                        }
-                        row = hit_row + 1;
-                    }
-                    return true;
-                }
-            }
-            let use_bmh = page.len() > ROW_VERIFY_BMH_THRESHOLD;
-            for (offset, event) in page.events().iter().enumerate() {
-                let seq = page.first_seq.plus(offset as u64);
-                if !overlap_seen.contains(&seq)
-                    && self.row_matches_full(event, query, plan, scratch, use_bmh)
-                    && !on_match(seq, event)
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
         for (offset, event) in page.events().iter().enumerate() {
             let seq = page.first_seq.plus(offset as u64);
             if !overlap_seen.contains(&seq)
@@ -5236,6 +5837,85 @@ impl StoreInner {
                 && !on_match(seq, event)
             {
                 return false;
+            }
+        }
+        true
+    }
+
+    fn visit_hot_page_query(
+        &self,
+        page: &HotPage,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        overlap_seen: &HashSet<Sequence, FastBuildHasher>,
+        scratch: &mut ScanScratch,
+        on_match: impl FnMut(Sequence, &Event) -> bool,
+    ) -> bool {
+        if let Some(target_sender) = query.sender {
+            let Some(matches) = self.hot_page_sender_rows(page, target_sender) else {
+                return true;
+            };
+            return self.visit_hot_page_sender_rows(
+                page,
+                matches,
+                query,
+                plan,
+                overlap_seen,
+                scratch,
+                on_match,
+            );
+        }
+        if let Some(needle) = plan.raw_text {
+            return self.visit_hot_page_text_scan(
+                page,
+                needle,
+                query,
+                plan,
+                overlap_seen,
+                scratch,
+                on_match,
+            );
+        }
+        self.visit_hot_page_all_rows(page, query, plan, overlap_seen, scratch, on_match)
+    }
+
+    fn visit_hot_tail(
+        &self,
+        hot_snap: &HotState,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        overlap_seen: &HashSet<Sequence, FastBuildHasher>,
+        scratch: &mut ScanScratch,
+        mut on_match: impl FnMut(Sequence, &Event) -> bool,
+    ) -> bool {
+        if let Some(needle) = plan.raw_text {
+            let matcher = scratch.match_buf.ensure_matcher_arc(needle);
+            for chunk in &hot_snap.tail.chunks {
+                if !self.visit_hot_slice_text_scan(
+                    chunk.first_seq,
+                    chunk.events(),
+                    &matcher,
+                    query,
+                    plan,
+                    overlap_seen,
+                    scratch,
+                    &mut on_match,
+                ) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let check_overlap = !overlap_seen.is_empty();
+        for chunk in &hot_snap.tail.chunks {
+            for (offset, event) in chunk.events().iter().enumerate() {
+                let seq = chunk.first_seq.plus(offset as u64);
+                if !(check_overlap && overlap_seen.contains(&seq))
+                    && self.row_matches_full(event, query, plan, scratch, false)
+                    && !on_match(seq, event)
+                {
+                    return false;
+                }
             }
         }
         true
@@ -5250,6 +5930,9 @@ impl StoreInner {
         scratch: &mut ScanScratch,
         mut on_match: impl FnMut(Sequence, &Event) -> bool,
     ) {
+        if query.sender.is_some() && !self.has_sender_shape() {
+            return;
+        }
         for page in &hot_snap.pages {
             if !page.may_match_query(query) {
                 continue;
@@ -5258,17 +5941,78 @@ impl StoreInner {
                 return;
             }
         }
-        for chunk in &hot_snap.tail.chunks {
-            for (offset, event) in chunk.events().iter().enumerate() {
-                let seq = chunk.first_seq.plus(offset as u64);
-                if !overlap_seen.contains(&seq)
-                    && self.row_matches_full(event, query, plan, scratch, false)
-                    && !on_match(seq, event)
-                {
-                    return;
-                }
-            }
+        if !hot_snap.tail.chunks.is_empty() {
+            let _ = self.visit_hot_tail(hot_snap, query, plan, overlap_seen, scratch, on_match);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_hot_page_warm(
+        &self,
+        page: &HotPage,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        limit: usize,
+        overlap_seen: &HashSet<Sequence, FastBuildHasher>,
+        scanned_blocks: &mut usize,
+        emitted: &mut usize,
+        stopped: &mut bool,
+        scratch: &mut ScanScratch,
+        visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
+    ) -> Option<bool> {
+        let emit = |seq: Sequence, ev: &Event| {
+            *emitted += 1;
+            if !visit(StoredEventRef::from_parts(seq, ev)) {
+                *stopped = true;
+                return false;
+            }
+            *emitted < limit
+        };
+        if let Some(target_sender) = query.sender {
+            let already_indexed = self.is_hot_page_sender_indexed(page);
+            let Some(matches) = self.hot_page_sender_rows(page, target_sender) else {
+                if !already_indexed {
+                    *scanned_blocks += 1;
+                    if *scanned_blocks > INLINE_MAX_BLOCKS {
+                        return None;
+                    }
+                }
+                return Some(true);
+            };
+            *scanned_blocks += 1;
+            if *scanned_blocks > INLINE_MAX_BLOCKS {
+                return None;
+            }
+            return Some(self.visit_hot_page_sender_rows(
+                page,
+                matches,
+                query,
+                plan,
+                overlap_seen,
+                scratch,
+                emit,
+            ));
+        }
+        if let Some(needle) = plan.raw_text {
+            *scanned_blocks += 1;
+            if *scanned_blocks > INLINE_MAX_BLOCKS {
+                return None;
+            }
+            return Some(self.visit_hot_page_text_scan(
+                page,
+                needle,
+                query,
+                plan,
+                overlap_seen,
+                scratch,
+                emit,
+            ));
+        }
+        *scanned_blocks += 1;
+        if *scanned_blocks > INLINE_MAX_BLOCKS {
+            return None;
+        }
+        Some(self.visit_hot_page_all_rows(page, query, plan, overlap_seen, scratch, emit))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5285,40 +6029,47 @@ impl StoreInner {
         scratch: &mut ScanScratch,
         visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> WarmVisit {
+        if query.sender.is_some() && !self.has_sender_shape() {
+            return WarmVisit::Complete;
+        }
         for page in &hot_snap.pages {
             if !page.may_match_query(query) {
                 continue;
             }
-            *scanned_blocks += 1;
-            if *scanned_blocks > INLINE_MAX_BLOCKS {
+            let Some(keep_going) = self.visit_hot_page_warm(
+                page,
+                query,
+                plan,
+                limit,
+                overlap_seen,
+                scanned_blocks,
+                emitted,
+                stopped,
+                scratch,
+                visit,
+            ) else {
                 return WarmVisit::NeedsBlocking;
-            }
-            let keep_going =
-                self.visit_hot_page_query(page, query, plan, overlap_seen, scratch, |seq, ev| {
-                    *emitted += 1;
-                    if !visit(StoredEventRef::from_parts(seq, ev)) {
-                        *stopped = true;
-                        return false;
-                    }
-                    *emitted < limit
-                });
+            };
             if !keep_going || *stopped || *emitted >= limit {
                 return WarmVisit::Complete;
             }
         }
-        for chunk in &hot_snap.tail.chunks {
-            for (offset, event) in chunk.events().iter().enumerate() {
-                let sequence = chunk.first_seq.plus(offset as u64);
-                if overlap_seen.contains(&sequence) {
-                    continue;
-                }
-                if self.row_matches_full(event, query, plan, scratch, false) {
+        if !hot_snap.tail.chunks.is_empty() {
+            let _ = self.visit_hot_tail(
+                hot_snap,
+                query,
+                plan,
+                overlap_seen,
+                scratch,
+                |sequence, event| {
                     *emitted += 1;
-                    if !visit(StoredEventRef::from_parts(sequence, event)) || *emitted >= limit {
-                        return WarmVisit::Complete;
+                    if !visit(StoredEventRef::from_parts(sequence, event)) {
+                        *stopped = true;
+                        return false;
                     }
-                }
-            }
+                    *emitted < limit
+                },
+            );
         }
         WarmVisit::Complete
     }
@@ -5336,7 +6087,8 @@ impl StoreInner {
         } else {
             query.limit
         };
-        let plan = QueryPlan::build(query);
+        let mut plan = QueryPlan::build(query);
+        plan.share_adaptive_order();
         let hot_snap = self.capture_hot_snapshot();
         let catalog = self.read.catalog.load();
         let mut scratch_guard = QueryScratchGuard::acquire();
@@ -5361,19 +6113,31 @@ impl StoreInner {
                 fast_remote.as_slice()
             } else {
                 let workers = self.query_worker_budget(12);
-                let max_wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
+                let normal_max_wave = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
                 let mut iter = catalog.iter_matching(query, &plan, self.manifest_opt());
-                let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(max_wave_cap);
+                let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(normal_max_wave);
                 let mut inline_probes = if query.limit > 0 { 2usize } else { 0usize };
-                let mut cur_wave_cap = INITIAL_SEG_WAVE_CAP.min(max_wave_cap);
+                let mut cur_wave_cap = INITIAL_SEG_WAVE_CAP.min(normal_max_wave);
+                let mut rare_ramped = false;
                 while out.len() < limit {
                     let allow_warm = inline_probes == 0 && query.stream.is_none() && workers > 1;
                     let cap = if inline_probes > 0 {
                         inline_probes -= 1;
                         1
-                    } else {
+                    } else if query.limit > 0
+                        && workers > 1
+                        && (out.is_empty() || out.len().saturating_mul(16) < limit)
+                    {
+                        if !rare_ramped {
+                            rare_ramped = true;
+                            cur_wave_cap = RARE_SEG_WAVE_START;
+                        }
                         let c = cur_wave_cap;
-                        cur_wave_cap = (cur_wave_cap * 2).min(max_wave_cap);
+                        cur_wave_cap = cur_wave_cap.saturating_mul(4).min(RARE_SEG_WAVE_MAX);
+                        c
+                    } else {
+                        let c = cur_wave_cap.min(normal_max_wave);
+                        cur_wave_cap = (c * 2).min(normal_max_wave);
                         c
                     };
                     if !self.pull_next_local_wave(
@@ -5473,23 +6237,35 @@ impl StoreInner {
         visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         let workers = self.query_worker_budget(12);
-        let max_wave_cap = if query.limit == 0 {
+        let normal_max_wave = if query.limit == 0 {
             workers.clamp(2, STREAMING_SEG_WAVE_CAP)
         } else {
             (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE)
         };
         let mut iter = catalog.iter_matching(query, plan, self.manifest_opt());
-        let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(max_wave_cap);
+        let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(normal_max_wave);
         let mut inline_probes = if query.limit > 0 { 2usize } else { 0usize };
-        let mut cur_wave_cap = INITIAL_SEG_WAVE_CAP.min(max_wave_cap);
+        let mut cur_wave_cap = INITIAL_SEG_WAVE_CAP.min(normal_max_wave);
+        let mut rare_ramped = false;
         while !*stopped && *emitted < limit {
             let allow_warm = inline_probes == 0 && query.stream.is_none() && workers > 1;
             let cap = if inline_probes > 0 {
                 inline_probes -= 1;
                 1
-            } else {
+            } else if query.limit > 0
+                && workers > 1
+                && (*emitted == 0 || emitted.saturating_mul(16) < limit)
+            {
+                if !rare_ramped {
+                    rare_ramped = true;
+                    cur_wave_cap = RARE_SEG_WAVE_START;
+                }
                 let c = cur_wave_cap;
-                cur_wave_cap = (cur_wave_cap * 2).min(max_wave_cap);
+                cur_wave_cap = cur_wave_cap.saturating_mul(4).min(RARE_SEG_WAVE_MAX);
+                c
+            } else {
+                let c = cur_wave_cap.min(normal_max_wave);
+                cur_wave_cap = (c * 2).min(normal_max_wave);
                 c
             };
             if !self.pull_next_local_wave(
@@ -5537,7 +6313,8 @@ impl StoreInner {
         } else {
             query.limit
         };
-        let plan = QueryPlan::build(query);
+        let mut plan = QueryPlan::build(query);
+        plan.share_adaptive_order();
         let hot_snap = self.capture_hot_snapshot();
         let catalog = self.read.catalog.load();
         let mut scratch_guard = QueryScratchGuard::acquire();
@@ -5680,7 +6457,7 @@ impl StoreInner {
                 }
             };
             for stream in reader.streams() {
-                set.insert(stream.clone());
+                set.insert(stream);
             }
             true
         });
@@ -5757,7 +6534,7 @@ impl StoreInner {
                         &mut block_terms,
                         &mut sender_filtered,
                     ) {
-                        ProbeCachedOutcome::Hit => {}
+                        ProbeCachedOutcome::Hit { .. } => {}
                         ProbeCachedOutcome::Empty => return Some(SegmentMatchStream::Empty),
                         ProbeCachedOutcome::Uncached => return None,
                     }
@@ -5767,10 +6544,13 @@ impl StoreInner {
             }
         }
 
+        let canonical_keys = reader.has_canonical_posting_keys();
+
         if let Some(sh) = plan.sender_hash {
             match reader.posting_dir_cached(PostingSectionKind::Senders) {
                 CachedLookup::Hit(dir) => {
-                    let Some(page_idx) = dir.find_page(sh) else {
+                    let sender_key = sender_posting_key(sh, canonical_keys);
+                    let Some(page_idx) = dir.find_page(sender_key) else {
                         return Some(SegmentMatchStream::Empty);
                     };
                     match self.probe_cached_posting_term(
@@ -5778,14 +6558,14 @@ impl StoreInner {
                         PostingSectionKind::Senders,
                         TermOrigin::Sender,
                         page_idx,
-                        sh,
+                        sender_key,
                         &mut borrowed_count,
                         &mut row_terms,
                         &mut mg_terms,
                         &mut block_terms,
                         &mut sender_filtered,
                     ) {
-                        ProbeCachedOutcome::Hit => {}
+                        ProbeCachedOutcome::Hit { .. } => {}
                         ProbeCachedOutcome::Empty => return Some(SegmentMatchStream::Empty),
                         ProbeCachedOutcome::Uncached => return None,
                     }
@@ -5811,7 +6591,8 @@ impl StoreInner {
             match reader.posting_dir_cached(PostingSectionKind::Fts) {
                 CachedLookup::Hit(fts_dir) => {
                     for &term in terms {
-                        let Some(page_idx) = fts_dir.find_page(term) else {
+                        let fts_key = fts_posting_key(term, canonical_keys);
+                        let Some(page_idx) = fts_dir.find_page(fts_key) else {
                             return Some(SegmentMatchStream::Empty);
                         };
                         match self.probe_cached_posting_term(
@@ -5819,14 +6600,14 @@ impl StoreInner {
                             PostingSectionKind::Fts,
                             TermOrigin::Fts,
                             page_idx,
-                            term,
+                            fts_key,
                             &mut borrowed_count,
                             &mut row_terms,
                             &mut mg_terms,
                             &mut block_terms,
                             &mut sender_filtered,
                         ) {
-                            ProbeCachedOutcome::Hit => {}
+                            ProbeCachedOutcome::Hit { .. } => {}
                             ProbeCachedOutcome::Empty => return Some(SegmentMatchStream::Empty),
                             ProbeCachedOutcome::Uncached => return None,
                         }
@@ -6041,8 +6822,8 @@ impl StoreInner {
     ) -> Option<bool> {
         if let Some(source) = &query.source
             && reader
-                .stream_at(meta.stream_idx)
-                .is_none_or(|stream| &stream.source != source)
+                .stream_parts(meta.stream_idx)
+                .is_none_or(|(src, _)| src != source)
         {
             return Some(true);
         }
@@ -6113,8 +6894,8 @@ impl StoreInner {
             };
             if let Some(source) = &query.source
                 && reader
-                    .stream_at(meta.stream_idx)
-                    .is_none_or(|stream| &stream.source != source)
+                    .stream_parts(meta.stream_idx)
+                    .is_none_or(|(src, _)| src != source)
             {
                 continue;
             }
@@ -6212,8 +6993,8 @@ impl StoreInner {
             };
             if let Some(source) = &query.source
                 && reader
-                    .stream_at(meta.stream_idx)
-                    .is_none_or(|stream| &stream.source != source)
+                    .stream_parts(meta.stream_idx)
+                    .is_none_or(|(src, _)| src != source)
             {
                 continue;
             }
@@ -6430,11 +7211,24 @@ impl StoreInner {
         {
             return WarmVisit::Complete;
         }
-        let Some(hot_snap) = self.try_capture_hot_snapshot_warm(INLINE_MAX_HOT_EVENTS) else {
-            return WarmVisit::NeedsBlocking;
-        };
         let limit = query.limit;
         let plan = QueryPlan::build(query);
+        let hot_snap = self.capture_hot_snapshot();
+        let hot_inline_ok = if hot_snap.total_events <= INLINE_MAX_HOT_EVENTS
+            || (query.sender.is_some() && !self.has_sender_shape())
+        {
+            true
+        } else if query.sender.is_some()
+            && hot_snap.tail.event_count <= INLINE_MAX_HOT_EVENTS
+            && hot_snap.pages.len() <= INLINE_MAX_PRUNED_HOT_PAGES
+        {
+            self.all_eligible_hot_pages_sender_indexed(&hot_snap.pages, query)
+        } else {
+            false
+        };
+        if !hot_inline_ok {
+            return WarmVisit::NeedsBlocking;
+        }
         let catalog = self.read.catalog.load();
         let mut scratch_guard = QueryScratchGuard::acquire();
         let scratch = &mut *scratch_guard;
@@ -6886,7 +7680,7 @@ impl StoreInner {
                 && let Some(reader) = hit.get()
             {
                 for stream in reader.streams() {
-                    set.insert(stream.clone());
+                    set.insert(stream);
                 }
                 true
             } else {
@@ -7240,6 +8034,93 @@ fn slice_u32_range_in_place(list: &mut Vec<u32>, min_val: u32, max_val: u32) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextPrecheck {
+    Miss,
+    Hit,
+    Uncertain,
+}
+
+#[inline]
+const fn query_has_meta_filter(query: &Query) -> bool {
+    query.source.is_some()
+        || query.stream.is_some()
+        || query.kind.is_some()
+        || query.since.is_some()
+        || query.until.is_some()
+        || query.ingested_since.is_some()
+        || query.ingested_until.is_some()
+        || query.parent.is_some()
+}
+
+#[inline]
+fn row_matches_meta(event: &Event, query: &Query) -> bool {
+    if let Some(source) = &query.source
+        && &event.source != source
+    {
+        return false;
+    }
+    if let Some(stream) = &query.stream
+        && !stream.holds(event)
+    {
+        return false;
+    }
+    if let Some(kind) = &query.kind
+        && &event.kind != kind
+    {
+        return false;
+    }
+    if let Some(since) = query.since
+        && event.at < since
+    {
+        return false;
+    }
+    if let Some(until) = query.until
+        && event.at > until
+    {
+        return false;
+    }
+    if let Some(since) = query.ingested_since
+        && event.ingested_at < since
+    {
+        return false;
+    }
+    if let Some(until) = query.ingested_until
+        && event.ingested_at > until
+    {
+        return false;
+    }
+    if let Some(parent) = query.parent
+        && event.parent != Some(parent)
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn precheck_payload_text(
+    matcher: &TextMatcher,
+    payload: &[u8],
+    lower_scratch: &mut String,
+) -> TextPrecheck {
+    if matcher.byte_len().is_some() {
+        if matcher.find_byte_offset(payload).is_some() {
+            TextPrecheck::Hit
+        } else {
+            TextPrecheck::Miss
+        }
+    } else if std::str::from_utf8(payload).is_ok() {
+        if matcher.matches_bytes(payload, lower_scratch) {
+            TextPrecheck::Hit
+        } else {
+            TextPrecheck::Miss
+        }
+    } else {
+        TextPrecheck::Uncertain
+    }
+}
+
 fn matches_text_fast(
     payload: &[u8],
     needle: &str,
@@ -7393,8 +8274,8 @@ fn emit_cached_block_seq_range(
     let min_raw = min_wanted.get();
     let max_raw = global_max.get();
     if meta.seq_sorted {
-        let start = seqs.partition_point(|&s| s < min_raw);
-        for (row, &s) in seqs.iter().enumerate().skip(start) {
+        let start = seqs.partition_point(|s| s < min_raw);
+        for (row, s) in seqs.as_iter().enumerate().skip(start) {
             if s > max_raw {
                 break;
             }
@@ -7413,7 +8294,7 @@ fn emit_cached_block_seq_range(
             }
         }
     } else {
-        for (row, &s) in seqs.iter().enumerate() {
+        for (row, s) in seqs.as_iter().enumerate() {
             if s < min_raw || s > max_raw {
                 continue;
             }
@@ -7473,8 +8354,8 @@ fn collect_strict_segment_blocks(
             }
             let seqs = cached.sequences();
             if block.seq_sorted {
-                let start = seqs.partition_point(|&s| s < min_raw);
-                for (row, &s) in seqs.iter().enumerate().skip(start) {
+                let start = seqs.partition_point(|s| s < min_raw);
+                for (row, s) in seqs.as_iter().enumerate().skip(start) {
                     if s > hi_raw {
                         break;
                     }
@@ -7483,7 +8364,7 @@ fn collect_strict_segment_blocks(
                     }
                 }
             } else {
-                for (row, &s) in seqs.iter().enumerate() {
+                for (row, s) in seqs.as_iter().enumerate() {
                     if s >= min_raw
                         && s <= hi_raw
                         && let Some(stored) = cached.materialize_row(row)
@@ -7646,4 +8527,1607 @@ fn insert_if_newer_entry(found: &mut HashMap<Key, StoredEvent>, sequence: Sequen
             event: event.clone(),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kernel::{
+        Codecs, Event, Extracted, InstanceName, JournalReader, Kind, KindVersion, NodeId, Origin,
+        Payload, Query, Sequence, Shape, Stream, StreamId, Timestamp, WarmVisit,
+    };
+
+    use super::*;
+    use crate::StoreConfig;
+    use crate::engine::Store;
+
+    struct CountingSenderShape {
+        kind: &'static str,
+        full_extracts: Arc<AtomicUsize>,
+        fast_sender_extracts: Arc<AtomicUsize>,
+    }
+
+    impl CountingSenderShape {
+        fn parse_sender(payload: &[u8]) -> Option<i64> {
+            let text = std::str::from_utf8(payload).ok()?;
+            let rest = text.strip_prefix("s=")?;
+            let end = rest.find('|').unwrap_or(rest.len());
+            rest[..end].parse::<i64>().ok()
+        }
+    }
+
+    impl Shape for CountingSenderShape {
+        fn kind(&self) -> KindVersion {
+            KindVersion::static_new(self.kind, 1)
+        }
+
+        fn extract(&self, payload: &[u8], out: &mut Extracted) {
+            self.full_extracts.fetch_add(1, Ordering::Relaxed);
+            out.sender = Self::parse_sender(payload);
+            if let Some(sep) = payload.iter().position(|&b| b == b'|') {
+                let start = sep + 1;
+                if start < payload.len() {
+                    out.text_spans.push(start..payload.len());
+                }
+            }
+        }
+
+        fn has_sender_extractor(&self) -> bool {
+            true
+        }
+
+        fn extract_sender(&self, payload: &[u8]) -> Option<i64> {
+            self.fast_sender_extracts.fetch_add(1, Ordering::Relaxed);
+            Self::parse_sender(payload)
+        }
+    }
+
+    struct ZeroSpanNoSenderShape {
+        kind: &'static str,
+        extracts: Arc<AtomicUsize>,
+    }
+
+    impl Shape for ZeroSpanNoSenderShape {
+        fn kind(&self) -> KindVersion {
+            KindVersion::static_new(self.kind, 1)
+        }
+
+        fn extract(&self, _payload: &[u8], _out: &mut Extracted) {
+            self.extracts.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn has_sender_extractor(&self) -> bool {
+            false
+        }
+    }
+
+    struct MultiSpanShape {
+        kind: &'static str,
+    }
+
+    impl Shape for MultiSpanShape {
+        fn kind(&self) -> KindVersion {
+            KindVersion::static_new(self.kind, 1)
+        }
+
+        fn extract(&self, payload: &[u8], out: &mut Extracted) {
+            // Format: "prefix|span_a|mid|span_b|suffix"
+            let mut seps = payload
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| (b == b'|').then_some(i));
+            let (Some(p0), Some(p1), Some(p2), Some(p3)) =
+                (seps.next(), seps.next(), seps.next(), seps.next())
+            else {
+                return;
+            };
+            if p0 + 1 < p1 {
+                out.text_spans.push((p0 + 1)..p1);
+            }
+            if p2 + 1 < p3 {
+                out.text_spans.push((p2 + 1)..p3);
+            }
+        }
+
+        fn has_sender_extractor(&self) -> bool {
+            false
+        }
+    }
+
+    fn make_event(
+        source: &str,
+        stream: &str,
+        kind: &str,
+        at_ms: i64,
+        parent: Option<Origin>,
+        payload: Vec<u8>,
+    ) -> Event {
+        Event {
+            source: InstanceName::try_from(source).unwrap(),
+            kind: Kind::try_from(kind).unwrap(),
+            version: 1,
+            stream: Stream::try_from(stream).unwrap(),
+            key: None,
+            at: Timestamp::from_millis(at_ms),
+            ingested_at: Timestamp::from_millis(at_ms),
+            origin: None,
+            parent,
+            dedup_key: None,
+            payload: Payload::from(payload),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hot_sender_index_and_fast_extract_parity_across_pages_tail_and_warm_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.wal_rotate_bytes = 64 << 20;
+        cfg.max_hot_bytes = 128 << 20;
+        let full_extracts = Arc::new(AtomicUsize::new(0));
+        let fast_sender_extracts = Arc::new(AtomicUsize::new(0));
+        let no_sender_extracts = Arc::new(AtomicUsize::new(0));
+        let shapes: Vec<Arc<dyn Shape>> = vec![
+            Arc::new(CountingSenderShape {
+                kind: "msg",
+                full_extracts: Arc::clone(&full_extracts),
+                fast_sender_extracts: Arc::clone(&fast_sender_extracts),
+            }),
+            Arc::new(ZeroSpanNoSenderShape {
+                kind: "watch",
+                extracts: Arc::clone(&no_sender_extracts),
+            }),
+        ];
+        let store = Store::open(cfg, Arc::new(Codecs::default()), shapes).unwrap();
+
+        let parent_origin = Origin {
+            node: NodeId::from_public_key(&[7u8; 32]),
+            sequence: Sequence::new(NonZeroU64::new(99).unwrap()),
+        };
+
+        let tail_len = 37usize;
+        let total = 3 * HOT_PAGE_EVENTS + tail_len;
+        let mut all_events = Vec::with_capacity(total);
+        for i in 0..total {
+            let page_idx = i / HOT_PAGE_EVENTS;
+            let row_in_page = i % HOT_PAGE_EVENTS;
+            let (kind, sender, body, parent) = if page_idx == 0 && matches!(row_in_page, 10 | 200) {
+                ("msg", Some(7002i64), format!("alpha row {i}"), None)
+            } else if page_idx == 1 && row_in_page == 55 {
+                (
+                    "msg",
+                    Some(7001),
+                    format!("alpha target {i}"),
+                    Some(parent_origin),
+                )
+            } else if page_idx == 1 && matches!(row_in_page, 12 | 99 | 310) {
+                ("msg", Some(7002), format!("beta row {i}"), None)
+            } else if page_idx == 2 && matches!(row_in_page, 3 | 17 | 256 | 511) {
+                ("msg", Some(7001), format!("gamma row {i}"), None)
+            } else if page_idx == 3 && matches!(row_in_page, 4 | 28) {
+                (
+                    "msg",
+                    Some(7001),
+                    format!("alpha tail {i}"),
+                    Some(parent_origin),
+                )
+            } else if page_idx == 3 && row_in_page == 19 {
+                ("msg", Some(7002), format!("beta tail {i}"), None)
+            } else if i % 5 == 0 {
+                ("watch", None, format!("watch_payload_{i}"), None)
+            } else {
+                (
+                    "msg",
+                    Some(100 + i64::try_from(i % 50).unwrap()),
+                    format!("filler {i}"),
+                    None,
+                )
+            };
+            let payload = match sender {
+                Some(s) => format!("s={s}|{body}").into_bytes(),
+                None => body.into_bytes(),
+            };
+            all_events.push(make_event(
+                "src",
+                "room",
+                kind,
+                10_000 + i64::try_from(i).unwrap() * 10,
+                parent,
+                payload,
+            ));
+        }
+
+        let first_seq = store.append(&all_events[..3 * HOT_PAGE_EVENTS]).unwrap();
+        let _ = store.append(&all_events[3 * HOT_PAGE_EVENTS..]).unwrap();
+        let snap = store.inner.capture_hot_snapshot();
+        assert_eq!(snap.pages.len(), 3);
+        assert_eq!(snap.tail.event_count, tail_len);
+
+        let oracle = |q: &Query| -> Vec<Sequence> {
+            all_events
+                .iter()
+                .enumerate()
+                .filter(|(_, ev)| {
+                    if let Some(kind) = &q.kind
+                        && &ev.kind != kind
+                    {
+                        return false;
+                    }
+                    if let Some(since) = q.since
+                        && ev.at < since
+                    {
+                        return false;
+                    }
+                    if let Some(until) = q.until
+                        && ev.at > until
+                    {
+                        return false;
+                    }
+                    if let Some(parent) = q.parent
+                        && ev.parent != Some(parent)
+                    {
+                        return false;
+                    }
+                    if let Some(target) = q.sender
+                        && (ev.kind.as_ref() != "msg"
+                            || CountingSenderShape::parse_sender(ev.payload.as_slice())
+                                != Some(target))
+                    {
+                        return false;
+                    }
+                    if let Some(text) = &q.text {
+                        if ev.kind.as_ref() != "msg" {
+                            return false;
+                        }
+                        let Some(sep) = ev.payload.as_slice().iter().position(|&b| b == b'|')
+                        else {
+                            return false;
+                        };
+                        let span = &ev.payload.as_slice()[sep + 1..];
+                        let s = std::str::from_utf8(span).unwrap().to_ascii_lowercase();
+                        if !s.contains(&text.to_ascii_lowercase()) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|(i, _)| first_seq.plus(i as u64))
+                .collect()
+        };
+
+        let queries = [
+            Query {
+                sender: Some(7001),
+                ..Query::default()
+            },
+            Query {
+                sender: Some(7002),
+                ..Query::default()
+            },
+            Query {
+                sender: Some(999_999),
+                ..Query::default()
+            },
+            Query {
+                sender: Some(7001),
+                text: Some("alpha".to_owned()),
+                ..Query::default()
+            },
+            Query {
+                sender: Some(7002),
+                kind: Some(Kind::try_from("msg").unwrap()),
+                since: Some(Timestamp::from_millis(10_000 + 512 * 10)),
+                until: Some(Timestamp::from_millis(10_000 + 1_100 * 10)),
+                ..Query::default()
+            },
+            Query {
+                sender: Some(7001),
+                parent: Some(parent_origin),
+                ..Query::default()
+            },
+            Query {
+                sender: Some(7001),
+                kind: Some(Kind::try_from("watch").unwrap()),
+                ..Query::default()
+            },
+        ];
+
+        for q in &queries {
+            let got: Vec<Sequence> = store
+                .query(q)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.sequence)
+                .collect();
+            assert_eq!(got, oracle(q), "hot sender query mismatch for {q:?}");
+        }
+
+        // Repeat sender-only query: HotPages hit cached HotSenderIndex (0 full extracts),
+        // ActiveHotTail uses fast Shape::extract_sender (0 full extracts).
+        let full_before = full_extracts.load(Ordering::Relaxed);
+        let fast_before = fast_sender_extracts.load(Ordering::Relaxed);
+        let tail_msg_count = all_events[3 * HOT_PAGE_EVENTS..]
+            .iter()
+            .filter(|ev| ev.kind.as_ref() == "msg")
+            .count();
+        let repeat_q = Query {
+            sender: Some(7001),
+            ..Query::default()
+        };
+        let got_repeat: Vec<Sequence> = store
+            .query(&repeat_q)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.sequence)
+            .collect();
+        assert_eq!(got_repeat, oracle(&repeat_q));
+        assert_eq!(
+            full_extracts.load(Ordering::Relaxed),
+            full_before,
+            "sender-only hot query must not invoke full Shape::extract"
+        );
+        assert_eq!(
+            fast_sender_extracts.load(Ordering::Relaxed) - fast_before,
+            tail_msg_count,
+            "only ActiveHotTail rows should invoke extract_sender once HotSenderIndex is cached"
+        );
+
+        // O(1) sender shape short-circuit when no shape has a sender extractor.
+        let dir_no_sender = tempfile::tempdir().unwrap();
+        let mut cfg_no_sender = StoreConfig::new(dir_no_sender.path());
+        cfg_no_sender.wal_rotate_bytes = 64 << 20;
+        cfg_no_sender.max_hot_bytes = 128 << 20;
+        let zero_calls = Arc::new(AtomicUsize::new(0));
+        let no_sender_store = Store::open(
+            cfg_no_sender,
+            Arc::new(Codecs::default()),
+            vec![Arc::new(ZeroSpanNoSenderShape {
+                kind: "watch",
+                extracts: Arc::clone(&zero_calls),
+            })],
+        )
+        .unwrap();
+        let watch_events: Vec<Event> = (0..(2 * HOT_PAGE_EVENTS + 19))
+            .map(|i| {
+                make_event(
+                    "src",
+                    "room",
+                    "watch",
+                    1_000 + i64::try_from(i).unwrap(),
+                    None,
+                    b"{}".to_vec(),
+                )
+            })
+            .collect();
+        no_sender_store.append(&watch_events).unwrap();
+        let q_short = Query {
+            sender: Some(42),
+            limit: 16,
+            ..Query::default()
+        };
+        assert!(no_sender_store.query(&q_short).unwrap().is_empty());
+        let mut warm_rows = Vec::new();
+        assert_eq!(
+            no_sender_store
+                .try_visit_query_warm(&q_short, &mut |ev| {
+                    warm_rows.push(ev.sequence);
+                    true
+                })
+                .unwrap(),
+            WarmVisit::Complete
+        );
+        assert!(warm_rows.is_empty());
+        assert_eq!(
+            zero_calls.load(Ordering::Relaxed),
+            0,
+            "sender query without sender-extracting shapes must short-circuit without scanning"
+        );
+
+        // Warm inline execution over > INLINE_MAX_HOT_EVENTS once HotSenderIndex is built.
+        let dir_large = tempfile::tempdir().unwrap();
+        let mut cfg_large = StoreConfig::new(dir_large.path());
+        cfg_large.wal_rotate_bytes = 128 << 20;
+        cfg_large.max_hot_bytes = 256 << 20;
+        let large_store = Store::open(
+            cfg_large,
+            Arc::new(Codecs::default()),
+            vec![Arc::new(CountingSenderShape {
+                kind: "msg",
+                full_extracts: Arc::new(AtomicUsize::new(0)),
+                fast_sender_extracts: Arc::new(AtomicUsize::new(0)),
+            })],
+        )
+        .unwrap();
+        let page_count = INLINE_MAX_BLOCKS + 2;
+        let large_total = page_count * HOT_PAGE_EVENTS + 20;
+        let mut large_events = Vec::with_capacity(large_total);
+        for i in 0..large_total {
+            let sender = if i == 50 || i == large_total - 5 {
+                77_001
+            } else {
+                1000 + i64::try_from(i % 30).unwrap()
+            };
+            large_events.push(make_event(
+                "src",
+                "room",
+                "msg",
+                20_000 + i64::try_from(i).unwrap(),
+                None,
+                format!("s={sender}|payload_{i}").into_bytes(),
+            ));
+        }
+        large_store
+            .append(&large_events[..page_count * HOT_PAGE_EVENTS])
+            .unwrap();
+        large_store
+            .append(&large_events[page_count * HOT_PAGE_EVENTS..])
+            .unwrap();
+        assert!(large_store.inner.capture_hot_snapshot().total_events > INLINE_MAX_HOT_EVENTS);
+
+        let q_large_sender = Query {
+            sender: Some(77_001),
+            limit: 32,
+            ..Query::default()
+        };
+        // First warm attempt must bail because HotSenderIndex is not initialized on the 18 pages yet.
+        assert_eq!(
+            large_store
+                .try_visit_query_warm(&q_large_sender, &mut |_| true)
+                .unwrap(),
+            WarmVisit::NeedsBlocking
+        );
+        // Blocking query warms HotSenderIndex across all 18 pages.
+        let blocking_hits = large_store.query(&q_large_sender).unwrap();
+        assert_eq!(blocking_hits.len(), 2);
+        // Subsequent warm attempts complete inline with exact parity (hit and miss).
+        let mut inline_hits = Vec::new();
+        assert_eq!(
+            large_store
+                .try_visit_query_warm(&q_large_sender, &mut |ev| {
+                    inline_hits.push(ev.sequence);
+                    true
+                })
+                .unwrap(),
+            WarmVisit::Complete
+        );
+        let expected_seqs: Vec<Sequence> = blocking_hits.iter().map(|s| s.sequence).collect();
+        assert_eq!(inline_hits, expected_seqs);
+
+        let q_large_miss = Query {
+            sender: Some(88_888),
+            limit: 32,
+            ..Query::default()
+        };
+        let mut miss_hits = Vec::new();
+        assert_eq!(
+            large_store
+                .try_visit_query_warm(&q_large_miss, &mut |ev| {
+                    miss_hits.push(ev.sequence);
+                    true
+                })
+                .unwrap(),
+            WarmVisit::Complete
+        );
+        assert!(miss_hits.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hot_text_simd_prefilter_skips_shape_extract_across_large_small_and_tail_payloads() {
+        struct BinaryPrefixShape {
+            kind: &'static str,
+            extracts: Arc<AtomicUsize>,
+        }
+
+        impl Shape for BinaryPrefixShape {
+            fn kind(&self) -> KindVersion {
+                KindVersion::static_new(self.kind, 1)
+            }
+
+            fn extract(&self, payload: &[u8], out: &mut Extracted) {
+                self.extracts.fetch_add(1, Ordering::Relaxed);
+                if payload.len() > 2 && payload[0] == 0xff && payload[1] == 0xfe {
+                    out.text_spans.push(2..payload.len());
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.wal_rotate_bytes = 128 << 20;
+        cfg.max_hot_bytes = 256 << 20;
+        let msg_extracts = Arc::new(AtomicUsize::new(0));
+        let bin_extracts = Arc::new(AtomicUsize::new(0));
+        let shapes: Vec<Arc<dyn Shape>> = vec![
+            Arc::new(CountingSenderShape {
+                kind: "msg",
+                full_extracts: Arc::clone(&msg_extracts),
+                fast_sender_extracts: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(BinaryPrefixShape {
+                kind: "binmsg",
+                extracts: Arc::clone(&bin_extracts),
+            }),
+        ];
+        let store = Store::open(cfg, Arc::new(Codecs::default()), shapes).unwrap();
+
+        // Page 0: small <= 4 KiB payloads (shared HotTextIndex slab).
+        // Page 1: contains > 4 KiB payloads (HotPage::text_index().is_none()).
+        // ActiveHotTail: 15 events including > 4 KiB payload and binary-framed Greek sigma.
+        let large_pad = "x".repeat(5_000);
+        let mut page0 = Vec::with_capacity(HOT_PAGE_EVENTS);
+        for i in 0..HOT_PAGE_EVENTS {
+            let body = match i {
+                13 => "s=10|The QuickBrownFox jumped".to_owned(),
+                44 => "s=11|Привет Мир Ёлка праздник".to_owned(),
+                77 => "s=12|日本語テスト検索エンジン".to_owned(),
+                101 => "s=13|ΟΔΟΣ και οδος street".to_owned(),
+                120 => "s=14|span_miss_prefix_only".to_owned(),
+                _ => format!("s=1|small-row-{i}"),
+            };
+            page0.push(make_event(
+                "src",
+                "room",
+                "msg",
+                10_000 + i64::try_from(i).unwrap(),
+                None,
+                body.into_bytes(),
+            ));
+        }
+
+        let mut page1 = Vec::with_capacity(HOT_PAGE_EVENTS);
+        for i in 0..HOT_PAGE_EVENTS {
+            if i == 200 {
+                let mut raw = vec![0xffu8, 0xfe];
+                raw.extend_from_slice(large_pad.as_bytes());
+                raw.extend_from_slice(" ΧΡΗΣΤΟΣ large-bin".as_bytes());
+                page1.push(make_event(
+                    "src",
+                    "room",
+                    "binmsg",
+                    20_000 + i64::try_from(i).unwrap(),
+                    None,
+                    raw,
+                ));
+                continue;
+            }
+            let body = match i {
+                0 => format!("s=20|{large_pad} BigPageQuickBrownFox"),
+                33 => format!("s=21|{large_pad} ПРИВЕТ ЁЛКА большая"),
+                88 => format!("s=22|{large_pad} 日本語テスト大型"),
+                111 => format!("s=23|{large_pad} ΟΔΟΣ large-greek"),
+                150 => format!("s=999888|ordinary-body-{large_pad}"),
+                _ => format!("s=2|large-row-{i}-{large_pad}"),
+            };
+            page1.push(make_event(
+                "src",
+                "room",
+                "msg",
+                20_000 + i64::try_from(i).unwrap(),
+                None,
+                body.into_bytes(),
+            ));
+        }
+
+        let mut tail = Vec::with_capacity(15);
+        for i in 0..15i64 {
+            if i == 11 {
+                let mut raw = vec![0xffu8, 0xfe];
+                raw.extend_from_slice("ΧΡΗΣΤΟΣ tail-bin".as_bytes());
+                tail.push(make_event("src", "room", "binmsg", 30_000 + i, None, raw));
+                continue;
+            }
+            let body = match i {
+                3 => format!("s=30|{large_pad} TailQuickBrownFox"),
+                7 => "s=31|Tail日本語テスト".to_owned(),
+                9 => "s=32|TailЁЛКА".to_owned(),
+                13 => "s=33|TailΟΔΟΣ".to_owned(),
+                _ => format!("s=3|tail-row-{i}"),
+            };
+            tail.push(make_event(
+                "src",
+                "room",
+                "msg",
+                30_000 + i,
+                None,
+                body.into_bytes(),
+            ));
+        }
+
+        let seq_p0 = store.append(&page0).unwrap();
+        let seq_p1 = store.append(&page1).unwrap();
+        let seq_tail = store.append(&tail).unwrap();
+
+        let snap = store.inner.capture_hot_snapshot();
+        assert_eq!(snap.pages.len(), 2);
+        assert!(
+            snap.pages[0].text_index().is_some(),
+            "small <= 4 KiB page should use shared HotTextIndex"
+        );
+        assert!(
+            snap.pages[1].text_index().is_none(),
+            "page with > 4 KiB payloads should use zero-copy per-row SIMD scan"
+        );
+        assert_eq!(snap.tail.event_count, 15);
+        assert!(snap.total_events <= INLINE_MAX_HOT_EVENTS);
+
+        let cases: &[(&str, Vec<Sequence>, usize)] = &[
+            (
+                "quickbrownfox",
+                vec![seq_p0.plus(13), seq_p1.plus(0), seq_tail.plus(3)],
+                3,
+            ),
+            (
+                "QUICKBROWNFOX",
+                vec![seq_p0.plus(13), seq_p1.plus(0), seq_tail.plus(3)],
+                3,
+            ),
+            (
+                "ёлка",
+                vec![seq_p0.plus(44), seq_p1.plus(33), seq_tail.plus(9)],
+                3,
+            ),
+            ("ПРИВЕТ", vec![seq_p0.plus(44), seq_p1.plus(33)], 2),
+            (
+                "日本語テスト",
+                vec![seq_p0.plus(77), seq_p1.plus(88), seq_tail.plus(7)],
+                3,
+            ),
+            (
+                "οδος",
+                vec![seq_p0.plus(101), seq_p1.plus(111), seq_tail.plus(13)],
+                3,
+            ),
+            ("χρηστος", vec![seq_p1.plus(200), seq_tail.plus(11)], 0),
+            // Prefix before '|' hits SIMD on 1 row only, then shape span rejects it.
+            ("s=999888", Vec::new(), 1),
+            // Zero-hit ASCII, CJK, Cyrillic, and Greek must run 0 msg shape extracts!
+            ("absent_ascii_token_zz99", Vec::new(), 0),
+            ("存在しない日本語キーワード", Vec::new(), 0),
+            ("отсутствующееслово", Vec::new(), 0),
+            ("ανυπαρκτοσ", Vec::new(), 0),
+        ];
+
+        for &(needle, ref expected, expected_msg_extracts) in cases {
+            let q = Query {
+                text: Some(needle.to_owned()),
+                limit: 32,
+                ..Query::default()
+            };
+            let before = msg_extracts.load(Ordering::Relaxed);
+            let got_blocking: Vec<Sequence> = store
+                .query(&q)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.sequence)
+                .collect();
+            let used_blocking = msg_extracts.load(Ordering::Relaxed) - before;
+            assert_eq!(
+                got_blocking, *expected,
+                "blocking FTS mismatch for {needle}"
+            );
+            assert_eq!(
+                used_blocking, expected_msg_extracts,
+                "blocking query should extract only SIMD-hitting msg rows for {needle}"
+            );
+
+            let before_warm = msg_extracts.load(Ordering::Relaxed);
+            let mut got_warm = Vec::new();
+            assert_eq!(
+                store
+                    .try_visit_query_warm(&q, &mut |ev| {
+                        got_warm.push(ev.sequence);
+                        true
+                    })
+                    .unwrap(),
+                WarmVisit::Complete,
+                "warm hot query should complete inline below INLINE_MAX_HOT_EVENTS for {needle}"
+            );
+            let used_warm = msg_extracts.load(Ordering::Relaxed) - before_warm;
+            assert_eq!(got_warm, *expected, "warm FTS mismatch for {needle}");
+            assert_eq!(
+                used_warm, expected_msg_extracts,
+                "warm query should extract only SIMD-hitting msg rows for {needle}"
+            );
+        }
+
+        // Pure text query over > INLINE_MAX_HOT_EVENTS must bail safely from warm inline path
+        // while blocking query still returns exact matches across all hot pages and tail.
+        let dir_large = tempfile::tempdir().unwrap();
+        let mut cfg_large = StoreConfig::new(dir_large.path());
+        cfg_large.wal_rotate_bytes = 128 << 20;
+        cfg_large.max_hot_bytes = 256 << 20;
+        let large_store = Store::open(cfg_large, Arc::new(Codecs::default()), Vec::new()).unwrap();
+        let page_count = INLINE_MAX_BLOCKS + 2;
+        let total = page_count * HOT_PAGE_EVENTS + 15;
+        let mut large_events = Vec::with_capacity(total);
+        for i in 0..total {
+            let body = if i == 2 * HOT_PAGE_EVENTS + 13 {
+                "LargeBufferNeedle日本語".to_owned()
+            } else if i == total - 2 {
+                "TailLargeBufferNeedle日本語".to_owned()
+            } else {
+                format!("ordinary entry {i}")
+            };
+            large_events.push(make_event(
+                "src",
+                "room",
+                "note",
+                50_000 + i64::try_from(i).unwrap(),
+                None,
+                body.into_bytes(),
+            ));
+        }
+        let large_first = large_store
+            .append(&large_events[..page_count * HOT_PAGE_EVENTS])
+            .unwrap();
+        let _ = large_store
+            .append(&large_events[page_count * HOT_PAGE_EVENTS..])
+            .unwrap();
+        assert!(large_store.inner.capture_hot_snapshot().total_events > INLINE_MAX_HOT_EVENTS);
+
+        let large_q = Query {
+            text: Some("largebufferneedle日本語".to_owned()),
+            limit: 16,
+            ..Query::default()
+        };
+        assert_eq!(
+            large_store
+                .try_visit_query_warm(&large_q, &mut |_| true)
+                .unwrap(),
+            WarmVisit::NeedsBlocking
+        );
+        let large_hits: Vec<Sequence> = large_store
+            .query(&large_q)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.sequence)
+            .collect();
+        assert_eq!(
+            large_hits,
+            vec![
+                large_first.plus((2 * HOT_PAGE_EVENTS + 13) as u64),
+                large_first.plus((total - 2) as u64),
+            ]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn adaptive_trigram_ordering_two_term_probe_and_wave_ramp_across_many_segments() {
+        // Unit check of AdaptiveTermOrder state transitions and ordering.
+        let order = AdaptiveTermOrder::new();
+        assert!(!order.is_ready());
+        let (init_idx, init_len) = order.ordered_indices(5);
+        assert_eq!(&init_idx[..init_len], &[0, 1, 2, 3, 4]);
+
+        for _ in 0..2 {
+            order.record_hit(0, PostingGranularity::Block, 400);
+            order.record_hit(1, PostingGranularity::Universal, 0);
+            order.record_hit(2, PostingGranularity::Row, 16);
+            order.record_absent(3);
+            order.record_segment_probed();
+        }
+        assert!(order.is_ready());
+        let (adapted_idx, adapted_len) = order.ordered_indices(5);
+        assert_eq!(
+            &adapted_idx[..adapted_len],
+            &[3, 2, 4, 0, 1],
+            "expected absent -> small row -> unprobed -> block -> universal"
+        );
+
+        // End-to-end across 70 segments (> FAST_CATALOG_MAX_SEGMENTS = 64) exercising
+        // 2 inline probes + aggressive work-stealing wave ramp + shared AdaptiveTermOrder.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.reader_cache_entries = 256;
+        cfg.block_events = 32;
+        let store = Store::open(cfg, Arc::new(Codecs::default()), Vec::new()).unwrap();
+
+        let total_segs = 70usize;
+        let rows_per_seg = 48usize;
+        let rare_segs = [5usize, 33, 67];
+        let mut expected_rare = Vec::new();
+
+        for seg_idx in 0..total_segs {
+            let mut batch = Vec::with_capacity(rows_per_seg);
+            for row in 0..rows_per_seg {
+                let body = if rare_segs.contains(&seg_idx) && row == 17 {
+                    format!("commonprefix_rareend seg={seg_idx} row={row}")
+                } else {
+                    format!("commonprefix_ordinary seg={seg_idx} row={row}")
+                };
+                batch.push(make_event(
+                    "src",
+                    "feed",
+                    "post",
+                    100_000 + i64::try_from(seg_idx * rows_per_seg + row).unwrap() * 10,
+                    None,
+                    body.into_bytes(),
+                ));
+            }
+            let first = store.append(&batch).unwrap();
+            if rare_segs.contains(&seg_idx) {
+                expected_rare.push(first.plus(17));
+            }
+            let sealed = store.seal_wal().unwrap();
+            assert_eq!(sealed.len(), 1);
+        }
+
+        // Clear all read caches so adaptive ordering + 2-term probe + cold wave ramp all run cold.
+        store.inner.read.readers.remove_where(|_| true);
+        store.inner.read.posting_pages.remove_where(|_| true);
+        store.inner.read.blocks.remove_where(|_| true);
+
+        let q_rare = Query {
+            text: Some("commonprefix_rareend".to_owned()),
+            limit: 10,
+            ..Query::default()
+        };
+        let got_rare: Vec<Sequence> = store
+            .query(&q_rare)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.sequence)
+            .collect();
+        assert_eq!(got_rare, expected_rare);
+
+        let mut visited_rare = Vec::new();
+        store
+            .visit_query(&q_rare, &mut |ev| {
+                visited_rare.push(ev.sequence);
+                true
+            })
+            .unwrap();
+        visited_rare.sort_unstable();
+        assert_eq!(visited_rare, expected_rare);
+
+        let q_absent = Query {
+            text: Some("commonprefix_neverpresent".to_owned()),
+            limit: 10,
+            ..Query::default()
+        };
+        assert!(store.query(&q_absent).unwrap().is_empty());
+
+        // Unbounded streaming visitor (limit == 0) must still return every matching event.
+        let q_stream_all = Query {
+            text: Some("commonprefix_".to_owned()),
+            limit: 0,
+            ..Query::default()
+        };
+        let mut streamed_count = 0usize;
+        store
+            .visit_query(&q_stream_all, &mut |_| {
+                streamed_count += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(streamed_count, total_segs * rows_per_seg);
+
+        // Dense early-hit query with small limit must finish in the inline probes (< 20 segments opened).
+        store.inner.read.readers.remove_where(|_| true);
+        let q_dense = Query {
+            text: Some("commonprefix_".to_owned()),
+            limit: 5,
+            ..Query::default()
+        };
+        let dense_hits = store.query(&q_dense).unwrap();
+        assert_eq!(dense_hits.len(), 5);
+        let mut opened_readers = 0usize;
+        store.inner.read.catalog.load().for_each_segment(|entry| {
+            let sid = entry.meta.seg_id;
+            if store
+                .inner
+                .read
+                .readers
+                .get(sid, hash_seg_id(sid))
+                .is_some()
+            {
+                opened_readers += 1;
+            }
+            true
+        });
+        assert!(
+            opened_readers < 20,
+            "dense early-hit query opened too many segments: {opened_readers}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cuts_no_unshaped_rest_and_text_only_hint_parity_across_shaped_and_binary_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || {
+            let mut cfg = StoreConfig::new(dir.path());
+            cfg.index.fts_enabled = false;
+            cfg.block_events = 64;
+            cfg
+        };
+        let make_shapes = || -> Vec<Arc<dyn Shape>> {
+            vec![
+                Arc::new(ZeroSpanNoSenderShape {
+                    kind: "watch",
+                    extracts: Arc::new(AtomicUsize::new(0)),
+                }),
+                Arc::new(MultiSpanShape { kind: "comment" }),
+            ]
+        };
+
+        let store = Store::open(make_cfg(), Arc::new(Codecs::default()), make_shapes()).unwrap();
+        let mut batch = Vec::new();
+        // Create > 16 KiB compressed blocks by using varied ASCII padding so BlockReadHint::TextOnly
+        // exercises the > 16 KiB prefix + Text path that skips ColumnKind::Rest on disk.
+        let make_noise = |seed: usize, len: usize| -> String {
+            let mut out = String::with_capacity(len);
+            let mut state = splitmix64(seed as u64 + 1);
+            while out.len() < len {
+                state = splitmix64(state);
+                let ch = b'a' + (state % 26) as u8;
+                out.push(char::from(ch));
+            }
+            out
+        };
+
+        for i in 0..40usize {
+            let noise = make_noise(i, 700);
+            let payload = format!(r#"{{"action":"started","secret_in_rest":"{noise}"}}"#);
+            batch.push(make_event(
+                "src",
+                "s-watch",
+                "watch",
+                10_000 + i64::try_from(i).unwrap(),
+                None,
+                payload.into_bytes(),
+            ));
+        }
+
+        let mut expected_comment_indices = Vec::new();
+        for i in 0..40usize {
+            let noise = make_noise(1_000 + i, 700);
+            let span_a = if i == 11 {
+                "matchspan_title"
+            } else {
+                "title_plain"
+            };
+            let span_b = if i == 29 {
+                "matchspan_body"
+            } else {
+                "body_plain"
+            };
+            if i == 11 || i == 29 {
+                expected_comment_indices.push(batch.len());
+            }
+            let payload = format!("restonly_head|{span_a}|restonly_mid|{span_b}|{noise}");
+            batch.push(make_event(
+                "src",
+                "s-comment",
+                "comment",
+                20_000 + i64::try_from(i).unwrap(),
+                None,
+                payload.into_bytes(),
+            ));
+        }
+
+        let mut expected_bin_indices = Vec::new();
+        for i in 0..40usize {
+            let mut raw = vec![0xff, 0xfe];
+            raw.extend_from_slice(make_noise(2_000 + i, 700).as_bytes());
+            if i == 7 || i == 31 {
+                raw.extend_from_slice(b"binneedle");
+                expected_bin_indices.push(batch.len());
+            }
+            raw.push(0x80);
+            batch.push(make_event(
+                "src",
+                "s-blob",
+                "blob",
+                30_000 + i64::try_from(i).unwrap(),
+                None,
+                raw,
+            ));
+        }
+
+        let first_seq = store.append(&batch).unwrap();
+        let expected_comment_seqs: Vec<Sequence> = expected_comment_indices
+            .iter()
+            .map(|&idx| first_seq.plus(idx as u64))
+            .collect();
+        let expected_bin_seqs: Vec<Sequence> = expected_bin_indices
+            .iter()
+            .map(|&idx| first_seq.plus(idx as u64))
+            .collect();
+
+        let seg_ids = store.seal_wal().unwrap();
+        assert_eq!(seg_ids.len(), 1);
+        let seg_id = seg_ids[0];
+        drop(store);
+
+        let cold_store =
+            Store::open(make_cfg(), Arc::new(Codecs::default()), make_shapes()).unwrap();
+
+        // Confirm all three blocks exceed 16 KiB so BlockReadHint::TextOnly skips Rest on disk.
+        let seg_entry = cold_store
+            .inner
+            .read
+            .catalog
+            .load()
+            .hot
+            .slabs
+            .first()
+            .unwrap()
+            .entries
+            .first()
+            .unwrap()
+            .clone();
+        let reader = cold_store.inner.open_segment(&seg_entry.meta).unwrap();
+        let all_blocks = reader.all_blocks().unwrap();
+        assert_eq!(all_blocks.len(), 3);
+        for meta in &all_blocks {
+            assert!(
+                meta.block_len > TEXT_ONLY_COALESCE_MAX_BYTES,
+                "expected >16 KiB block for TextOnly test, got {} bytes",
+                meta.block_len
+            );
+        }
+
+        let watch_sid = StreamId {
+            source: InstanceName::try_from("src").unwrap(),
+            stream: Stream::try_from("s-watch").unwrap(),
+        };
+        let comment_sid = StreamId {
+            source: InstanceName::try_from("src").unwrap(),
+            stream: Stream::try_from("s-comment").unwrap(),
+        };
+        let blob_sid = StreamId {
+            source: InstanceName::try_from("src").unwrap(),
+            stream: Stream::try_from("s-blob").unwrap(),
+        };
+
+        // 1. Shaped 0-span block: TextOnly skips Rest on disk, rejects immediately, and caches TextOnly.
+        let q_watch_miss = Query {
+            stream: Some(watch_sid.clone()),
+            text: Some("secret_in_rest".to_owned()),
+            limit: 32,
+            ..Query::default()
+        };
+        let watch_meta = all_blocks
+            .iter()
+            .find(|m| reader.stream_parts(m.stream_idx) == Some((&watch_sid.source, "s-watch")))
+            .copied()
+            .unwrap();
+        {
+            let mut lazy_scratch = LazyScratch::new();
+            let mut lazy = LazyBlock::open_with_scratch(
+                &reader,
+                &watch_meta,
+                BlockReadHint::TextOnly,
+                &mut lazy_scratch,
+            )
+            .unwrap();
+            assert!(lazy.is_prefix_prefetch());
+            assert!(!lazy.may_have_unshaped_rest_rows(false));
+            let mut surviving: Vec<usize> = (0..watch_meta.event_count as usize).collect();
+            let mut match_buf = MatchScratch::new();
+            let plan = QueryPlan::build(&q_watch_miss);
+            let outcome = StoreInner::prune_cold_lazy_block(
+                &mut lazy,
+                &mut surviving,
+                &q_watch_miss,
+                None,
+                &plan,
+                false,
+                &mut match_buf,
+            )
+            .unwrap();
+            assert_eq!(outcome, PruneOutcome::RejectedText);
+            assert!(!lazy.is_col_loaded(ColumnKind::Rest));
+        }
+        // Two misses admit CachedBlockEntry::TextOnly for the shaped 0-span block.
+        for _ in 0..2 {
+            assert!(cold_store.query(&q_watch_miss).unwrap().is_empty());
+        }
+        let watch_entry = cold_store
+            .inner
+            .read
+            .blocks
+            .get(
+                (seg_id, watch_meta.block_id),
+                hash_seg_u32(seg_id, watch_meta.block_id),
+            )
+            .expect("shaped 0-span block should admit TextOnly cache entry");
+        assert!(matches!(*watch_entry, CachedBlockEntry::TextOnly { .. }));
+
+        // 2. Shaped multi-span block: miss on Rest-only text rejects & caches TextOnly; hit on spans matches cold & warm.
+        let comment_meta = all_blocks
+            .iter()
+            .find(|m| reader.stream_parts(m.stream_idx) == Some((&comment_sid.source, "s-comment")))
+            .copied()
+            .unwrap();
+        let q_comment_miss = Query {
+            stream: Some(comment_sid.clone()),
+            text: Some("restonly_mid".to_owned()),
+            limit: 32,
+            ..Query::default()
+        };
+        for _ in 0..2 {
+            assert!(cold_store.query(&q_comment_miss).unwrap().is_empty());
+        }
+        let comment_text_only = cold_store
+            .inner
+            .read
+            .blocks
+            .get(
+                (seg_id, comment_meta.block_id),
+                hash_seg_u32(seg_id, comment_meta.block_id),
+            )
+            .expect("shaped multi-span block should admit TextOnly cache entry");
+        assert!(matches!(
+            *comment_text_only,
+            CachedBlockEntry::TextOnly { .. }
+        ));
+
+        let q_comment_hit = Query {
+            stream: Some(comment_sid),
+            text: Some("matchspan_".to_owned()),
+            limit: 32,
+            ..Query::default()
+        };
+        // Cold promotion from TextOnly + subsequent warm CachedBlock scan.
+        for _ in 0..2 {
+            let got: Vec<Sequence> = cold_store
+                .query(&q_comment_hit)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.sequence)
+                .collect();
+            assert_eq!(got, expected_comment_seqs);
+        }
+
+        // 3. Unshaped binary block: misses never admit TextOnly; hits match cold and warm.
+        let blob_meta = all_blocks
+            .iter()
+            .find(|m| reader.stream_parts(m.stream_idx) == Some((&blob_sid.source, "s-blob")))
+            .copied()
+            .unwrap();
+        let q_blob_unicode_miss = Query {
+            stream: Some(blob_sid.clone()),
+            text: Some("café".to_owned()),
+            limit: 32,
+            ..Query::default()
+        };
+        for _ in 0..3 {
+            assert!(cold_store.query(&q_blob_unicode_miss).unwrap().is_empty());
+        }
+        assert!(
+            cold_store
+                .inner
+                .read
+                .blocks
+                .get(
+                    (seg_id, blob_meta.block_id),
+                    hash_seg_u32(seg_id, blob_meta.block_id)
+                )
+                .is_none(),
+            "unshaped binary block must never admit TextOnly"
+        );
+
+        let q_blob_hit = Query {
+            stream: Some(blob_sid),
+            text: Some("binneedle".to_owned()),
+            limit: 32,
+            ..Query::default()
+        };
+        for _ in 0..3 {
+            let got: Vec<Sequence> = cold_store
+                .query(&q_blob_hit)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.sequence)
+                .collect();
+            assert_eq!(got, expected_bin_seqs);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shaped_segment_reopened_without_shapes_matches_rest_ascii_and_unicode_cold_and_warm() {
+        struct SingleSpanShape {
+            kind: &'static str,
+        }
+
+        impl Shape for SingleSpanShape {
+            fn kind(&self) -> KindVersion {
+                KindVersion::static_new(self.kind, 1)
+            }
+
+            fn extract(&self, payload: &[u8], out: &mut Extracted) {
+                // Format: "prefix|span|suffix" -> single span inside `Text`, prefix & suffix in `Rest`.
+                let mut seps = payload
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &b)| (b == b'|').then_some(i));
+                let (Some(p0), Some(p1)) = (seps.next(), seps.next()) else {
+                    return;
+                };
+                if p0 + 1 < p1 {
+                    out.text_spans.push((p0 + 1)..p1);
+                }
+            }
+
+            fn has_sender_extractor(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || {
+            let mut cfg = StoreConfig::new(dir.path());
+            cfg.index.fts_enabled = false;
+            cfg.block_events = 64;
+            cfg
+        };
+        let shapes: Vec<Arc<dyn Shape>> = vec![
+            Arc::new(ZeroSpanNoSenderShape {
+                kind: "watch",
+                extracts: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(SingleSpanShape { kind: "single" }),
+            Arc::new(MultiSpanShape { kind: "comment" }),
+        ];
+
+        let make_noise = |seed: usize, len: usize| -> String {
+            let mut out = String::with_capacity(len);
+            let mut state = splitmix64(seed as u64 + 91);
+            while out.len() < len {
+                state = splitmix64(state);
+                let ch = b'a' + (state % 26) as u8;
+                out.push(char::from(ch));
+            }
+            out
+        };
+
+        let store = Store::open(make_cfg(), Arc::new(Codecs::default()), shapes).unwrap();
+        let mut batch = Vec::new();
+
+        // 0-span shaped block: full payload resides in Rest.
+        let mut watch_ascii_idx = Vec::new();
+        let mut watch_cafe_idx = Vec::new();
+        let mut watch_jp_idx = Vec::new();
+        for i in 0..40usize {
+            let noise = make_noise(i, 700);
+            let tag = match i {
+                5 | 27 => {
+                    watch_ascii_idx.push(batch.len());
+                    "rest_ascii_zero"
+                }
+                9 | 31 => {
+                    watch_cafe_idx.push(batch.len());
+                    "café_zero_token"
+                }
+                13 | 35 => {
+                    watch_jp_idx.push(batch.len());
+                    "日本語_zero_token"
+                }
+                _ => "plain_zero",
+            };
+            let payload = format!(r#"{{"tag":"{tag}","pad":"{noise}"}}"#);
+            batch.push(make_event(
+                "src",
+                "s-watch",
+                "watch",
+                10_000 + i64::try_from(i).unwrap(),
+                None,
+                payload.into_bytes(),
+            ));
+        }
+
+        // 1-span shaped block (transposed cuts): prefix & suffix in Rest, middle span in Text.
+        let mut single_ascii_idx = Vec::new();
+        let mut single_cafe_idx = Vec::new();
+        let mut single_jp_idx = Vec::new();
+        let mut single_boundary_idx = Vec::new();
+        for i in 0..40usize {
+            let noise = make_noise(1_000 + i, 700);
+            let (prefix, span, suffix) = match i {
+                4 | 22 => {
+                    single_ascii_idx.push(batch.len());
+                    ("rest_ascii_single", "span_plain", "tail_plain")
+                }
+                8 | 26 => {
+                    single_cafe_idx.push(batch.len());
+                    ("head_plain", "span_plain", "café_single_tail")
+                }
+                12 | 30 => {
+                    single_jp_idx.push(batch.len());
+                    ("日本語_single_head", "span_plain", "tail_plain")
+                }
+                16 | 34 => {
+                    single_boundary_idx.push(batch.len());
+                    ("edge_日本語", "漢字_span", "tail_plain")
+                }
+                _ => ("head_plain", "span_plain", "tail_plain"),
+            };
+            let payload = format!("{prefix}|{span}|{suffix}_{noise}");
+            batch.push(make_event(
+                "src",
+                "s-single",
+                "single",
+                20_000 + i64::try_from(i).unwrap(),
+                None,
+                payload.into_bytes(),
+            ));
+        }
+
+        // Multi-span shaped block: head/mid/suffix in Rest, two spans in Text.
+        let mut multi_ascii_idx = Vec::new();
+        let mut multi_cafe_idx = Vec::new();
+        let mut multi_jp_idx = Vec::new();
+        let mut multi_boundary_idx = Vec::new();
+        for i in 0..40usize {
+            let noise = make_noise(2_000 + i, 700);
+            let (head, mid, span_b) = match i {
+                6 | 24 => {
+                    multi_ascii_idx.push(batch.len());
+                    ("rest_ascii_multi", "mid_plain", "body_plain")
+                }
+                10 | 28 => {
+                    multi_cafe_idx.push(batch.len());
+                    ("head_plain", "café_multi_mid", "body_plain")
+                }
+                14 | 32 => {
+                    multi_jp_idx.push(batch.len());
+                    ("head_plain", "日本語_multi_mid", "body_plain")
+                }
+                18 | 36 => {
+                    multi_boundary_idx.push(batch.len());
+                    ("head_plain", "mid_café", "日本語_body")
+                }
+                _ => ("head_plain", "mid_plain", "body_plain"),
+            };
+            let payload = format!("{head}|title_plain|{mid}|{span_b}|{noise}");
+            batch.push(make_event(
+                "src",
+                "s-comment",
+                "comment",
+                30_000 + i64::try_from(i).unwrap(),
+                None,
+                payload.into_bytes(),
+            ));
+        }
+
+        let first_seq = store.append(&batch).unwrap();
+        let to_seqs = |indices: &[usize]| -> Vec<Sequence> {
+            indices
+                .iter()
+                .map(|&idx| first_seq.plus(idx as u64))
+                .collect()
+        };
+        let seg_ids = store.seal_wal().unwrap();
+        assert_eq!(seg_ids.len(), 1);
+        let seg_id = seg_ids[0];
+        drop(store);
+
+        // Reopen the shaped segment with shapes = Vec::new().
+        let reopened = Store::open(make_cfg(), Arc::new(Codecs::default()), Vec::new()).unwrap();
+        let seg_entry = reopened
+            .inner
+            .read
+            .catalog
+            .load()
+            .hot
+            .slabs
+            .first()
+            .unwrap()
+            .entries
+            .first()
+            .unwrap()
+            .clone();
+        let reader = reopened.inner.open_segment(&seg_entry.meta).unwrap();
+        let all_blocks = reader.all_blocks().unwrap();
+        assert_eq!(all_blocks.len(), 3);
+        for meta in &all_blocks {
+            assert!(
+                meta.block_len > TEXT_ONLY_COALESCE_MAX_BYTES,
+                "expected >16 KiB block, got {} bytes",
+                meta.block_len
+            );
+        }
+
+        let cases: [(&str, &str, Vec<Sequence>); 11] = [
+            ("s-watch", "rest_ascii_zero", to_seqs(&watch_ascii_idx)),
+            ("s-watch", "CAFÉ_zero_token", to_seqs(&watch_cafe_idx)),
+            ("s-watch", "日本語_zero_token", to_seqs(&watch_jp_idx)),
+            ("s-single", "rest_ascii_single", to_seqs(&single_ascii_idx)),
+            ("s-single", "café_single_tail", to_seqs(&single_cafe_idx)),
+            ("s-single", "日本語_single_head", to_seqs(&single_jp_idx)),
+            (
+                "s-single",
+                "edge_日本語|漢字_span",
+                to_seqs(&single_boundary_idx),
+            ),
+            ("s-comment", "rest_ascii_multi", to_seqs(&multi_ascii_idx)),
+            ("s-comment", "CAFÉ_MULTI_MID", to_seqs(&multi_cafe_idx)),
+            ("s-comment", "日本語_multi_mid", to_seqs(&multi_jp_idx)),
+            (
+                "s-comment",
+                "mid_café|日本語_body",
+                to_seqs(&multi_boundary_idx),
+            ),
+        ];
+
+        for (stream_name, needle, expected) in cases {
+            let sid = StreamId {
+                source: InstanceName::try_from("src").unwrap(),
+                stream: Stream::try_from(stream_name).unwrap(),
+            };
+            let q = Query {
+                stream: Some(sid.clone()),
+                text: Some(needle.to_owned()),
+                limit: 32,
+                ..Query::default()
+            };
+            let meta = all_blocks
+                .iter()
+                .find(|m| reader.stream_parts(m.stream_idx) == Some((&sid.source, stream_name)))
+                .copied()
+                .unwrap();
+
+            // Cold run (evict block cache first).
+            reopened.inner.read.blocks.remove_where(|_| true);
+            let cold_got: Vec<Sequence> = reopened
+                .query(&q)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.sequence)
+                .collect();
+            assert_eq!(
+                cold_got, expected,
+                "cold mismatch on stream={stream_name} needle={needle}"
+            );
+
+            // Confirm the block is cached as a full CachedBlock (never TextOnly) for warm scan.
+            let cached = reopened
+                .inner
+                .read
+                .blocks
+                .get((seg_id, meta.block_id), hash_seg_u32(seg_id, meta.block_id))
+                .expect("block should be cached after cold scan");
+            assert!(
+                matches!(*cached, CachedBlockEntry::Block(_)),
+                "shaped block reopened without shapes must cache full Block, not TextOnly"
+            );
+
+            // Warm run against CachedBlock (scan_cached_block_range).
+            let warm_got: Vec<Sequence> = reopened
+                .query(&q)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.sequence)
+                .collect();
+            assert_eq!(
+                warm_got, expected,
+                "warm mismatch on stream={stream_name} needle={needle}"
+            );
+            assert_eq!(cold_got, warm_got);
+        }
+
+        // Also verify selective cold bypass (small time window so surviving.len() <= selective_cap)
+        // for a non-ASCII Rest match on a 1-span transposed block.
+        reopened.inner.read.blocks.remove_where(|_| true);
+        let q_selective = Query {
+            stream: Some(StreamId {
+                source: InstanceName::try_from("src").unwrap(),
+                stream: Stream::try_from("s-single").unwrap(),
+            }),
+            since: Some(Timestamp::from_millis(20_010)),
+            until: Some(Timestamp::from_millis(20_014)),
+            text: Some("日本語_single_head".to_owned()),
+            limit: 32,
+            ..Query::default()
+        };
+        let selective_got: Vec<Sequence> = reopened
+            .query(&q_selective)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.sequence)
+            .collect();
+        assert_eq!(selective_got, vec![first_seq.plus(single_jp_idx[0] as u64)]);
+
+        // Repeated misses (both ASCII and non-ASCII) must never admit CachedBlockEntry::TextOnly.
+        reopened.inner.read.blocks.remove_where(|_| true);
+        for miss_needle in ["absent_ascii_needle", "absent_日本語_needle"] {
+            let q_miss = Query {
+                stream: Some(StreamId {
+                    source: InstanceName::try_from("src").unwrap(),
+                    stream: Stream::try_from("s-watch").unwrap(),
+                }),
+                text: Some(miss_needle.to_owned()),
+                limit: 32,
+                ..Query::default()
+            };
+            for _ in 0..3 {
+                assert!(reopened.query(&q_miss).unwrap().is_empty());
+            }
+        }
+        let watch_meta = all_blocks
+            .iter()
+            .find(|m| {
+                reader
+                    .stream_parts(m.stream_idx)
+                    .is_some_and(|(_, name)| name == "s-watch")
+            })
+            .copied()
+            .unwrap();
+        if let Some(entry) = reopened.inner.read.blocks.get(
+            (seg_id, watch_meta.block_id),
+            hash_seg_u32(seg_id, watch_meta.block_id),
+        ) {
+            assert!(
+                !matches!(*entry, CachedBlockEntry::TextOnly { .. }),
+                "reopened shaped block must never admit TextOnly when shapes are empty"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_limit_row_sink_respects_prefix_slot_ordering() {
+        let slots: [AtomicUsize; 3] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let wave_limit = 3usize;
+        let mk_stored = |seq: u64| StoredEvent {
+            sequence: Sequence::new(NonZeroU64::new(seq).unwrap()),
+            event: make_event("src", "s", "k", 1_000, None, b"ev".to_vec()),
+        };
+
+        // Later slot (idx = 2) emits all 3 rows first; it stops at wave_limit,
+        // yet earlier slot (idx = 0) must still emit its full 3 rows unaffected.
+        let mut out2 = Vec::new();
+        {
+            let mut sink2 = SharedLimitOwnedRowSink {
+                out: &mut out2,
+                local_cap: wave_limit,
+                wave_limit,
+                prefix_slots: &slots[..2],
+                own_slot: Some(&slots[2]),
+            };
+            assert!(sink2.emit_owned(mk_stored(20)));
+            assert!(sink2.emit_owned(mk_stored(21)));
+            assert!(!sink2.emit_owned(mk_stored(22)));
+        }
+        assert_eq!(out2.len(), 3);
+        assert_eq!(slots[2].load(Ordering::Relaxed), 3);
+
+        let mut out0 = Vec::new();
+        {
+            let mut sink0 = SharedLimitOwnedRowSink {
+                out: &mut out0,
+                local_cap: wave_limit,
+                wave_limit,
+                prefix_slots: &slots[..0],
+                own_slot: Some(&slots[0]),
+            };
+            assert!(sink0.emit_owned(mk_stored(1)));
+            assert!(sink0.emit_owned(mk_stored(2)));
+        }
+        assert_eq!(out0.len(), 2);
+        assert_eq!(slots[0].load(Ordering::Relaxed), 2);
+
+        // Middle slot (idx = 1) sees 2 already in slot 0, so emitting 1 row reaches wave_limit = 3
+        // and stops immediately.
+        let mut out1 = Vec::new();
+        {
+            let mut sink1 = SharedLimitOwnedRowSink {
+                out: &mut out1,
+                local_cap: wave_limit,
+                wave_limit,
+                prefix_slots: &slots[..1],
+                own_slot: Some(&slots[1]),
+            };
+            assert!(!sink1.emit_owned(mk_stored(10)));
+        }
+        assert_eq!(out1.len(), 1);
+        assert_eq!(slots[1].load(Ordering::Relaxed), 1);
+    }
 }

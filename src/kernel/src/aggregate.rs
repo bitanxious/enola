@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -173,8 +174,32 @@ pub enum AggregateResult {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpaceSavingHeapEntry {
+    count: u64,
+    key: GroupKey,
+}
+
+impl Ord for SpaceSavingHeapEntry {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Max-heap keeps the eviction target (smallest count, lexicographically largest key) at peek().
+        other
+            .count
+            .cmp(&self.count)
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+impl PartialOrd for SpaceSavingHeapEntry {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Space-Saving heavy-hitter sketch with parallel merge support.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpaceSaving {
     pub k: usize,
@@ -182,7 +207,22 @@ pub struct SpaceSaving {
     #[serde(with = "serde_space_saving_entries")]
     pub entries: HashMap<GroupKey, (u64, u64)>,
     pub approximate: bool,
+    #[serde(skip)]
+    min_heap: BinaryHeap<SpaceSavingHeapEntry>,
+    #[serde(skip)]
+    heap_synced: bool,
 }
+
+impl PartialEq for SpaceSaving {
+    fn eq(&self, other: &Self) -> bool {
+        self.k == other.k
+            && self.cap == other.cap
+            && self.approximate == other.approximate
+            && self.entries == other.entries
+    }
+}
+
+impl Eq for SpaceSaving {}
 
 /// Exact-to-`HyperLogLog`++ cardinality sketch (`p = 14`, 16 KiB registers).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,17 +439,73 @@ pub fn time_bucket_start(ts: Timestamp, bucket_ms: i64) -> i64 {
 }
 
 impl SpaceSaving {
+    /// Returns the internal entry capacity used by a Space-Saving sketch sized for `k`.
+    pub const fn cap_for_k(k: usize) -> usize {
+        let clamped_k = if k < 1 {
+            1
+        } else if k > MAX_TOPK {
+            MAX_TOPK
+        } else {
+            k
+        };
+        let doubled = clamped_k.saturating_mul(2);
+        if doubled < MIN_SPACE_SAVING_CAP {
+            MIN_SPACE_SAVING_CAP
+        } else if doubled > MAX_SPACE_SAVING_CAP {
+            MAX_SPACE_SAVING_CAP
+        } else {
+            doubled
+        }
+    }
+
     /// Creates an empty Space-Saving sketch sized for `k`.
     pub fn new(k: usize) -> Self {
         let clamped_k = k.clamp(1, MAX_TOPK);
-        let cap = clamped_k
-            .saturating_mul(2)
-            .clamp(MIN_SPACE_SAVING_CAP, MAX_SPACE_SAVING_CAP);
+        let cap = Self::cap_for_k(clamped_k);
         Self {
             k: clamped_k,
             cap,
             entries: HashMap::new(),
             approximate: false,
+            min_heap: BinaryHeap::new(),
+            heap_synced: false,
+        }
+    }
+
+    /// Builds a sketch seeded with exact top heavy hitters (`error_bound = 0`).
+    ///
+    /// Marks the sketch `approximate` when `total_distinct` exceeds the retained entry count so
+    /// distributed [`Self::merge`] keeps a sound upper bound for excluded keys.
+    pub fn from_exact(k: usize, items: Vec<(GroupKey, u64)>, total_distinct: usize) -> Self {
+        let clamped_k = k.clamp(1, MAX_TOPK);
+        let cap = Self::cap_for_k(clamped_k);
+        let mut entries: HashMap<GroupKey, (u64, u64)> =
+            HashMap::with_capacity(items.len().min(cap));
+        for (key, count) in items {
+            if count > 0 {
+                entries
+                    .entry(key)
+                    .and_modify(|(cur, _)| *cur = cur.saturating_add(count))
+                    .or_insert((count, 0));
+            }
+        }
+        let observed_distinct = total_distinct.max(entries.len());
+        if entries.len() > cap {
+            let mut ranked: Vec<(GroupKey, (u64, u64))> = entries.into_iter().collect();
+            ranked.sort_unstable_by(|(ka, (ca, _)), (kb, (cb, _))| {
+                cb.cmp(ca).then_with(|| ka.cmp(kb))
+            });
+            ranked.truncate(cap);
+            entries = ranked.into_iter().collect();
+        }
+        let approximate = observed_distinct > entries.len();
+        Self {
+            k: clamped_k,
+            cap,
+            entries,
+            approximate,
+            min_heap: BinaryHeap::new(),
+            heap_synced: false,
         }
     }
 
@@ -423,19 +519,62 @@ impl SpaceSaving {
             return;
         }
         if self.entries.len() < self.cap {
+            if self.heap_synced {
+                self.min_heap.push(SpaceSavingHeapEntry {
+                    count: weight,
+                    key: key.clone(),
+                });
+            }
             self.entries.insert(key, (weight, 0));
             return;
         }
-        let min_entry = self
-            .entries
-            .iter()
-            .min_by(|(ka, (ca, _)), (kb, (cb, _))| ca.cmp(cb).then_with(|| kb.cmp(ka)))
-            .map(|(k, &(c, _))| (k.clone(), c));
-        if let Some((evict_key, min_count)) = min_entry {
-            self.entries.remove(&evict_key);
-            self.entries
-                .insert(key, (min_count.saturating_add(weight), min_count));
-            self.approximate = true;
+        if !self.heap_synced || self.min_heap.len() != self.entries.len() {
+            self.rebuild_min_heap();
+        }
+        let Some((evict_key, min_count)) = self.pop_min_entry() else {
+            return;
+        };
+        self.entries.remove(&evict_key);
+        let next_count = min_count.saturating_add(weight);
+        self.min_heap.push(SpaceSavingHeapEntry {
+            count: next_count,
+            key: key.clone(),
+        });
+        self.entries.insert(key, (next_count, min_count));
+        self.approximate = true;
+    }
+
+    fn rebuild_min_heap(&mut self) {
+        self.min_heap.clear();
+        self.min_heap.reserve(self.entries.len());
+        for (key, &(count, _)) in &self.entries {
+            self.min_heap.push(SpaceSavingHeapEntry {
+                count,
+                key: key.clone(),
+            });
+        }
+        self.heap_synced = true;
+    }
+
+    fn pop_min_entry(&mut self) -> Option<(GroupKey, u64)> {
+        loop {
+            let Some(top) = self.min_heap.pop() else {
+                if self.entries.is_empty() {
+                    return None;
+                }
+                self.rebuild_min_heap();
+                continue;
+            };
+            let Some(&(actual_count, _)) = self.entries.get(&top.key) else {
+                continue;
+            };
+            if actual_count == top.count {
+                return Some((top.key, actual_count));
+            }
+            self.min_heap.push(SpaceSavingHeapEntry {
+                count: actual_count,
+                key: top.key,
+            });
         }
     }
 
@@ -493,6 +632,8 @@ impl SpaceSaving {
             self.entries = combined;
         }
         self.approximate = approx;
+        self.min_heap.clear();
+        self.heap_synced = false;
         Ok(())
     }
 
@@ -638,6 +779,22 @@ impl PartialAggregate {
             AggregateSpec::CountDistinct { .. } => Self::CountDistinct {
                 sketch: DistinctSketch::default(),
             },
+        })
+    }
+
+    /// Builds a `TopK` partial aggregate seeded with exact heavy hitters (`error_bound = 0`).
+    ///
+    /// Marks the sketch `approximate` when `total_distinct` exceeds retained capacity so
+    /// distributed [`PartialAggregate::merge`] preserves a sound upper bound for excluded keys.
+    pub fn from_exact_topk(
+        field: GroupField,
+        k: usize,
+        items: Vec<(GroupKey, u64)>,
+        total_distinct: usize,
+    ) -> Result<Self, AggregateError> {
+        AggregateSpec::TopK { field, k }.validate()?;
+        Ok(Self::TopK {
+            sketch: SpaceSaving::from_exact(k, items, total_distinct),
         })
     }
 
@@ -1171,6 +1328,159 @@ mod tests {
                 assert_eq!(items[2].key, GroupKey::Sender(99));
             }
             other => panic!("unexpected result {other:?}"),
+        }
+    }
+
+    #[test]
+    fn space_saving_heap_eviction_matches_linear_scan_with_deterministic_ties() {
+        let mut linear: HashMap<GroupKey, (u64, u64)> = HashMap::new();
+        let mut linear_approx = false;
+        let cap = SpaceSaving::cap_for_k(5);
+        let mut fast = SpaceSaving::new(5);
+
+        let mut observations: Vec<(GroupKey, u64)> = Vec::new();
+        for i in 0..80i64 {
+            observations.push((
+                GroupKey::Sender(i % 25),
+                u64::try_from((i % 3) + 1).unwrap(),
+            ));
+        }
+        for i in (0..120i64).rev() {
+            observations.push((GroupKey::Sender(i), 1));
+        }
+        for i in 0..40i64 {
+            observations.push((GroupKey::Sender(i % 10), 2));
+        }
+        for (key, weight) in observations {
+            fast.observe(key.clone(), weight);
+
+            if let Some((count, _)) = linear.get_mut(&key) {
+                *count = count.saturating_add(weight);
+            } else if linear.len() < cap {
+                linear.insert(key, (weight, 0));
+            } else if let Some((evict_key, min_count)) = linear
+                .iter()
+                .min_by(|(ka, (ca, _)), (kb, (cb, _))| ca.cmp(cb).then_with(|| kb.cmp(ka)))
+                .map(|(k, &(c, _))| (k.clone(), c))
+            {
+                linear.remove(&evict_key);
+                linear.insert(key, (min_count.saturating_add(weight), min_count));
+                linear_approx = true;
+            }
+            assert_eq!(fast.entries, linear);
+            assert_eq!(fast.approximate, linear_approx);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn from_exact_topk_preserves_zero_error_and_sound_distributed_merge() {
+        assert!(matches!(
+            PartialAggregate::from_exact_topk(GroupField::Sender, 0, Vec::new(), 0),
+            Err(AggregateError::InvalidTopK { k: 0, .. })
+        ));
+
+        // Exact when total_distinct <= cap.
+        let small = PartialAggregate::from_exact_topk(
+            GroupField::Sender,
+            3,
+            vec![
+                (GroupKey::Sender(10), 50),
+                (GroupKey::Sender(2), 50),
+                (GroupKey::Sender(7), 20),
+            ],
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            small.finalize(),
+            AggregateResult::TopK {
+                items: vec![
+                    TopKItem {
+                        key: GroupKey::Sender(2),
+                        count: 50,
+                        error_bound: 0,
+                    },
+                    TopKItem {
+                        key: GroupKey::Sender(10),
+                        count: 50,
+                        error_bound: 0,
+                    },
+                    TopKItem {
+                        key: GroupKey::Sender(7),
+                        count: 20,
+                        error_bound: 0,
+                    },
+                ],
+                approximate: false,
+            }
+        );
+
+        // Approximate flag set when total_distinct > cap so merge maintains sound error bounds.
+        let cap = SpaceSaving::cap_for_k(3);
+        let mut left_truth: HashMap<i64, u64> = HashMap::new();
+        let mut right_truth: HashMap<i64, u64> = HashMap::new();
+        for s in 0..40i64 {
+            let ca = if s == 5 {
+                200
+            } else if s == 12 {
+                120
+            } else {
+                u64::try_from(40 - s).unwrap()
+            };
+            let cb = if s == 12 {
+                150
+            } else if s == 30 {
+                210
+            } else {
+                u64::try_from((s % 15) + 1).unwrap()
+            };
+            left_truth.insert(s, ca);
+            right_truth.insert(s, cb);
+        }
+        let top_vec = |m: &HashMap<i64, u64>| -> Vec<(GroupKey, u64)> {
+            let mut v: Vec<(GroupKey, u64)> =
+                m.iter().map(|(&k, &c)| (GroupKey::Sender(k), c)).collect();
+            v.sort_by(|(ka, ca), (kb, cb)| cb.cmp(ca).then_with(|| ka.cmp(kb)));
+            v.truncate(cap);
+            v
+        };
+        let part_a = PartialAggregate::from_exact_topk(
+            GroupField::Sender,
+            3,
+            top_vec(&left_truth),
+            left_truth.len(),
+        )
+        .unwrap();
+        let part_b = PartialAggregate::from_exact_topk(
+            GroupField::Sender,
+            3,
+            top_vec(&right_truth),
+            right_truth.len(),
+        )
+        .unwrap();
+
+        let mut ab = part_a.clone();
+        ab.merge(part_b.clone()).unwrap();
+        let mut ba = part_b;
+        ba.merge(part_a).unwrap();
+        assert_eq!(ab.clone().finalize(), ba.finalize());
+
+        let AggregateResult::TopK { items, approximate } = ab.finalize() else {
+            panic!("expected TopK result");
+        };
+        assert!(approximate);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].key, GroupKey::Sender(12));
+        assert_eq!(items[0].count, 270);
+        assert_eq!(items[0].error_bound, 0);
+        for item in &items {
+            let GroupKey::Sender(s) = item.key else {
+                panic!("expected sender key");
+            };
+            let truth = left_truth[&s] + right_truth[&s];
+            assert!(truth <= item.count);
+            assert!(item.count.saturating_sub(item.error_bound) <= truth);
         }
     }
 

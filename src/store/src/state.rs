@@ -100,7 +100,9 @@ impl StateDb {
         writer
             .execute_batch(
                 "PRAGMA synchronous = FULL;
-                 PRAGMA busy_timeout = 5000;",
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA cache_size = -1024;
+                 PRAGMA journal_size_limit = 8388608;",
             )
             .map_err(|source| storage_err("configure state db", source))?;
         let version: i64 = writer
@@ -134,7 +136,9 @@ impl StateDb {
         reader
             .execute_batch(
                 "PRAGMA query_only = ON;
-                 PRAGMA busy_timeout = 5000;",
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA cache_size = -1024;
+                 PRAGMA journal_size_limit = 8388608;",
             )
             .map_err(|source| storage_err("configure state reader db", source))?;
         Ok(Self {
@@ -690,6 +694,34 @@ mod tests {
                 reopened.get(&area, "batch/19").unwrap().unwrap(),
                 format!("t{tid}-b19").as_bytes()
             );
+        }
+    }
+
+    #[test]
+    fn state_db_applies_sqlite_cache_and_journal_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&dir.path().join("state.db")).unwrap();
+        {
+            let w = db.writer.lock();
+            let cache_size: i64 = w.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            let journal_limit: i64 = w
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .unwrap();
+            let synchronous: i64 = w.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+            assert_eq!(cache_size, -1024);
+            assert_eq!(journal_limit, 8_388_608);
+            assert_eq!(synchronous, 2);
+        }
+        {
+            let r = db.reader.lock();
+            let cache_size: i64 = r.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            let journal_limit: i64 = r
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .unwrap();
+            let query_only: i64 = r.query_row("PRAGMA query_only", [], |r| r.get(0)).unwrap();
+            assert_eq!(cache_size, -1024);
+            assert_eq!(journal_limit, 8_388_608);
+            assert_eq!(query_only, 1);
         }
     }
 }

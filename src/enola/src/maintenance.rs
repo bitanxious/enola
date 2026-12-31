@@ -222,7 +222,7 @@ fn spawn_compact_task(
             let s = Arc::clone(&st);
             match tokio::task::spawn_blocking(move || {
                 let mut ran = 0u64;
-                while s.compact_step()? {
+                while s.compact_step_background()? {
                     ran += 1;
                 }
                 Ok::<u64, store::StoreError>(ran)

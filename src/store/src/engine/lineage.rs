@@ -528,8 +528,8 @@ impl StoreInner {
         if !meta.has_parents {
             return Ok(());
         }
-        if let Some(sid) = reader.stream_at(meta.stream_idx)
-            && !ctx.query.allows_source(&sid.source)
+        if let Some((src, _)) = reader.stream_parts(meta.stream_idx)
+            && !ctx.query.allows_source(src)
         {
             return Ok(());
         }

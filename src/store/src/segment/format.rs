@@ -1,10 +1,11 @@
 //! Wire format constants, metadata types, filters, and section codecs for `ENOBLK` v2 segments.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use kernel::{
 
 use crate::index::{
     BlockBloomProbe, Bloom256, Bloom2048, Bloom4096, FastBuildHasher, Fuse8, decode_uvarint,
-    encode_uvarint, shortlex_cmp, shortlex_contains,
+    encode_uvarint, shortlex_cmp, shortlex_contains, zigzag_decode, zigzag_encode,
 };
 use crate::postings::{zstd_compress_tl, zstd_decompress_tl};
 
@@ -24,11 +25,15 @@ pub(super) const MAX_COLUMN_RAW_BYTES: usize = 1 << 28;
 pub(super) const MAX_POSTING_PAGE_BYTES: usize = 64 << 20;
 pub const COLUMN_COUNT: usize = 11;
 pub const BLOCK_HEADER_BYTES: usize = COLUMN_COUNT * 20;
+pub(super) const MAX_COMPACT_BLOCK_HEADER_BYTES: usize = 256;
+pub(super) const COMPACT_HEADER_WHOLE_BLOCK_CRC: u16 = 1 << 15;
+pub(super) const COMPACT_HEADER_PRESENT_MASK: u16 = (1 << COLUMN_COUNT) - 1;
 pub const TRAILER_BYTES: usize = 32;
 
 pub(crate) const SEQUENCE_STRIDE: u64 = 4_096;
 pub(super) const PAGE_BLOCKS: usize = 128;
 pub(super) const ZSTD_MIN_BYTES: usize = 64;
+pub(super) const DICT_COL_MAX_BYTES: usize = 256 << 10;
 pub(super) const RAW_CODEC: CodecId = CodecId(0);
 pub(super) const ZSTD_CODEC: CodecId = CodecId(1);
 pub(super) const FLAG_SPARSE_EMPTY: u16 = 1 << 0;
@@ -39,6 +44,7 @@ pub(super) const FLAG_TIMES_UNSIGNED_DELTA: u16 = 1 << 4;
 pub(super) const FLAG_TIMES_GCD1000: u16 = 1 << 5;
 pub(super) const FLAG_CUTS_SINGLE_SPAN_TRANSPOSED: u16 = 1 << 6;
 pub(super) const FLAG_ZSTD_SEG_DICT: u16 = 1 << 7;
+pub(super) const FLAG_CUTS_NO_UNSHAPED_REST: u16 = 1 << 8;
 pub(super) const META_FLAG_HAS_PARENTS: u8 = 1 << 0;
 pub(super) const META_FLAG_SEQ_SORTED: u8 = 1 << 1;
 pub(super) const META_FLAG_HAS_DEDUPS: u8 = 1 << 2;
@@ -52,6 +58,7 @@ pub(super) const RAW_FLAG_TIMES_GCD1000: u16 = 1 << 6;
 pub(super) const RAW_FLAG_INGESTED_UNSIGNED_DELTA: u16 = 1 << 7;
 pub(super) const RAW_FLAG_INGESTED_GCD1000: u16 = 1 << 8;
 pub(super) const RAW_FLAG_CUTS_SINGLE_SPAN_TRANSPOSED: u16 = 1 << 9;
+pub(super) const RAW_FLAG_CUTS_NO_UNSHAPED_REST: u16 = 1 << 10;
 pub(super) const FTS_ROW_LEVEL_MAX: usize = 64;
 pub(super) const SLAB_PAYLOAD_MAX: usize = 4_096;
 pub(super) const TAIL_READ_BYTES: u64 = 64 << 10;
@@ -62,7 +69,7 @@ pub(crate) const COALESCE_GAP_BYTES: u64 = 16 << 10;
 pub(crate) const COALESCE_MAX_SPAN_BYTES: u64 = 4 << 20;
 pub(super) const WRITE_BUF_BYTES: usize = 256 << 10;
 pub(super) const PARALLEL_BLOCK_WAVE: usize = 512;
-pub(super) const SCRATCH_TRIM_BYTES: usize = 4 << 20;
+pub(super) const SCRATCH_TRIM_BYTES: usize = 256 << 10;
 pub(super) const RADIX_PARALLEL_MIN_LEN: usize = 4_096;
 pub(super) const L1_L2_PREUNION_MAX_NODES: usize = 4_096;
 pub(super) const PASSTHROUGH_CHUNK_BLOCKS: usize = 64;
@@ -103,9 +110,20 @@ pub(super) const TRAILER_FLAG_DETACHED_FILTER: u32 = 1 << 5;
 pub(super) const TRAILER_FLAG_BLOCKED_BLOOM2: u32 = 1 << 6;
 pub(super) const TRAILER_FLAG_AGG_SUMMARY: u32 = 1 << 7;
 pub(super) const TRAILER_FLAG_REST_DICT: u32 = 1 << 8;
+pub(super) const TRAILER_FLAG_COMPACT_BLOCKS: u32 = 1 << 9;
+pub(super) const TRAILER_FLAG_COLUMNAR_META: u32 = 1 << 10;
+pub(super) const TRAILER_FLAG_CANONICAL_POSTING_KEYS: u32 = 1 << 11;
+pub(super) const TRAILER_FLAG_TOPK_SUMMARY: u32 = 1 << 12;
+pub(super) const TOPK_SUMMARY_STREAMS: usize = 64;
+pub(super) const TOPK_SUMMARY_SENDERS: usize = 128;
+const TOPK_SUMMARY_FLAG_STREAMS: u8 = 1 << 0;
+const TOPK_SUMMARY_FLAG_SENDERS: u8 = 1 << 1;
 pub(super) const MAX_AGG_HOUR_BUCKETS: usize = 4_096;
-pub(super) const TRAILER_INDEX_FLAGS_MASK: u32 =
-    (1 << 0) | (1 << 1) | TRAILER_FLAG_SHORT_TEXT | TRAILER_FLAG_BLOCKED_BLOOM2;
+pub(super) const TRAILER_INDEX_FLAGS_MASK: u32 = (1 << 0)
+    | (1 << 1)
+    | TRAILER_FLAG_SHORT_TEXT
+    | TRAILER_FLAG_BLOCKED_BLOOM2
+    | TRAILER_FLAG_CANONICAL_POSTING_KEYS;
 pub(super) const HOT_INDEX_DIR_SLOTS: usize = 5;
 pub(super) const HOT_INDEX_DIR_INGESTED: usize = 4;
 pub(super) const KEY_RANGE_MAX_BYTES: usize = 64;
@@ -114,11 +132,12 @@ pub(super) const KEY_RANGE_MODE_SHORTLEX: u8 = 1;
 pub(super) const KEY_FILTER_TAG_EMPTY: u8 = 0;
 pub(super) const KEY_FILTER_TAG_RANGE: u8 = 1;
 pub(super) const KEY_FILTER_TAG_BLOOM: u8 = 2;
+pub(super) const KEY_FILTER_TAG_SINGLE: u8 = 3;
 pub(super) const SHORT_TERM_EPOCH_SLOTS: usize = 2_048;
 pub(super) const SHORT_TERM_EPOCH_MAX_UNIQUE: usize = 1_024;
 pub(super) const FUSE8_FTS_MIN_KEYS: usize = 900;
-pub(super) const FUSE8_SENDER_MIN_KEYS: usize = 450;
-pub(super) const FUSE8_PARENT_MIN_KEYS: usize = 450;
+pub(super) const FUSE8_SENDER_MIN_KEYS: usize = 150;
+pub(super) const FUSE8_PARENT_MIN_KEYS: usize = 150;
 
 /// Errors returned when reading, writing, or compacting a segment file.
 #[derive(Debug, thiserror::Error)]
@@ -164,6 +183,13 @@ pub struct ColumnDesc {
     pub codec: CodecId,
     pub flags: u16,
     pub crc32c: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ParsedBlockHeader {
+    pub(super) descs: [ColumnDesc; COLUMN_COUNT],
+    pub(super) header_len: usize,
+    pub(super) whole_block_crc: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +364,94 @@ pub(super) struct Directory {
     pub(super) rest_dict: SectionRef,
     pub(super) kind_counts: Box<[u64]>,
     pub(super) hour_counts: Box<[(i64, u64)]>,
+    pub(super) has_stream_topk: bool,
+    pub(super) top_streams: Box<[(u32, u64)]>,
+    pub(super) stream_tail_max: u64,
+    pub(super) has_sender_topk: bool,
+    pub(super) top_senders: Box<[(i64, u64)]>,
+    pub(super) sender_tail_max: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TopKHeapItem<K: Ord + Copy> {
+    count: u64,
+    key: K,
+}
+
+impl<K: Ord + Copy> Ord for TopKHeapItem<K> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Max-heap keeps the worst retained entry (smallest count, largest key) at peek().
+        other
+            .count
+            .cmp(&self.count)
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+impl<K: Ord + Copy> PartialOrd for TopKHeapItem<K> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Exact streaming tracker retaining the top `LIMIT` `(key, count)` pairs ordered by
+/// `count DESC, key ASC` plus the exact maximum count excluded from the retained top set.
+#[derive(Debug, Clone)]
+pub(super) struct TopKTracker<K: Ord + Copy, const LIMIT: usize> {
+    heap: BinaryHeap<TopKHeapItem<K>>,
+    tail_max: u64,
+}
+
+impl<K: Ord + Copy, const LIMIT: usize> TopKTracker<K, LIMIT> {
+    pub(super) fn new() -> Self {
+        Self {
+            heap: BinaryHeap::with_capacity(LIMIT),
+            tail_max: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, key: K, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if LIMIT == 0 {
+            self.tail_max = self.tail_max.max(count);
+            return;
+        }
+        let cand = TopKHeapItem { count, key };
+        if self.heap.len() < LIMIT {
+            self.heap.push(cand);
+        } else if let Some(&worst) = self.heap.peek() {
+            if cand < worst {
+                if let Some(evicted) = self.heap.pop() {
+                    self.tail_max = self.tail_max.max(evicted.count);
+                }
+                self.heap.push(cand);
+            } else {
+                self.tail_max = self.tail_max.max(count);
+            }
+        }
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.tail_max = self.tail_max.max(other.tail_max);
+        for item in other.heap {
+            self.push(item.key, item.count);
+        }
+    }
+
+    pub(super) fn finish(self) -> (Box<[(K, u64)]>, u64) {
+        let mut items: Vec<(K, u64)> = self
+            .heap
+            .into_iter()
+            .map(|item| (item.key, item.count))
+            .collect();
+        items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        (items.into_boxed_slice(), self.tail_max)
+    }
 }
 
 #[derive(Debug)]
@@ -366,9 +480,262 @@ impl HotIndexDirs {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceIndices {
+    U16(Box<[u16]>),
+    U32(Box<[u32]>),
+}
+
+impl SourceIndices {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::U16(indices) => indices.len(),
+            Self::U32(indices) => indices.len(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::U16(indices) => indices.is_empty(),
+            Self::U32(indices) => indices.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<usize> {
+        match self {
+            Self::U16(indices) => indices.get(idx).map(|&v| usize::from(v)),
+            Self::U32(indices) => indices.get(idx).and_then(|&v| usize::try_from(v).ok()),
+        }
+    }
+
+    #[inline]
+    fn partition_point(&self, mut pred: impl FnMut(usize) -> bool) -> usize {
+        match self {
+            Self::U16(indices) => indices.partition_point(|&v| pred(usize::from(v))),
+            Self::U32(indices) => {
+                indices.partition_point(|&v| usize::try_from(v).is_ok_and(&mut pred))
+            }
+        }
+    }
+
+    #[inline]
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::U16(indices) => indices.len() * std::mem::size_of::<u16>(),
+            Self::U32(indices) => indices.len() * std::mem::size_of::<u32>(),
+        }
+    }
+}
+
+/// Flat arena representation of a segment's sorted stream dictionary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StreamTable {
+    sources: Box<[InstanceName]>,
+    source_indices: SourceIndices,
+    stream_offsets: Box<[u32]>,
+    stream_names: Box<str>,
+}
+
+impl StreamTable {
+    pub(super) fn from_stream_ids(streams: &[StreamId]) -> Option<Self> {
+        enum SourceIndexVec {
+            U16(Vec<u16>),
+            U32(Vec<u32>),
+        }
+
+        if streams.is_empty() {
+            return Some(Self {
+                sources: Box::default(),
+                source_indices: SourceIndices::U16(Box::default()),
+                stream_offsets: Box::from([0u32]),
+                stream_names: Box::from(""),
+            });
+        }
+        let mut sources: Vec<InstanceName> = Vec::new();
+        let mut source_indices = SourceIndexVec::U16(Vec::with_capacity(streams.len()));
+        let mut stream_offsets: Vec<u32> = Vec::with_capacity(streams.len() + 1);
+        stream_offsets.push(0);
+        let total_name_bytes: usize = streams.iter().map(|s| s.stream.as_ref().len()).sum();
+        let mut stream_names = String::with_capacity(total_name_bytes);
+        for sid in streams {
+            let src_idx = if sources.last() == Some(&sid.source) {
+                sources.len() - 1
+            } else {
+                let idx = sources.len();
+                sources.push(sid.source.clone());
+                idx
+            };
+            match &mut source_indices {
+                SourceIndexVec::U16(u16s) => {
+                    if let Ok(src_u16) = u16::try_from(src_idx) {
+                        u16s.push(src_u16);
+                    } else {
+                        let mut u32s = Vec::with_capacity(streams.len());
+                        u32s.extend(u16s.iter().copied().map(u32::from));
+                        u32s.push(u32::try_from(src_idx).ok()?);
+                        source_indices = SourceIndexVec::U32(u32s);
+                    }
+                }
+                SourceIndexVec::U32(u32s) => {
+                    u32s.push(u32::try_from(src_idx).ok()?);
+                }
+            }
+            stream_names.push_str(sid.stream.as_ref());
+            stream_offsets.push(u32::try_from(stream_names.len()).ok()?);
+        }
+        let source_indices = match source_indices {
+            SourceIndexVec::U16(u16s) => SourceIndices::U16(u16s.into_boxed_slice()),
+            SourceIndexVec::U32(u32s) => SourceIndices::U32(u32s.into_boxed_slice()),
+        };
+        Some(Self {
+            sources: sources.into_boxed_slice(),
+            source_indices,
+            stream_offsets: stream_offsets.into_boxed_slice(),
+            stream_names: stream_names.into_boxed_str(),
+        })
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn uses_u32_source_indices(&self) -> bool {
+        matches!(self.source_indices, SourceIndices::U32(_))
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.source_indices.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.source_indices.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn get_parts(&self, idx: usize) -> Option<(&InstanceName, &str)> {
+        let src_idx = self.source_indices.get(idx)?;
+        let source = self.sources.get(src_idx)?;
+        let start = *self.stream_offsets.get(idx)? as usize;
+        let end = *self.stream_offsets.get(idx + 1)? as usize;
+        let stream = self.stream_names.get(start..end)?;
+        Some((source, stream))
+    }
+
+    #[inline]
+    pub(crate) fn get_owned(&self, idx: usize) -> Option<StreamId> {
+        let (source, stream_str) = self.get_parts(idx)?;
+        let stream = Stream::try_from(stream_str).ok()?;
+        Some(StreamId {
+            source: source.clone(),
+            stream,
+        })
+    }
+
+    pub(crate) fn binary_search(&self, sid: &StreamId) -> Result<usize, usize> {
+        let target_src = sid.source.as_ref();
+        let target_stream = sid.stream.as_ref();
+        let mut lo = 0usize;
+        let mut hi = self.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some((src, stream)) = self.get_parts(mid) else {
+                return Err(lo);
+            };
+            match src
+                .as_ref()
+                .cmp(target_src)
+                .then_with(|| stream.cmp(target_stream))
+            {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(lo)
+    }
+
+    #[inline]
+    pub(crate) fn sources(&self) -> &[InstanceName] {
+        &self.sources
+    }
+
+    #[inline]
+    pub(crate) fn has_source(&self, source: &InstanceName) -> bool {
+        self.sources.binary_search(source).is_ok()
+    }
+
+    /// Returns the contiguous stream-index range `[start, end)` belonging to `source`.
+    pub(crate) fn source_stream_range(&self, source: &InstanceName) -> Range<usize> {
+        let Ok(target_src_idx) = self.sources.binary_search(source) else {
+            return 0..0;
+        };
+        let start = self
+            .source_indices
+            .partition_point(|idx| idx < target_src_idx);
+        let end = self
+            .source_indices
+            .partition_point(|idx| idx <= target_src_idx);
+        start..end
+    }
+
+    pub(crate) fn prefix_range(&self, source: &InstanceName, prefix: &str) -> Range<usize> {
+        let target_src = source.as_ref();
+        let mut lo = 0usize;
+        let mut hi = self.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some((src, stream)) = self.get_parts(mid) else {
+                break;
+            };
+            let lt = src.as_ref() < target_src || (src.as_ref() == target_src && stream < prefix);
+            if lt {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut end = lo;
+        while let Some((src, stream)) = self.get_parts(end) {
+            if src != source || !stream.starts_with(prefix) {
+                break;
+            }
+            end += 1;
+        }
+        lo..end
+    }
+
+    pub(crate) fn iter_parts(&self) -> impl Iterator<Item = (&InstanceName, &str)> {
+        (0..self.len()).filter_map(|idx| self.get_parts(idx))
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<StreamId> {
+        let mut out = Vec::with_capacity(self.len());
+        for idx in 0..self.len() {
+            if let Some(sid) = self.get_owned(idx) {
+                out.push(sid);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.sources.len() * std::mem::size_of::<InstanceName>()
+            + self.sources.iter().map(|s| s.as_ref().len()).sum::<usize>()
+            + self.source_indices.approx_bytes()
+            + self.stream_offsets.len() * std::mem::size_of::<u32>()
+            + self.stream_names.len()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Dictionaries {
-    pub(super) streams: Box<[StreamId]>,
+    pub(super) streams: StreamTable,
     pub(super) kinds: Arc<[Kind]>,
     pub(super) nodes: Box<[NodeId]>,
 }
@@ -1077,12 +1444,240 @@ fn decode_key_range_payload(bytes: &[u8], at: &mut usize) -> Option<SegmentKeyRa
 #[inline]
 pub(super) const fn expected_trailer_flags(index: IndexConfig) -> u32 {
     TRAILER_FLAG_BLOCKED_BLOOM2
+        | TRAILER_FLAG_CANONICAL_POSTING_KEYS
         | (if index.fts_enabled {
             (1 << 0) | TRAILER_FLAG_SHORT_TEXT
         } else {
             0
         })
         | (if index.sender_enabled { 1 << 1 } else { 0 })
+}
+
+pub(super) fn validate_column_descs(descs: &[ColumnDesc; COLUMN_COUNT], body_len: u64) -> bool {
+    let known_flags = FLAG_SPARSE_EMPTY
+        | FLAG_CONSTANT_KIND
+        | FLAG_DELTA_ORIGINS
+        | FLAG_UNIT_STRIDE_SEQ
+        | FLAG_TIMES_UNSIGNED_DELTA
+        | FLAG_TIMES_GCD1000
+        | FLAG_CUTS_SINGLE_SPAN_TRANSPOSED
+        | FLAG_ZSTD_SEG_DICT
+        | FLAG_CUTS_NO_UNSHAPED_REST;
+    let mut cursor = 0u64;
+    for desc in descs {
+        if (desc.flags & !known_flags) != 0 {
+            return false;
+        }
+        if (desc.flags & FLAG_ZSTD_SEG_DICT) != 0 && desc.codec != ZSTD_CODEC {
+            return false;
+        }
+        if (desc.raw_len as usize) > MAX_COLUMN_RAW_BYTES {
+            return false;
+        }
+        if u64::from(desc.rel_offset) != cursor {
+            return false;
+        }
+        if desc.flags & FLAG_SPARSE_EMPTY != 0
+            && (desc.raw_len != 0
+                || desc.packed_len != 0
+                || desc.crc32c != 0
+                || desc.codec != RAW_CODEC)
+        {
+            return false;
+        }
+        let Some(next) = cursor.checked_add(u64::from(desc.packed_len)) else {
+            return false;
+        };
+        cursor = next;
+    }
+    cursor == body_len
+}
+
+pub(super) fn parse_and_validate_block_header(
+    raw: &[u8],
+    total_block_len: u64,
+    compact: bool,
+) -> Option<ParsedBlockHeader> {
+    if !compact {
+        if raw.len() < BLOCK_HEADER_BYTES {
+            return None;
+        }
+        let body_len = total_block_len.checked_sub(BLOCK_HEADER_BYTES as u64)?;
+        let descs = parse_block_header(&raw[..BLOCK_HEADER_BYTES]);
+        return validate_column_descs(&descs, body_len).then_some(ParsedBlockHeader {
+            descs,
+            header_len: BLOCK_HEADER_BYTES,
+            whole_block_crc: None,
+        });
+    }
+    if raw.len() < 2 {
+        return None;
+    }
+    let word = u16::from_be_bytes([raw[0], raw[1]]);
+    let allowed_bits = COMPACT_HEADER_PRESENT_MASK | COMPACT_HEADER_WHOLE_BLOCK_CRC;
+    if (word & !allowed_bits) != 0 {
+        return None;
+    }
+    let whole_crc_mode = (word & COMPACT_HEADER_WHOLE_BLOCK_CRC) != 0;
+    if whole_crc_mode && total_block_len > u64::from(LAZY_METADATA_PREFIX_BYTES) {
+        return None;
+    }
+    let present_mask = word & COMPACT_HEADER_PRESENT_MASK;
+    let mut at = 2usize;
+    let mut cursor = 0u64;
+    let mut descs = [ColumnDesc {
+        rel_offset: 0,
+        packed_len: 0,
+        raw_len: 0,
+        codec: RAW_CODEC,
+        flags: FLAG_SPARSE_EMPTY,
+        crc32c: 0,
+    }; COLUMN_COUNT];
+
+    for (idx, slot) in descs.iter_mut().enumerate() {
+        let rel_offset = u32::try_from(cursor).ok()?;
+        if (present_mask & (1u16 << idx)) == 0 {
+            slot.rel_offset = rel_offset;
+            continue;
+        }
+        let c0 = *raw.get(at)?;
+        at += 1;
+        let codec = if c0 < 255 {
+            CodecId(u16::from(c0))
+        } else {
+            let hi_lo = take(raw, &mut at, 2)?;
+            CodecId(u16::from_be_bytes([hi_lo[0], hi_lo[1]]))
+        };
+        let flags = u16::try_from(decode_uvarint(raw, &mut at)?).ok()?;
+        let packed_len = u32::try_from(decode_uvarint(raw, &mut at)?).ok()?;
+        let raw_len = if codec == RAW_CODEC {
+            packed_len
+        } else {
+            u32::try_from(decode_uvarint(raw, &mut at)?).ok()?
+        };
+        let crc32c = if whole_crc_mode {
+            0
+        } else {
+            read_u32(raw, &mut at)?
+        };
+        *slot = ColumnDesc {
+            rel_offset,
+            packed_len,
+            raw_len,
+            codec,
+            flags,
+            crc32c,
+        };
+        cursor = cursor.checked_add(u64::from(packed_len))?;
+    }
+    let whole_block_crc = if whole_crc_mode {
+        Some(read_u32(raw, &mut at)?)
+    } else {
+        None
+    };
+    let header_len = at;
+    let body_len = total_block_len.checked_sub(header_len as u64)?;
+    validate_column_descs(&descs, body_len).then_some(ParsedBlockHeader {
+        descs,
+        header_len,
+        whole_block_crc,
+    })
+}
+
+/// Writes the compact variable block header immediately preceding `MAX_COMPACT_BLOCK_HEADER_BYTES`
+/// inside `frame_buf` and returns the byte offset where the framed block begins.
+pub(super) fn finalize_compact_block_in_place(
+    descs: &mut [ColumnDesc; COLUMN_COUNT],
+    known_crc_mask: u16,
+    frame_buf: &mut [u8],
+) -> usize {
+    let body_len = frame_buf
+        .len()
+        .saturating_sub(MAX_COMPACT_BLOCK_HEADER_BYTES);
+    let mut present_mask = 0u16;
+    let mut present_count = 0usize;
+    let mut base_hdr_len = 2usize;
+
+    for (idx, desc) in descs.iter().enumerate() {
+        let canonical_empty = desc.raw_len == 0
+            && desc.packed_len == 0
+            && desc.codec == RAW_CODEC
+            && desc.flags == FLAG_SPARSE_EMPTY;
+        if canonical_empty {
+            continue;
+        }
+        present_mask |= 1u16 << idx;
+        present_count += 1;
+        base_hdr_len += if desc.codec.0 <= 254 { 1 } else { 3 };
+        base_hdr_len += uvarint_len(u64::from(desc.flags));
+        base_hdr_len += uvarint_len(u64::from(desc.packed_len));
+        if desc.codec != RAW_CODEC {
+            base_hdr_len += uvarint_len(u64::from(desc.raw_len));
+        }
+    }
+
+    let whole_hdr_len = base_hdr_len + 4;
+    let use_whole_crc = whole_hdr_len + body_len <= LAZY_METADATA_PREFIX_BYTES as usize;
+    let hdr_len = if use_whole_crc {
+        whole_hdr_len
+    } else {
+        base_hdr_len + present_count * 4
+    };
+    let start = MAX_COMPACT_BLOCK_HEADER_BYTES.saturating_sub(hdr_len);
+
+    let whole_crc = if use_whole_crc {
+        let body = &frame_buf[MAX_COMPACT_BLOCK_HEADER_BYTES..];
+        crc32c::crc32c(body)
+    } else {
+        let body = &frame_buf[MAX_COMPACT_BLOCK_HEADER_BYTES..];
+        for (idx, desc) in descs.iter_mut().enumerate() {
+            if (present_mask & (1u16 << idx)) == 0 || (known_crc_mask & (1u16 << idx)) != 0 {
+                continue;
+            }
+            if desc.packed_len == 0 {
+                desc.crc32c = 0;
+            } else {
+                let s = desc.rel_offset as usize;
+                let e = s.saturating_add(desc.packed_len as usize);
+                desc.crc32c = body.get(s..e).map_or(0, crc32c::crc32c);
+            }
+        }
+        0
+    };
+
+    let mut hdr_scratch = Vec::with_capacity(hdr_len);
+    let word = present_mask
+        | if use_whole_crc {
+            COMPACT_HEADER_WHOLE_BLOCK_CRC
+        } else {
+            0
+        };
+    hdr_scratch.extend_from_slice(&word.to_be_bytes());
+    for (idx, desc) in descs.iter().enumerate() {
+        if (present_mask & (1u16 << idx)) == 0 {
+            continue;
+        }
+        if desc.codec.0 <= 254 {
+            hdr_scratch.push(u8::try_from(desc.codec.0).unwrap_or(0));
+        } else {
+            hdr_scratch.push(255);
+            hdr_scratch.extend_from_slice(&desc.codec.0.to_be_bytes());
+        }
+        encode_uvarint(u64::from(desc.flags), &mut hdr_scratch);
+        encode_uvarint(u64::from(desc.packed_len), &mut hdr_scratch);
+        if desc.codec != RAW_CODEC {
+            encode_uvarint(u64::from(desc.raw_len), &mut hdr_scratch);
+        }
+        if !use_whole_crc {
+            hdr_scratch.extend_from_slice(&desc.crc32c.to_be_bytes());
+        }
+    }
+    if use_whole_crc {
+        hdr_scratch.extend_from_slice(&whole_crc.to_be_bytes());
+    }
+    debug_assert_eq!(hdr_scratch.len(), hdr_len);
+    frame_buf[start..MAX_COMPACT_BLOCK_HEADER_BYTES].copy_from_slice(&hdr_scratch);
+    start
 }
 
 pub(super) fn parse_block_header(header: &[u8]) -> [ColumnDesc; COLUMN_COUNT] {
@@ -1195,6 +1790,7 @@ pub(super) fn decode_sparse_dedups(bytes: &[u8]) -> Option<Vec<(u16, [u8; 16])>>
     (at == bytes.len()).then_some(out)
 }
 
+#[cfg(test)]
 pub(super) fn encode_dicts(streams: &[StreamId], kinds: &[Kind], nodes: &[NodeId]) -> Vec<u8> {
     let mut out = Vec::new();
     encode_uvarint(streams.len() as u64, &mut out);
@@ -1249,13 +1845,221 @@ pub(super) fn decode_dicts(bytes: &[u8]) -> Option<Dictionaries> {
         let raw: [u8; 16] = take(bytes, &mut at, 16)?.try_into().ok()?;
         nodes.push(NodeId::from(raw));
     }
+    let stream_table = StreamTable::from_stream_ids(&streams)?;
     (at == bytes.len()).then_some(Dictionaries {
-        streams: streams.into_boxed_slice(),
+        streams: stream_table,
         kinds: Arc::from(kinds),
         nodes: nodes.into_boxed_slice(),
     })
 }
 
+pub(super) fn encode_dicts_compact(
+    streams: &[StreamId],
+    kinds: &[Kind],
+    nodes: &[NodeId],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_uvarint(streams.len() as u64, &mut out);
+
+    let mut unique_sources: Vec<&InstanceName> = Vec::new();
+    let mut source_runs: Vec<(u32, u32)> = Vec::new();
+    for sid in streams {
+        let src_idx = if unique_sources.last().copied() == Some(&sid.source) {
+            u32::try_from(unique_sources.len() - 1).unwrap_or(u32::MAX)
+        } else {
+            let idx = u32::try_from(unique_sources.len()).unwrap_or(u32::MAX);
+            unique_sources.push(&sid.source);
+            idx
+        };
+        if let Some(last_run) = source_runs.last_mut()
+            && last_run.0 == src_idx
+        {
+            last_run.1 = last_run.1.saturating_add(1);
+        } else {
+            source_runs.push((src_idx, 1));
+        }
+    }
+
+    encode_uvarint(unique_sources.len() as u64, &mut out);
+    for src in &unique_sources {
+        write_str(&mut out, src.as_ref());
+    }
+    encode_uvarint(source_runs.len() as u64, &mut out);
+    for (src_idx, run_len) in source_runs {
+        encode_uvarint(u64::from(src_idx), &mut out);
+        encode_uvarint(u64::from(run_len), &mut out);
+    }
+
+    let mut prev_name: &[u8] = &[];
+    for sid in streams {
+        let cur = sid.stream.as_ref().as_bytes();
+        let shared = prev_name
+            .iter()
+            .zip(cur.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = &cur[shared..];
+        encode_uvarint(shared as u64, &mut out);
+        encode_uvarint(suffix.len() as u64, &mut out);
+        out.extend_from_slice(suffix);
+        prev_name = cur;
+    }
+
+    encode_uvarint(kinds.len() as u64, &mut out);
+    for kind in kinds {
+        write_str(&mut out, kind.as_ref());
+    }
+    encode_uvarint(nodes.len() as u64, &mut out);
+    for node in nodes {
+        out.extend_from_slice(node.as_bytes());
+    }
+    out
+}
+
+fn decode_compact_source_runs<T: Copy + TryFrom<usize>>(
+    bytes: &[u8],
+    at: &mut usize,
+    scount: usize,
+    src_count: usize,
+    run_count: usize,
+) -> Option<Box<[T]>> {
+    let mut indices = Vec::with_capacity(scount);
+    for _ in 0..run_count {
+        let src_idx = usize::try_from(decode_uvarint(bytes, at)?).ok()?;
+        let run_len = usize::try_from(decode_uvarint(bytes, at)?).ok()?;
+        if src_idx >= src_count || run_len == 0 {
+            return None;
+        }
+        if indices.len().checked_add(run_len)? > scount {
+            return None;
+        }
+        let idx = T::try_from(src_idx).ok()?;
+        indices.resize(indices.len() + run_len, idx);
+    }
+    (indices.len() == scount).then(|| indices.into_boxed_slice())
+}
+
+fn decode_compact_stream_table(bytes: &[u8], at: &mut usize) -> Option<StreamTable> {
+    let scount = usize::try_from(decode_uvarint(bytes, at)?).ok()?;
+    if scount
+        .checked_mul(2)
+        .is_none_or(|need| need > bytes.len() - *at)
+    {
+        return None;
+    }
+
+    let src_count = usize::try_from(decode_uvarint(bytes, at)?).ok()?;
+    if src_count > scount
+        || src_count
+            .checked_mul(2)
+            .is_none_or(|need| need > bytes.len() - *at)
+    {
+        return None;
+    }
+    if (scount == 0) != (src_count == 0) {
+        return None;
+    }
+    let mut sources = Vec::with_capacity(src_count);
+    for _ in 0..src_count {
+        let src = InstanceName::try_from(read_str(bytes, at)?).ok()?;
+        if sources.last().is_some_and(|prev| prev >= &src) {
+            return None;
+        }
+        sources.push(src);
+    }
+
+    let run_count = usize::try_from(decode_uvarint(bytes, at)?).ok()?;
+    if run_count > scount
+        || run_count
+            .checked_mul(2)
+            .is_none_or(|need| need > bytes.len() - *at)
+    {
+        return None;
+    }
+    let source_indices = if src_count <= (u16::MAX as usize) + 1 {
+        SourceIndices::U16(decode_compact_source_runs::<u16>(
+            bytes, at, scount, src_count, run_count,
+        )?)
+    } else {
+        SourceIndices::U32(decode_compact_source_runs::<u32>(
+            bytes, at, scount, src_count, run_count,
+        )?)
+    };
+
+    let mut stream_offsets = Vec::with_capacity(scount.saturating_add(1));
+    stream_offsets.push(0u32);
+    let mut name_bytes =
+        Vec::with_capacity(scount.saturating_mul(16).min(bytes.len().saturating_mul(4)));
+    let mut prev_start = 0usize;
+    let mut prev_len = 0usize;
+    for i in 0..scount {
+        let shared = usize::try_from(decode_uvarint(bytes, at)?).ok()?;
+        let suffix_len = usize::try_from(decode_uvarint(bytes, at)?).ok()?;
+        if shared > prev_len {
+            return None;
+        }
+        let cur_len = shared.checked_add(suffix_len)?;
+        if cur_len == 0 || cur_len > 256 {
+            return None;
+        }
+        let suffix = take(bytes, at, suffix_len)?;
+        let cur_start = name_bytes.len();
+        name_bytes.extend_from_within(prev_start..prev_start + shared);
+        name_bytes.extend_from_slice(suffix);
+        let cur_end = name_bytes.len();
+        let cur_str = std::str::from_utf8(&name_bytes[cur_start..cur_end]).ok()?;
+        let _ = Stream::try_from(cur_str).ok()?;
+        if i > 0 {
+            let prev_src = sources.get(source_indices.get(i - 1)?)?;
+            let cur_src = sources.get(source_indices.get(i)?)?;
+            let prev_str =
+                std::str::from_utf8(&name_bytes[prev_start..prev_start + prev_len]).ok()?;
+            match prev_src.cmp(cur_src).then_with(|| prev_str.cmp(cur_str)) {
+                Ordering::Less => {}
+                Ordering::Equal | Ordering::Greater => return None,
+            }
+        }
+        stream_offsets.push(u32::try_from(cur_end).ok()?);
+        prev_start = cur_start;
+        prev_len = cur_len;
+    }
+    let stream_names = String::from_utf8(name_bytes).ok()?.into_boxed_str();
+    Some(StreamTable {
+        sources: sources.into_boxed_slice(),
+        source_indices,
+        stream_offsets: stream_offsets.into_boxed_slice(),
+        stream_names,
+    })
+}
+
+pub(super) fn decode_dicts_compact(bytes: &[u8]) -> Option<Dictionaries> {
+    let mut at = 0usize;
+    let streams = decode_compact_stream_table(bytes, &mut at)?;
+    let kcount = usize::try_from(decode_uvarint(bytes, &mut at)?).ok()?;
+    if kcount > bytes.len() - at {
+        return None;
+    }
+    let mut kinds = Vec::with_capacity(kcount);
+    for _ in 0..kcount {
+        kinds.push(Kind::try_from(read_str(bytes, &mut at)?).ok()?);
+    }
+    let ncount = usize::try_from(decode_uvarint(bytes, &mut at)?).ok()?;
+    if ncount.checked_mul(16) != Some(bytes.len() - at) {
+        return None;
+    }
+    let mut nodes = Vec::with_capacity(ncount);
+    for _ in 0..ncount {
+        let raw: [u8; 16] = take(bytes, &mut at, 16)?.try_into().ok()?;
+        nodes.push(NodeId::from(raw));
+    }
+    (at == bytes.len()).then_some(Dictionaries {
+        streams,
+        kinds: Arc::from(kinds),
+        nodes: nodes.into_boxed_slice(),
+    })
+}
+
+#[cfg(test)]
 pub(super) fn encode_block_page(blocks: &[BlockMeta]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + blocks.len() * 85);
     let count = u32::try_from(blocks.len()).unwrap_or(u32::MAX);
@@ -1328,6 +2132,283 @@ pub(super) fn decode_block_page(bytes: &[u8]) -> Option<Vec<BlockMeta>> {
         });
     }
     (at == bytes.len()).then_some(out)
+}
+
+fn encode_flag_bitset(
+    blocks: &[BlockMeta],
+    get: impl Fn(&BlockMeta) -> bool,
+    out: &mut Vec<u8>,
+) -> u8 {
+    let any_true = blocks.iter().any(&get);
+    let any_false = blocks.iter().any(|b| !get(b));
+    if !any_true {
+        return 0;
+    }
+    if !any_false {
+        return 1;
+    }
+    let byte_len = blocks.len().div_ceil(8);
+    let base = out.len();
+    out.resize(base + byte_len, 0);
+    for (idx, b) in blocks.iter().enumerate() {
+        if get(b) {
+            out[base + (idx >> 3)] |= 1u8 << (idx & 7);
+        }
+    }
+    2
+}
+
+fn decode_flag_bitset(mode: u8, count: usize, bytes: &[u8], at: &mut usize) -> Option<Vec<bool>> {
+    match mode {
+        0 => Some(vec![false; count]),
+        1 => Some(vec![true; count]),
+        2 => {
+            let byte_len = count.div_ceil(8);
+            let slice = take(bytes, at, byte_len)?;
+            let rem = count & 7;
+            if rem != 0 && (slice[byte_len - 1] >> rem) != 0 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(count);
+            for idx in 0..count {
+                out.push(((slice[idx >> 3] >> (idx & 7)) & 1) != 0);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn encode_block_page_columnar(blocks: &[BlockMeta]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + blocks.len() * 18);
+    encode_uvarint(blocks.len() as u64, &mut out);
+    let Some(first) = blocks.first() else {
+        return out;
+    };
+    out.extend_from_slice(&first.block_id.to_be_bytes());
+    out.extend_from_slice(&first.file_offset.to_be_bytes());
+
+    let mut prev_stream = 0u32;
+    for b in blocks {
+        encode_uvarint(
+            u64::from(b.stream_idx.saturating_sub(prev_stream)),
+            &mut out,
+        );
+        prev_stream = b.stream_idx;
+    }
+    for b in blocks {
+        encode_uvarint(u64::from(b.block_len), &mut out);
+    }
+    for b in blocks {
+        encode_uvarint(u64::from(b.event_count.saturating_sub(1)), &mut out);
+    }
+    let mut prev_min_seq = 0u64;
+    for b in blocks {
+        let cur = b.min_seq.get();
+        encode_uvarint(
+            zigzag_encode(cur.wrapping_sub(prev_min_seq).cast_signed()),
+            &mut out,
+        );
+        prev_min_seq = cur;
+    }
+    for b in blocks {
+        encode_uvarint(b.max_seq.get().saturating_sub(b.min_seq.get()), &mut out);
+    }
+    let mut prev_earliest = 0i64;
+    for b in blocks {
+        let cur = b.earliest_at.as_millis();
+        encode_uvarint(zigzag_encode(cur.wrapping_sub(prev_earliest)), &mut out);
+        prev_earliest = cur;
+    }
+    for b in blocks {
+        let span = b
+            .latest_at
+            .as_millis()
+            .wrapping_sub(b.earliest_at.as_millis())
+            .cast_unsigned();
+        encode_uvarint(span, &mut out);
+    }
+    for b in blocks {
+        let off = b
+            .earliest_ingested_at
+            .as_millis()
+            .wrapping_sub(b.earliest_at.as_millis());
+        encode_uvarint(zigzag_encode(off), &mut out);
+    }
+    for b in blocks {
+        let span = b
+            .latest_ingested_at
+            .as_millis()
+            .wrapping_sub(b.earliest_ingested_at.as_millis())
+            .cast_unsigned();
+        encode_uvarint(span, &mut out);
+    }
+    let mut prev_km = 0u64;
+    for b in blocks {
+        encode_uvarint(b.kind_mask ^ prev_km, &mut out);
+        prev_km = b.kind_mask;
+    }
+
+    let mode_pos = out.len();
+    out.push(0);
+    let m_parents = encode_flag_bitset(blocks, |b| b.has_parents, &mut out);
+    let m_seq_sorted = encode_flag_bitset(blocks, |b| b.seq_sorted, &mut out);
+    let m_dedups = encode_flag_bitset(blocks, |b| b.has_dedups, &mut out);
+    out[mode_pos] = m_parents | (m_seq_sorted << 2) | (m_dedups << 4);
+    out
+}
+
+struct ColumnarTimestamps {
+    earliest_at: Vec<Timestamp>,
+    latest_at: Vec<Timestamp>,
+    earliest_ingested: Vec<Timestamp>,
+    latest_ingested: Vec<Timestamp>,
+}
+
+fn decode_columnar_timestamps(
+    bytes: &[u8],
+    at: &mut usize,
+    count: usize,
+) -> Option<ColumnarTimestamps> {
+    let mut earliest_at = Vec::with_capacity(count);
+    let mut prev_earliest = 0i64;
+    for _ in 0..count {
+        let delta = zigzag_decode(decode_uvarint(bytes, at)?);
+        prev_earliest = prev_earliest.wrapping_add(delta);
+        earliest_at.push(Timestamp::from_millis(prev_earliest));
+    }
+
+    let mut latest_at = Vec::with_capacity(count);
+    for &earliest in &earliest_at {
+        let span = decode_uvarint(bytes, at)?;
+        let latest = earliest.as_millis().wrapping_add(span.cast_signed());
+        if latest < earliest.as_millis() {
+            return None;
+        }
+        latest_at.push(Timestamp::from_millis(latest));
+    }
+
+    let mut earliest_ingested = Vec::with_capacity(count);
+    for &earliest in &earliest_at {
+        let off = zigzag_decode(decode_uvarint(bytes, at)?);
+        earliest_ingested.push(Timestamp::from_millis(
+            earliest.as_millis().wrapping_add(off),
+        ));
+    }
+
+    let mut latest_ingested = Vec::with_capacity(count);
+    for &earliest_ing in &earliest_ingested {
+        let span = decode_uvarint(bytes, at)?;
+        let latest = earliest_ing.as_millis().wrapping_add(span.cast_signed());
+        if latest < earliest_ing.as_millis() {
+            return None;
+        }
+        latest_ingested.push(Timestamp::from_millis(latest));
+    }
+
+    Some(ColumnarTimestamps {
+        earliest_at,
+        latest_at,
+        earliest_ingested,
+        latest_ingested,
+    })
+}
+
+pub(super) fn decode_block_page_columnar(bytes: &[u8]) -> Option<Vec<BlockMeta>> {
+    let mut at = 0usize;
+    let count = usize::try_from(decode_uvarint(bytes, &mut at)?).ok()?;
+    if count == 0 {
+        return (at == bytes.len()).then(Vec::new);
+    }
+    if count > PAGE_BLOCKS
+        || count
+            .checked_mul(10)
+            .is_none_or(|need| need > bytes.len() - at)
+    {
+        return None;
+    }
+    let first_block_id = read_u32(bytes, &mut at)?;
+    let base_file_offset = read_u64(bytes, &mut at)?;
+
+    let mut stream_indices = Vec::with_capacity(count);
+    let mut prev_stream = 0u32;
+    for _ in 0..count {
+        let delta = u32::try_from(decode_uvarint(bytes, &mut at)?).ok()?;
+        prev_stream = prev_stream.checked_add(delta)?;
+        stream_indices.push(prev_stream);
+    }
+
+    let mut block_lens = Vec::with_capacity(count);
+    for _ in 0..count {
+        block_lens.push(u32::try_from(decode_uvarint(bytes, &mut at)?).ok()?);
+    }
+
+    let mut event_counts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let raw = u32::try_from(decode_uvarint(bytes, &mut at)?).ok()?;
+        event_counts.push(raw.checked_add(1)?);
+    }
+
+    let mut min_seqs = Vec::with_capacity(count);
+    let mut prev_min_seq = 0u64;
+    for _ in 0..count {
+        let delta = zigzag_decode(decode_uvarint(bytes, &mut at)?);
+        prev_min_seq = prev_min_seq.wrapping_add(delta.cast_unsigned());
+        min_seqs.push(Sequence::new(NonZeroU64::new(prev_min_seq)?));
+    }
+
+    let mut max_seqs = Vec::with_capacity(count);
+    for &min_seq in &min_seqs {
+        let span = decode_uvarint(bytes, &mut at)?;
+        let max_raw = min_seq.get().checked_add(span)?;
+        max_seqs.push(Sequence::new(NonZeroU64::new(max_raw)?));
+    }
+
+    let ts = decode_columnar_timestamps(bytes, &mut at, count)?;
+
+    let mut kind_masks = Vec::with_capacity(count);
+    let mut prev_km = 0u64;
+    for _ in 0..count {
+        prev_km ^= decode_uvarint(bytes, &mut at)?;
+        kind_masks.push(prev_km);
+    }
+
+    let mode_byte = take(bytes, &mut at, 1)?[0];
+    if (mode_byte & 0xc0) != 0 {
+        return None;
+    }
+    let has_parents = decode_flag_bitset(mode_byte & 3, count, bytes, &mut at)?;
+    let seq_sorted = decode_flag_bitset((mode_byte >> 2) & 3, count, bytes, &mut at)?;
+    let has_dedups = decode_flag_bitset((mode_byte >> 4) & 3, count, bytes, &mut at)?;
+    if at != bytes.len() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(count);
+    let mut file_offset = base_file_offset;
+    for i in 0..count {
+        let block_id = first_block_id.checked_add(u32::try_from(i).ok()?)?;
+        let block_len = block_lens[i];
+        out.push(BlockMeta {
+            block_id,
+            stream_idx: stream_indices[i],
+            file_offset,
+            block_len,
+            event_count: event_counts[i],
+            min_seq: min_seqs[i],
+            max_seq: max_seqs[i],
+            earliest_at: ts.earliest_at[i],
+            latest_at: ts.latest_at[i],
+            earliest_ingested_at: ts.earliest_ingested[i],
+            latest_ingested_at: ts.latest_ingested[i],
+            kind_mask: kind_masks[i],
+            has_parents: has_parents[i],
+            seq_sorted: seq_sorted[i],
+            has_dedups: has_dedups[i],
+        });
+        file_offset = file_offset.checked_add(u64::from(block_len))?;
+    }
+    Some(out)
 }
 
 pub(super) fn encode_overlays(entries: &[(u32, Key, OverlayEntry)]) -> Vec<u8> {
@@ -1695,6 +2776,32 @@ pub(super) fn encode_directory(dir: &Directory, filter_bytes: &[u8]) -> Vec<u8> 
         encode_section_ref(page.section, &mut out);
         encode_section_ref(page.key_filters, &mut out);
     }
+    if (dir.trailer_flags & TRAILER_FLAG_TOPK_SUMMARY) != 0 {
+        let mut summary_flags = 0u8;
+        if dir.has_stream_topk {
+            summary_flags |= TOPK_SUMMARY_FLAG_STREAMS;
+        }
+        if dir.has_sender_topk {
+            summary_flags |= TOPK_SUMMARY_FLAG_SENDERS;
+        }
+        out.push(summary_flags);
+        if dir.has_stream_topk {
+            encode_uvarint(dir.stream_tail_max, &mut out);
+            encode_uvarint(dir.top_streams.len() as u64, &mut out);
+            for &(stream_idx, count) in &dir.top_streams {
+                encode_uvarint(u64::from(stream_idx), &mut out);
+                encode_uvarint(count, &mut out);
+            }
+        }
+        if dir.has_sender_topk {
+            encode_uvarint(dir.sender_tail_max, &mut out);
+            encode_uvarint(dir.top_senders.len() as u64, &mut out);
+            for &(sender_id, count) in &dir.top_senders {
+                encode_uvarint(zigzag_encode(sender_id), &mut out);
+                encode_uvarint(count, &mut out);
+            }
+        }
+    }
     out
 }
 
@@ -1718,7 +2825,11 @@ pub(super) fn encode_adaptive_key_filter_page(filters: &[BlockKeyFilter]) -> Vec
         match kf {
             BlockKeyFilter::Empty => {}
             BlockKeyFilter::ShortlexRange { min, max } => {
-                range_bytes += 2 + min.len() + max.len();
+                if min == max {
+                    range_bytes += 1 + min.len();
+                } else {
+                    range_bytes += 2 + min.len() + max.len();
+                }
             }
             BlockKeyFilter::Bloom(_) => {
                 bloom_count += 1;
@@ -1732,7 +2843,13 @@ pub(super) fn encode_adaptive_key_filter_page(filters: &[BlockKeyFilter]) -> Vec
     for kf in filters {
         let tag = match kf {
             BlockKeyFilter::Empty => KEY_FILTER_TAG_EMPTY,
-            BlockKeyFilter::ShortlexRange { .. } => KEY_FILTER_TAG_RANGE,
+            BlockKeyFilter::ShortlexRange { min, max } => {
+                if min == max {
+                    KEY_FILTER_TAG_SINGLE
+                } else {
+                    KEY_FILTER_TAG_RANGE
+                }
+            }
             BlockKeyFilter::Bloom(_) => KEY_FILTER_TAG_BLOOM,
         };
         out.push(tag);
@@ -1741,8 +2858,10 @@ pub(super) fn encode_adaptive_key_filter_page(filters: &[BlockKeyFilter]) -> Vec
         if let BlockKeyFilter::ShortlexRange { min, max } = kf {
             out.push(u8::try_from(min.len()).unwrap_or(0));
             out.extend_from_slice(min);
-            out.push(u8::try_from(max.len()).unwrap_or(0));
-            out.extend_from_slice(max);
+            if min != max {
+                out.push(u8::try_from(max.len()).unwrap_or(0));
+                out.extend_from_slice(max);
+            }
         }
     }
     if bloom_count > 0 {
@@ -2042,6 +3161,18 @@ pub(super) fn decode_directory(
         }
     };
     let pages = decode_directory_pages(bytes, &mut at)?;
+    let (
+        has_stream_topk,
+        top_streams,
+        stream_tail_max,
+        has_sender_topk,
+        top_senders,
+        sender_tail_max,
+    ) = if (trailer_flags & TRAILER_FLAG_TOPK_SUMMARY) != 0 {
+        decode_directory_topk_summary(bytes, &mut at, event_count)?
+    } else {
+        (false, Box::default(), 0, false, Box::default(), 0)
+    };
     (at == bytes.len()).then_some(Directory {
         event_count,
         block_count,
@@ -2069,12 +3200,131 @@ pub(super) fn decode_directory(
         rest_dict,
         kind_counts,
         hour_counts,
+        has_stream_topk,
+        top_streams,
+        stream_tail_max,
+        has_sender_topk,
+        top_senders,
+        sender_tail_max,
     })
+}
+
+type DecodedTopKSummary = (bool, Box<[(u32, u64)]>, u64, bool, Box<[(i64, u64)]>, u64);
+type DecodedTopKEntries<K> = (Box<[(K, u64)]>, u64);
+
+fn decode_topk_entries<K, F>(
+    bytes: &[u8],
+    at: &mut usize,
+    event_count: u64,
+    limit: usize,
+    require_full_coverage: bool,
+    mut decode_key: F,
+) -> Option<DecodedTopKEntries<K>>
+where
+    K: Copy + Ord + std::hash::Hash,
+    F: FnMut(&[u8], &mut usize) -> Option<K>,
+{
+    let tail_max = decode_uvarint(bytes, at)?;
+    let count = usize::try_from(decode_uvarint(bytes, at)?).ok()?;
+    if count > limit
+        || (count < limit && tail_max > 0)
+        || tail_max > event_count
+        || (require_full_coverage && event_count > 0 && count == 0)
+    {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut seen = HashSet::with_capacity_and_hasher(count, FastBuildHasher);
+    let mut prev: Option<(K, u64)> = None;
+    let mut count_sum = 0u64;
+    for _ in 0..count {
+        let key = decode_key(bytes, at)?;
+        let cnt = decode_uvarint(bytes, at)?;
+        if cnt == 0 || cnt < tail_max || !seen.insert(key) {
+            return None;
+        }
+        if let Some((prev_key, prev_cnt)) = prev
+            && !(prev_cnt > cnt || (prev_cnt == cnt && prev_key < key))
+        {
+            return None;
+        }
+        count_sum = count_sum.checked_add(cnt)?;
+        if count_sum > event_count {
+            return None;
+        }
+        prev = Some((key, cnt));
+        entries.push((key, cnt));
+    }
+    if tail_max > 0
+        && (entries
+            .last()
+            .is_some_and(|&(_, min_top)| tail_max > min_top)
+            || count_sum
+                .checked_add(tail_max)
+                .is_none_or(|total| total > event_count))
+    {
+        return None;
+    }
+    if require_full_coverage && tail_max == 0 && count_sum != event_count {
+        return None;
+    }
+    Some((entries.into_boxed_slice(), tail_max))
+}
+
+fn decode_directory_topk_summary(
+    bytes: &[u8],
+    at: &mut usize,
+    event_count: u64,
+) -> Option<DecodedTopKSummary> {
+    let summary_flags = take(bytes, at, 1)?[0];
+    if (summary_flags & !(TOPK_SUMMARY_FLAG_STREAMS | TOPK_SUMMARY_FLAG_SENDERS)) != 0 {
+        return None;
+    }
+    let has_stream_topk = (summary_flags & TOPK_SUMMARY_FLAG_STREAMS) != 0;
+    let has_sender_topk = (summary_flags & TOPK_SUMMARY_FLAG_SENDERS) != 0;
+
+    let (top_streams, stream_tail_max) = if has_stream_topk {
+        decode_topk_entries(
+            bytes,
+            at,
+            event_count,
+            TOPK_SUMMARY_STREAMS,
+            true,
+            |b, pos| u32::try_from(decode_uvarint(b, pos)?).ok(),
+        )?
+    } else {
+        (Box::default(), 0)
+    };
+
+    let (top_senders, sender_tail_max) = if has_sender_topk {
+        decode_topk_entries(
+            bytes,
+            at,
+            event_count,
+            TOPK_SUMMARY_SENDERS,
+            false,
+            |b, pos| Some(zigzag_decode(decode_uvarint(b, pos)?)),
+        )?
+    } else {
+        (Box::default(), 0)
+    };
+
+    Some((
+        has_stream_topk,
+        top_streams,
+        stream_tail_max,
+        has_sender_topk,
+        top_senders,
+        sender_tail_max,
+    ))
 }
 
 fn decode_directory_pages(bytes: &[u8], at: &mut usize) -> Option<Vec<IndexPageRef>> {
     let pcount = read_u32(bytes, at)? as usize;
-    if pcount.checked_mul(48) != Some(bytes.len() - *at) {
+    if pcount
+        .checked_mul(48)
+        .is_none_or(|need| need > bytes.len() - *at)
+    {
         return None;
     }
     let mut pages = Vec::with_capacity(pcount);

@@ -31,6 +31,7 @@ pub struct JsonShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PathNode {
     role: u8,
+    subtree_roles: u8,
     child_count: u16,
     child_start: u32,
 }
@@ -49,6 +50,7 @@ struct PathDfa {
     key_arena: Box<[u8]>,
     has_any_roles: bool,
     has_file_hash_fields: bool,
+    single_sender_path: bool,
 }
 
 #[derive(Default)]
@@ -86,6 +88,21 @@ enum Expect {
     ObjectKeyOrEnd,
     ObjectColon,
     AfterValue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SenderValueStep {
+    Continue,
+    Found(i64),
+    Abort,
+}
+
+struct SenderParseState {
+    stack: [StackFrame; MAX_JSON_DEPTH],
+    depth: usize,
+    cur_state: u16,
+    pos: usize,
+    expect: Expect,
 }
 
 impl PathDfa {
@@ -155,10 +172,30 @@ impl PathDfa {
             }
             nodes.push(PathNode {
                 role: bnode.role,
+                subtree_roles: bnode.role,
                 child_count: added,
                 child_start,
             });
         }
+
+        for idx in (0..nodes.len()).rev() {
+            let mut mask = nodes[idx].role;
+            let start = nodes[idx].child_start as usize;
+            let count = usize::from(nodes[idx].child_count);
+            if let Some(node_edges) = edges.get(start..start + count) {
+                for edge in node_edges {
+                    if let Some(child) = nodes.get(usize::from(edge.target)) {
+                        mask |= child.subtree_roles;
+                    }
+                }
+            }
+            nodes[idx].subtree_roles = mask;
+        }
+
+        let sender_targets = nodes
+            .iter()
+            .filter(|node| (node.role & ROLE_SENDER) != 0)
+            .count();
 
         Self {
             nodes: nodes.into_boxed_slice(),
@@ -166,7 +203,23 @@ impl PathDfa {
             key_arena: key_arena.into_boxed_slice(),
             has_any_roles,
             has_file_hash_fields,
+            single_sender_path: sender_targets <= 1,
         }
+    }
+
+    #[inline]
+    fn root_subtree_roles(&self) -> u8 {
+        self.nodes.first().map_or(0, |node| node.subtree_roles)
+    }
+
+    #[inline]
+    fn subtree_roles(&self, state: u16) -> u8 {
+        if state == DEAD_STATE {
+            return 0;
+        }
+        self.nodes
+            .get(usize::from(state))
+            .map_or(0, |node| node.subtree_roles)
     }
 
     #[inline]
@@ -177,6 +230,16 @@ impl PathDfa {
         self.nodes
             .get(usize::from(state))
             .map_or(0, |node| node.role)
+    }
+
+    #[inline]
+    fn step_sender(&self, state: u16, key: &[u8]) -> u16 {
+        let next = self.step(state, key);
+        if (self.subtree_roles(next) & ROLE_SENDER) == 0 {
+            DEAD_STATE
+        } else {
+            next
+        }
     }
 
     #[inline]
@@ -297,6 +360,176 @@ impl JsonShape {
             out.dedup_key = Some(DedupKey::of(slice));
         }
     }
+
+    fn step_sender_value(
+        &self,
+        payload: &[u8],
+        byte: u8,
+        st: &mut SenderParseState,
+    ) -> SenderValueStep {
+        match byte {
+            b'{' => {
+                if st.cur_state == DEAD_STATE || (self.dfa.role(st.cur_state) & ROLE_SENDER) != 0 {
+                    let Some(next) = skip_dead_container(payload, st.pos, st.depth) else {
+                        return SenderValueStep::Abort;
+                    };
+                    st.pos = next;
+                    st.expect = Expect::AfterValue;
+                    return SenderValueStep::Continue;
+                }
+                if st.depth >= MAX_JSON_DEPTH {
+                    return SenderValueStep::Abort;
+                }
+                st.stack[st.depth] = StackFrame {
+                    is_array: false,
+                    saved_state: st.cur_state,
+                };
+                st.depth += 1;
+                st.pos += 1;
+                st.expect = Expect::ObjectKeyOrEnd;
+                SenderValueStep::Continue
+            }
+            b'[' => {
+                if st.cur_state == DEAD_STATE {
+                    let Some(next) = skip_dead_container(payload, st.pos, st.depth) else {
+                        return SenderValueStep::Abort;
+                    };
+                    st.pos = next;
+                    st.expect = Expect::AfterValue;
+                    return SenderValueStep::Continue;
+                }
+                if st.depth >= MAX_JSON_DEPTH {
+                    return SenderValueStep::Abort;
+                }
+                st.stack[st.depth] = StackFrame {
+                    is_array: true,
+                    saved_state: st.cur_state,
+                };
+                st.depth += 1;
+                st.pos += 1;
+                st.expect = Expect::ValueOrArrayEnd;
+                SenderValueStep::Continue
+            }
+            b'"' => {
+                let Some(scanned) = scan_json_string(payload, st.pos) else {
+                    return SenderValueStep::Abort;
+                };
+                if (self.dfa.role(st.cur_state) & ROLE_SENDER) != 0
+                    && scanned.is_ascii
+                    && let Some(slice) = payload.get(scanned.start..scanned.end)
+                    && let Some(parsed) = parse_i64_ascii(slice)
+                {
+                    return SenderValueStep::Found(parsed);
+                }
+                st.pos = scanned.next;
+                st.expect = Expect::AfterValue;
+                SenderValueStep::Continue
+            }
+            b'-' | b'0'..=b'9' => {
+                let Some(next) = scan_json_number(payload, st.pos) else {
+                    return SenderValueStep::Abort;
+                };
+                if (self.dfa.role(st.cur_state) & ROLE_SENDER) != 0
+                    && let Some(parsed) = parse_i64_ascii(&payload[st.pos..next])
+                {
+                    return SenderValueStep::Found(parsed);
+                }
+                st.pos = next;
+                st.expect = Expect::AfterValue;
+                SenderValueStep::Continue
+            }
+            b't' | b'f' | b'n' => {
+                let Some(next) = skip_json_literal(payload, st.pos, byte) else {
+                    return SenderValueStep::Abort;
+                };
+                st.pos = next;
+                st.expect = Expect::AfterValue;
+                SenderValueStep::Continue
+            }
+            _ => SenderValueStep::Abort,
+        }
+    }
+
+    fn extract_single_sender(&self, payload: &[u8]) -> Option<i64> {
+        let start = skip_ws(payload, 0);
+        if payload.get(start) != Some(&b'{') {
+            return None;
+        }
+        let mut st = SenderParseState {
+            stack: [StackFrame {
+                is_array: false,
+                saved_state: 0,
+            }; MAX_JSON_DEPTH],
+            depth: 1,
+            cur_state: 0,
+            pos: start + 1,
+            expect: Expect::ObjectKeyOrEnd,
+        };
+
+        while st.pos < payload.len() {
+            st.pos = skip_ws(payload, st.pos);
+            let Some(&byte) = payload.get(st.pos) else {
+                break;
+            };
+            match st.expect {
+                Expect::ObjectKeyOrEnd | Expect::ObjectKey => {
+                    if matches!(st.expect, Expect::ObjectKeyOrEnd) && byte == b'}' {
+                        if pop_json_frame(&st.stack, &mut st.depth, &mut st.cur_state) {
+                            break;
+                        }
+                        st.pos += 1;
+                        st.expect = Expect::AfterValue;
+                        continue;
+                    }
+                    let scanned = scan_json_string(payload, st.pos)?;
+                    let parent_state = st.stack[st.depth - 1].saved_state;
+                    st.cur_state = if scanned.has_escape || parent_state == DEAD_STATE {
+                        DEAD_STATE
+                    } else {
+                        self.dfa
+                            .step_sender(parent_state, &payload[scanned.start..scanned.end])
+                    };
+                    st.pos = scanned.next;
+                    st.expect = Expect::ObjectColon;
+                }
+                Expect::ObjectColon => {
+                    if byte != b':' {
+                        return None;
+                    }
+                    st.pos += 1;
+                    st.expect = Expect::Value;
+                }
+                Expect::ValueOrArrayEnd | Expect::Value => {
+                    if matches!(st.expect, Expect::ValueOrArrayEnd) && byte == b']' {
+                        if pop_json_frame(&st.stack, &mut st.depth, &mut st.cur_state) {
+                            break;
+                        }
+                        st.pos += 1;
+                        st.expect = Expect::AfterValue;
+                        continue;
+                    }
+                    match self.step_sender_value(payload, byte, &mut st) {
+                        SenderValueStep::Continue => {}
+                        SenderValueStep::Found(sender) => return Some(sender),
+                        SenderValueStep::Abort => return None,
+                    }
+                }
+                Expect::AfterValue => {
+                    if step_after_value(
+                        byte,
+                        &st.stack,
+                        &mut st.depth,
+                        &mut st.cur_state,
+                        &mut st.expect,
+                    )? {
+                        break;
+                    }
+                    st.pos += 1;
+                }
+            }
+        }
+        None
+    }
 }
 
 impl Shape for JsonShape {
@@ -306,6 +539,22 @@ impl Shape for JsonShape {
 
     fn has_file_hash_fields(&self) -> bool {
         self.dfa.has_file_hash_fields
+    }
+
+    fn has_sender_extractor(&self) -> bool {
+        (self.dfa.root_subtree_roles() & ROLE_SENDER) != 0
+    }
+
+    fn extract_sender(&self, payload: &[u8]) -> Option<i64> {
+        if !self.has_sender_extractor() {
+            return None;
+        }
+        if !self.dfa.single_sender_path {
+            let mut extracted = Extracted::default();
+            self.extract(payload, &mut extracted);
+            return extracted.sender;
+        }
+        self.extract_single_sender(payload)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -606,6 +855,65 @@ fn parse_i64_ascii(bytes: &[u8]) -> Option<i64> {
         }
     } else {
         i64::try_from(acc).ok()
+    }
+}
+
+#[inline]
+fn pop_json_frame(
+    stack: &[StackFrame; MAX_JSON_DEPTH],
+    depth: &mut usize,
+    cur_state: &mut u16,
+) -> bool {
+    *depth -= 1;
+    if *depth == 0 {
+        return true;
+    }
+    *cur_state = stack[*depth - 1].saved_state;
+    false
+}
+
+#[inline]
+fn skip_json_literal(payload: &[u8], pos: usize, byte: u8) -> Option<usize> {
+    match byte {
+        b't' => payload[pos..].starts_with(b"true").then_some(pos + 4),
+        b'f' => payload[pos..].starts_with(b"false").then_some(pos + 5),
+        b'n' => payload[pos..].starts_with(b"null").then_some(pos + 4),
+        _ => None,
+    }
+}
+
+#[inline]
+fn step_after_value(
+    byte: u8,
+    stack: &[StackFrame; MAX_JSON_DEPTH],
+    depth: &mut usize,
+    cur_state: &mut u16,
+    expect: &mut Expect,
+) -> Option<bool> {
+    if *depth == 0 {
+        return Some(true);
+    }
+    let top = stack[*depth - 1];
+    if top.is_array {
+        if byte == b',' {
+            *cur_state = top.saved_state;
+            *expect = Expect::Value;
+            Some(false)
+        } else if byte == b']' {
+            *expect = Expect::AfterValue;
+            Some(pop_json_frame(stack, depth, cur_state))
+        } else {
+            None
+        }
+    } else if byte == b',' {
+        *cur_state = top.saved_state;
+        *expect = Expect::ObjectKey;
+        Some(false)
+    } else if byte == b'}' {
+        *expect = Expect::AfterValue;
+        Some(pop_json_frame(stack, depth, cur_state))
+    } else {
+        None
     }
 }
 
@@ -1623,6 +1931,11 @@ mod tests {
                 "sender mismatch (seed={seed}, case={case}, doc={doc})"
             );
             assert_eq!(
+                shape.extract_sender(doc.as_bytes()),
+                extracted.sender,
+                "extract_sender mismatch (seed={seed}, case={case}, doc={doc})"
+            );
+            assert_eq!(
                 extracted.file_hashes, oracle.hashes,
                 "file_hashes mismatch (seed={seed}, case={case}, doc={doc})"
             );
@@ -1869,6 +2182,178 @@ mod tests {
             extracted.clear();
             shape.extract(bad.as_bytes(), &mut extracted);
             assert!(extracted.text_spans.is_empty(), "expected abort for {bad}");
+        }
+    }
+
+    #[test]
+    fn extract_sender_fast_path_matches_full_extract_on_valid_payloads() {
+        let single_shape = JsonShape::new(
+            &Kind::try_from("message").unwrap(),
+            1,
+            vec!["body".to_owned(), "meta.title".to_owned()],
+            Some("sender".to_owned()),
+            vec!["attachments".to_owned()],
+            Some("ext_id".to_owned()),
+        );
+        assert!(single_shape.has_sender_extractor());
+        assert!(single_shape.dfa.single_sender_path);
+
+        let nested_shape = JsonShape::new(
+            &Kind::try_from("message").unwrap(),
+            1,
+            vec![
+                "body".to_owned(),
+                "author.name".to_owned(),
+                "meta.tags".to_owned(),
+            ],
+            Some("author.id".to_owned()),
+            vec!["attachments".to_owned()],
+            Some("ext_id".to_owned()),
+        );
+        assert!(nested_shape.has_sender_extractor());
+        assert!(nested_shape.dfa.single_sender_path);
+
+        let huge_tail = "x".repeat(65_536);
+        let huge_head = "y".repeat(32_768);
+        let single_cases = [
+            r#"{"sender":42,"body":"hello"}"#.to_owned(),
+            r#"{"sender":"-9223372036854775808","body":"min"}"#.to_owned(),
+            r#"{"sender":9223372036854775807}"#.to_owned(),
+            r#"{"sender":101,"sender":202}"#.to_owned(),
+            r#"{"sender":"not-a-num","sender":77}"#.to_owned(),
+            r#"{"sender":[null,"bad",55,66]}"#.to_owned(),
+            r#"{"sender":{"nested":99},"body":"no-sender"}"#.to_owned(),
+            r#"{"body":"missing sender","meta":{"title":"t"}}"#.to_owned(),
+            format!(r#"{{"sender":314159,"trailing":{{"blob":"{huge_tail}","arr":[1,2,3]}}}}"#),
+            format!(
+                r#"{{"meta":{{"title":"{huge_head}","nested":[{{"k":"v"}}]}},"body":"{huge_head}","sender":271828,"after":"{huge_tail}"}}"#
+            ),
+            // Malformed trailing JSON after sender is already extracted still matches extract().
+            r#"{"sender":88,"broken": ???}"#.to_owned(),
+        ];
+
+        let mut extracted = Extracted::default();
+        for doc in &single_cases {
+            extracted.clear();
+            single_shape.extract(doc.as_bytes(), &mut extracted);
+            assert_eq!(
+                single_shape.extract_sender(doc.as_bytes()),
+                extracted.sender,
+                "single_shape mismatch for {doc}"
+            );
+        }
+        assert_eq!(
+            single_shape.extract_sender(single_cases[8].as_bytes()),
+            Some(314_159)
+        );
+        assert_eq!(
+            single_shape.extract_sender(single_cases[9].as_bytes()),
+            Some(271_828)
+        );
+
+        let nested_cases = [
+            r#"{"author":{"name":"Alice","id":42},"body":"hi"}"#.to_owned(),
+            r#"{"meta":{"tags":["a","b"]},"author":{"profile":{"bio":"skip"},"id":"-777"},"body":"ok"}"#.to_owned(),
+            r#"{"author":[{"name":"skip"},{"id":12345}],"trailing":{"big":"value"}}"#.to_owned(),
+            format!(
+                r#"{{"body":"{huge_head}","attachments":["a","b"],"author":{{"name":"Bob","id":999}},"huge":{{"data":"{huge_tail}"}}}}"#
+            ),
+            r#"{"author":{"name":"OnlyName"},"body":"no id"}"#.to_owned(),
+            r#"{"author":{"id":null}}"#.to_owned(),
+            r#"{"author":{"id":true}}"#.to_owned(),
+            r#"{"author":{"id":false}}"#.to_owned(),
+        ];
+
+        for doc in &nested_cases {
+            extracted.clear();
+            nested_shape.extract(doc.as_bytes(), &mut extracted);
+            assert_eq!(
+                nested_shape.extract_sender(doc.as_bytes()),
+                extracted.sender,
+                "nested_shape mismatch for {doc}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_sender_fast_path_handles_no_sender_malformed_and_multi_sender_shapes() {
+        let no_sender_shape = JsonShape::new(
+            &Kind::try_from("message").unwrap(),
+            1,
+            vec!["body".to_owned(), "author.name".to_owned()],
+            None,
+            Vec::new(),
+            None,
+        );
+        assert!(!no_sender_shape.has_sender_extractor());
+        assert_eq!(
+            no_sender_shape.extract_sender(br#"{"sender":42,"author":{"id":99},"body":"hi"}"#),
+            None
+        );
+
+        let nested_shape = JsonShape::new(
+            &Kind::try_from("message").unwrap(),
+            1,
+            vec!["body".to_owned(), "meta.tags".to_owned()],
+            Some("author.id".to_owned()),
+            Vec::new(),
+            None,
+        );
+
+        let mut extracted = Extracted::default();
+        let bad_cases: &[&[u8]] = &[
+            b"",
+            b"plain text",
+            b"[1, 2, 3]",
+            b"{\"author\":{\"id\":",
+            b"{\"author\":{\"bad\":\"\\uD83D\",\"id\":42}}",
+            b"{\"author\":{\"ctrl\":\"\x01\",\"id\":42}}",
+            b"{123:456}",
+            b"{\"meta\":{\"mismatch\":[1,2}},\"author\":{\"id\":42}}",
+        ];
+        for bad in bad_cases {
+            extracted.clear();
+            nested_shape.extract(bad, &mut extracted);
+            assert_eq!(
+                nested_shape.extract_sender(bad),
+                extracted.sender,
+                "malformed mismatch for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert_eq!(nested_shape.extract_sender(bad), None);
+        }
+
+        let too_deep = format!(
+            "{}{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH + 8),
+            "1".to_owned() + &"}".repeat(MAX_JSON_DEPTH + 8)
+        );
+        assert_eq!(nested_shape.extract_sender(too_deep.as_bytes()), None);
+
+        // Multi-sender DFA falls back to full extract when single_sender_path is false.
+        let mut multi_shape = JsonShape::new(
+            &Kind::try_from("message").unwrap(),
+            1,
+            vec!["alt_sender".to_owned()],
+            Some("primary_sender".to_owned()),
+            Vec::new(),
+            None,
+        );
+        let alt_state = multi_shape.dfa.step(0, b"alt_sender");
+        assert_ne!(alt_state, DEAD_STATE);
+        multi_shape.dfa.nodes[usize::from(alt_state)].role |= ROLE_SENDER;
+        multi_shape.dfa.nodes[usize::from(alt_state)].subtree_roles |= ROLE_SENDER;
+        multi_shape.dfa.single_sender_path = false;
+        assert!(multi_shape.has_sender_extractor());
+
+        for doc in [
+            br#"{"alt_sender":11,"primary_sender":22}"#.as_slice(),
+            br#"{"primary_sender":22,"alt_sender":11}"#.as_slice(),
+            br#"{"alt_sender":"bad","primary_sender":33}"#.as_slice(),
+        ] {
+            extracted.clear();
+            multi_shape.extract(doc, &mut extracted);
+            assert_eq!(multi_shape.extract_sender(doc), extracted.sender);
         }
     }
 }

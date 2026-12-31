@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use kernel::Timestamp;
-use zstd::bulk::{Compressor, Decompressor};
-use zstd::stream::raw::{Decoder as StreamDecoder, InBuffer, Operation as _, OutBuffer};
-use zstd::zstd_safe::{CCtx, DCtx, ResetDirective};
+use parking_lot::Mutex;
+use zstd::stream::raw::{InBuffer, OutBuffer};
+use zstd::zstd_safe::{CCtx, CParameter, DCtx, ResetDirective, compress_bound};
 
 use crate::index::{decode_uvarint, encode_uvarint};
 use crate::pool::{PoolError, segment_pool};
@@ -26,28 +26,40 @@ pub(crate) const COMPACT_PAGE_FLAG: u32 = 1 << 30;
 pub(crate) const PACKED_LEN_MASK: u32 = 0x3fff_ffff;
 const RICE_RAW_FALLBACK: u8 = 64;
 const PAGE_MIN_COMPRESS_BYTES: usize = 512;
-const SCRATCH_TRIM_BYTES: usize = 4 << 20;
+const POSTING_SCRATCH_TRIM_BYTES: usize = 256 << 10;
 pub(crate) const MAX_DECODED_PAGE_BYTES: usize = 64 << 20;
 const MAX_ZSTD_DECOMPRESS_BYTES: usize = 256 << 20;
+const ZSTD_CCTX_POOL_MAX: usize = 8;
+const ZSTD_POOLED_INPUT_LIMIT: usize = 256 << 10;
+const ZSTD_POOLED_WINDOW_LOG: u32 = 18;
 const ZSTD_BULK_FAST_LIMIT: usize = 256 << 10;
 const ZSTD_PREFIX_BULK_LIMIT: usize = 32 << 10;
 const ZSTD_STREAM_INIT_CAP: usize = 64 << 10;
 const MAX_LEAPFROG_INLINE: usize = 16;
 const STREAM_ENCODE_PAGE_BATCH: usize = 64;
 
+static ZSTD_CCTX_POOL: OnceLock<Mutex<Vec<CCtx<'static>>>> = OnceLock::new();
+
 thread_local! {
-    static ZSTD_COMP: RefCell<[Option<(i32, Compressor<'static>)>; 2]> =
-        const { RefCell::new([None, None]) };
-    static ZSTD_DECOMP: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
-    static ZSTD_STREAM_DECOMP: RefCell<Option<StreamDecoder<'static>>> =
-        const { RefCell::new(None) };
-    static ZSTD_DICT_COMP: RefCell<Option<CCtx<'static>>> = const { RefCell::new(None) };
-    static ZSTD_DICT_DECOMP: RefCell<Option<DCtx<'static>>> = const { RefCell::new(None) };
+    static ZSTD_DCTX: RefCell<Option<DCtx<'static>>> = const { RefCell::new(None) };
     static ZSTD_COLD_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static PAGE_SCRATCH: RefCell<PageEncodeScratch> = const { RefCell::new(PageEncodeScratch::new()) };
 }
 
-struct DictDctxGuard<'a>(&'a mut DCtx<'static>);
+struct PooledCctxGuard {
+    cctx: Option<CCtx<'static>>,
+    pooled: bool,
+}
+
+struct DctxSessionGuard<'a>(&'a mut DCtx<'static>);
+
+enum CompactKeySearch {
+    Absent,
+    Hit {
+        hit_idx: usize,
+        key_header_end: usize,
+    },
+}
 
 struct PageEncodeScratch {
     raw_page: Vec<u8>,
@@ -110,7 +122,6 @@ pub(crate) struct DecodedPostingPage {
     keys: Box<[u64]>,
     offsets: Box<[u32]>,
     raw: Box<[u8]>,
-    payload_base: u32,
     interp: InterpParams,
 }
 
@@ -234,7 +245,64 @@ pub(crate) struct IngestedDirBuilder {
     cursor: u32,
 }
 
-impl Drop for DictDctxGuard<'_> {
+impl PooledCctxGuard {
+    fn acquire(input_len: usize) -> Option<Self> {
+        if input_len <= ZSTD_POOLED_INPUT_LIMIT {
+            let cached = zstd_cctx_pool().lock().pop();
+            let cctx = match cached {
+                Some(cctx) => cctx,
+                None => CCtx::try_create()?,
+            };
+            Some(Self {
+                cctx: Some(cctx),
+                pooled: true,
+            })
+        } else {
+            Some(Self {
+                cctx: Some(CCtx::try_create()?),
+                pooled: false,
+            })
+        }
+    }
+
+    #[inline]
+    const fn is_pooled(&self) -> bool {
+        self.pooled
+    }
+
+    #[inline]
+    fn cctx_mut(&mut self) -> Option<&mut CCtx<'static>> {
+        self.cctx.as_mut()
+    }
+}
+
+impl Drop for PooledCctxGuard {
+    fn drop(&mut self) {
+        let Some(mut cctx) = self.cctx.take() else {
+            return;
+        };
+        if !self.pooled {
+            return;
+        }
+        if cctx.reset(ResetDirective::SessionAndParameters).is_err()
+            || cctx.disable_dictionary().is_err()
+        {
+            return;
+        }
+        let overflow = {
+            let mut pool = zstd_cctx_pool().lock();
+            if pool.len() < ZSTD_CCTX_POOL_MAX {
+                pool.push(cctx);
+                None
+            } else {
+                Some(cctx)
+            }
+        };
+        drop(overflow);
+    }
+}
+
+impl Drop for DctxSessionGuard<'_> {
     fn drop(&mut self) {
         let _ = self.0.reset(ResetDirective::SessionOnly);
         let _ = self.0.disable_dictionary();
@@ -264,16 +332,16 @@ impl PageEncodeScratch {
     }
 
     fn trim(&mut self) {
-        if self.raw_page.capacity() > SCRATCH_TRIM_BYTES {
+        if self.raw_page.capacity() > POSTING_SCRATCH_TRIM_BYTES {
             self.raw_page = Vec::new();
         }
-        if self.key_header.capacity() > SCRATCH_TRIM_BYTES {
+        if self.key_header.capacity() > POSTING_SCRATCH_TRIM_BYTES {
             self.key_header = Vec::new();
         }
-        if self.payloads.capacity() > SCRATCH_TRIM_BYTES {
+        if self.payloads.capacity() > POSTING_SCRATCH_TRIM_BYTES {
             self.payloads = Vec::new();
         }
-        if self.zstd_buf.capacity() > SCRATCH_TRIM_BYTES {
+        if self.zstd_buf.capacity() > POSTING_SCRATCH_TRIM_BYTES {
             self.zstd_buf = Vec::new();
         }
     }
@@ -659,7 +727,7 @@ impl DecodedPostingPage {
 
     #[inline]
     fn payloads(&self) -> &[u8] {
-        self.raw.get(self.payload_base as usize..).unwrap_or(&[])
+        &self.raw
     }
 
     #[inline]
@@ -1099,6 +1167,30 @@ pub(crate) fn count_delta_u32(bytes: &[u8]) -> u64 {
     count
 }
 
+/// Counts delta-uvarint encoded `u32` IDs by counting terminating bytes (`b < 0x80`) via SWAR.
+///
+/// Falls back to [`count_delta_u32`] if the slice ends with an incomplete continuation byte.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn count_delta_u32_fast(bytes: &[u8]) -> u64 {
+    let Some(&last) = bytes.last() else {
+        return 0;
+    };
+    if last >= 0x80 {
+        return count_delta_u32(bytes);
+    }
+    let mut count = 0u64;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk);
+        count += u64::from(((!word) & 0x8080_8080_8080_8080).count_ones());
+    }
+    for &b in tail {
+        count += u64::from(b < 0x80);
+    }
+    count
+}
+
 /// Counts delta-uvarint encoded `u32` IDs falling within `[lo, hi]` with early stop above `hi`.
 #[inline]
 pub(crate) fn count_delta_u32_in_range(bytes: &[u8], lo: u32, hi: u32) -> u64 {
@@ -1135,6 +1227,58 @@ pub(crate) fn count_delta_u32_in_range(bytes: &[u8], lo: u32, hi: u32) -> u64 {
             break;
         }
         if prev >= lo {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Counts delta-uvarint encoded `u32` IDs falling within any of the sorted, disjoint, inclusive
+/// `[lo, hi]` ranges in a single sequential pass with early exit past the last range.
+pub(crate) fn count_delta_u32_in_ranges(bytes: &[u8], ranges: &[(u32, u32)]) -> u64 {
+    match ranges {
+        [] => return 0,
+        &[(lo, hi)] => return count_delta_u32_in_range(bytes, lo, hi),
+        _ => {}
+    }
+    let mut range_idx = 0usize;
+    let mut cur_lo = ranges[0].0;
+    let mut cur_hi = ranges[0].1;
+    let mut at = 0usize;
+    let mut prev = 0u32;
+    let mut count = 0u64;
+    let len = bytes.len();
+    while at < len {
+        let b0 = bytes[at];
+        let delta = if b0 < 0x80 {
+            at += 1;
+            u32::from(b0)
+        } else if at + 1 < len && bytes[at + 1] < 0x80 {
+            let b1 = bytes[at + 1];
+            at += 2;
+            u32::from(b0 & 0x7f) | (u32::from(b1) << 7)
+        } else {
+            let Some(raw) = decode_uvarint(bytes, &mut at) else {
+                break;
+            };
+            let Ok(d) = u32::try_from(raw) else {
+                break;
+            };
+            d
+        };
+        let Some(next) = prev.checked_add(delta) else {
+            break;
+        };
+        prev = next;
+        while prev > cur_hi {
+            range_idx += 1;
+            if range_idx >= ranges.len() {
+                return count;
+            }
+            cur_lo = ranges[range_idx].0;
+            cur_hi = ranges[range_idx].1;
+        }
+        if prev >= cur_lo {
             count += 1;
         }
     }
@@ -1542,31 +1686,33 @@ impl DecodedIngestedPage {
     }
 }
 
-fn with_zstd_compressor<T>(
-    level: i32,
-    f: impl FnOnce(&mut Compressor<'static>) -> Option<T>,
+#[inline]
+fn zstd_cctx_pool() -> &'static Mutex<Vec<CCtx<'static>>> {
+    ZSTD_CCTX_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(ZSTD_CCTX_POOL_MAX)))
+}
+
+fn with_zstd_cctx<T>(
+    input_len: usize,
+    f: impl FnOnce(&mut CCtx<'static>, bool) -> Option<T>,
 ) -> Option<T> {
-    ZSTD_COMP.with(|cell| {
-        let mut slots = cell.borrow_mut();
-        if slots[0].as_ref().is_some_and(|(lvl, _)| *lvl == level) {
-            let (_, comp) = slots[0].as_mut()?;
-            return f(comp);
-        }
-        if slots[1].as_ref().is_some_and(|(lvl, _)| *lvl == level) {
-            slots.swap(0, 1);
-            let (_, comp) = slots[0].as_mut()?;
-            return f(comp);
-        }
-        let comp = Compressor::new(level).ok()?;
-        slots[1] = slots[0].take();
-        slots[0] = Some((level, comp));
-        let (_, comp) = slots[0].as_mut()?;
-        f(comp)
-    })
+    let mut guard = PooledCctxGuard::acquire(input_len)?;
+    let pooled = guard.is_pooled();
+    let cctx = guard.cctx_mut()?;
+    f(cctx, pooled)
 }
 
 pub(crate) fn zstd_compress_tl(raw: &[u8], level: i32) -> Option<Vec<u8>> {
-    with_zstd_compressor(level, |comp| comp.compress(raw).ok())
+    with_zstd_cctx(raw.len(), |cctx, pooled| {
+        cctx.set_parameter(CParameter::CompressionLevel(level))
+            .ok()?;
+        if pooled {
+            cctx.set_parameter(CParameter::WindowLog(ZSTD_POOLED_WINDOW_LOG))
+                .ok()?;
+        }
+        let mut out = Vec::with_capacity(compress_bound(raw.len()));
+        cctx.compress2(&mut out, raw).ok()?;
+        Some(out)
+    })
 }
 
 /// Compresses `raw` into the high-water `scratch` buffer without truncating or zero-filling on reuse.
@@ -1582,8 +1728,14 @@ pub(crate) fn zstd_compress_tl_scratch(
     if scratch.len() < raw.len() {
         scratch.resize(raw.len(), 0);
     }
-    let written = with_zstd_compressor(level, |comp| {
-        comp.compress_to_buffer(raw, &mut scratch[..raw.len()]).ok()
+    let written = with_zstd_cctx(raw.len(), |cctx, pooled| {
+        cctx.set_parameter(CParameter::CompressionLevel(level))
+            .ok()?;
+        if pooled {
+            cctx.set_parameter(CParameter::WindowLog(ZSTD_POOLED_WINDOW_LOG))
+                .ok()?;
+        }
+        cctx.compress2(&mut scratch[..raw.len()], raw).ok()
     })?;
     (written < raw.len()).then_some(written)
 }
@@ -1613,32 +1765,41 @@ pub(crate) fn zstd_compress_dict_scratch(
     if scratch.len() < raw.len() {
         scratch.resize(raw.len(), 0);
     }
-    let written = ZSTD_DICT_COMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let cctx = match slot.as_mut() {
-            Some(cctx) => cctx,
-            None => slot.insert(CCtx::try_create()?),
-        };
+    let written = with_zstd_cctx(raw.len(), |cctx, _pooled| {
         cctx.compress_using_cdict(&mut scratch[..raw.len()], raw, dict.as_cdict())
             .ok()
     })?;
     (written < raw.len()).then_some(written)
 }
 
-fn with_zstd_dict_stream_dctx<T>(
-    dict: &zstd::dict::DecoderDictionary<'static>,
-    f: impl FnOnce(&mut DCtx<'static>) -> Option<T>,
-) -> Option<T> {
-    ZSTD_DICT_DECOMP.with(|cell| {
+fn with_zstd_dctx<T>(f: impl FnOnce(&mut DCtx<'static>) -> Option<T>) -> Option<T> {
+    ZSTD_DCTX.with(|cell| {
         let mut slot = cell.borrow_mut();
         let dctx = match slot.as_mut() {
             Some(dctx) => dctx,
             None => slot.insert(DCtx::try_create()?),
         };
+        let guard = DctxSessionGuard(dctx);
+        f(guard.0)
+    })
+}
+
+fn with_zstd_stream_dctx<T>(f: impl FnOnce(&mut DCtx<'static>) -> Option<T>) -> Option<T> {
+    with_zstd_dctx(|dctx| {
+        dctx.reset(ResetDirective::SessionOnly).ok()?;
+        dctx.disable_dictionary().ok()?;
+        f(dctx)
+    })
+}
+
+fn with_zstd_dict_stream_dctx<T>(
+    dict: &zstd::dict::DecoderDictionary<'static>,
+    f: impl FnOnce(&mut DCtx<'static>) -> Option<T>,
+) -> Option<T> {
+    with_zstd_dctx(|dctx| {
         dctx.reset(ResetDirective::SessionOnly).ok()?;
         dctx.ref_ddict(dict.as_ddict()).ok()?;
-        let guard = DictDctxGuard(dctx);
-        f(guard.0)
+        f(dctx)
     })
 }
 
@@ -1674,6 +1835,34 @@ fn dctx_read_exact_append(
     Some(())
 }
 
+fn dctx_decompress_stream_exact(
+    dctx: &mut DCtx<'static>,
+    packed: &[u8],
+    raw_len: usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    out.reserve(raw_len.min(ZSTD_STREAM_INIT_CAP));
+    let mut input = InBuffer::around(packed);
+    let mut chunk = [0u8; 16 << 10];
+    loop {
+        let prev_in = input.pos();
+        let mut ob = OutBuffer::around(&mut chunk);
+        let hint = dctx.decompress_stream(&mut ob, &mut input).ok()?;
+        let produced = ob.as_slice();
+        if out.len().saturating_add(produced.len()) > raw_len {
+            return None;
+        }
+        out.extend_from_slice(produced);
+        if hint == 0 {
+            if input.pos() >= input.src.len() {
+                return (out.len() == raw_len).then_some(());
+            }
+        } else if produced.is_empty() && input.pos() == prev_in {
+            return None;
+        }
+    }
+}
+
 fn zstd_decompress_dict_stream_exact(
     packed: &[u8],
     raw_len: usize,
@@ -1685,26 +1874,7 @@ fn zstd_decompress_dict_stream_exact(
         return false;
     }
     let ok = with_zstd_dict_stream_dctx(dict, |dctx| {
-        out.reserve(raw_len.min(ZSTD_STREAM_INIT_CAP));
-        let mut input = InBuffer::around(packed);
-        let mut chunk = [0u8; 16 << 10];
-        loop {
-            let prev_in = input.pos();
-            let mut ob = OutBuffer::around(&mut chunk);
-            let hint = dctx.decompress_stream(&mut ob, &mut input).ok()?;
-            let produced = ob.as_slice();
-            if out.len().saturating_add(produced.len()) > raw_len {
-                return None;
-            }
-            out.extend_from_slice(produced);
-            if hint == 0 {
-                if input.pos() >= input.src.len() {
-                    return (out.len() == raw_len).then_some(());
-                }
-            } else if produced.is_empty() && input.pos() == prev_in {
-                return None;
-            }
-        }
+        dctx_decompress_stream_exact(dctx, packed, raw_len, out)
     });
     if ok.is_some() {
         true
@@ -1729,12 +1899,7 @@ pub(crate) fn zstd_decompress_dict_into(
         return zstd_decompress_dict_stream_exact(packed, raw_len, dict, out);
     }
     out.resize(raw_len, 0);
-    let written = ZSTD_DICT_DECOMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let dctx = match slot.as_mut() {
-            Some(dctx) => dctx,
-            None => slot.insert(DCtx::try_create()?),
-        };
+    let written = with_zstd_dctx(|dctx| {
         dctx.decompress_using_ddict(&mut out[..raw_len], packed, dict.as_ddict())
             .ok()
     });
@@ -1801,62 +1966,16 @@ pub(crate) fn zstd_compress_tl_into(raw: &[u8], level: i32, out: &mut Vec<u8>) -
     }
 }
 
-fn with_zstd_stream_decoder<T>(
-    f: impl FnOnce(&mut StreamDecoder<'static>) -> Option<T>,
-) -> Option<T> {
-    ZSTD_STREAM_DECOMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(StreamDecoder::new().ok()?);
-        }
-        let decoder = slot.as_mut()?;
-        decoder.reinit().ok()?;
-        f(decoder)
-    })
-}
-
 fn with_zstd_cold_buf<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
     ZSTD_COLD_BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
         let out = f(&mut buf);
-        if buf.capacity() > SCRATCH_TRIM_BYTES {
+        if buf.capacity() > POSTING_SCRATCH_TRIM_BYTES {
             *buf = Vec::new();
         }
         out
     })
-}
-
-fn stream_read_exact_append(
-    decoder: &mut StreamDecoder<'static>,
-    input: &mut InBuffer<'_>,
-    buf: &mut Vec<u8>,
-    target_len: usize,
-) -> Option<()> {
-    if buf.len() >= target_len {
-        return Some(());
-    }
-    let old_len = buf.len();
-    buf.resize(target_len, 0);
-    let mut written = old_len;
-    while written < target_len {
-        let prev_in = input.pos();
-        let mut ob = OutBuffer::around(&mut buf[written..target_len]);
-        let Ok(hint) = decoder.run(input, &mut ob) else {
-            buf.truncate(old_len);
-            return None;
-        };
-        let made = ob.pos();
-        written += made;
-        if written == target_len {
-            return Some(());
-        }
-        if (made == 0 && input.pos() == prev_in) || (hint == 0 && input.pos() >= input.src.len()) {
-            buf.truncate(old_len);
-            return None;
-        }
-    }
-    Some(())
 }
 
 fn zstd_decompress_stream_exact(packed: &[u8], raw_len: usize, out: &mut Vec<u8>) -> bool {
@@ -1864,28 +1983,7 @@ fn zstd_decompress_stream_exact(packed: &[u8], raw_len: usize, out: &mut Vec<u8>
     if packed.is_empty() {
         return false;
     }
-    let ok = with_zstd_stream_decoder(|decoder| {
-        out.reserve(raw_len.min(ZSTD_STREAM_INIT_CAP));
-        let mut input = InBuffer::around(packed);
-        let mut chunk = [0u8; 16 << 10];
-        loop {
-            let prev_in = input.pos();
-            let mut ob = OutBuffer::around(&mut chunk);
-            let hint = decoder.run(&mut input, &mut ob).ok()?;
-            let produced = ob.as_slice();
-            if out.len().saturating_add(produced.len()) > raw_len {
-                return None;
-            }
-            out.extend_from_slice(produced);
-            if hint == 0 {
-                if input.pos() >= input.src.len() {
-                    return (out.len() == raw_len).then_some(());
-                }
-            } else if produced.is_empty() && input.pos() == prev_in {
-                return None;
-            }
-        }
-    });
+    let ok = with_zstd_stream_dctx(|dctx| dctx_decompress_stream_exact(dctx, packed, raw_len, out));
     if ok.is_some() {
         true
     } else {
@@ -1902,16 +2000,9 @@ pub(crate) fn zstd_decompress_tl(packed: &[u8], raw_len: usize) -> Option<Vec<u8
         let mut out = Vec::new();
         return zstd_decompress_stream_exact(packed, raw_len, &mut out).then_some(out);
     }
-    ZSTD_DECOMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            let decomp = Decompressor::new().ok()?;
-            *slot = Some(decomp);
-        }
-        let decomp = slot.as_mut()?;
-        let out = decomp.decompress(packed, raw_len).ok()?;
-        (out.len() == raw_len).then_some(out)
-    })
+    let mut out = Vec::with_capacity(raw_len);
+    let written = with_zstd_dctx(|dctx| dctx.decompress(&mut out, packed).ok())?;
+    (written == raw_len && out.len() == raw_len).then_some(out)
 }
 
 pub(crate) fn zstd_decompress_tl_into(packed: &[u8], raw_len: usize, out: &mut Vec<u8>) -> bool {
@@ -1923,17 +2014,7 @@ pub(crate) fn zstd_decompress_tl_into(packed: &[u8], raw_len: usize, out: &mut V
         return zstd_decompress_stream_exact(packed, raw_len, out);
     }
     out.resize(raw_len, 0);
-    let written = ZSTD_DECOMP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            let decomp = Decompressor::new().ok()?;
-            *slot = Some(decomp);
-        }
-        let decomp = slot.as_mut()?;
-        decomp
-            .decompress_to_buffer(packed, &mut out[..raw_len])
-            .ok()
-    });
+    let written = with_zstd_dctx(|dctx| dctx.decompress(&mut out[..raw_len], packed).ok());
     if written == Some(raw_len) {
         true
     } else {
@@ -1972,9 +2053,9 @@ pub(crate) fn zstd_decompress_prefix_tl_into(
     if packed.is_empty() {
         return false;
     }
-    let ok = with_zstd_stream_decoder(|decoder| {
+    let ok = with_zstd_stream_dctx(|dctx| {
         let mut input = InBuffer::around(packed);
-        stream_read_exact_append(decoder, &mut input, out, want)
+        dctx_read_exact_append(dctx, &mut input, out, want)
     });
     if ok.is_some() && out.len() == want {
         true
@@ -2395,12 +2476,10 @@ pub(crate) fn decode_posting_page(
         (Some(&first), Some(&last)) => InterpParams::new(keys.len(), first, last),
         _ => InterpParams::default(),
     };
-    let payload_base = u32::try_from(offsets_end).ok()?;
     Some(DecodedPostingPage {
         keys: keys.into_boxed_slice(),
         offsets: offsets.into_boxed_slice(),
-        raw: raw_vec.into_boxed_slice(),
-        payload_base,
+        raw: Box::<[u8]>::from(&raw_vec[offsets_end..]),
         interp,
     })
 }
@@ -2450,22 +2529,20 @@ fn decode_compact_posting_page_verified(
         (Some(&first), Some(&last)) => InterpParams::new(keys.len(), first, last),
         _ => InterpParams::default(),
     };
-    let payload_base = u32::try_from(payload_base_usize).ok()?;
     Some(DecodedPostingPage {
         keys: keys.into_boxed_slice(),
         offsets: offsets.into_boxed_slice(),
-        raw: raw_body.into_boxed_slice(),
-        payload_base,
+        raw: Box::<[u8]>::from(&raw_body[payload_base_usize..]),
         interp,
     })
 }
 
 /// Performs a single-term cold lookup on an encoded posting page.
 ///
-/// For compact pages, decodes the uncompressed Golomb-Rice key header into a stack buffer and
-/// returns `Absent` with zero Zstd work on miss; on hit, stream-decompresses Zstd only up to
-/// the target entry's end offset. Legacy pages stream-decompress only through keys+offsets on
-/// miss or through the target entry's end offset on hit.
+/// For compact pages, scans the uncompressed Golomb-Rice key header in a single pass with early
+/// stop on miss and zero Zstd work; on hit, stream-decompresses Zstd only up to the target
+/// entry's end offset. Legacy pages stream-decompress only through keys+offsets on miss or
+/// through the target entry's end offset on hit.
 pub(crate) fn lookup_cold_posting_entry(
     packed: &[u8],
     page_ref: PostingPageMeta,
@@ -2492,24 +2569,23 @@ fn lookup_cold_compact_verified(
         return None;
     }
     let count = u16::from_le_bytes([packed[0], packed[1]]) as usize;
-    let mut stack_keys = [0u64; POSTING_PAGE_KEYS];
-    let mut heap_keys = Vec::new();
-    let keys: &mut [u64] = if count <= POSTING_PAGE_KEYS {
-        &mut stack_keys[..count]
-    } else {
-        heap_keys.resize(count, 0);
-        &mut heap_keys
-    };
-    let key_header_end = decode_compact_keys_body(packed, keys)?;
-    let body_packed = packed.get(key_header_end..)?;
     let raw_len = page_ref.raw_len as usize;
-    if !page_ref.is_compressed() && body_packed.len() != raw_len {
-        return None;
+    if count == 0 {
+        return (page_ref.is_compressed() || packed.len() - 2 == raw_len)
+            .then_some(ColdPostingLookup::Absent);
     }
-    let Ok(hit_idx) = keys.binary_search(&target) else {
-        return Some(ColdPostingLookup::Absent);
+    let (hit_idx, key_header_end) = match search_compact_keys_header(packed, count, target)? {
+        CompactKeySearch::Absent => return Some(ColdPostingLookup::Absent),
+        CompactKeySearch::Hit {
+            hit_idx,
+            key_header_end,
+        } => (hit_idx, key_header_end),
     };
+    let body_packed = packed.get(key_header_end..)?;
     if !page_ref.is_compressed() {
+        if body_packed.len() != raw_len {
+            return None;
+        }
         return extract_compact_entry_raw(body_packed, count, hit_idx);
     }
     extract_compact_entry_zstd_prefix(body_packed, raw_len, count, hit_idx)
@@ -2579,9 +2655,9 @@ fn extract_compact_entry_zstd_prefix(
         });
     }
     with_zstd_cold_buf(|buf| {
-        with_zstd_stream_decoder(|decoder| {
+        with_zstd_stream_dctx(|dctx| {
             let mut input = InBuffer::around(body_packed);
-            stream_read_exact_append(decoder, &mut input, buf, min_header)?;
+            dctx_read_exact_append(dctx, &mut input, buf, min_header)?;
             let granularity =
                 PostingGranularity::from_bits((buf[hit_idx >> 2] >> ((hit_idx & 3) * 2)) & 3);
 
@@ -2607,7 +2683,7 @@ fn extract_compact_entry_zstd_prefix(
                     if next_target == buf.len() {
                         return None;
                     }
-                    stream_read_exact_append(decoder, &mut input, buf, next_target)?;
+                    dctx_read_exact_append(dctx, &mut input, buf, next_target)?;
                 };
                 let len = usize::try_from(u32::try_from(len_u64).ok()?).ok()?;
                 if entry_idx < hit_idx {
@@ -2629,7 +2705,7 @@ fn extract_compact_entry_zstd_prefix(
             }
             let entry_start = payload_base.checked_add(payload_start)?;
             let entry_end = entry_start.checked_add(hit_len)?;
-            stream_read_exact_append(decoder, &mut input, buf, entry_end)?;
+            dctx_read_exact_append(dctx, &mut input, buf, entry_end)?;
             Some(ColdPostingLookup::Hit {
                 granularity,
                 bytes: buf.get(entry_start..entry_end)?.into(),
@@ -2710,16 +2786,16 @@ fn lookup_cold_legacy_verified(
         });
     }
     with_zstd_cold_buf(|buf| {
-        with_zstd_stream_decoder(|decoder| {
+        with_zstd_stream_dctx(|dctx| {
             let mut input = InBuffer::around(packed);
-            stream_read_exact_append(decoder, &mut input, buf, 2)?;
+            dctx_read_exact_append(dctx, &mut input, buf, 2)?;
             let count = u16::from_le_bytes([buf[0], buf[1]]) as usize;
             let keys_end = 2usize.checked_add(count.checked_mul(8)?)?;
             let offsets_end = keys_end.checked_add(count.checked_add(1)?.checked_mul(4)?)?;
             if raw_len < offsets_end {
                 return None;
             }
-            stream_read_exact_append(decoder, &mut input, buf, offsets_end)?;
+            dctx_read_exact_append(dctx, &mut input, buf, offsets_end)?;
             let Some(hit_idx) = binary_search_le_u64_bytes(&buf[2..keys_end], count, target) else {
                 return Some(ColdPostingLookup::Absent);
             };
@@ -2738,7 +2814,7 @@ fn lookup_cold_legacy_verified(
             }
             let abs_start = offsets_end.checked_add(start)?;
             let abs_end = offsets_end.checked_add(end)?;
-            stream_read_exact_append(decoder, &mut input, buf, abs_end)?;
+            dctx_read_exact_append(dctx, &mut input, buf, abs_end)?;
             Some(ColdPostingLookup::Hit {
                 granularity,
                 bytes: buf.get(abs_start..abs_end)?.into(),
@@ -3200,6 +3276,87 @@ fn encode_compact_key_header(keys: &[u64], out: &mut Vec<u8>) {
             out.extend_from_slice(&key.to_le_bytes());
         }
     }
+}
+
+fn search_compact_keys_header(src: &[u8], count: usize, target: u64) -> Option<CompactKeySearch> {
+    if count == 0 {
+        return Some(CompactKeySearch::Absent);
+    }
+    if src.len() < 10 {
+        return None;
+    }
+    let first = u64::from_le_bytes(src[2..10].try_into().ok()?);
+    if count == 1 {
+        return Some(if first == target {
+            CompactKeySearch::Hit {
+                hit_idx: 0,
+                key_header_end: 10,
+            }
+        } else {
+            CompactKeySearch::Absent
+        });
+    }
+    let &rice_b = src.get(10)?;
+    if rice_b == RICE_RAW_FALLBACK {
+        let end = 11usize.checked_add((count - 1).checked_mul(8)?)?;
+        let raw_slice = src.get(11..end)?;
+        if first == target {
+            return Some(CompactKeySearch::Hit {
+                hit_idx: 0,
+                key_header_end: end,
+            });
+        }
+        if target < first {
+            return Some(CompactKeySearch::Absent);
+        }
+        return Some(
+            match binary_search_le_u64_bytes(raw_slice, count - 1, target) {
+                Some(rel_idx) => CompactKeySearch::Hit {
+                    hit_idx: rel_idx + 1,
+                    key_header_end: end,
+                },
+                None => CompactKeySearch::Absent,
+            },
+        );
+    }
+    if rice_b > RICE_RAW_FALLBACK {
+        return None;
+    }
+    if target < first {
+        return Some(CompactKeySearch::Absent);
+    }
+    let mut hit_idx = (first == target).then_some(0usize);
+    let b = u32::from(rice_b);
+    let max_q = u64::MAX >> b;
+    let mut reader = BitReader::new(&src[11..]);
+    let mut prev = first;
+    for idx in 1..count {
+        let q = reader.read_unary_ones()?;
+        if q > max_q {
+            return None;
+        }
+        let r = reader.read_bits(b)?;
+        let delta = (q << b) | r;
+        prev = prev.checked_add(delta)?;
+        if hit_idx.is_none() {
+            match prev.cmp(&target) {
+                std::cmp::Ordering::Equal => hit_idx = Some(idx),
+                std::cmp::Ordering::Greater => return Some(CompactKeySearch::Absent),
+                std::cmp::Ordering::Less => {}
+            }
+        }
+    }
+    let header_end = 11usize.checked_add(reader.total_bits_read.div_ceil(8))?;
+    if header_end > src.len() {
+        return None;
+    }
+    Some(match hit_idx {
+        Some(hit_idx) => CompactKeySearch::Hit {
+            hit_idx,
+            key_header_end: header_end,
+        },
+        None => CompactKeySearch::Absent,
+    })
 }
 
 fn decode_compact_keys_body(src: &[u8], out: &mut [u64]) -> Option<usize> {
@@ -4626,7 +4783,6 @@ mod tests {
             keys: vec![10, 500, 5, 200, 150, 999].into_boxed_slice(),
             offsets: vec![0, 0, 0, 0, 0, 0, 0].into_boxed_slice(),
             raw: Box::default(),
-            payload_base: 0,
             interp: InterpParams::new(6, 10, 999),
         };
         for probe in [0u64, 5, 10, 100, 150, 200, 500, 999, u64::MAX] {
@@ -5268,5 +5424,462 @@ mod tests {
             &mut out
         ));
         assert_eq!(out, raw_b);
+    }
+
+    #[test]
+    fn shared_cctx_pool_reuses_bounded_contexts_without_dict_bleed_and_handles_large_inputs() {
+        let mut samples = Vec::new();
+        let mut sizes = Vec::new();
+        for i in 0..48usize {
+            let s = format!(
+                r#"{{"service":"ingest-{i:02}","event":"message_received","body":"shared pool dictionary training payload sample {i}"}}"#
+            );
+            sizes.push(s.len());
+            samples.extend_from_slice(s.as_bytes());
+        }
+        let dict_bytes = zstd_train_dict(&samples, &sizes, 8 << 10).unwrap();
+        let enc_dict = zstd::dict::EncoderDictionary::copy(&dict_bytes, 3);
+        let dec_dict = zstd::dict::DecoderDictionary::copy(&dict_bytes);
+
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+
+        // Compress with dictionary using pooled CCtx, then immediately compress non-dict at
+        // several levels and decompress with a fresh standard zstd decoder (no dictionary) to
+        // prove dictionary state never bleeds into non-dict frames.
+        let dict_raw = br#"{"service":"ingest-03","event":"message_received","body":"shared pool dictionary training payload sample 3"}"#
+            .repeat(64);
+        let dict_len = zstd_compress_dict_scratch(&dict_raw, &enc_dict, &mut scratch).unwrap();
+        let dict_packed = scratch[..dict_len].to_vec();
+        assert!(zstd_decompress_dict_into(
+            &dict_packed,
+            dict_raw.len(),
+            &dec_dict,
+            &mut out
+        ));
+        assert_eq!(out, dict_raw);
+
+        // Input right at the 256 KiB pooled boundary and smaller inputs across multiple levels.
+        for (size, level) in [
+            (0usize, 1),
+            (1_024, 1),
+            (64 << 10, 3),
+            (ZSTD_POOLED_INPUT_LIMIT, 3),
+        ] {
+            let plain: Vec<u8> = (0..size)
+                .map(|i| u8::try_from((i * 31 + (i >> 8)) & 0xff).unwrap())
+                .collect();
+            let packed = zstd_compress_tl(&plain, level).unwrap();
+            let restored = zstd_decompress_tl(&packed, plain.len()).unwrap();
+            assert_eq!(restored, plain);
+            // Also verify bit-exact round-trip through an independent libzstd decode with no dict.
+            let standalone = zstd::bulk::decompress(&packed, plain.len().max(1)).unwrap();
+            assert_eq!(standalone, plain);
+        }
+
+        // Large inputs strictly above 256 KiB take the on-demand CCtx path (both plain and dict).
+        let large_plain =
+            b"large-frame-over-256kib-window-default-roundtrip-check-0123456789 ".repeat(6_000);
+        assert!(large_plain.len() > ZSTD_POOLED_INPUT_LIMIT);
+        let large_packed = zstd_compress_tl(&large_plain, 3).unwrap();
+        assert_eq!(
+            zstd_decompress_tl(&large_packed, large_plain.len()).unwrap(),
+            large_plain
+        );
+
+        let large_dict_raw = br#"{"service":"ingest-11","event":"message_received","body":"shared pool dictionary training payload sample 11"}"#
+            .repeat(3_500);
+        assert!(large_dict_raw.len() > ZSTD_POOLED_INPUT_LIMIT);
+        let large_dict_len =
+            zstd_compress_dict_scratch(&large_dict_raw, &enc_dict, &mut scratch).unwrap();
+        assert!(zstd_decompress_dict_into(
+            &scratch[..large_dict_len],
+            large_dict_raw.len(),
+            &dec_dict,
+            &mut out
+        ));
+        assert_eq!(out, large_dict_raw);
+
+        // Concurrent checkout from > ZSTD_CCTX_POOL_MAX threads keeps pool bounded at <= 8.
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16usize)
+                .map(|tid| {
+                    scope.spawn(move || {
+                        let payload = format!("worker-{tid:02}-pooled-cctx-data-").repeat(256);
+                        let packed = zstd_compress_tl(payload.as_bytes(), 1).unwrap();
+                        let restored = zstd_decompress_tl(&packed, payload.len()).unwrap();
+                        assert_eq!(restored, payload.as_bytes());
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        assert!(zstd_cctx_pool().lock().len() <= ZSTD_CCTX_POOL_MAX);
+    }
+
+    #[test]
+    fn unified_dctx_handles_bulk_dict_streaming_prefix_and_corrupt_sequences() {
+        let mut samples = Vec::new();
+        let mut sizes = Vec::new();
+        for i in 0..64usize {
+            let s = format!(
+                r#"{{"kind":"unified_dctx","slot":{i:02},"msg":"unified-dctx-dict-sample-{i:02}-payload-repeated-segment-data"}}"#
+            );
+            sizes.push(s.len());
+            samples.extend_from_slice(s.as_bytes());
+        }
+        let dict_bytes = zstd_train_dict(&samples, &sizes, 8 << 10).unwrap();
+        let enc_dict = zstd::dict::EncoderDictionary::copy(&dict_bytes, 3);
+        let dec_dict = zstd::dict::DecoderDictionary::copy(&dict_bytes);
+
+        let small_plain = b"bulk-plain-payload-".repeat(128);
+        let small_plain_packed = zstd_compress_tl(&small_plain, 3).unwrap();
+        let large_plain = b"streaming-plain-payload-".repeat(15_000);
+        assert!(large_plain.len() > ZSTD_BULK_FAST_LIMIT);
+        let large_plain_packed = zstd_compress_tl(&large_plain, 1).unwrap();
+
+        let dict_small = b"unified-dctx-dict-sample-05-payload-repeated-segment-data".repeat(32);
+        let dict_large = b"unified-dctx-dict-sample-09-payload-repeated-segment-data".repeat(6_000);
+        assert!(dict_large.len() > ZSTD_BULK_FAST_LIMIT);
+
+        let mut scratch = Vec::new();
+        let small_dict_len =
+            zstd_compress_dict_scratch(&dict_small, &enc_dict, &mut scratch).unwrap();
+        let dict_small_packed = scratch[..small_dict_len].to_vec();
+        let large_dict_len =
+            zstd_compress_dict_scratch(&dict_large, &enc_dict, &mut scratch).unwrap();
+        let dict_large_packed = scratch[..large_dict_len].to_vec();
+
+        let mut out = Vec::new();
+
+        // Interleave dict streaming prefix -> corrupt dict -> plain bulk -> corrupt plain stream
+        // -> plain streaming prefix -> dict bulk -> large plain stream -> large dict stream.
+        assert!(zstd_decompress_dict_prefix_into(
+            &dict_large_packed,
+            dict_large.len(),
+            512,
+            &dec_dict,
+            &mut out
+        ));
+        assert_eq!(out, &dict_large[..512]);
+
+        assert!(!zstd_decompress_dict_into(
+            b"bad-dict-bytes",
+            dict_small.len(),
+            &dec_dict,
+            &mut out
+        ));
+        assert!(out.is_empty());
+
+        assert!(zstd_decompress_tl_into(
+            &small_plain_packed,
+            small_plain.len(),
+            &mut out
+        ));
+        assert_eq!(out, small_plain);
+
+        assert!(!zstd_decompress_prefix_tl_into(
+            b"bad-stream-bytes",
+            large_plain.len(),
+            1_024,
+            &mut out
+        ));
+        assert!(out.is_empty());
+
+        assert!(zstd_decompress_prefix_tl_into(
+            &large_plain_packed,
+            large_plain.len(),
+            2_048,
+            &mut out
+        ));
+        assert_eq!(out, &large_plain[..2_048]);
+
+        assert!(zstd_decompress_dict_into(
+            &dict_small_packed,
+            dict_small.len(),
+            &dec_dict,
+            &mut out
+        ));
+        assert_eq!(out, dict_small);
+
+        assert_eq!(
+            zstd_decompress_tl(&large_plain_packed, large_plain.len()).unwrap(),
+            large_plain
+        );
+
+        assert!(zstd_decompress_dict_into(
+            &dict_large_packed,
+            dict_large.len(),
+            &dec_dict,
+            &mut out
+        ));
+        assert_eq!(out, dict_large);
+
+        // Plain bulk frame must not succeed when decoded with dictionary, nor leave dict sticky.
+        assert_eq!(
+            zstd_decompress_tl(&small_plain_packed, small_plain.len()).unwrap(),
+            small_plain
+        );
+    }
+
+    #[test]
+    fn count_delta_u32_fast_matches_scalar_across_valid_extreme_and_malformed_inputs() {
+        let valid_cases: Vec<Vec<u32>> = vec![
+            vec![],
+            vec![0],
+            vec![1],
+            vec![127],
+            vec![128],
+            vec![16_383, 16_384],
+            vec![u32::MAX],
+            vec![
+                0,
+                1,
+                127,
+                128,
+                16_383,
+                16_384,
+                2_097_151,
+                2_097_152,
+                u32::MAX,
+            ],
+            (0..25u32).collect(),
+            (0..513u32).map(|i| i * 131 + 7).collect(),
+            (0..2_048u32).map(|i| i * 257).collect(),
+        ];
+
+        for ids in valid_cases {
+            let encoded = encode_delta_list(&ids);
+            assert_eq!(
+                count_delta_u32_fast(&encoded),
+                count_delta_u32(&encoded),
+                "parity mismatch for len={} bytes={}",
+                ids.len(),
+                encoded.len()
+            );
+            assert_eq!(count_delta_u32_fast(&encoded), ids.len() as u64);
+
+            // Truncating at every byte offset (creating trailing continuation bytes) matches scalar.
+            for cut in 0..encoded.len() {
+                let prefix = &encoded[..cut];
+                assert_eq!(
+                    count_delta_u32_fast(prefix),
+                    count_delta_u32(prefix),
+                    "truncated parity mismatch at cut={cut}"
+                );
+            }
+        }
+
+        // Explicitly malformed trailing continuation bytes (short, 8-byte aligned, and long).
+        let malformed_cases: [&[u8]; 6] = [
+            &[0x80],
+            &[0x01, 0x02, 0xff],
+            &[0xff; 8],
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x80],
+            &[0x01, 0x80, 0x01, 0x80, 0x01, 0x80, 0x01, 0x80, 0x81],
+            &[0xff; 19],
+        ];
+        for bytes in malformed_cases {
+            assert_eq!(
+                count_delta_u32_fast(bytes),
+                count_delta_u32(bytes),
+                "malformed parity mismatch for {bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_cold_compact_verified_parity_and_golomb_rice_miss_early_stop() {
+        let mut builder = RawPostingPageBuilder::new();
+        let keys: Vec<u64> = (0..128u64).map(|i| 1_000 + i * 37).collect();
+        for (idx, &k) in keys.iter().enumerate() {
+            let gran = match idx % 4 {
+                0 => PostingGranularity::Block,
+                1 => PostingGranularity::MiniGroup16,
+                2 => PostingGranularity::Row,
+                _ => PostingGranularity::Universal,
+            };
+            let base = u32::try_from(idx * 10 + 1).unwrap();
+            builder.push_ids(k, gran, &[base, base + 3, base + 9, base + 27]);
+        }
+        let raw_page = builder.finish_raw_page().unwrap();
+        let encoded = compress_raw_posting_pages_batch(vec![raw_page], 1, 1).unwrap();
+        let (_, meta, packed) = encoded.into_iter().next().unwrap();
+        assert!(meta.is_compact());
+        let decoded = decode_posting_page(&packed, meta).unwrap();
+
+        let probe_keys = [
+            0u64,          // miss before first
+            keys[0] - 1,   // miss immediately before first
+            keys[0],       // hit first
+            keys[0] + 1,   // miss right after first
+            keys[63],      // hit middle
+            keys[63] + 17, // miss in middle
+            keys[127] - 1, // miss right before last
+            keys[127],     // hit last
+            keys[127] + 1, // miss right after last
+            u64::MAX,      // miss far after last
+        ];
+        for probe in probe_keys {
+            let got = lookup_cold_posting_entry(&packed, meta, probe).unwrap();
+            match decoded.lookup_entry(probe) {
+                None => assert_eq!(got, ColdPostingLookup::Absent, "miss mismatch for {probe}"),
+                Some(entry_ref) if entry_ref.granularity == PostingGranularity::Universal => {
+                    assert_eq!(
+                        got,
+                        ColdPostingLookup::Universal,
+                        "univ mismatch for {probe}"
+                    );
+                }
+                Some(entry_ref) => match got {
+                    ColdPostingLookup::Hit { granularity, bytes } => {
+                        assert_eq!(granularity, entry_ref.granularity);
+                        assert_eq!(bytes.as_ref(), decoded.slice(entry_ref));
+                    }
+                    other => panic!("expected Hit for {probe}, got {other:?}"),
+                },
+            }
+        }
+
+        // Also verify raw-fallback compact key header (extreme skew -> rice_b == 64) parity.
+        let mut skew_builder = RawPostingPageBuilder::new();
+        let skew_keys = [10u64, 11, 12, 13, u64::MAX - 5];
+        for (idx, &k) in skew_keys.iter().enumerate() {
+            let v = u32::try_from(idx + 1).unwrap();
+            skew_builder.push_ids(k, PostingGranularity::Row, &[v, v + 100]);
+        }
+        let skew_raw = skew_builder.finish_raw_page().unwrap();
+        let (_, skew_meta, skew_packed) = compress_raw_posting_pages_batch(vec![skew_raw], 1, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(skew_packed[10], RICE_RAW_FALLBACK);
+        let skew_decoded = decode_posting_page(&skew_packed, skew_meta).unwrap();
+        for probe in [0u64, 9, 10, 11, 12, 13, 14, 1_000, u64::MAX - 5, u64::MAX] {
+            let got = lookup_cold_posting_entry(&skew_packed, skew_meta, probe).unwrap();
+            match skew_decoded.lookup_entry(probe) {
+                None => assert_eq!(got, ColdPostingLookup::Absent),
+                Some(entry_ref) => match got {
+                    ColdPostingLookup::Hit { granularity, bytes } => {
+                        assert_eq!(granularity, entry_ref.granularity);
+                        assert_eq!(bytes.as_ref(), skew_decoded.slice(entry_ref));
+                    }
+                    other => panic!("expected raw-fallback Hit for {probe}, got {other:?}"),
+                },
+            }
+        }
+
+        // Proof of Golomb-Rice early-stop on miss: corrupt the tail half of the Golomb-Rice key
+        // header with 0xff all-ones flood and recompute CRC32C. Full decode rejects the corrupted
+        // header, while misses before the corrupted tail still return Absent via early-stop.
+        let mut tmp_keys = vec![0u64; keys.len()];
+        let header_end = decode_compact_keys_body(&packed, &mut tmp_keys).unwrap();
+        assert!(packed[10] < RICE_RAW_FALLBACK);
+        let poison_start = 11 + (header_end - 11) / 2;
+        assert!(poison_start < header_end);
+        let mut tail_poisoned = packed.clone();
+        tail_poisoned[poison_start..header_end].fill(0xff);
+        let tail_poisoned_meta = PostingPageMeta {
+            crc32c: crc32c::crc32c(&tail_poisoned),
+            ..meta
+        };
+        assert!(decode_posting_page(&tail_poisoned, tail_poisoned_meta).is_none());
+        assert_eq!(
+            lookup_cold_posting_entry(&tail_poisoned, tail_poisoned_meta, keys[0] - 1),
+            Some(ColdPostingLookup::Absent)
+        );
+        assert_eq!(
+            lookup_cold_posting_entry(&tail_poisoned, tail_poisoned_meta, keys[1] + 1),
+            Some(ColdPostingLookup::Absent)
+        );
+        // Any hit must still finish scanning the header to locate body_packed and thus rejects
+        // the corrupted tail cleanly with None.
+        assert!(lookup_cold_posting_entry(&tail_poisoned, tail_poisoned_meta, keys[0]).is_none());
+    }
+
+    #[test]
+    fn decoded_posting_page_trims_header_bytes_from_raw_and_approx_bytes() {
+        let mut builder = RawPostingPageBuilder::new();
+        let mut expected_payload_bytes = 0usize;
+        for i in 0..256u64 {
+            let ids = [
+                u32::try_from(i * 4 + 1).unwrap(),
+                u32::try_from(i * 4 + 2).unwrap(),
+                u32::try_from(i * 4 + 3).unwrap(),
+            ];
+            expected_payload_bytes += delta_uvarint_byte_len(&ids);
+            builder.push_ids(10_000 + i * 19, PostingGranularity::Row, &ids);
+        }
+        let raw_page = builder.finish_raw_page().unwrap();
+        let body_raw_len = raw_page.body.len();
+        let (_, compact_meta, compact_packed) =
+            compress_raw_posting_pages_batch(vec![raw_page], 1, 1)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+        let compact_decoded = decode_posting_page(&compact_packed, compact_meta).unwrap();
+        assert_eq!(compact_decoded.raw.len(), expected_payload_bytes);
+        assert!(compact_decoded.raw.len() < body_raw_len);
+        assert_eq!(
+            compact_decoded.approx_bytes(),
+            std::mem::size_of::<DecodedPostingPage>()
+                + compact_decoded.keys.len() * std::mem::size_of::<u64>()
+                + compact_decoded.offsets.len() * std::mem::size_of::<u32>()
+                + expected_payload_bytes
+        );
+
+        // Verify exact lookup and entry iteration on trimmed compact page.
+        for i in 0..256u64 {
+            let key = 10_000 + i * 19;
+            let expected = vec![
+                u32::try_from(i * 4 + 1).unwrap(),
+                u32::try_from(i * 4 + 2).unwrap(),
+                u32::try_from(i * 4 + 3).unwrap(),
+            ];
+            let entry_ref = compact_decoded.lookup_entry(key).unwrap();
+            assert_eq!(
+                DeltaIds::new(compact_decoded.slice(entry_ref)).collect::<Vec<_>>(),
+                expected
+            );
+            let by_idx = compact_decoded.entry(usize::try_from(i).unwrap()).unwrap();
+            assert_eq!(by_idx.key, key);
+            assert_eq!(DeltaIds::new(by_idx.bytes).collect::<Vec<_>>(), expected);
+        }
+
+        // Legacy page also trims keys+offsets header from `raw`.
+        let legacy_ids: Vec<[u32; 3]> = (0..64u32).map(|i| [i + 1, i + 10, i + 100]).collect();
+        let legacy_entries: Vec<(u64, PostingGranularity, &[u32])> = legacy_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, ids)| {
+                (
+                    500 + (idx as u64) * 11,
+                    PostingGranularity::Row,
+                    ids.as_slice(),
+                )
+            })
+            .collect();
+        let legacy_payload_bytes: usize = legacy_ids
+            .iter()
+            .map(|ids| delta_uvarint_byte_len(ids))
+            .sum();
+        let (legacy_meta, legacy_packed) = build_legacy_posting_page(&legacy_entries, true);
+        let legacy_decoded = decode_posting_page(&legacy_packed, legacy_meta).unwrap();
+        assert_eq!(legacy_decoded.raw.len(), legacy_payload_bytes);
+        assert!(legacy_decoded.raw.len() < legacy_meta.raw_len as usize);
+        for (idx, &(key, _, ids)) in legacy_entries.iter().enumerate() {
+            let entry_ref = legacy_decoded.lookup_entry(key).unwrap();
+            assert_eq!(
+                DeltaIds::new(legacy_decoded.slice(entry_ref)).collect::<Vec<_>>(),
+                ids
+            );
+            let by_idx = legacy_decoded.entry(idx).unwrap();
+            assert_eq!(by_idx.key, key);
+            assert_eq!(DeltaIds::new(by_idx.bytes).collect::<Vec<_>>(), ids);
+        }
     }
 }

@@ -8,12 +8,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use kernel::{
-    Event, FileHash, JournalWriter, Key, Query, Sequence, StorageError, StoredEvent, StreamId,
-    Timestamp,
+    Event, FileHash, InstanceName, JournalWriter, Key, Payload, Query, Sequence, Shape,
+    StorageError, StoredEvent, StreamId, Timestamp,
 };
 use parking_lot::{Condvar, Mutex};
 
-use crate::index::{Bloom128, Bloom256, stream_bucket_parts};
+use crate::index::{Bloom128, Bloom256, Bloom2048, hash_i64_u64, stream_bucket_parts};
 use crate::manifest::{PackId, SegmentId, SegmentLevel, SegmentMeta};
 use crate::pool::segment_pool;
 use crate::segment::{
@@ -33,6 +33,8 @@ pub(super) const MAX_GROUP_COMMIT_BYTES: usize = 16 << 20;
 const MAX_LEADER_DRAIN_ROUNDS: usize = 32;
 pub(super) const HOT_PAGE_EVENTS: usize = 512;
 const HOT_TAIL_MAX_CHUNKS: usize = 16;
+const HOT_SLAB_PAYLOAD_MAX: usize = 4_096;
+const HOT_EVENT_HEAP_OVERHEAD_BYTES: usize = 64;
 
 type SealableWal = (u64, PathBuf, Arc<WalFrozen>);
 
@@ -83,8 +85,13 @@ pub(super) enum HotPageRows {
 }
 
 pub(super) struct HotTextIndex {
-    pub(super) slab: Box<[u8]>,
+    pub(super) slab: Arc<Vec<u8>>,
     pub(super) offsets: Box<[u32]>,
+}
+
+pub(super) struct HotSenderIndex {
+    pub(super) bloom: Bloom2048,
+    pub(super) entries: Box<[(i64, u16)]>,
 }
 
 pub(super) struct HotPage {
@@ -103,7 +110,9 @@ pub(super) struct HotPage {
     pub(super) has_parents: bool,
     pub(super) approx_bytes: u64,
     pub(super) rows: HotPageRows,
+    shared_slab: Option<Arc<Vec<u8>>>,
     text_index: OnceLock<Option<HotTextIndex>>,
+    sender_index: OnceLock<HotSenderIndex>,
 }
 
 #[derive(Clone)]
@@ -314,8 +323,9 @@ impl HotPage {
     pub(super) fn from_rows(
         wal_id: u64,
         first_seq: Sequence,
-        rows: HotPageRows,
+        mut rows: HotPageRows,
     ) -> Option<Arc<Self>> {
+        let shared_slab = pack_owned_page_slab(&mut rows);
         let slice = rows.as_slice();
         let last_off = slice.len().checked_sub(1)?;
         let first_ev = &slice[0];
@@ -341,9 +351,7 @@ impl HotPage {
             source_bloom.insert_bytes(ev.source.as_bytes());
             stream_bloom.insert_bytes(ev.stream.as_bytes());
             kind_bloom.insert_bytes(ev.kind.as_bytes());
-            approx_bytes = approx_bytes
-                .saturating_add(ev.payload.as_slice().len() as u64)
-                .saturating_add(160);
+            approx_bytes = approx_bytes.saturating_add(event_approx_bytes(ev));
             if let Some(key) = &ev.key {
                 has_keys = true;
                 key_bloom.insert_bytes(key.as_bytes());
@@ -369,7 +377,9 @@ impl HotPage {
             has_parents,
             approx_bytes,
             rows,
+            shared_slab,
             text_index: OnceLock::new(),
+            sender_index: OnceLock::new(),
         }))
     }
 
@@ -386,27 +396,100 @@ impl HotPage {
     pub(super) fn text_index(&self) -> Option<&HotTextIndex> {
         self.text_index
             .get_or_init(|| {
+                let slab = Arc::clone(self.shared_slab.as_ref()?);
                 let events = self.events();
-                let total_bytes: usize = events
-                    .iter()
-                    .map(|ev| ev.payload.as_slice().len())
-                    .try_fold(0usize, usize::checked_add)?;
-                if total_bytes > u32::MAX as usize {
-                    return None;
-                }
-                let mut slab = Vec::with_capacity(total_bytes);
                 let mut offsets = Vec::with_capacity(events.len() + 1);
+                let mut pos = 0u32;
                 offsets.push(0u32);
                 for ev in events {
-                    slab.extend_from_slice(ev.payload.as_slice());
-                    offsets.push(u32::try_from(slab.len()).ok()?);
+                    let len = u32::try_from(ev.payload.as_slice().len()).ok()?;
+                    pos = pos.checked_add(len)?;
+                    offsets.push(pos);
+                }
+                if pos as usize != slab.len() {
+                    return None;
                 }
                 Some(HotTextIndex {
-                    slab: slab.into_boxed_slice(),
+                    slab,
                     offsets: offsets.into_boxed_slice(),
                 })
             })
             .as_ref()
+    }
+
+    pub(super) fn sender_index(&self, shapes: &[Arc<dyn Shape>]) -> &HotSenderIndex {
+        self.sender_index.get_or_init(|| {
+            if !shapes.iter().any(|shape| shape.has_sender_extractor()) {
+                return HotSenderIndex {
+                    bloom: Bloom2048::default(),
+                    entries: Box::new([]),
+                };
+            }
+            let mut bloom = Bloom2048::default();
+            let mut entries = Vec::new();
+            let mut cached: Option<(&[u8], u16, Option<usize>)> = None;
+            for (row_idx, ev) in self.events().iter().enumerate() {
+                let Ok(row_u16) = u16::try_from(row_idx) else {
+                    break;
+                };
+                let kind_bytes = ev.kind.as_bytes();
+                let shape_idx = match cached {
+                    Some((prev_kind, prev_ver, idx))
+                        if prev_ver == ev.version && prev_kind == kind_bytes =>
+                    {
+                        idx
+                    }
+                    _ => {
+                        let found = shapes
+                            .iter()
+                            .position(|shape| shape.kind().matches(&ev.kind, ev.version));
+                        cached = Some((kind_bytes, ev.version, found));
+                        found
+                    }
+                };
+                let Some(idx) = shape_idx else {
+                    continue;
+                };
+                let shape = &shapes[idx];
+                if !shape.has_sender_extractor() {
+                    continue;
+                }
+                if let Some(sender) = shape.extract_sender(ev.payload.as_slice()) {
+                    bloom.insert_u64(hash_i64_u64(sender));
+                    entries.push((sender, row_u16));
+                }
+            }
+            entries.sort_unstable();
+            HotSenderIndex {
+                bloom,
+                entries: entries.into_boxed_slice(),
+            }
+        })
+    }
+
+    pub(super) fn matching_sender_rows<'a>(
+        &'a self,
+        target: i64,
+        shapes: &[Arc<dyn Shape>],
+    ) -> Option<&'a [(i64, u16)]> {
+        let index = self.sender_index(shapes);
+        if !index.bloom.might_contain_u64(hash_i64_u64(target)) {
+            return None;
+        }
+        let start = index
+            .entries
+            .partition_point(|&(sender, _)| sender < target);
+        let rest = index.entries.get(start..)?;
+        let len = rest.partition_point(|&(sender, _)| sender == target);
+        if len == 0 {
+            return None;
+        }
+        rest.get(..len)
+    }
+
+    #[inline]
+    pub(super) fn may_match_source(&self, source: &InstanceName) -> bool {
+        self.source_bloom.might_contain_bytes(source.as_bytes())
     }
 
     #[inline]
@@ -522,9 +605,7 @@ impl HotState {
             let last = first.plus(last_off as u64);
             total_events = total_events.saturating_add(chunk.events().len());
             for ev in chunk.events() {
-                total_bytes = total_bytes
-                    .saturating_add(ev.payload.as_slice().len() as u64)
-                    .saturating_add(160);
+                total_bytes = total_bytes.saturating_add(event_approx_bytes(ev));
             }
             min_seq = Some(min_seq.map_or(first, |m| m.min(first)));
             max_seq = Some(max_seq.map_or(last, |m| m.max(last)));
@@ -563,7 +644,7 @@ impl HotState {
                     }
                     match chunk.events {
                         WalChunkEvents::Vec(arc) => {
-                            push_arc_batch_as_pages(wal_id, chunk.first_seq, &arc, &mut pages);
+                            push_arc_batch_as_pages(wal_id, chunk.first_seq, arc, &mut pages);
                         }
                         WalChunkEvents::Page(page) => pages.push(page),
                     }
@@ -746,29 +827,106 @@ impl Drop for DrainedRoundGuard {
     }
 }
 
+#[inline]
+fn event_approx_bytes(ev: &Event) -> u64 {
+    let bytes = std::mem::size_of::<Event>()
+        .saturating_add(ev.source.as_bytes().len())
+        .saturating_add(ev.stream.as_bytes().len())
+        .saturating_add(ev.kind.as_bytes().len())
+        .saturating_add(ev.key.as_ref().map_or(0, |key| key.as_bytes().len()))
+        .saturating_add(ev.payload.as_slice().len())
+        .saturating_add(HOT_EVENT_HEAP_OVERHEAD_BYTES);
+    bytes as u64
+}
+
+fn pack_owned_page_slab(rows: &mut HotPageRows) -> Option<Arc<Vec<u8>>> {
+    let HotPageRows::Owned(events) = rows else {
+        return None;
+    };
+    let mut total_bytes = 0usize;
+    for ev in events.iter() {
+        let len = ev.payload.as_slice().len();
+        if len > HOT_SLAB_PAYLOAD_MAX {
+            return None;
+        }
+        total_bytes = total_bytes.checked_add(len)?;
+    }
+    if total_bytes == 0 || u32::try_from(total_bytes).is_err() {
+        return None;
+    }
+    let mut slab = Vec::with_capacity(total_bytes);
+    let mut ranges = Vec::with_capacity(events.len());
+    for ev in events.iter() {
+        let slice = ev.payload.as_slice();
+        let start = slab.len();
+        slab.extend_from_slice(slice);
+        ranges.push((start, slice.len()));
+    }
+    let shared = Arc::new(slab);
+    for (ev, (start, len)) in events.iter_mut().zip(ranges) {
+        if len == 0 {
+            ev.payload = Payload::default();
+        } else if let Some(payload) = Payload::from_shared_vec(Arc::clone(&shared), start, len) {
+            ev.payload = payload;
+        } else {
+            return None;
+        }
+    }
+    Some(shared)
+}
+
 fn push_arc_batch_as_pages(
     wal_id: u64,
     first_seq: Sequence,
-    batch: &Arc<Vec<Event>>,
+    batch: Arc<Vec<Event>>,
     pages: &mut Vec<Arc<HotPage>>,
 ) {
-    let mut start = 0usize;
-    let mut cursor = first_seq;
-    while start < batch.len() {
-        let len = (batch.len() - start).min(HOT_PAGE_EVENTS);
-        if let Some(page) = HotPage::from_rows(
-            wal_id,
-            cursor,
-            HotPageRows::Slice {
-                events: Arc::clone(batch),
-                start,
-                len,
-            },
-        ) {
-            pages.push(page);
+    match Arc::try_unwrap(batch) {
+        Ok(mut owned) => {
+            let mut cursor = first_seq;
+            if owned.len() <= HOT_PAGE_EVENTS {
+                if let Some(page) =
+                    HotPage::from_rows(wal_id, cursor, HotPageRows::Owned(owned.into_boxed_slice()))
+                {
+                    pages.push(page);
+                }
+                return;
+            }
+            let mut iter = owned.drain(..);
+            loop {
+                let chunk: Vec<Event> = iter.by_ref().take(HOT_PAGE_EVENTS).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                let len = chunk.len();
+                if let Some(page) =
+                    HotPage::from_rows(wal_id, cursor, HotPageRows::Owned(chunk.into_boxed_slice()))
+                {
+                    pages.push(page);
+                }
+                cursor = cursor.plus(len as u64);
+            }
         }
-        cursor = cursor.plus(len as u64);
-        start += len;
+        Err(shared) => {
+            let mut start = 0usize;
+            let mut cursor = first_seq;
+            while start < shared.len() {
+                let len = (shared.len() - start).min(HOT_PAGE_EVENTS);
+                if let Some(page) = HotPage::from_rows(
+                    wal_id,
+                    cursor,
+                    HotPageRows::Slice {
+                        events: Arc::clone(&shared),
+                        start,
+                        len,
+                    },
+                ) {
+                    pages.push(page);
+                }
+                cursor = cursor.plus(len as u64);
+                start += len;
+            }
+        }
     }
 }
 
@@ -785,7 +943,7 @@ fn flush_tail_into_pages(
     {
         match chunk.events {
             WalChunkEvents::Vec(arc) => {
-                push_arc_batch_as_pages(wal_id, chunk.first_seq, &arc, pages);
+                push_arc_batch_as_pages(wal_id, chunk.first_seq, arc, pages);
             }
             WalChunkEvents::Page(page) => {
                 pages.push(page);
@@ -1114,7 +1272,7 @@ impl StoreInner {
             return Ok(seq);
         };
 
-        let (first, arm_standby) = {
+        let (first, arm_standby, rotated) = {
             let mut wal = local.write.wal.lock();
             let first = self
                 .load_last_seq()
@@ -1141,6 +1299,7 @@ impl StoreInner {
             }
 
             let mut arm_standby = None;
+            let mut rotated = false;
             if wal_size >= local.config.wal_rotate_bytes {
                 let next_id = wal.wal_id().saturating_add(1);
                 let standby = take_matching_standby(local, next_id);
@@ -1148,6 +1307,7 @@ impl StoreInner {
                     Ok(_) => {
                         let _hot_guard = local.write.hot_mu.lock();
                         let _ = roll_active_tail_locked(local, wal_id);
+                        rotated = true;
                     }
                     Err(error) => {
                         self.health_errors.lock().last_seal =
@@ -1157,14 +1317,17 @@ impl StoreInner {
             } else if wal_size >= local.config.wal_rotate_bytes / 2 {
                 arm_standby = Some((wal.dir().to_path_buf(), wal.wal_id().saturating_add(1)));
             }
-            (first, arm_standby)
+            (first, arm_standby, rotated)
         };
 
         if let Some((wal_dir, next_id)) = arm_standby {
             maybe_prepare_standby(local, &wal_dir, next_id);
         }
         let max_hot = local.config.max_hot_bytes;
-        if max_hot > 0 && local.write.hot_bytes.load(Ordering::Acquire) >= max_hot / 2 {
+        let auto_seal_rotated = rotated && local.config.wal_rotate_bytes >= (1 << 20);
+        if max_hot > 0
+            && (auto_seal_rotated || local.write.hot_bytes.load(Ordering::Acquire) >= max_hot / 2)
+        {
             local.hot_maint.notify_work();
         }
         Ok(first)
@@ -1486,7 +1649,7 @@ fn append_batches_to_hot_state(
                 flush_tail_into_pages(wal_id, &mut tail_chunks, &mut pages);
                 tail_events = 0;
             }
-            push_arc_batch_as_pages(wal_id, cursor, &batch, &mut pages);
+            push_arc_batch_as_pages(wal_id, cursor, batch, &mut pages);
         } else {
             tail_chunks.push(WalChunk::from_arc(cursor, batch));
             tail_events = tail_events.saturating_add(len);
@@ -1666,5 +1829,374 @@ fn run_seal_jobs(
         vec![Err(StoreError::Io(io::Error::other(
             "seal worker panicked",
         )))]
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use kernel::{Codecs, Extracted, InstanceName, JournalReader, Kind, KindVersion, Stream};
+
+    use crate::engine::StoreConfig;
+    use crate::index::QueryTerms;
+
+    use super::*;
+
+    struct TestSenderShape {
+        kind: &'static str,
+        version: u16,
+        supports_sender: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Shape for TestSenderShape {
+        fn kind(&self) -> KindVersion {
+            KindVersion::static_new(self.kind, self.version)
+        }
+
+        fn extract(&self, payload: &[u8], out: &mut Extracted) {
+            out.sender = self.extract_sender(payload);
+        }
+
+        fn has_sender_extractor(&self) -> bool {
+            self.supports_sender
+        }
+
+        fn extract_sender(&self, payload: &[u8]) -> Option<i64> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if !self.supports_sender {
+                return None;
+            }
+            let text = std::str::from_utf8(payload).ok()?;
+            let rest = text.strip_prefix("s=")?;
+            let end = rest.find('|').unwrap_or(rest.len());
+            rest[..end].parse::<i64>().ok()
+        }
+    }
+
+    fn make_event(
+        source: &str,
+        stream: &str,
+        kind: &str,
+        key: Option<&str>,
+        payload: impl Into<Payload>,
+    ) -> Event {
+        let mut ev = Event::new(
+            InstanceName::try_from(source).unwrap(),
+            Stream::try_from(stream).unwrap(),
+            Kind::try_from(kind).unwrap(),
+            payload,
+        );
+        if let Some(k) = key {
+            ev = ev.with_key(Key::try_from(k).unwrap());
+        }
+        ev
+    }
+
+    #[test]
+    fn hot_sender_index_is_exact_sorted_and_lazy() {
+        let msg_calls = Arc::new(AtomicUsize::new(0));
+        let no_sender_calls = Arc::new(AtomicUsize::new(0));
+        let shapes: Vec<Arc<dyn Shape>> = vec![
+            Arc::new(TestSenderShape {
+                kind: "msg",
+                version: 1,
+                supports_sender: true,
+                calls: Arc::clone(&msg_calls),
+            }),
+            Arc::new(TestSenderShape {
+                kind: "metric",
+                version: 1,
+                supports_sender: false,
+                calls: Arc::clone(&no_sender_calls),
+            }),
+        ];
+
+        let events = vec![
+            make_event("app", "room", "msg", None, b"s=42|first".to_vec()),
+            make_event("app", "room", "metric", None, b"s=42|ignored-kind".to_vec()),
+            make_event("app", "room", "msg", None, b"s=-7|negative".to_vec()),
+            make_event("app", "room", "msg", None, b"s=42|second".to_vec()),
+            make_event("app", "room", "msg", None, b"no-sender".to_vec()),
+            make_event(
+                "app",
+                "room",
+                "msg",
+                None,
+                format!("s={}|min", i64::MIN).into_bytes(),
+            ),
+            make_event(
+                "app",
+                "room",
+                "msg",
+                None,
+                format!("s={}|max", i64::MAX).into_bytes(),
+            ),
+            make_event("app", "room", "msg", None, b"s=42|third".to_vec()),
+        ];
+
+        let page = HotPage::from_rows(
+            1,
+            Sequence::FIRST,
+            HotPageRows::Owned(events.into_boxed_slice()),
+        )
+        .unwrap();
+        assert_eq!(msg_calls.load(Ordering::Relaxed), 0);
+
+        let idx_a = page.sender_index(&shapes);
+        let calls_after_build = msg_calls.load(Ordering::Relaxed);
+        assert_eq!(calls_after_build, 7);
+        assert_eq!(no_sender_calls.load(Ordering::Relaxed), 0);
+
+        // Cached in OnceLock: repeated lookups do not re-extract payloads.
+        let idx_b = page.sender_index(&shapes);
+        assert!(std::ptr::eq(idx_a, idx_b));
+        assert_eq!(msg_calls.load(Ordering::Relaxed), calls_after_build);
+
+        assert_eq!(
+            page.matching_sender_rows(42, &shapes),
+            Some([(42, 0), (42, 3), (42, 7)].as_slice())
+        );
+        assert_eq!(
+            page.matching_sender_rows(-7, &shapes),
+            Some([(-7, 2)].as_slice())
+        );
+        assert_eq!(
+            page.matching_sender_rows(i64::MIN, &shapes),
+            Some([(i64::MIN, 5)].as_slice())
+        );
+        assert_eq!(
+            page.matching_sender_rows(i64::MAX, &shapes),
+            Some([(i64::MAX, 6)].as_slice())
+        );
+        assert_eq!(page.matching_sender_rows(999_999, &shapes), None);
+
+        // Page with only non-sender shapes skips all extraction immediately.
+        let no_sender_only: Vec<Arc<dyn Shape>> = vec![Arc::new(TestSenderShape {
+            kind: "msg",
+            version: 1,
+            supports_sender: false,
+            calls: Arc::clone(&no_sender_calls),
+        })];
+        let page2 = HotPage::from_rows(
+            1,
+            Sequence::FIRST,
+            HotPageRows::Owned(
+                vec![make_event("app", "room", "msg", None, b"s=42|x".to_vec())].into_boxed_slice(),
+            ),
+        )
+        .unwrap();
+        assert!(page2.sender_index(&no_sender_only).entries.is_empty());
+        assert_eq!(page2.matching_sender_rows(42, &no_sender_only), None);
+        assert_eq!(no_sender_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn hot_page_may_match_prune_keeps_text_terms_and_prunes_metadata() {
+        let events = vec![make_event(
+            "app",
+            "room",
+            "msg",
+            None,
+            br#"{"body":"Hello World"}"#.to_vec(),
+        )];
+        let page = HotPage::from_rows(
+            1,
+            Sequence::FIRST,
+            HotPageRows::Owned(events.into_boxed_slice()),
+        )
+        .unwrap();
+
+        let text_prune = PruneNode::TextTerms {
+            fts_terms: QueryTerms::from_needle("xyzzy_absent_token")
+                .as_slice()
+                .to_vec(),
+            short_term: None,
+            ascii_chars_mask: None,
+        };
+        assert!(page.may_match_prune(&text_prune));
+        assert!(page.may_match_prune(&PruneNode::Source(InstanceName::try_from("app").unwrap())));
+        assert!(!page.may_match_prune(&PruneNode::Source(
+            InstanceName::try_from("other-source").unwrap()
+        )));
+        assert!(page.may_match_prune(&PruneNode::Kind(Kind::try_from("msg").unwrap())));
+        assert!(!page.may_match_prune(&PruneNode::Kind(Kind::try_from("other-kind").unwrap())));
+        assert!(!page.may_match_prune(&PruneNode::None));
+    }
+
+    #[test]
+    fn hot_text_index_shares_slab_zero_copy_and_skips_oversized_or_unshared_pages() {
+        // 1. Owned small payloads share the exact same Arc<Vec<u8>> backing buffer as HotTextIndex.
+        let small_events: Vec<Event> = (0..16)
+            .map(|i| {
+                let body = if i == 5 {
+                    Vec::new()
+                } else {
+                    format!("event-payload-{i:02}").into_bytes()
+                };
+                make_event("app", "room", "msg", None, body)
+            })
+            .collect();
+        let page = HotPage::from_rows(
+            1,
+            Sequence::FIRST,
+            HotPageRows::Owned(small_events.into_boxed_slice()),
+        )
+        .unwrap();
+        let idx = page
+            .text_index()
+            .expect("small owned page should build shared HotTextIndex");
+        let slab_start = idx.slab.as_ptr() as usize;
+        let slab_end = slab_start + idx.slab.len();
+        assert_eq!(idx.offsets.len(), page.len() + 1);
+        for (row, ev) in page.events().iter().enumerate() {
+            let slice = ev.payload.as_slice();
+            let off_start = idx.offsets[row] as usize;
+            let off_end = idx.offsets[row + 1] as usize;
+            assert_eq!(&idx.slab[off_start..off_end], slice);
+            if !slice.is_empty() {
+                let ptr = slice.as_ptr() as usize;
+                assert!(
+                    ptr >= slab_start && ptr + slice.len() <= slab_end,
+                    "row {row} payload was not backed by HotTextIndex slab"
+                );
+                assert_eq!(ptr - slab_start, off_start);
+            }
+        }
+
+        // 2. push_arc_batch_as_pages with a unique Arc<Vec<Event>> across multiple pages also shares slabs.
+        let batch: Vec<Event> = (0..(HOT_PAGE_EVENTS + 10))
+            .map(|i| make_event("app", "room", "msg", None, format!("bulk-{i}").into_bytes()))
+            .collect();
+        let mut pages = Vec::new();
+        push_arc_batch_as_pages(1, Sequence::FIRST, Arc::new(batch), &mut pages);
+        assert_eq!(pages.len(), 2);
+        for p in &pages {
+            let p_idx = p.text_index().expect("unique batch page should share slab");
+            let first_slice = p.events()[0].payload.as_slice();
+            assert_eq!(first_slice.as_ptr(), p_idx.slab.as_ptr());
+        }
+
+        // 3. Page containing any > 4 KiB payload does not copy into a duplicate slab.
+        let oversized = vec![
+            make_event("app", "room", "msg", None, b"small".to_vec()),
+            make_event(
+                "app",
+                "room",
+                "msg",
+                None,
+                vec![b'z'; HOT_SLAB_PAYLOAD_MAX + 1],
+            ),
+        ];
+        let big_page = HotPage::from_rows(
+            1,
+            Sequence::FIRST,
+            HotPageRows::Owned(oversized.into_boxed_slice()),
+        )
+        .unwrap();
+        assert!(big_page.text_index().is_none());
+
+        // 4. Shared Slice page (strong_count > 1) avoids duplicating payloads into an uncounted slab.
+        let shared_batch = Arc::new(vec![
+            make_event("app", "room", "msg", None, b"shared-0".to_vec()),
+            make_event("app", "room", "msg", None, b"shared-1".to_vec()),
+        ]);
+        let mut shared_pages = Vec::new();
+        push_arc_batch_as_pages(
+            1,
+            Sequence::FIRST,
+            Arc::clone(&shared_batch),
+            &mut shared_pages,
+        );
+        assert_eq!(shared_pages.len(), 1);
+        assert!(shared_pages[0].text_index().is_none());
+        drop(shared_batch);
+    }
+
+    #[test]
+    fn hot_page_approx_bytes_counts_event_struct_labels_key_payload_and_overhead() {
+        let long_source = "src_".to_owned() + &"a".repeat(30);
+        let long_stream = "stream_".to_owned() + &"b".repeat(40);
+        let long_kind = "kind_".to_owned() + &"c".repeat(25);
+        let long_key = "key_".to_owned() + &"d".repeat(35);
+        let ev_a = make_event(
+            &long_source,
+            &long_stream,
+            &long_kind,
+            Some(&long_key),
+            vec![b'x'; 512],
+        );
+        let ev_b = make_event("s", "r", "k", None, b"hi".to_vec());
+
+        let expected_a = (std::mem::size_of::<Event>()
+            + long_source.len()
+            + long_stream.len()
+            + long_kind.len()
+            + long_key.len()
+            + 512
+            + HOT_EVENT_HEAP_OVERHEAD_BYTES) as u64;
+        let expected_b =
+            (std::mem::size_of::<Event>() + 1 + 1 + 1 + 2 + HOT_EVENT_HEAP_OVERHEAD_BYTES) as u64;
+
+        assert_eq!(event_approx_bytes(&ev_a), expected_a);
+        assert_eq!(event_approx_bytes(&ev_b), expected_b);
+
+        let page = HotPage::from_rows(
+            1,
+            Sequence::FIRST,
+            HotPageRows::Owned(vec![ev_a.clone(), ev_b.clone()].into_boxed_slice()),
+        )
+        .unwrap();
+        assert_eq!(page.approx_bytes, expected_a + expected_b);
+
+        let tail = ActiveHotTail {
+            wal_id: Some(1),
+            chunks: vec![WalChunk::from_arc(
+                Sequence::FIRST.plus(2),
+                Arc::new(vec![ev_b]),
+            )]
+            .into_boxed_slice(),
+            event_count: 1,
+        };
+        let state = HotState::build(vec![page], tail, Vec::new());
+        assert_eq!(state.total_bytes, expected_a + expected_b + expected_b);
+    }
+
+    #[test]
+    fn wal_rotation_triggers_immediate_background_sealing_below_half_hot_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.wal_rotate_bytes = 1 << 20;
+        cfg.max_hot_bytes = 32 << 20;
+        let store = Store::open(cfg, Arc::new(Codecs::default()), Vec::new()).unwrap();
+
+        let batch: Vec<Event> = (0..320)
+            .map(|i| {
+                make_event(
+                    "app",
+                    "room",
+                    "msg",
+                    Some(&format!("k-{i}")),
+                    vec![b'a'; 4_096],
+                )
+            })
+            .collect();
+        store.append(&batch).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if store.health().unsealed_events == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            store.health().unsealed_events,
+            0,
+            "rotated WAL should be sealed immediately without waiting for max_hot_bytes / 2"
+        );
     }
 }

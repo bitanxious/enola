@@ -7,7 +7,10 @@ mod reader;
 mod tests;
 mod writer;
 
-pub(crate) use compact::{CompactInput, PassthroughMode, compact_segments_streaming_staged};
+pub(crate) use compact::{
+    CompactInput, PassthroughMode, SharedCompactionDict, compact_segments_streaming_staged,
+    compact_segments_streaming_staged_with_dict, train_shared_compaction_dict,
+};
 pub use format::{
     BlockMeta, COLUMN_COUNT, ColumnKind, IndexConfig, LabelFilter, OverlayEntry, SEGMENT_MAGIC,
     SegmentError, SegmentFilter, SegmentKeyRange, SegmentSummary, TermFilter2048, TermFilter4096,

@@ -99,6 +99,16 @@ pub trait Shape: Send + Sync + 'static {
     fn has_file_hash_fields(&self) -> bool {
         true
     }
+
+    fn has_sender_extractor(&self) -> bool {
+        true
+    }
+
+    fn extract_sender(&self, payload: &[u8]) -> Option<i64> {
+        let mut extracted = Extracted::default();
+        self.extract(payload, &mut extracted);
+        extracted.sender
+    }
 }
 
 impl Extracted {
@@ -386,5 +396,31 @@ mod tests {
             codecs.decode_prefix_into(CodecId(0), raw_payload, raw_payload.len() + 1, 4, &mut out),
             Err(CodecError::Damaged("size does not match"))
         );
+    }
+
+    #[test]
+    fn shape_default_sender_methods_delegate_to_extract() {
+        struct SenderPrefixShape;
+
+        impl Shape for SenderPrefixShape {
+            fn kind(&self) -> KindVersion {
+                KindVersion::static_new("msg", 1)
+            }
+
+            fn extract(&self, payload: &[u8], out: &mut Extracted) {
+                if let Ok(text) = std::str::from_utf8(payload)
+                    && let Some(rest) = text.strip_prefix("sender=")
+                    && let Ok(id) = rest.parse::<i64>()
+                {
+                    out.sender = Some(id);
+                }
+            }
+        }
+
+        let shape = SenderPrefixShape;
+        assert!(shape.has_sender_extractor());
+        assert_eq!(shape.extract_sender(b"sender=42"), Some(42));
+        assert_eq!(shape.extract_sender(b"sender=-99"), Some(-99));
+        assert_eq!(shape.extract_sender(b"other=42"), None);
     }
 }

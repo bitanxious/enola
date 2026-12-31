@@ -427,8 +427,13 @@ fn column_crc_detects_bit_rot_and_partition_rejects_foreign_buckets() {
 
     let seg = &store.manifest().unwrap().live_segments().unwrap()[0];
     let path = dir.path().join(&seg.rel_path);
+    let first_meta = SegmentReader::open(&path, Arc::clone(&codecs))
+        .unwrap()
+        .all_blocks()
+        .unwrap()[0];
     let mut raw = fs::read(&path).unwrap();
-    let target_byte = 8 + store::SEGMENT_MAGIC.len() + 230;
+    let target_byte =
+        usize::try_from(first_meta.file_offset).unwrap() + (first_meta.block_len as usize) - 1;
     raw[target_byte] ^= 0x01;
     fs::write(&path, raw).unwrap();
 
