@@ -75,11 +75,11 @@ const DEFAULT_WAL_ROTATE_BYTES: u64 = 16 << 20;
 const DEFAULT_BLOCK_EVENTS: usize = 512;
 const DEFAULT_COMPACTION_TRIGGER: usize = 4;
 const DEFAULT_L3_TARGET_BYTES: u64 = 256 << 20;
-const DEFAULT_READER_CACHE: usize = 512;
-const DEFAULT_BLOCK_CACHE: usize = 4_096;
-const DEFAULT_POSTING_PAGE_CACHE: usize = 512;
-const DEFAULT_INGESTED_PAGE_CACHE: usize = 256;
-const DEFAULT_KEY_FILTER_CACHE: usize = 256;
+const DEFAULT_READER_CACHE: usize = 4_096;
+const DEFAULT_BLOCK_CACHE: usize = 8_192;
+const DEFAULT_POSTING_PAGE_CACHE: usize = 8_192;
+const DEFAULT_INGESTED_PAGE_CACHE: usize = 4_096;
+const DEFAULT_KEY_FILTER_CACHE: usize = 4_096;
 /// Default byte budget for cached segment readers (`128 MiB`).
 pub const DEFAULT_READER_CACHE_MAX_BYTES: usize = 128 << 20;
 /// Default byte budget for cached decoded columnar blocks (`256 MiB`).
@@ -311,6 +311,7 @@ impl CachedBlockEntry {
 pub(crate) struct ReadHot {
     pub(crate) last_seq: AtomicU64,
     pub(crate) retention_floor_seq: AtomicU64,
+    pub(crate) active_queries: AtomicUsize,
     empty_hot: Arc<HotState>,
     catalog: ArcSwap<LiveCatalog>,
     readers: ShardedArcCache<SegmentId, SegmentReader>,
@@ -820,6 +821,7 @@ impl Store {
                 read: ReadHot {
                     last_seq: AtomicU64::new(last_seq.map_or(0, Sequence::get)),
                     retention_floor_seq: AtomicU64::new(retention_floor),
+                    active_queries: AtomicUsize::new(0),
                     empty_hot: Arc::new(HotState::default()),
                     catalog: ArcSwap::from_pointee(catalog),
                     readers: ShardedArcCache::with_capacity_and_bytes(reader_cap, reader_max_bytes),
@@ -1963,6 +1965,7 @@ fn build_remote_read_hot(
     ReadHot {
         last_seq: AtomicU64::new(last_seq),
         retention_floor_seq: AtomicU64::new(retention_floor),
+        active_queries: AtomicUsize::new(0),
         empty_hot: Arc::new(HotState::default()),
         catalog: ArcSwap::from_pointee(catalog),
         readers: ShardedArcCache::with_capacity_and_bytes(

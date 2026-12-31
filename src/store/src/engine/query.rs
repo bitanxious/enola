@@ -6,6 +6,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kernel::{
     AggregateQuery, AggregateResult, ContextQuery, ContextWindow, Cursor, DedupKey, Event,
@@ -61,6 +62,7 @@ const SCRATCH_MAX_BYTES: usize = 256 << 10;
 const SCRATCH_MAX_ELEMS: usize = 4_096;
 const INLINE_MAX_LIMIT: usize = 256;
 const INLINE_MAX_SEGMENTS: usize = 32;
+const INLINE_MAX_UNFILTERED_SEGMENTS: usize = 8;
 const INLINE_MAX_BLOCKS: usize = 16;
 const INLINE_MAX_HOT_EVENTS: usize = INLINE_MAX_BLOCKS * HOT_PAGE_EVENTS;
 
@@ -204,6 +206,25 @@ struct PayloadBufGuard {
 }
 
 /// Lightweight RAII guard checking out a reusable cold lazy-block decode buffer pool.
+struct ActiveQueryGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> ActiveQueryGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveQueryGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct LazyScratchGuard {
     scratch: LazyScratch,
 }
@@ -3730,7 +3751,7 @@ impl StoreInner {
         let store = Arc::clone(self);
         let query_ref = Arc::clone(query_arc);
         let run_workers = workers.min(wave_len);
-        let block_workers = if wave_len < workers { workers } else { 1 };
+        let block_workers = 1;
         let results = segment_pool()
             .run_collect(
                 wave_len,
@@ -3763,6 +3784,17 @@ impl StoreInner {
         Ok(parts)
     }
 
+    #[inline]
+    fn query_worker_budget(&self, max_cap: usize) -> usize {
+        let base = crate::pool::effective_threads(max_cap);
+        let active = self.read.active_queries.load(Ordering::Relaxed).max(1);
+        if active <= 1 {
+            base
+        } else {
+            (base / active).max(1)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn visit_query_entries(
         self: &Arc<Self>,
@@ -3778,7 +3810,7 @@ impl StoreInner {
         scratch: &mut ScanScratch,
         visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
-        let workers = crate::pool::effective_threads(12);
+        let workers = self.query_worker_budget(12);
         let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
         let mut query_arc: Option<Arc<Query>> = None;
         let mut idx = 0usize;
@@ -3874,7 +3906,7 @@ impl StoreInner {
         if hits.is_empty() || out.len() >= limit {
             return Ok(());
         }
-        let workers = crate::pool::effective_threads(12);
+        let workers = self.query_worker_budget(12);
         let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
         let mut query_arc: Option<Arc<Query>> = None;
         let mut idx = 0usize;
@@ -5269,6 +5301,7 @@ impl StoreInner {
         {
             return Ok(Vec::new());
         }
+        let _active_guard = ActiveQueryGuard::enter(&self.read.active_queries);
         let limit = if query.limit == 0 {
             usize::MAX
         } else {
@@ -5296,7 +5329,7 @@ impl StoreInner {
                 )?;
                 fast_remote.as_slice()
             } else {
-                let workers = crate::pool::effective_threads(12);
+                let workers = self.query_worker_budget(12);
                 let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
                 let mut iter = catalog.iter_matching(query, &plan, self.manifest_opt());
                 let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(wave_cap);
@@ -5395,7 +5428,7 @@ impl StoreInner {
         remote_hits: &mut Vec<&'a SegmentEntry>,
         visit: &mut dyn FnMut(StoredEventRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
-        let workers = crate::pool::effective_threads(12);
+        let workers = self.query_worker_budget(12);
         let wave_cap = (workers * 2).clamp(2, COLD_SEG_WAVE_SIZE);
         let mut iter = catalog.iter_matching(query, plan, self.manifest_opt());
         let mut local_wave: Vec<&SegmentEntry> = Vec::with_capacity(wave_cap);
@@ -5433,6 +5466,7 @@ impl StoreInner {
         {
             return Ok(());
         }
+        let _active_guard = ActiveQueryGuard::enter(&self.read.active_queries);
         let limit = if query.limit == 0 {
             usize::MAX
         } else {
@@ -6333,10 +6367,15 @@ impl StoreInner {
         let catalog = self.read.catalog.load();
         let mut scratch_guard = QueryScratchGuard::acquire();
         let scratch = &mut *scratch_guard;
+        let max_inline_segments = if query.stream.is_some() {
+            INLINE_MAX_SEGMENTS
+        } else {
+            INLINE_MAX_UNFILTERED_SEGMENTS
+        };
         if !catalog.try_select_segments_warm(
             query,
             &plan,
-            INLINE_MAX_SEGMENTS,
+            max_inline_segments,
             &mut scratch.local_hits,
             &mut scratch.remote_hits,
         ) {

@@ -49,11 +49,11 @@ All five read caches use 8-way CLOCK with ghost admission, exact per-slot byte t
 
 | Cache | Default Entries | Default Budget |
 | --- | ---: | ---: |
-| Segment Readers | 512 | 128 MiB |
-| Decoded Blocks | 4,096 | 256 MiB |
-| Posting Pages | 512 | 64 MiB |
-| Ingested Pages | 256 | 32 MiB |
-| Key Filters | 256 | 32 MiB |
+| Segment Readers | 4,096 | 128 MiB |
+| Decoded Blocks | 8,192 | 256 MiB |
+| Posting Pages | 8,192 | 64 MiB |
+| Ingested Pages | 4,096 | 32 MiB |
+| Key Filters | 4,096 | 32 MiB |
 
 Transient overshoot under parallel inserts is bounded by concurrent readers times entry size. Unsealed WAL buffers hold up to `walRotateBytes` (`16 MiB` default). Optional caches bound `hydratedCache` and `readCache` to `512 MiB` each (`mesh`) and `DictStore` to 32 dictionaries of at most `32 MiB` (`chat-codecs`).
 

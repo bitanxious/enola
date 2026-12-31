@@ -483,11 +483,11 @@ impl Default for StorageSection {
             l1_compaction_trigger: 4,
             l2_bucket_compaction_trigger: 4,
             compaction_workers: 0,
-            reader_cache_entries: 512,
-            block_cache_entries: 4_096,
-            posting_page_cache_entries: 512,
-            ingested_page_cache_entries: 256,
-            key_filter_cache_entries: 256,
+            reader_cache_entries: 4_096,
+            block_cache_entries: 8_192,
+            posting_page_cache_entries: 8_192,
+            ingested_page_cache_entries: 4_096,
+            key_filter_cache_entries: 4_096,
             reader_cache_max_bytes: DEFAULT_READER_CACHE_MAX_BYTES,
             block_cache_max_bytes: DEFAULT_BLOCK_CACHE_MAX_BYTES,
             posting_page_cache_max_bytes: DEFAULT_POSTING_PAGE_CACHE_MAX_BYTES,
@@ -1395,11 +1395,11 @@ mod tests {
         assert_eq!(default_cfg.storage.compaction_workers, 0);
         let default_store = default_cfg.to_store_config(Path::new("/tmp/enola-default"));
         assert_eq!(default_store.compaction_workers, 0);
-        assert_eq!(default_store.reader_cache_entries, 512);
-        assert_eq!(default_store.block_cache_entries, 4_096);
-        assert_eq!(default_store.posting_page_cache_entries, 512);
-        assert_eq!(default_store.ingested_page_cache_entries, 256);
-        assert_eq!(default_store.key_filter_cache_entries, 256);
+        assert_eq!(default_store.reader_cache_entries, 4_096);
+        assert_eq!(default_store.block_cache_entries, 8_192);
+        assert_eq!(default_store.posting_page_cache_entries, 8_192);
+        assert_eq!(default_store.ingested_page_cache_entries, 4_096);
+        assert_eq!(default_store.key_filter_cache_entries, 4_096);
         assert_eq!(
             default_store.reader_cache_max_bytes,
             DEFAULT_READER_CACHE_MAX_BYTES
